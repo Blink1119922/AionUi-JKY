@@ -1,4 +1,4 @@
-//! E2E coverage for the agent-facing `aioncore diagnose` CLI.
+//! E2E coverage for agent-facing `aioncore` CLI diagnostics.
 
 use axum::extract::{Path, State};
 use axum::routing::get;
@@ -193,6 +193,16 @@ async fn fake_teams() -> axum::Json<serde_json::Value> {
     }))
 }
 
+async fn fake_team_run_state() -> axum::Json<serde_json::Value> {
+    axum::Json(json!({
+        "success": true,
+        "data": {
+            "slot_work": [{"conversation_id": "member-conv", "state": "running"}],
+            "team_mcp_token": "SYNTHETIC_DIAGNOSE_SECRET"
+        }
+    }))
+}
+
 async fn spawn_diagnose_probe_server(capture: SharedCapture) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -205,6 +215,7 @@ async fn spawn_diagnose_probe_server(capture: SharedCapture) -> (String, tokio::
         .route("/api/mcp/servers", get(fake_mcp_servers))
         .route("/api/cron/jobs", get(fake_cron_jobs))
         .route("/api/teams", get(fake_teams))
+        .route("/api/teams/team-1/run-state", get(fake_team_run_state))
         .with_state(capture);
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -438,6 +449,26 @@ async fn diagnose_overview_aggregates_common_failure_signals() {
 }
 
 #[tokio::test]
+async fn diagnose_teams_summary_uses_run_state_without_exposing_credentials() {
+    let (base_url, handle) = spawn_diagnose_probe_server(Arc::new(Mutex::new(Capture::default()))).await;
+    let output = diagnose_command()
+        .args(["teams", "summary"])
+        .env("AIONUI_BASE_URL", &base_url)
+        .env("AIONUI_CONVERSATION_ID", "conv-summary")
+        .env("AIONUI_USER_ID", "user-summary")
+        .output()
+        .await
+        .unwrap();
+    handle.abort();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["data"][0]["id"], "team-1");
+    assert_eq!(stdout["data"][0]["members"][0]["conv_state"], "running");
+    assert!(!stdout.to_string().contains("SYNTHETIC_DIAGNOSE_SECRET"));
+}
+
+#[tokio::test]
 async fn diagnose_logs_tail_reads_latest_aioncore_log_and_filters_errors() {
     let temp = tempfile::TempDir::new().unwrap();
     let log_dir = temp.path().join("2026").join("07").join("08");
@@ -499,4 +530,78 @@ fn builtin_troubleshooting_skill_uses_diagnose_cli_not_python_helper() {
     assert!(skill.contains("\"$AIONUI_HELPER_BIN\" diagnose overview"));
     assert!(skill.contains("\"$AIONUI_HELPER_BIN\" diagnose conversations get"));
     assert!(skill.contains("\"$AIONUI_HELPER_BIN\" diagnose http get"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn antigravity_hook_exits_when_stdout_and_stderr_pipes_are_full() {
+    use std::io::{self, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    fn buffered_bytes(pipe: &io::PipeReader) -> io::Result<u32> {
+        let mut available = 0;
+        // SAFETY: the live pipe owns the handle. Only the byte-count pointer
+        // is non-null and points to a writable DWORD.
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(available)
+        }
+    }
+
+    let (stdout, stdout_writer) = io::pipe().unwrap();
+    let (stderr, stderr_writer) = io::pipe().unwrap();
+    let (mut stdout_fill, mut stderr_fill) = (stdout_writer.try_clone().unwrap(), stderr_writer.try_clone().unwrap());
+    let fill_stdout = tokio::task::spawn_blocking(move || stdout_fill.write_all(&vec![b'x'; 1024 * 1024]));
+    let fill_stderr = tokio::task::spawn_blocking(move || stderr_fill.write_all(&vec![b'x'; 1024 * 1024]));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        // Both large writes must already be in the pipes and still blocked.
+        while buffered_bytes(&stdout).unwrap() == 0 || buffered_bytes(&stderr).unwrap() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!fill_stdout.is_finished() && !fill_stderr.is_finished());
+
+    let mut cmd = aionui_runtime::Builder::new(env!("CARGO_BIN_EXE_aioncore"));
+    cmd.args(["antigravity-hook", "--owner-tag", "round5-test"])
+        .env_remove(aionui_api_types::AntigravityHookConfig::ENV_OWNER_TAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_writer))
+        .stderr(Stdio::from(stderr_writer));
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    // The app's 25s deadline needs to expire while both parents leave the
+    // pipes unread. A synchronous stderr diagnostic would now also hang.
+    let status = tokio::time::timeout(Duration::from_secs(27), child.wait()).await;
+    let elapsed = started.elapsed();
+    if status.is_err() {
+        child.kill().await.unwrap();
+    }
+    drop((stdout, stderr));
+    let _ = tokio::join!(fill_stdout, fill_stderr);
+    assert_eq!(
+        status
+            .expect("hook must exit with both streams blocked")
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+    assert!(
+        elapsed >= Duration::from_secs(24),
+        "the child must reach its output deadline"
+    );
 }

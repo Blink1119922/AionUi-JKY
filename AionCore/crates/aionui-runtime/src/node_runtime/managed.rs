@@ -1086,4 +1086,4 @@ fn combined_retry_error(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

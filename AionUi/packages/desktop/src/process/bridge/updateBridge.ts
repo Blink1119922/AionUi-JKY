@@ -23,7 +23,11 @@ import * as fs from 'fs';
 import { load as loadYaml } from 'js-yaml';
 import * as path from 'path';
 import semver from 'semver';
-import { autoUpdaterService } from '../services/autoUpdaterService';
+import {
+  LOCAL_SAFE_BUILD_UPDATES_DISABLED,
+  LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE,
+  autoUpdaterService,
+} from '../services/autoUpdaterService';
 import { consumeInstallerLastFailure } from '../services/installerLastFailure';
 
 /** Lazily loads i18n to avoid pulling in initStorage chain at module load time */
@@ -674,6 +678,10 @@ export function initUpdateBridge(): void {
 
   ipcBridge.update.check.provider(
     async (params): Promise<{ success: boolean; data?: UpdateCheckResult; msg?: string }> => {
+      if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+        log.info('[manual-update] Manual update check blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+        return { success: false, msg: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE };
+      }
       try {
         const repo = resolveRepo(params?.repo);
         const currentVersion = app.getVersion();
@@ -724,6 +732,10 @@ export function initUpdateBridge(): void {
 
   ipcBridge.update.download.provider(
     async (params: UpdateDownloadRequest): Promise<{ success: boolean; data?: UpdateDownloadResult; msg?: string }> => {
+      if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+        log.info('[update-download] Manual update download blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+        return { success: false, msg: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE };
+      }
       try {
         if (!params?.url) {
           return { success: false, msg: (await getI18n()).t('update.errors.missingUrl') };

@@ -1,0 +1,181 @@
+{
+  "title": "وظایف پس‌زمینه",
+  "description": "وظایف محلی نگهداری، همگام‌سازی و سرویس‌های پس‌زمینه را مستقل از زمان‌بندی هوش مصنوعی پایش و مدیریت کنید.",
+  "addTask": "افزودن وظیفه",
+  "resetSeed": "بازگردانی پیش‌فرض‌ها",
+  "overallStatus": "وضعیت کلی",
+  "stale": "نیازمند بروزرسانی",
+  "lastUpdated": "بروزرسانی {{time}}",
+  "autoRefresh": "بروزرسانی خودکار",
+  "autoRefreshOff": "خاموش",
+  "everyMinutes": "هر {{minutes}} دقیقه",
+  "refreshing": "در حال بروزرسانی...",
+  "loading": "در حال بارگذاری...",
+  "lastRun": "آخرین اجرا",
+  "nextRun": "اجرای بعدی",
+  "emptyTasks": "هنوز هیچ وظیفه پس‌زمینه‌ای پیکربندی نشده است.",
+  "emptyFiltered": "هیچ وظیفه‌ای با فیلتر انتخاب‌شده مطابقت ندارد.",
+  "readOnlyMonitor": "فقط پایش (بدون عملیات کنترلی)",
+  "readOnlyOnDemand": "پایش فقط‌خواندنی درخواستی (بدون شروع/توقف)",
+  "readOnlyTooltip": "این وظیفه فقط برای پایش سلامت و عیب‌یابی تنظیم شده است و کنترل مستقیم ندارد.",
+  "filters": {
+    "all": "همه"
+  },
+  "levels": {
+    "red": "بحرانی",
+    "yellow": "هشدار",
+    "green": "سالم",
+    "inactive": "غیرفعال"
+  },
+  "modes": {
+    "scheduled": "زمان‌بندی‌شده",
+    "resident": "مقیم",
+    "onDemand": "درخواستی"
+  },
+  "sider": {
+    "countRed": "{{count}} بحرانی",
+    "countYellow": "{{count}} هشدار",
+    "countGreen": "{{count}} سالم",
+    "countInactive": "{{count}} غیرفعال",
+    "allHealthy": "همه وظایف فعال پس‌زمینه سالم هستند.",
+    "allInactive": "در حال حاضر وظیفه فعالی وجود ندارد.",
+    "loadFailed": "خواندن وضعیت وظایف پس‌زمینه ناموفق بود.",
+    "clickToView": "برای باز کردن پایشگر وظایف پس‌زمینه کلیک کنید."
+  },
+  "actions": {
+    "runNow": "اجرا اکنون",
+    "pause": "توقف موقت",
+    "resume": "فعال‌سازی",
+    "edit": "ویرایش",
+    "detailAndTroubleshoot": "جزئیات و عیب‌یابی",
+    "actionSuccess": "{{task}}: {{action}} انجام شد."
+  },
+  "confirmModal": {
+    "title": "تأیید عملیات",
+    "subtitle": "پیش از اجرای «{{action}}» روی «{{task}}» پیامد زیر را بررسی کنید:",
+    "confirmAction": "تأیید {{action}}",
+    "defaultWarning": "این عملیات ممکن است بر یک وظیفه در حال اجرا اثر بگذارد. ادامه می‌دهید؟",
+    "currentState": "وضعیت فعلی"
+  },
+  "deleteModal": {
+    "title": "حذف وظیفه پس‌زمینه",
+    "content": "آیا «{{name}}» ({{id}}) از فهرست پایش حذف شود؟",
+    "success": "«{{name}}» حذف شد.",
+    "failed": "حذف وظیفه ناموفق بود."
+  },
+  "resetSeedModal": {
+    "title": "بازگردانی پیش‌فرض‌ها",
+    "content": "وظایف پیش‌فرض ازدست‌رفته بازگردانده می‌شوند و وظایف سفارشی شما دست‌نخورده می‌مانند.",
+    "success": "پیش‌فرض‌ها بازگردانی شدند.",
+    "failed": "بازگردانی پیش‌فرض‌ها ناموفق بود."
+  },
+  "detail": {
+    "title": "جزئیات وظیفه",
+    "troubleshoot": "عیب‌یابی در گفتگو",
+    "copyDiagnostic": "کپی خلاصه تشخیصی",
+    "copySuccess": "خلاصه تشخیصی کپی شد.",
+    "copyFailed": "کپی خلاصه ناموفق بود.",
+    "loadFailed": "بارگذاری جزئیات ناموفق بود.",
+    "alerts": "هشدارها",
+    "noAlerts": "هشداری وجود ندارد.",
+    "probes": "نتایج حسگرها",
+    "scheduledTasks": "وضعیت وظایف زمان‌بندی‌شده",
+    "recentRuns": "اجراهای کنترلی اخیر",
+    "noRuns": "عملیات اخیری ثبت نشده است.",
+    "rawDetails": "جزئیات فنی",
+    "spec": "مشخصات وظیفه",
+    "emptySection": "داده‌ای موجود نیست.",
+    "exitCode": "نتیجه آخر",
+    "runSuccess": "موفق",
+    "runFailed": "ناموفق",
+    "runStarted": "شروع شده"
+  },
+  "diagnostic": {
+    "heading": "گزارش تشخیصی وظیفه پس‌زمینه",
+    "taskId": "شناسه وظیفه",
+    "level": "سطح سلامت",
+    "status": "وضعیت",
+    "mode": "حالت",
+    "summary": "خلاصه",
+    "troubleshootIntro": "لطفاً بر اساس گزارش پاک‌سازی‌شده زیر به من در عیب‌یابی این وظیفه کمک کنید:",
+    "troubleshootFooter": "علت احتمالی را تحلیل کرده و گام‌های ایمن بررسی و بازیابی را پیشنهاد دهید."
+  },
+  "editor": {
+    "createTitle": "افزودن وظیفه پس‌زمینه",
+    "editTitle": "ویرایش وظیفه پس‌زمینه",
+    "formMode": "فرم راهنما",
+    "jsonMode": "JSON پیشرفته",
+    "formatJson": "قالب‌بندی JSON",
+    "jsonHint": "ساختار کامل BackgroundTaskSpec را مستقیماً به صورت JSON ویرایش کنید (الزامی: id, name, probes).",
+    "probeSection": "حسگر اصلی سلامت",
+    "extraProbesNotice": "{{count}} حسگر اضافی به‌طور خودکار حفظ می‌شوند. برای ویرایش همه به JSON پیشرفته بروید.",
+    "actionsSection": "عملیات کنترلی (اختیاری)",
+    "createSuccess": "وظیفه «{{name}}» افزوده شد.",
+    "updateSuccess": "وظیفه «{{name}}» بروزرسانی شد.",
+    "saveFailed": "ذخیره وظیفه ناموفق بود.",
+    "fields": {
+      "id": "شناسه وظیفه",
+      "name": "نام وظیفه",
+      "description": "توضیحات",
+      "mode": "حالت",
+      "enabled": "فعال",
+      "program": "برنامه اجرایی",
+      "args": "آرگومان‌ها (هر خط یک مورد)",
+      "cwd": "مسیر کاری (اختیاری)",
+      "timeoutMs": "مهلت زمانی (میلی‌ثانیه)",
+      "scheduledTasks": "مسیر وظایف (هر خط یک مورد)",
+      "folder": "پوشه وظایف (اختیاری)",
+      "namePrefix": "پیشوند نام (اختیاری)",
+      "cronJobId": "شناسه Cron (اختیاری)",
+      "cronNameContains": "شامل نام",
+      "filePath": "مسیر فایل یا پوشه",
+      "maxAgeMinutes": "حداکثر سن مجاز (دقیقه)",
+      "reportSource": "منبع گزارش مشترک",
+      "reportSelectId": "شناسه انتخاب"
+    },
+    "placeholders": {
+      "name": "مثلاً بررسی پشتیبان‌گیری شبانه",
+      "description": "به‌طور کوتاه توضیح دهید این وظیفه چه چیزی را پایش می‌کند",
+      "confirmWarning": "اختیاری: هشدار تأیید پیش از اجرا"
+    },
+    "probeKinds": {
+      "command": "دستور سفارشی (JSON)",
+      "scheduledTask": "وظیفه زمان‌بندی‌شده ویندوز",
+      "aionuiCron": "وظیفه Cron در AionUi",
+      "fileFreshness": "تازگی فایل",
+      "reportSelect": "انتخاب از گزارش مشترک"
+    },
+    "actionKinds": {
+      "none": "بدون اتصال",
+      "scheduledTask": "وظیفه زمان‌بندی‌شده ویندوز",
+      "aionuiCron": "وظیفه Cron در AionUi",
+      "command": "دستور سفارشی"
+    },
+    "errors": {
+      "invalidJson": "ساختار JSON نامعتبر است.",
+      "invalidObject": "مشخصات وظیفه باید یک شیء JSON باشد.",
+      "missingId": "شناسه وظیفه الزامی است.",
+      "missingName": "نام وظیفه الزامی است.",
+      "missingProbes": "حداقل یک حسگر سلامت لازم است.",
+      "missingProgram": "برنامه اجرایی الزامی است.",
+      "missingFilePath": "مسیر فایل الزامی است.",
+      "missingReportSelect": "منبع گزارش و شناسه انتخاب هر دو الزامی هستند.",
+      "missingScheduledTarget": "حداقل یک مسیر، پوشه یا پیشوند وارد کنید.",
+      "missingCronTarget": "شناسه Cron یا کلیدواژه نام را وارد کنید.",
+      "missingActionProgram": "برای عملیات دستوری، مسیر برنامه الزامی است."
+    },
+    "commandCliHint": "برای ثبت حسگر یا عملیات command سفارشی از CLI محلی استفاده کنید:",
+    "existingCommandReadOnly": "پیکربندی command موجود بدون تغییر باقی می‌ماند؛ می‌توانید مشخصات پایه را ویرایش کنید.",
+    "reloadLatest": "بارگذاری مجدد آخرین نسخه"
+  },
+  "errors": {
+    "alreadyRunning": "این وظیفه هم‌اکنون در حال اجرا است.",
+    "actionNotBound": "این عملیات برای وظیفه متصل نشده است.",
+    "isolatedForbidden": "کنترل میزبان در محیط آزمون ایزوله غیرفعال است.",
+    "revisionConflict": "فهرست وظایف از جای دیگری تغییر یافته است. بروزرسانی و دوباره تلاش کنید.",
+    "actionFailed": "اجرای عملیات ناموفق بود.",
+    "loadFailed": "بارگذاری وضعیت وظایف پس‌زمینه ناموفق بود.",
+    "refreshFailedCached": "بروزرسانی ناموفق بود؛ آخرین وضعیت ذخیره‌شده نمایش داده می‌شود.",
+    "commandRequiresLocalCli": "وظایف command سفارشی باید با CLI محلی ثبت شوند: aioncore config background-tasks add --spec <file.json>"
+  }
+}

@@ -133,8 +133,8 @@ pub(crate) fn data() -> Value {
             domain("cron", &[
                 no_input(&["cron", "jobs", "list"], "List cron jobs.", false),
                 stdin(&["cron", "jobs", "get"], "Read one cron job.", &["job_id"], &[], false, false),
-                stdin(&["cron", "jobs", "create"], "Create a cron job.", &["name", "schedule", "message", "conversation_id", "created_by"], &["conversation_id"], true, false),
-                stdin(&["cron", "jobs", "update"], "Update a cron job.", &["job_id"], &["conversation_id", "user_id"], true, false),
+                stdin(&["cron", "jobs", "create"], "Create a cron job. Optional delivery accepts channel weixin and an authorized assistant_users.id as user_id (omit for a single recipient).", &["name", "schedule", "message", "conversation_id", "created_by"], &["conversation_id"], true, false),
+                stdin(&["cron", "jobs", "update"], "Update a cron job. Omit delivery to preserve it, set null to stop, or supply channel weixin and optional authorized user_id.", &["job_id"], &["conversation_id", "user_id"], true, false),
                 stdin(&["cron", "jobs", "delete"], "Delete a cron job.", &["job_id"], &[], true, true),
                 stdin(&["cron", "jobs", "run"], "Run a cron job immediately.", &["job_id"], &[], false, false),
                 stdin(&["cron", "jobs", "skill", "get"], "Read cron job skill state.", &["job_id"], &[], false, false),

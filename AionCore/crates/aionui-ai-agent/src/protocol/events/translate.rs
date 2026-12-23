@@ -48,6 +48,8 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
             events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
                 session_id,
                 update: AcpToolCallUpdateData {
+                    started_at: None,
+                    completed_at: None,
                     session_update: AcpToolCallSessionUpdateKind::ToolCall,
                     tool_call_id: tc.tool_call_id.to_string(),
                     status: Some(map_sdk_tool_status(&tc.status)),
@@ -70,6 +72,8 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
             events.push(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
                 session_id,
                 update: AcpToolCallUpdateData {
+                    started_at: None,
+                    completed_at: None,
                     session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
                     tool_call_id: tcu.tool_call_id.to_string(),
                     status,

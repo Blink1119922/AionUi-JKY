@@ -13,8 +13,8 @@ use crate::officecli_runtime::{OFFICECLI_LATEST_RELEASE_URL, install_command, re
 use crate::port::{allocate_port, is_port_listening};
 use crate::types::DocType;
 
-const POLL_INTERVAL_MS: u64 = 100;
-const POLL_MAX_ATTEMPTS: u32 = 150;
+const PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const PORT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const START_PORT_MAX_ATTEMPTS: usize = 3;
 const STOP_DELAY_MS: u64 = 500;
 const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -206,13 +206,18 @@ impl OfficecliWatchManager {
     }
 
     async fn poll_port_ready(&self, port: u16, file_path: &str) -> Result<(), OfficeError> {
-        for _ in 0..POLL_MAX_ATTEMPTS {
-            if is_port_listening(port).await {
-                return Ok(());
+        // Include socket connection time in the readiness budget. A refused
+        // loopback connection can take much longer than one poll interval.
+        tokio::time::timeout(PORT_READY_TIMEOUT, async {
+            loop {
+                if is_port_listening(port).await {
+                    return;
+                }
+                tokio::time::sleep(PORT_POLL_INTERVAL).await;
             }
-            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-        }
-        Err(OfficeError::PortTimeout(file_path.to_owned()))
+        })
+        .await
+        .map_err(|_| OfficeError::PortTimeout(file_path.to_owned()))
     }
 
     pub async fn stop(&self, file_path: &str, doc_type: DocType) {
@@ -1064,9 +1069,15 @@ mod tests {
         std::fs::write(&file, b"test").unwrap();
 
         let resolved = resolve_path(file.to_str().unwrap()).unwrap();
-        let port = allocate_port().unwrap();
+        // Hold the port without listening so another test cannot claim it.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let started = tokio::time::Instant::now();
         let result = mgr.poll_port_ready(port, &resolved).await;
         assert!(matches!(result, Err(OfficeError::PortTimeout(_))));
+        let elapsed = tokio::time::Instant::now() - started;
+        assert!((PORT_READY_TIMEOUT..PORT_READY_TIMEOUT + PORT_POLL_INTERVAL).contains(&elapsed));
     }
 
     #[tokio::test]

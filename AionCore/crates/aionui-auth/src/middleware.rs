@@ -105,6 +105,10 @@ pub async fn auth_middleware(
         return runtime_token_channel(&state, request, next).await;
     };
 
+    // A runtime-token request cannot use a user credential to become an owner
+    // request. In particular, it has already bypassed the cookie CSRF check.
+    crate::runtime_helper_policy::reject_runtime_token_on_owner_route(&request)?;
+
     // Require an *access* token here: a refresh token must never authenticate an
     // ordinary request — it is accepted only at the refresh endpoint.
     let payload = state.jwt_service.verify_access(&token).map_err(|e| {
@@ -194,6 +198,10 @@ async fn runtime_token_channel(state: &AuthState, mut request: Request, next: Ne
         ));
     }
 
+    request.extensions_mut().insert(crate::RuntimeHelperCaller {
+        user_id,
+        conversation_id,
+    });
     request.extensions_mut().insert(CurrentUser {
         id: user.id,
         username: user.username.unwrap_or_else(|| "external_user".to_string()),

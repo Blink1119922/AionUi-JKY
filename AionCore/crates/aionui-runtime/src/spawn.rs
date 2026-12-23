@@ -47,6 +47,8 @@ enum Mode {
 pub struct Builder {
     inner: Command,
     mode: Mode,
+    #[cfg(windows)]
+    creation_flags: u32,
 }
 
 /// Force-kill a spawned child and wait for the direct child handle to exit.
@@ -78,11 +80,30 @@ impl std::fmt::Debug for Builder {
 }
 
 /// Renders the configured spawn as a shell-style preview (`cd … && env -u
-/// X K=V <prog> <args>…`) suitable for logs and error messages. Format
-/// comes for free from `std::process::Command`'s `Debug` impl.
+/// X K=V <prog> <args>…`) suitable for logs and error messages.
 impl std::fmt::Display for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self.inner.as_std(), f)
+        let command = self.inner.as_std();
+        #[cfg(windows)]
+        {
+            // The Windows Debug implementation only prints the executable and
+            // arguments. Keep the same working-directory and env preview.
+            if let Some(cwd) = command.get_current_dir() {
+                write!(f, "cd {cwd:?} && ")?;
+            }
+            let mut envs = command.get_envs().peekable();
+            if envs.peek().is_some() {
+                write!(f, "env ")?;
+                for (key, value) in envs {
+                    let key = key.to_string_lossy();
+                    match value {
+                        Some(value) => write!(f, "{key}={value:?} ")?,
+                        None => write!(f, "-u {key} ")?,
+                    }
+                }
+            }
+        }
+        std::fmt::Debug::fmt(command, f)
     }
 }
 
@@ -97,11 +118,16 @@ impl Builder {
     pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
         let mut inner = command_from_program(program.as_ref());
         inner.kill_on_drop(true);
+        #[cfg(windows)]
+        let creation_flags = configure_platform_spawn(&mut inner);
+        #[cfg(not(windows))]
         configure_platform_spawn(&mut inner);
         strip_pollution(&mut inner);
         Self {
             inner,
             mode: Mode::Default,
+            #[cfg(windows)]
+            creation_flags,
         }
     }
 
@@ -121,11 +147,16 @@ impl Builder {
             .stderr(Stdio::piped())
             .env("NO_COLOR", "1")
             .env("TERM", "dumb");
+        #[cfg(windows)]
+        let creation_flags = configure_platform_spawn(&mut inner);
+        #[cfg(not(windows))]
         configure_platform_spawn(&mut inner);
         strip_pollution(&mut inner);
         Self {
             inner,
             mode: Mode::CleanCli,
+            #[cfg(windows)]
+            creation_flags,
         }
     }
 
@@ -136,6 +167,9 @@ impl Builder {
     pub fn from_resolved(resolved: &ResolvedCommand) -> Self {
         let mut inner = command_from_resolved_program(resolved.program.as_os_str());
         inner.kill_on_drop(true);
+        #[cfg(windows)]
+        let creation_flags = configure_platform_spawn(&mut inner);
+        #[cfg(not(windows))]
         configure_platform_spawn(&mut inner);
         strip_pollution(&mut inner);
         inner.args(&resolved.args_prefix);
@@ -143,11 +177,20 @@ impl Builder {
         Self {
             inner,
             mode: Mode::Default,
+            #[cfg(windows)]
+            creation_flags,
         }
     }
 
     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {
         self.inner.arg(arg);
+        self
+    }
+
+    /// Pass a complete shell expression to cmd.exe without Win32 argv escaping.
+    #[cfg(windows)]
+    pub fn cmd_command_line(&mut self, line: &str) -> &mut Self {
+        self.inner.raw_arg(format!("\"{line}\""));
         self
     }
 
@@ -157,6 +200,16 @@ impl Builder {
         S: AsRef<OsStr>,
     {
         self.inner.args(args);
+        self
+    }
+
+    /// Bitwise-OR additional Windows process creation flags (e.g. `CREATE_SUSPENDED`
+    /// for race-free Job Object assignment in `aionui-process`) onto the default
+    /// platform flags (`CREATE_NO_WINDOW`) without clobbering them.
+    #[cfg(windows)]
+    pub fn creation_flags(&mut self, flags: u32) -> &mut Self {
+        self.creation_flags |= flags;
+        self.inner.creation_flags(self.creation_flags);
         self
     }
 
@@ -293,7 +346,18 @@ fn configure_platform_spawn(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn configure_platform_spawn(cmd: &mut Command) -> u32 {
+    // Give each background subprocess its own hidden console (`CREATE_NO_WINDOW`)
+    // so console children never flash visible windows and never share/mutate the
+    // host process's console input/output code page (e.g. `chcp 65001` polluting
+    // sibling .NET/CLI wrappers).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    CREATE_NO_WINDOW
+}
+
+#[cfg(not(any(unix, windows)))]
 fn configure_platform_spawn(_cmd: &mut Command) {}
 
 #[cfg(unix)]
@@ -366,7 +430,19 @@ fn resolve_program(program: &OsStr) -> OsString {
 mod tests {
     use super::*;
     use crate::ResolvedCommand;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    fn shell(b: &mut Builder, unix: &str, _windows: &str) {
+        b.args(["-c", unix]);
+    }
+
+    #[cfg(windows)]
+    fn shell(b: &mut Builder, _unix: &str, windows: &str) {
+        b.args(["/d", "/s", "/c"]).cmd_command_line(windows);
+    }
+
+    const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "sh" };
 
     #[tokio::test]
     async fn clean_cli_captures_stdout_and_strips_env_pollution() {
@@ -381,9 +457,12 @@ mod tests {
 
         // Ask the child to print NODE_OPTIONS + CLAUDECODE; Builder must
         // have removed them.
-        let mut b = Builder::clean_cli("sh");
-        b.arg("-c")
-            .arg("echo \"NO:${NODE_OPTIONS:-unset} CC:${CLAUDECODE:-unset}\"");
+        let mut b = Builder::clean_cli(SHELL);
+        shell(
+            &mut b,
+            "echo \"NO:${NODE_OPTIONS:-unset} CC:${CLAUDECODE:-unset}\"",
+            "if not defined NODE_OPTIONS echo NO:unset& if not defined CLAUDECODE echo CC:unset",
+        );
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -394,8 +473,12 @@ mod tests {
 
     #[tokio::test]
     async fn clean_cli_sets_no_color_and_term_dumb() {
-        let mut b = Builder::clean_cli("sh");
-        b.arg("-c").arg("echo \"NC:${NO_COLOR:-unset} TERM:${TERM:-unset}\"");
+        let mut b = Builder::clean_cli(SHELL);
+        shell(
+            &mut b,
+            "echo \"NC:${NO_COLOR:-unset} TERM:${TERM:-unset}\"",
+            "echo NC:%NO_COLOR% TERM:%TERM%",
+        );
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -407,8 +490,9 @@ mod tests {
     async fn agent_allows_stdio_override() {
         // agent() defaults to inherit. Override to piped, then verify
         // we can capture output.
-        let mut b = Builder::new("sh");
-        b.arg("-c").arg("echo hello").stdout(Stdio::piped());
+        let mut b = Builder::new(SHELL);
+        shell(&mut b, "echo hello", "echo hello");
+        b.stdout(Stdio::piped());
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -423,10 +507,13 @@ mod tests {
             return;
         }
 
-        let mut b = Builder::new("sh");
-        b.arg("-c")
-            .arg("echo \"NI:${NODE_INSPECT:-unset} ND:${NODE_DEBUG:-unset}\"")
-            .stdout(Stdio::piped());
+        let mut b = Builder::new(SHELL);
+        shell(
+            &mut b,
+            "echo \"NI:${NODE_INSPECT:-unset} ND:${NODE_DEBUG:-unset}\"",
+            "if not defined NODE_INSPECT echo NI:unset& if not defined NODE_DEBUG echo ND:unset",
+        );
+        b.stdout(Stdio::piped());
         let output = b.output().await.unwrap();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -436,8 +523,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_returns_child_with_pid() {
-        let mut b = Builder::new("sh");
-        b.arg("-c").arg("sleep 0.05");
+        let mut b = Builder::new(SHELL);
+        shell(&mut b, "sleep 0.05", "exit 0");
         let mut child = b.spawn().unwrap();
         assert!(child.id().is_some());
         let status = child.wait().await.unwrap();
@@ -609,5 +696,36 @@ mod tests {
             wait_for_pid_exit(child_pid, Duration::from_secs(5)),
             "background child pid={child_pid} should exit after cached group kill",
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn creation_flags_create_suspended_holds_child_before_first_instruction_windows() {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut builder = Builder::new("cmd.exe");
+        assert_eq!(
+            builder.creation_flags, CREATE_NO_WINDOW,
+            "Builder::new must seed CREATE_NO_WINDOW on Windows"
+        );
+        builder
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_SUSPENDED)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        assert_eq!(
+            builder.creation_flags,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            "creation_flags() must accumulate via bitwise-OR without clobbering CREATE_NO_WINDOW"
+        );
+        let mut child = builder.spawn().expect("suspended cmd.exe must spawn");
+        assert!(child.id().is_some());
+        let wait_while_suspended = tokio::time::timeout(Duration::from_millis(80), child.wait()).await;
+        assert!(
+            wait_while_suspended.is_err(),
+            "CREATE_SUSPENDED child must not execute `/C exit 0` before resume"
+        );
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }

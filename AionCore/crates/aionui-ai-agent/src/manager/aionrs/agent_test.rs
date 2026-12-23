@@ -30,6 +30,7 @@ fn make_test_config() -> AionrsResolvedConfig {
         base_url: None,
         system_prompt: None,
         max_tokens: None,
+        context_window: None,
         max_turns: None,
         max_tool_call_malformed_turns: None,
         max_tool_call_failure_turns: None,
@@ -330,9 +331,7 @@ async fn runtime_can_emit_error_and_finish() {
     agent.runtime.emit_error("test error");
     // emit_error sets status to Finished, so emit_finish is a no-op here.
     // We emit directly for the Finish broadcast path test:
-    agent
-        .runtime
-        .emit(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
+    agent.runtime.emit(AgentStreamEvent::Finish(FinishEventData::default()));
 
     match rx.try_recv().unwrap() {
         AgentStreamEvent::Error(data) => assert_eq!(data.message, "test error"),
@@ -342,4 +341,104 @@ async fn runtime_can_emit_error_and_finish() {
         AgentStreamEvent::Finish(_) => {}
         other => panic!("Expected Finish, got {:?}", other),
     }
+}
+
+#[test]
+fn resolve_aionrs_context_window_prefers_model_limit_then_provider_limit() {
+    use crate::factory::aionrs::resolve_aionrs_context_window;
+
+    assert_eq!(
+        resolve_aionrs_context_window(
+            "claude-opus-5",
+            r#"{"claude-opus-5":{"context_limit":1000000}}"#,
+            Some(200_000)
+        ),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        resolve_aionrs_context_window("claude-opus-5", r#"{}"#, Some(256_000)),
+        Some(256_000)
+    );
+    assert_eq!(
+        resolve_aionrs_context_window("claude-opus-5", r#"{"claude-opus-5":{"context_limit":0}}"#, Some(0)),
+        None
+    );
+    assert_eq!(resolve_aionrs_context_window("claude-opus-5", "invalid", None), None);
+}
+
+#[tokio::test]
+async fn aionrs_context_window_override_and_usage_persistence_work_without_acp_session() {
+    use aion_agent::context_usage::{ContextStatus, ContextUsageSource};
+    use aionui_db::{IConversationRepository, SqliteConversationRepository, init_database_memory};
+    use aionui_realtime::BroadcastEventBus;
+
+    let mut cfg = make_test_config();
+    cfg.context_window = Some(320_000);
+    let db = init_database_memory().await.unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES ('u1', 'u1', 'h', 0, 0)",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conversations (id, user_id, name, type, status, created_at, updated_at, extra) \
+         VALUES ('conv-aionrs-usage', 'u1', 'AionRS usage', 'aionrs', 'pending', 0, 0, '{}')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let conv_repo: Arc<dyn IConversationRepository> = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+
+    let bus = Arc::new(BroadcastEventBus::new(16));
+    let mut ws_rx = bus.subscribe();
+    let agent = AionrsAgentManager::new("conv-aionrs-usage".into(), "/project".into(), cfg, None)
+        .await
+        .unwrap()
+        .with_usage_persistence("u1".into(), Some(conv_repo.clone()), Some(bus));
+
+    // Custom provider context_limit propagated into aion-agent's CompactConfig.
+    let status = agent.engine.lock().await.context_status();
+    assert_eq!(status.context_window, 320_000);
+    assert!(agent.get_usage().is_none(), "zero initial usage must stay None");
+
+    let synthetic = ContextStatus {
+        schema_version: 1,
+        model: "claude-sonnet-4-20250514".into(),
+        context_window: 320_000,
+        context_usage: 48_500,
+        source: ContextUsageSource::LocalProjected,
+        compact_count: 1,
+        microcompact_count: 3,
+        updated_at: status.updated_at,
+    };
+    let snap = AionrsUsageSnapshot::from_context_status(&synthetic).expect("non-zero usage");
+    agent.publish_context_usage(Some(snap), true).await;
+
+    let live = agent.get_usage().expect("hot get_usage returns snapshot");
+    assert_eq!(live["used"], 48_500);
+    assert_eq!(live["size"], 320_000);
+    assert_eq!(live["_meta"]["source"], "local_projected");
+    assert_eq!(live["_meta"]["estimated"], true);
+    assert_eq!(live["_meta"]["compact_count"], 1);
+
+    let persisted = conv_repo.get("u1", "conv-aionrs-usage").await.unwrap().unwrap();
+    let extra: Value = serde_json::from_str(&persisted.extra).unwrap();
+    assert_eq!(extra["aionrs_context_usage"]["used"], 48_500);
+    assert_eq!(extra["aionrs_context_usage"]["size"], 320_000);
+
+    // Zero acp_session rows inserted for AionRS.
+    let acp_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM acp_session WHERE conversation_id = 'conv-aionrs-usage'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(acp_rows, 0);
+
+    let ws_msg = ws_rx.try_recv().expect("ws broadcast emitted");
+    assert_eq!(ws_msg.name, "message.stream");
+    assert_eq!(ws_msg.data["type"], "acp_context_usage");
+    assert_eq!(ws_msg.data["data"]["used"], 48_500);
+    assert_eq!(ws_msg.data["data"]["size"], 320_000);
+    assert_eq!(ws_msg.data["data"]["_meta"]["estimated"], true);
 }

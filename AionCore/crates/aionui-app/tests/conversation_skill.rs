@@ -22,7 +22,8 @@ fn skill_prose() -> String {
 #[test]
 fn the_skill_declares_the_name_the_resolver_will_discover() {
     let body = skill_body();
-    assert!(body.starts_with("---\n"), "front matter is required");
+    let (name, _) = aionui_extension::skill_service::parse_frontmatter_fields(&body).expect("front matter is required");
+    assert_eq!(name, "conversation-create");
     assert!(body.contains("name: conversation-create"), "{body}");
     assert!(body.contains("description:"), "{body}");
 }

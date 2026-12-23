@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { pruneStoredTeamCompletionUnread } from './teamCompletionCore';
+
 /** All per-team localStorage key prefixes (each stored as `${prefix}${team_id}`). */
 export const TEAM_STORAGE_PREFIXES = [
   'team-view-mode-',
@@ -19,7 +21,7 @@ export const TEAM_STORAGE_PREFIXES = [
  * `existingTeamIds`. Covers both frontend deletion and backend/MCP deletion
  * (WS `team.removed`) paths, and cleans up historically-leaked keys.
  */
-export function pruneOrphanTeamStorage(existingTeamIds: string[]): void {
+export function pruneOrphanTeamStorage(existingTeamIds: string[], userId = 'system_default_user'): void {
   const alive = new Set(existingTeamIds);
   const toRemove: string[] = [];
   try {
@@ -41,4 +43,5 @@ export function pruneOrphanTeamStorage(existingTeamIds: string[]): void {
       // ignore
     }
   }
+  pruneStoredTeamCompletionUnread(existingTeamIds, userId);
 }

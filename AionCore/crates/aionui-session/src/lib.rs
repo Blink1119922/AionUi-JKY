@@ -48,33 +48,39 @@ pub mod testing;
 // `crate::adapter::`. Only the transport types (`AgentIo`/`ManagedProcessIo`) have
 // external consumers; the legacy `BackendAdapter`/`ClaudeAdapter`/`SessionSpec` are
 // internal-only and no longer re-exported (DUP-10).
-pub use adapter::{AgentIo, ManagedProcessIo, is_valid_claude_permission_mode};
+pub use adapter::{AgentIo, ManagedProcessIo, StartupCleanup, is_valid_claude_permission_mode};
 // 007 §C1 seam: the live Command/SessionSpec/etc. DUP-10 removed the legacy
 // `command`/`session` modules that forced the `BackendCommand`/`BackendSessionSpec`
 // aliases, so these are now exported under their plain names.
 pub use backend::{
-    AcpConnection, AcpSessionBackend, Admission, AntigravityConnection, AntigravitySessionBackend,
-    BackendCapabilityDescriptor, BackendConnection, BackendError, CancelTarget, ClaudeConnection, ClaudeSessionBackend,
-    CodexConnection, CodexSessionBackend, Command, CommandMeta, CommandReceipt, ContentBlock, ConversationSession,
+    AcpConnection, AcpDialectOptions, AcpSessionBackend, Admission, AntigravityConnection, AntigravitySessionBackend,
+    AntigravityTransport, BackendCapabilityDescriptor, BackendConnection, BackendError, CancelTarget, ClaudeConnection,
+    ClaudeSessionBackend, CodexConnection, CodexSessionBackend, Command, CommandMeta, CommandReceipt, ContentBlock,
+    ConversationSession, DynamicMcpServer, ENV_ANTIGRAVITY_LEGACY_CLI, ENV_ANTIGRAVITY_TEAM_MCP, MIN_AGY_ACP_VERSION,
     McpServerSpec, McpTransport, MsgStatus, Orchestrator, PendingMessage, PendingPermissionView, PermissionDecision,
     QuestionAnswer, SessionBackend, SessionConfig, SessionEnvelope, SessionInfoKind, SessionInit, SessionSpec,
     SkillDirSpec, StateSnapshot, Tier2Checkpoint, TransitionReason, VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION,
-    VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict, acp_capabilities, antigravity_capabilities,
-    backend_capability_descriptor, backend_capability_descriptors, classify_cli_version, codex_capabilities,
-    codex_shell_environment_policy_args, command_name, effective_agent_capabilities, parse_cli_version, rehydrate,
-    slash_command_name, version_drift,
+    VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict, acp_capabilities, acp_capabilities_for_dialect,
+    antigravity_acp_capabilities, antigravity_acp_connection, antigravity_acp_dialect, antigravity_capabilities,
+    antigravity_legacy_override_enabled, antigravity_resolved_backend_capabilities, antigravity_team_mcp_enabled,
+    backend_capability_descriptor, backend_capability_descriptors, build_antigravity_acp_argv, classify_cli_version,
+    codex_capabilities, codex_shell_environment_policy_args, command_name, current_antigravity_transport_sync,
+    effective_agent_capabilities, parse_cli_version, prepare_antigravity_spawn_env, probe_cli_models,
+    probe_cli_version, rehydrate, resolve_antigravity_transport, resolve_antigravity_transport_from_version,
+    slash_command_name, store_antigravity_models, supports_agy_acp, version_drift,
 };
 pub use capability::{
-    BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModeSwitchEffect, ModelInfo, PromptAcceptedSource,
-    SignalSet, SlashCommandInfo, backend_supports_midturn_delivery, block_kind_name,
+    BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModeSwitchEffect, ModelCatalogState, ModelInfo,
+    PromptAcceptedSource, SignalSet, SlashCommandInfo, backend_supports_midturn_delivery, block_kind_name,
+    resolve_backend_supports_midturn_delivery,
 };
 pub use error::SessionError;
 pub use event::UsageBreakdown;
 pub use event::{
-    CancelReason, CheckpointEntry, EventClass, ExitStatusLite, FinalizedMessage, ItemKind, MessageLifecyclePhase,
-    NoticeLevel, Outcome, PermissionKind, PersistTier, PlanEntry, PlanPriority, PlanStatus, ProvisioningPhase,
-    SessionEvent, StopReason, SubagentKind, SubagentStatus, SubagentTaskKind, ToolResultContent, TruncationInfo,
-    TruncationKind, TurnOutcome, classify, persist_tier,
+    CancelReason, CheckpointEntry, ContextUsage, ContextUsageCategory, EventClass, ExitStatusLite, FinalizedMessage,
+    ItemKind, MessageLifecyclePhase, NoticeLevel, Outcome, PermissionKind, PersistTier, PlanEntry, PlanPriority,
+    PlanStatus, ProvisioningPhase, SessionEvent, StopReason, SubagentKind, SubagentStatus, SubagentTaskKind,
+    ToolResultContent, TruncationInfo, TruncationKind, TurnOutcome, classify, persist_tier,
 };
 pub use reducer::{Transition, crash_outcome, step};
 pub use state::{

@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::IWorkerTaskManager;
+use aionui_ai_agent::{AgentInstance, IWorkerTaskManager};
 use aionui_api_types::{
-    AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
-    SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection,
+    AssistantConversationRequest, ContextResetDiagnostic, CreateConversationRequest, GetConfigOptionsResponse,
+    McpRuntimeSnapshot, SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection,
 };
 use aionui_common::AgentType;
 use aionui_conversation::{
@@ -11,13 +11,16 @@ use aionui_conversation::{
     ConversationService,
 };
 use aionui_db::models::{AgentMetadataRow, MessageRow};
-use aionui_db::{IAgentMetadataRepository, IConversationRepository};
+use aionui_db::{
+    AcpAnchorTicket, IAgentMetadataRepository, IConversationRepository, MessagePageCursor, MessagePageDirection,
+    MessagePageParams,
+};
 use aionui_team::{
     AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome, AgentTurnRequest,
     AgentTurnStarted, AgentTurnStatus, NativeSlashCommandPort, SlashCatalogSource, SlashCommandRecognition,
-    TeamConversationBindingLookup, TeamConversationCreateRequest, TeamConversationCreateResult,
-    TeamConversationLookupPort, TeamConversationModelFacts, TeamConversationProvisioningPort, TeamError,
-    TeamMcpSnapshotResolution, TeamProjectionMessageStore,
+    TeamConversationBindingLookup, TeamConversationCompactionFacts, TeamConversationCreateRequest,
+    TeamConversationCreateResult, TeamConversationLookupPort, TeamConversationModelFacts,
+    TeamConversationProvisioningPort, TeamError, TeamMcpSnapshotResolution, TeamProjectionMessageStore,
 };
 use async_trait::async_trait;
 use tracing::{debug, info, warn};
@@ -103,9 +106,12 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                     files: request.files.clone(),
                     inject_skills: Vec::new(),
                     required_runtime_mode: None,
+                    required_runtime_model: None,
+                    required_runtime_thought_level: None,
                     persist_user_message: false,
                     user_message_hidden: false,
                     on_started: on_started.clone(),
+                    delivery_budget: request.delivery_budget.clone(),
                 })
                 .await
             {
@@ -140,7 +146,14 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
             },
             runtime: Some(outcome.runtime),
+            delivery_attempts: outcome.delivery_attempts,
+            compaction_delta: outcome.compaction_delta,
         })
+    }
+
+    fn acknowledge_delivery(&self, conversation_id: &str, keys: &[String]) {
+        self.conversation_service
+            .acknowledge_agent_delivery(conversation_id, keys);
     }
 }
 
@@ -436,13 +449,70 @@ impl TeamProjectionMessageStore for TeamConversationAdapters {
 
 #[async_trait]
 impl TeamConversationProvisioningPort for TeamConversationAdapters {
+    async fn rebind_driver(
+        &self,
+        user: &str,
+        request: &str,
+        agent: &aionui_team::types::TeamAgent,
+        mode: &str,
+    ) -> Result<AcpAnchorTicket, TeamError> {
+        use aionui_conversation::service::TeamDriverRebindOutcome;
+        let outcome = self
+            .conversation_service
+            .rebind_team_driver(
+                user,
+                &agent.conversation_id,
+                request,
+                serde_json::to_value(agent)?,
+                mode,
+            )
+            .await
+            .map_err(map_conversation_update_error)?;
+        match outcome {
+            TeamDriverRebindOutcome::Bound(ticket) => Ok(ticket),
+            TeamDriverRebindOutcome::RolledBack => Err(TeamError::DriverSwitchRolledBack),
+        }
+    }
+    async fn finish_driver_switch(
+        &self,
+        user: &str,
+        id: &str,
+        request: Option<&str>,
+        rollback: bool,
+    ) -> Result<(), TeamError> {
+        let _lock = aionui_db::lock_acp_session_anchor(id).await;
+        self.conversation_repo
+            .finish_team_driver_switch(user, id, request, rollback)
+            .await?;
+        Ok(())
+    }
+    async fn member_rules(
+        &self,
+        user_id: &str,
+        id: &str,
+        apply: bool,
+    ) -> Result<aionui_api_types::TeamRuleRead, TeamError> {
+        self.conversation_service
+            .team_member_rules(user_id, id, apply)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn frozen_rules(&self, user_id: &str, id: &str) -> Result<Option<String>, TeamError> {
+        Ok(self
+            .conversation_repo
+            .get_assistant_snapshot(user_id, id)
+            .await?
+            .map(|s| s.rules_content))
+    }
+
     async fn create_team_conversation(
         &self,
         request: TeamConversationCreateRequest,
     ) -> Result<TeamConversationCreateResult, TeamError> {
         let response = self
             .conversation_service
-            .create(
+            .create_team_conversation(
                 &request.user_id,
                 CreateConversationRequest {
                     r#type: request.agent_type,
@@ -451,7 +521,10 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
                     assistant: request.assistant_id.map(|assistant_id| AssistantConversationRequest {
                         id: assistant_id,
                         locale: None,
-                        conversation_overrides: None,
+                        conversation_overrides: Some(aionui_api_types::AssistantConversationOverridesRequest {
+                            backend_override: request.extra["backend"].as_str().map(str::to_owned),
+                            ..Default::default()
+                        }),
                     }),
                     source: None,
                     channel_chat_id: None,
@@ -590,12 +663,56 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .map_err(map_conversation_update_error)
     }
 
-    async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {
+    async fn reconcile_antigravity_model_seed(
+        &self,
+        conversation_id: &str,
+        model: &str,
+        seed_changed: bool,
+    ) -> Result<bool, TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         self.conversation_service
-            .persist_confirmed_model(&user_id, conversation_id, model)
+            .reconcile_antigravity_model_seed(&user_id, conversation_id, model, seed_changed)
             .await
             .map_err(map_conversation_update_error)
+    }
+
+    async fn persist_confirmed_model(
+        &self,
+        conversation_id: &str,
+        model: &str,
+        expected_ticket: Option<&AcpAnchorTicket>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, TeamError> {
+        let user_id = self.require_owner_user_id(conversation_id).await?;
+        self.conversation_service
+            .persist_confirmed_model(&user_id, conversation_id, model, expected_ticket)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn apply_attached_antigravity_model(&self, conversation_id: &str, model: &str) -> Result<bool, TeamError> {
+        if !self
+            .task_manager
+            .get_task(conversation_id)
+            .is_some_and(|task| task.agent_type() == aionui_common::AgentType::Antigravity)
+        {
+            return Ok(false);
+        }
+        let user_id = self.require_owner_user_id(conversation_id).await?;
+        let response = self
+            .conversation_service
+            .set_config_option(
+                &user_id,
+                conversation_id,
+                "model",
+                SetConfigOptionRequest { value: model.into() },
+            )
+            .await
+            .map_err(map_conversation_update_error)?;
+        Ok(matches!(
+            response.confirmation,
+            aionui_api_types::ConfigOptionConfirmation::Observed
+                | aionui_api_types::ConfigOptionConfirmation::PendingNextTurn
+        ))
     }
 
     async fn conversation_model_facts(&self, conversation_id: &str) -> Result<TeamConversationModelFacts, TeamError> {
@@ -606,12 +723,17 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .await?
             .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
         let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
-        let runtime_seed_model_id = extra
-            .get("current_model_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let is_antigravity = row.r#type == aionui_common::AgentType::Antigravity.serde_name()
+            || extra
+                .get("backend")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|backend| backend.eq_ignore_ascii_case("antigravity"));
+        let raw_seed = extra.get("current_model_id").and_then(serde_json::Value::as_str);
+        let runtime_seed_model_id = if is_antigravity {
+            aionui_common::ModelSelectionKind::explicit(raw_seed).map(str::to_owned)
+        } else {
+            raw_seed.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
         let confirmed_model_id = self
             .conversation_service
             .confirmed_model_id(&user_id, conversation_id)
@@ -623,10 +745,82 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
         })
     }
 
-    async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), TeamError> {
+    async fn conversation_compaction_facts(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<TeamConversationCompactionFacts, TeamError> {
+        let Some(row) = self.conversation_repo.get(user_id, conversation_id).await? else {
+            return Ok(TeamConversationCompactionFacts::default());
+        };
+        let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
+
+        if row.r#type == AgentType::Aionrs.serde_name() {
+            // Strictly read AionRS true full-compaction count (never microcompact_count,
+            // and never create or query `acp_session` rows for AionRS).
+            let live_count = self.task_manager.get_task(conversation_id).and_then(|task| match task {
+                AgentInstance::Aionrs(mgr) => mgr.usage_snapshot().map(|snap| snap.compact_count),
+                _ => None,
+            });
+            let persisted_count = extra
+                .get("aionrs_context_usage")
+                .and_then(|usage| usage.get("_meta"))
+                .and_then(|meta| meta.get("compact_count"))
+                .and_then(serde_json::Value::as_u64);
+            return Ok(TeamConversationCompactionFacts {
+                aionrs_compact_count: live_count.or(persisted_count),
+                acp_session_id: None,
+                antigravity_cli_program: None,
+            });
+        }
+
+        let is_antigravity = row.r#type == AgentType::Antigravity.serde_name()
+            || extra
+                .get("backend")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|backend| backend.eq_ignore_ascii_case("antigravity"));
+        if !is_antigravity {
+            return Ok(TeamConversationCompactionFacts::default());
+        }
+
+        let live_sid = self.task_manager.get_task(conversation_id).and_then(|task| {
+            task.bound_session_watch()
+                .borrow()
+                .as_ref()
+                .map(|bound| bound.backend_session_id.clone())
+                .filter(|sid| !sid.trim().is_empty())
+        });
+        let persisted_sid = if live_sid.is_some() {
+            None
+        } else {
+            self.conversation_service
+                .acp_session_id(user_id, conversation_id)
+                .await
+                .map_err(map_conversation_update_error)?
+        };
+
+        let agent_id = self.resolve_agent_metadata(conversation_id).await.map(|meta| meta.id);
+        let antigravity_cli_program = match self.agent_metadata_repo.list_all_for_user(user_id).await {
+            Ok(rows) => aionui_ai_agent::resolve_antigravity_cli_program_from_rows(&rows, agent_id.as_deref()),
+            Err(_) => None,
+        };
+
+        Ok(TeamConversationCompactionFacts {
+            aionrs_compact_count: None,
+            acp_session_id: live_sid.or(persisted_sid),
+            antigravity_cli_program,
+        })
+    }
+
+    async fn save_acp_runtime_mode(
+        &self,
+        conversation_id: &str,
+        mode: &str,
+        expected: Option<&AcpAnchorTicket>,
+    ) -> Result<(), TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         self.conversation_service
-            .save_acp_runtime_mode(&user_id, conversation_id, mode)
+            .persist_team_runtime_mode(&user_id, conversation_id, mode, expected)
             .await
             .map_err(map_conversation_update_error)
     }
@@ -644,26 +838,199 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
         conversation_id: &str,
         option_id: &str,
         request: SetConfigOptionRequest,
-    ) -> Result<SetConfigOptionResponse, TeamError> {
+    ) -> Result<(SetConfigOptionResponse, Option<AcpAnchorTicket>), TeamError> {
         let user_id = self.require_owner_user_id(conversation_id).await?;
         self.conversation_service
-            .set_config_option(&user_id, conversation_id, option_id, request)
+            .set_config_option_with_anchor_ticket(&user_id, conversation_id, option_id, request)
             .await
             .map_err(map_conversation_update_error)
     }
 
-    async fn supports_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+    async fn inspect_context_reset_support(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<ContextResetDiagnostic>, TeamError> {
         self.conversation_service
-            .supports_acp_context_reset(user_id, conversation_id)
+            .inspect_team_context_reset_support(user_id, conversation_id)
+            .await
+            .map(|support| support.diagnostic())
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn supports_acp_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+        let Some(row) = self.conversation_repo.get(user_id, conversation_id).await? else {
+            return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+        };
+        if row.r#type.eq_ignore_ascii_case("aionrs") {
+            return Ok(false);
+        }
+        self.supports_context_reset(user_id, conversation_id).await
+    }
+
+    async fn latest_assistant_message_text(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        since_ms: Option<i64>,
+    ) -> Result<Option<String>, TeamError> {
+        if self.conversation_repo.get(user_id, conversation_id).await?.is_none() {
+            return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+        }
+
+        let mut params = MessagePageParams {
+            limit: 64,
+            direction: MessagePageDirection::InitialLatest,
+        };
+        loop {
+            let page = self
+                .conversation_repo
+                .list_messages_page(user_id, conversation_id, &params)
+                .await?;
+
+            // The repository returns ascending pages. Match the live collector's
+            // last nonblank text segment, including when tools split a turn.
+            for row in page.items.iter().rev() {
+                if since_ms.is_some_and(|since| row.created_at < since) {
+                    return Ok(None);
+                }
+                if row.hidden || row.position.as_deref() != Some("left") || row.r#type != "text" {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.content)
+                    && let Some(text) = value.get("content").and_then(serde_json::Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    return Ok(Some(text.to_owned()));
+                }
+            }
+
+            let Some(oldest) = page.items.first().filter(|_| page.has_more_before) else {
+                return Ok(None);
+            };
+            params.direction = MessagePageDirection::Before {
+                cursor: MessagePageCursor::from(oldest),
+            };
+        }
+    }
+
+    fn reserve_idle_conversation<'a>(
+        &'a self,
+        id: &'a str,
+        request: &str,
+    ) -> Result<Box<dyn Send + Sync + 'a>, TeamError> {
+        self.conversation_service
+            .reserve_idle_conversation(id, request)
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn context_reset_anchor(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(aionui_db::AcpAnchorControl, Option<String>), TeamError> {
+        match self
+            .conversation_service
+            .inspect_team_context_reset_support(user_id, conversation_id)
+            .await
+            .map_err(map_conversation_update_error)?
+        {
+            aionui_conversation::AcpContextResetSupport::Supported { session_id, control } => Ok((control, session_id)),
+            rejected => Err(TeamError::ContextResetRejected(
+                rejected.diagnostic().expect("rejected reset support"),
+            )),
+        }
+    }
+
+    async fn prepare_context_reset(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<aionui_team::provisioning::TeamResetPreparation, TeamError> {
+        let (transport, rules_sha256, boot_generation) = self
+            .conversation_service
+            .prepare_team_context_reset(user_id, conversation_id)
+            .await
+            .map_err(map_conversation_update_error)?;
+        Ok(aionui_team::provisioning::TeamResetPreparation {
+            transport,
+            rules_sha256,
+            boot_generation,
+        })
+    }
+
+    async fn commit_context_reset(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        reset: aionui_team::provisioning::TeamResetAnchorRequest<'_>,
+    ) -> Result<aionui_db::AcpAnchorTicket, TeamError> {
+        self.conversation_service
+            .commit_team_context_reset(
+                user_id,
+                conversation_id,
+                aionui_conversation::AcpAnchorResetRequest {
+                    request_id: reset.request_id,
+                    scope: "team",
+                    idempotency_key: reset.idempotency_key,
+                    expected: reset.expected,
+                },
+                reset.preparation.transport,
+                &reset.preparation.rules_sha256,
+                reset.idle,
+            )
             .await
             .map_err(map_conversation_update_error)
     }
 
-    async fn clear_context_anchor(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+    async fn verify_context_reset_rules(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        expected_rules: &str,
+    ) -> Result<(), TeamError> {
         self.conversation_service
-            .clear_acp_context_anchor(user_id, conversation_id)
+            .verify_team_context_reset_rules(user_id, conversation_id, expected_rules)
             .await
             .map_err(map_conversation_update_error)
+    }
+
+    async fn revoke_context_reset_attempt(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        ticket: &aionui_db::AcpAnchorTicket,
+    ) -> Result<(), TeamError> {
+        self.conversation_service
+            .revoke_acp_anchor_attempt(user_id, conversation_id, ticket)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn warmup_context_reset(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        reset: aionui_team::provisioning::TeamResetWarmup<'_>,
+    ) -> Result<(), TeamError> {
+        self.conversation_service
+            .warmup_team_context_reset(user_id, conversation_id, task_manager, reset.ticket, reset.rules_sha256)
+            .await
+            .map_err(map_conversation_update_error)
+    }
+
+    async fn run_context_handoff(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        ticket: &aionui_db::AcpAnchorTicket,
+        file: &aionui_ai_agent::handoff_guard::VerifiedHandoffFile,
+        role_prompt: &str,
+    ) -> aionui_ai_agent::handoff_guard::HandoffTurnResult {
+        self.conversation_service
+            .run_team_context_handoff(user_id, conversation_id, ticket, file, role_prompt)
+            .await
     }
 
     async fn warmup_agent_process(
@@ -683,6 +1050,10 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
             .delete(user_id, conversation_id)
             .await
             .map_err(map_conversation_update_error)
+    }
+
+    async fn team_tool_agent_id(&self, conversation_id: &str) -> Option<String> {
+        self.resolve_agent_metadata(conversation_id).await.map(|row| row.id)
     }
 
     async fn lookup_team_binding_by_conversation(
@@ -745,9 +1116,11 @@ fn map_conversation_update_error(error: ConversationError) -> TeamError {
         ConversationError::WorkspacePathUnavailable { path } => TeamError::WorkspacePathUnavailable(path),
         ConversationError::WorkspacePathRuntimeUnavailable { path } => TeamError::WorkspacePathRuntimeUnavailable(path),
         ConversationError::Forbidden { reason } => TeamError::Forbidden(reason),
+        ConversationError::ModelNotFound { reason } => TeamError::ModelNotFound(reason),
         ConversationError::ActiveAgentNotFound { conversation_id } => TeamError::RuntimeNotReady { conversation_id },
         ConversationError::NotFound { id } => TeamError::InvalidRequest(format!("conversation not found: {id}")),
         ConversationError::NotFoundReason { reason } => TeamError::InvalidRequest(reason),
+        ConversationError::ContextReset(code) => TeamError::ContextResetRejected(code),
         other => TeamError::InvalidRequest(other.to_string()),
     }
 }
@@ -764,6 +1137,170 @@ fn map_conversation_turn_error(error: ConversationError) -> AgentTurnExecutionEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aionui_conversation::skill_resolver::ExtensionSkillResolver;
+    use aionui_db::models::ConversationRow;
+    use aionui_db::{
+        CreateAcpSessionParams, IAcpSessionRepository, SqliteAcpSessionRepository, SqliteAgentMetadataRepository,
+        SqliteConversationRepository, SqliteSkillRepository, init_database_memory,
+    };
+
+    const OWNER: &str = "system_default_user";
+
+    async fn sqlite_adapters(
+        work_dir: &std::path::Path,
+    ) -> (TeamConversationAdapters, Arc<SqliteAcpSessionRepository>) {
+        let db = init_database_memory().await.unwrap();
+        let pool = db.pool();
+        let conversations = Arc::new(SqliteConversationRepository::new(pool.clone()).with_write_gate(db.write_gate()));
+        let anchors = Arc::new(SqliteAcpSessionRepository::new(pool.clone()));
+        let metadata = Arc::new(SqliteAgentMetadataRepository::new(pool.clone()));
+        let skill_resolver = Arc::new(ExtensionSkillResolver::new(
+            Arc::new(aionui_extension::resolve_skill_paths(work_dir, work_dir)),
+            Arc::new(SqliteSkillRepository::new(pool.clone())),
+        ));
+        let manager = Arc::new(aionui_ai_agent::WorkerTaskManagerImpl::new(Arc::new(|_| {
+            Box::pin(async { Err(aionui_ai_agent::AgentError::internal("unexpected runtime build")) })
+        })));
+        let service = ConversationService::new(
+            work_dir.to_path_buf(),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(16)),
+            skill_resolver,
+            manager.clone(),
+            conversations.clone(),
+            metadata.clone(),
+            anchors.clone(),
+        );
+        (
+            TeamConversationAdapters::new(service, conversations, metadata, manager),
+            anchors,
+        )
+    }
+
+    async fn insert_conversation(repo: &dyn IConversationRepository, id: &str, kind: &str) {
+        repo.create(&ConversationRow {
+            id: id.into(),
+            user_id: OWNER.into(),
+            name: id.into(),
+            r#type: kind.into(),
+            extra: "{}".into(),
+            model: None,
+            status: Some("pending".into()),
+            source: None,
+            channel_chat_id: None,
+            pinned: false,
+            pinned_at: None,
+            created_at: 1,
+            updated_at: 1,
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_assistant_message_text_scans_past_tools_and_respects_owner_and_cutoff() {
+        let work = tempfile::tempdir().unwrap();
+        let (adapters, _) = sqlite_adapters(work.path()).await;
+        let repo = adapters.conversation_repo.as_ref();
+        let conversation_id = "completion";
+        insert_conversation(repo, conversation_id, "acp").await;
+
+        let mut rows = vec![
+            ("older", 10, "left", "text", false, r#"{"content":"prior turn"}"#),
+            (
+                "text-b",
+                20,
+                "left",
+                "text",
+                false,
+                r#"{"content":"[handoff] latest.md"}"#,
+            ),
+            ("text-a", 20, "left", "text", false, r#"{"content":"earlier segment"}"#),
+            ("text-hidden", 20, "left", "text", true, r#"{"content":"superseded"}"#),
+            ("text-empty", 21, "left", "text", false, r#"{"content":"  "}"#),
+            ("text-malformed", 22, "left", "text", false, "not json"),
+            ("tip", 23, "left", "tips", false, r#"{"content":"tip"}"#),
+            ("user", 24, "right", "text", false, r#"{"content":"next prompt"}"#),
+        ];
+        let tool_ids: Vec<_> = (0..70).map(|index| format!("tool-{index:02}")).collect();
+        rows.extend(
+            tool_ids
+                .iter()
+                .map(|id| (id.as_str(), 25, "left", "acp_tool_call", false, r#"{"content":"tool"}"#)),
+        );
+        for (id, created_at, position, kind, hidden, content) in rows {
+            repo.insert_message(
+                OWNER,
+                &MessageRow {
+                    id: id.into(),
+                    conversation_id: conversation_id.into(),
+                    msg_id: Some(id.into()),
+                    r#type: kind.into(),
+                    content: content.into(),
+                    position: Some(position.into()),
+                    status: Some("finish".into()),
+                    hidden,
+                    created_at,
+                    backend_turn_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        for since in [None, Some(20)] {
+            assert_eq!(
+                adapters
+                    .latest_assistant_message_text(OWNER, conversation_id, since)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("[handoff] latest.md")
+            );
+        }
+        assert_eq!(
+            adapters
+                .latest_assistant_message_text(OWNER, conversation_id, Some(21))
+                .await
+                .unwrap(),
+            None
+        );
+        for (user, id) in [(OWNER, "missing"), ("other-user", conversation_id)] {
+            assert!(matches!(
+                adapters.latest_assistant_message_text(user, id, None).await,
+                Err(TeamError::AgentNotFound(missing)) if missing == id
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn supports_acp_context_reset_excludes_aionrs_and_delegates_acp_support() {
+        let work = tempfile::tempdir().unwrap();
+        let (adapters, anchors) = sqlite_adapters(work.path()).await;
+        let repo = adapters.conversation_repo.as_ref();
+        insert_conversation(repo, "aionrs", "aionrs").await;
+        insert_conversation(repo, "acp", "acp").await;
+        assert!(adapters.supports_context_reset(OWNER, "aionrs").await.unwrap());
+        assert!(!adapters.supports_acp_context_reset(OWNER, "aionrs").await.unwrap());
+        assert!(!adapters.supports_acp_context_reset(OWNER, "acp").await.unwrap());
+
+        anchors
+            .create(&CreateAcpSessionParams {
+                user_id: OWNER,
+                conversation_id: "acp",
+                agent_source: "builtin",
+                agent_id: "codex",
+            })
+            .await
+            .unwrap();
+        assert!(adapters.supports_acp_context_reset(OWNER, "acp").await.unwrap());
+        assert!(matches!(
+            adapters.supports_acp_context_reset("other-user", "acp").await,
+            Err(TeamError::AgentNotFound(id)) if id == "acp"
+        ));
+    }
 
     #[test]
     fn parse_available_command_names_extracts_names() {

@@ -34,4 +34,23 @@ describe('pruneOrphanTeamStorage', () => {
     expect(TEAM_STORAGE_PREFIXES).toContain('team-assistant-order-');
     expect(TEAM_STORAGE_PREFIXES).toContain('team-pending-permissions-');
   });
+
+  it('prunes orphan team entries inside persisted team-completion-unread map', () => {
+    localStorage.setItem(
+      'team-completion-unread:system_default_user',
+      JSON.stringify({
+        alive: { outcome: 'completed', runId: 'r1', completedAt: 10 },
+        dead: { outcome: 'failed', runId: 'r2', completedAt: 20 },
+      })
+    );
+
+    const other = JSON.stringify({ foreign: { outcome: 'failed', runId: 'r', completedAt: 10 } });
+    localStorage.setItem('team-completion-unread:other', other);
+    pruneOrphanTeamStorage(['alive']);
+    expect(localStorage.getItem('team-completion-unread:other')).toBe(other);
+
+    expect(JSON.parse(localStorage.getItem('team-completion-unread:system_default_user') ?? '{}')).toEqual({
+      alive: { outcome: 'completed', runId: 'r1', completedAt: 10 },
+    });
+  });
 });

@@ -26,20 +26,29 @@ import { assistantRuntimeKey, type AssistantDetail } from '@/common/types/agent/
 export async function resolveDefaultTeamAgentModel(params: {
   assistant_id?: string;
   assistant_backend?: string;
+  backend_override?: string;
 }): Promise<string> {
-  const { assistant_id, assistant_backend } = params;
+  const { assistant_id, assistant_backend, backend_override } = params;
+  const normalizedOverride = backend_override?.trim().toLowerCase();
 
   const assistantDetail = await resolveAssistantDetail(assistant_id);
   if (assistantDetail) {
+    const defaultBackend = assistantRuntimeKey({ agent: assistantDetail.engine?.agent }).trim().toLowerCase();
+    // When running the assistant on a different driver than its default engine,
+    // never leak the default driver's model/last_model_id onto the target driver.
+    if (normalizedOverride && defaultBackend && normalizedOverride !== defaultBackend) {
+      return resolveBackendDefaultModel(normalizedOverride);
+    }
+
     const assistantModel = resolveAssistantModel(assistantDetail);
     if (assistantModel) {
       return assistantModel;
     }
 
-    return resolveBackendDefaultModel(assistantRuntimeKey({ agent: assistantDetail.engine.agent }));
+    return resolveBackendDefaultModel(normalizedOverride || defaultBackend);
   }
 
-  return resolveBackendDefaultModel(assistant_backend);
+  return resolveBackendDefaultModel(normalizedOverride || assistant_backend);
 }
 
 async function resolveAssistantDetail(assistant_id?: string): Promise<AssistantDetail | undefined> {

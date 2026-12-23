@@ -18,7 +18,7 @@ pub struct WorkspaceInfo {
 /// `AcpAgentManager` reads from this but never mutates it. By front-loading
 /// the decision logic (which MCP servers to inject, what preset context to
 /// compose) we keep the manager focused on execution + state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AcpSessionParams {
     pub conversation_id: String,
     pub user_id: String,
@@ -34,6 +34,15 @@ pub struct AcpSessionParams {
     pub data_dir: PathBuf,
     /// Whether prompt diagnostics should be dumped under `data_dir/prompt-dumps`.
     pub dump_prompts: bool,
+}
+
+impl std::fmt::Debug for AcpSessionParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSessionParams")
+            .field("conversation_id", &self.conversation_id)
+            .field("mcp_servers", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl AcpSessionParams {
@@ -95,10 +104,19 @@ pub async fn assemble_acp_params(
 /// session still gets the operator's tools.
 fn resolve_mcp_servers(config: &AcpBuildExtra, user_mcp_servers: Vec<McpServer>) -> Vec<McpServer> {
     let mut servers: Vec<McpServer> = Vec::new();
-    if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
+    if let Some(cfg) = config
+        .team_mcp_stdio_config
+        .as_ref()
+        .filter(|cfg| !cfg.token.is_empty())
+    {
         servers.push(team_mcp_server(cfg));
     }
-    servers.extend(user_mcp_servers);
+    servers.extend(user_mcp_servers.into_iter().filter(|server| match server {
+        McpServer::Stdio(server) => server.name != TEAM_MCP_SERVER_NAME,
+        McpServer::Http(server) => server.name != TEAM_MCP_SERVER_NAME,
+        McpServer::Sse(server) => server.name != TEAM_MCP_SERVER_NAME,
+        _ => true,
+    }));
     servers
 }
 

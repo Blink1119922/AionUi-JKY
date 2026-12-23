@@ -83,6 +83,75 @@ pub struct CronAgentConfigWriteDto {
 // C. CronJob response — nested structure matching API Spec
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set(T),
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Option::<T>::deserialize(d)?.map_or(Self::Clear, Self::Set))
+    }
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryChannel {
+    Weixin,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CronDeliveryWriteDto {
+    pub channel: DeliveryChannel,
+    pub user_id: Option<String>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Sending,
+    Accepted,
+    Failed,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryFailureReason {
+    Rejected,
+    HttpError,
+    NotRunning,
+    Unreachable,
+    NoContext,
+    Unauthorized,
+    BotChanged,
+    NoText,
+    Unconfirmed,
+    Interrupted,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CronDeliveryLastDto {
+    pub at_ms: i64,
+    pub status: DeliveryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DeliveryFailureReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    pub partial: bool,
+    pub accepted_parts: usize,
+    pub redelivered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_until_ms: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CronDeliveryDto {
+    pub channel: DeliveryChannel,
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<CronDeliveryLastDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind")]
 pub enum CronJobPayloadDto {
@@ -128,6 +197,8 @@ pub struct CronJobStateDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CronJobResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<CronDeliveryDto>,
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +217,8 @@ pub struct CronJobResponse {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCronJobRequest {
+    #[serde(default)]
+    pub delivery: Option<CronDeliveryWriteDto>,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -167,6 +240,7 @@ pub struct CreateCronJobRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateConversationCronRequest {
     pub name: String,
     pub schedule: String,
@@ -183,6 +257,7 @@ pub struct CreateConversationCronResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateConversationCronRequest {
     pub name: String,
     pub schedule: String,
@@ -194,6 +269,8 @@ pub struct UpdateConversationCronRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateCronJobRequest {
+    #[serde(default)]
+    pub delivery: PatchField<CronDeliveryWriteDto>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -571,6 +648,7 @@ mod tests {
 
     fn sample_cron_job_response() -> CronJobResponse {
         CronJobResponse {
+            delivery: None,
             id: "cron_abc".into(),
             name: "Daily report".into(),
             description: Some("Daily report description".into()),
@@ -654,6 +732,7 @@ mod tests {
     #[test]
     fn cron_job_response_minimal_state() {
         let resp = CronJobResponse {
+            delivery: None,
             id: "cron_min".into(),
             name: "Ping".into(),
             description: None,
@@ -988,5 +1067,24 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let parsed: CronJobPayloadDto = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, p);
+    }
+}
+
+#[test]
+fn delivery_write_contract() {
+    use serde_json::{from_value, json};
+    let parse = |v| from_value::<UpdateCronJobRequest>(v).unwrap().delivery;
+    assert!(matches!(parse(json!({"other":true})), PatchField::Keep));
+    assert!(matches!(parse(json!({"delivery":null})), PatchField::Clear));
+    assert!(matches!(
+        parse(json!({"delivery":{"channel":"weixin"}})),
+        PatchField::Set(_)
+    ));
+    for invalid in [json!({"channel":"sms"}), json!({"channel":"weixin","token":"x"})] {
+        assert!(from_value::<UpdateCronJobRequest>(json!({"delivery":invalid})).is_err());
+    }
+    for body in [json!({"name":"n","schedule":"s","delivery":null})] {
+        assert!(from_value::<UpdateConversationCronRequest>(body.clone()).is_err());
+        assert!(from_value::<CreateConversationCronRequest>(body).is_err());
     }
 }

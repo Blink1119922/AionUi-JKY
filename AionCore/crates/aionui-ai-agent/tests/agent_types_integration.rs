@@ -96,6 +96,7 @@ fn make_aionrs_config() -> AionrsResolvedConfig {
         base_url: None,
         system_prompt: None,
         max_tokens: None,
+        context_window: None,
         max_turns: None,
         max_tool_call_malformed_turns: None,
         max_tool_call_failure_turns: None,
@@ -185,15 +186,24 @@ async fn collect_idle_ignores_aionrs_agent_type() {
                 belongs_to_team: false,
                 session_id: None,
                 session_snapshot: None,
+                anchor_ticket: None,
             })),
             AgentType::Aionrs => AgentSessionKind::Aionrs(Box::new(AionrsSessionBuildContext {
                 config: Default::default(),
                 team: None,
                 belongs_to_team: false,
+                anchor_ticket: None,
             })),
-            AgentType::Antigravity => {
-                unreachable!("antigravity has no AgentSessionKind until its factory lands")
-            }
+            AgentType::Antigravity => AgentSessionKind::Antigravity(Box::new(
+                aionui_ai_agent::session_context::AntigravitySessionBuildContext {
+                    config: Default::default(),
+                    team: None,
+                    belongs_to_team: false,
+                    session_id: None,
+                    session_snapshot: None,
+                    anchor_ticket: None,
+                },
+            )),
             AgentType::Gemini
             | AgentType::OpenclawGateway
             | AgentType::Remote
@@ -229,16 +239,19 @@ async fn collect_idle_ignores_aionrs_agent_type() {
     mgr.get_or_build_task("acp-1", make_opts(AgentType::Acp, "acp-1"))
         .await
         .unwrap();
+    mgr.get_or_build_task("agy-1", make_opts(AgentType::Antigravity, "agy-1"))
+        .await
+        .unwrap();
     mgr.get_or_build_task("aionrs-1", make_opts(AgentType::Aionrs, "aionrs-1"))
         .await
         .unwrap();
 
-    assert_eq!(mgr.active_count(), 2);
+    assert_eq!(mgr.active_count(), 3);
 
-    // Only ACP should be collected
-    let idle = mgr.collect_idle(300_000); // 5-min threshold
-    assert_eq!(idle.len(), 1);
-    assert_eq!(idle[0], "acp-1");
+    // Both ACP and persistent Antigravity are collected; Aionrs is ignored.
+    let mut idle = mgr.collect_idle(300_000); // 5-min threshold
+    idle.sort();
+    assert_eq!(idle, vec!["acp-1", "agy-1"]);
 }
 
 // ---------------------------------------------------------------------------

@@ -24,5 +24,5 @@ pub mod state;
 
 pub use error::SkillRuntimeError;
 pub use routes::skill_runtime_routes;
-pub use service::SkillRuntimeService;
+pub use service::{SkillRuntimeService, SkillUsageRecorder, SkillUse};
 pub use state::SkillRuntimeRouterState;

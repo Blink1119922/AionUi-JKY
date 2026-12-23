@@ -8,6 +8,7 @@ pub struct MockState {
     pub messages: Vec<MailboxMessageRow>,
     pub tasks: Vec<TeamTaskRow>,
     pub fail_message_writes: bool,
+    pub fail_mark_read: bool,
     pub fail_task_lists: bool,
 }
 
@@ -15,6 +16,7 @@ pub struct MockTeamRepo {
     pub state: Mutex<MockState>,
     peek_snapshot_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     peek_release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    mark_read_barrier: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
 }
 
 impl MockTeamRepo {
@@ -23,6 +25,7 @@ impl MockTeamRepo {
             state: Mutex::new(MockState::default()),
             peek_snapshot_tx: Mutex::new(None),
             peek_release_rx: Mutex::new(None),
+            mark_read_barrier: Mutex::new(None),
         }
     }
 
@@ -33,6 +36,14 @@ impl MockTeamRepo {
     ) {
         *self.peek_snapshot_tx.lock().unwrap() = Some(snapshot_tx);
         *self.peek_release_rx.lock().unwrap() = Some(release_rx);
+    }
+
+    pub fn arm_mark_read_barrier(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.mark_read_barrier.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -148,7 +159,15 @@ impl ITeamRepository for MockTeamRepo {
     }
 
     async fn mark_read_batch(&self, _user_id: &str, team_id: &str, ids: &[String]) -> Result<(), DbError> {
+        let barrier = self.mark_read_barrier.lock().unwrap().take();
+        if let Some((entered, release)) = barrier {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         let mut state = self.state.lock().unwrap();
+        if state.fail_mark_read {
+            return Err(DbError::Init("forced mailbox mark-read failure".into()));
+        }
         for msg in &mut state.messages {
             if msg.team_id == team_id && ids.contains(&msg.id) {
                 msg.read = true;
@@ -423,13 +442,17 @@ pub(crate) mod workspace_harness {
     use crate::{TeamError, TeamProjectionMessageStore, TeamSessionService};
 
     pub(crate) struct MockConversationRepo {
+        pub(crate) cancelled: Mutex<Vec<String>>,
         conversations: Mutex<Vec<ConversationRow>>,
+        messages: Mutex<Vec<MessageRow>>,
     }
 
     impl MockConversationRepo {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 conversations: Mutex::new(Vec::new()),
+                cancelled: Mutex::new(Vec::new()),
+                messages: Mutex::new(Vec::new()),
             }
         }
 
@@ -569,7 +592,11 @@ pub(crate) mod workspace_harness {
             })
         }
 
-        async fn insert_message(&self, _user_id: &str, _message: &MessageRow) -> Result<(), DbError> {
+        async fn insert_message(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
+            if self.get(user_id, &message.conversation_id).await?.is_none() {
+                return Err(DbError::NotFound(message.conversation_id.clone()));
+            }
+            self.messages.lock().unwrap().push(message.clone());
             Ok(())
         }
 
@@ -589,12 +616,23 @@ pub(crate) mod workspace_harness {
 
         async fn get_message_by_msg_id(
             &self,
-            _user_id: &str,
-            _conv_id: &str,
-            _msg_id: &str,
-            _msg_type: &str,
+            user_id: &str,
+            conv_id: &str,
+            msg_id: &str,
+            msg_type: &str,
         ) -> Result<Option<MessageRow>, DbError> {
-            Ok(None)
+            if self.get(user_id, conv_id).await?.is_none() {
+                return Ok(None);
+            }
+            Ok(self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|row| {
+                    row.conversation_id == conv_id && row.msg_id.as_deref() == Some(msg_id) && row.r#type == msg_type
+                })
+                .cloned())
         }
 
         async fn search_messages(
@@ -615,14 +653,30 @@ pub(crate) mod workspace_harness {
     pub(crate) struct FullMockTeamRepo {
         teams: Mutex<Vec<TeamRow>>,
         messages: Mutex<Vec<aionui_db::models::MailboxMessageRow>>,
+        tasks: Mutex<Vec<TeamTaskRow>>,
+        fail_task_lists: std::sync::atomic::AtomicBool,
     }
 
     impl FullMockTeamRepo {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 teams: Mutex::new(Vec::new()),
                 messages: Mutex::new(Vec::new()),
+                tasks: Mutex::new(Vec::new()),
+                fail_task_lists: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+
+        pub(crate) fn set_fail_task_lists(&self, fail: bool) {
+            self.fail_task_lists.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub(crate) fn push_task(&self, row: TeamTaskRow) {
+            self.tasks.lock().unwrap().push(row);
+        }
+
+        pub(crate) fn messages_snapshot(&self) -> Vec<aionui_db::models::MailboxMessageRow> {
+            self.messages.lock().unwrap().clone()
         }
     }
 
@@ -808,12 +862,38 @@ pub(crate) mod workspace_harness {
 
         async fn list_messages_by_team_paged(
             &self,
-            _team_id: &str,
-            _cursor: Option<ActivityCursor>,
-            _direction: PageDirection,
-            _limit: i64,
+            team_id: &str,
+            cursor: Option<ActivityCursor>,
+            direction: PageDirection,
+            limit: i64,
         ) -> Result<Vec<aionui_db::models::MailboxMessageRow>, DbError> {
-            Ok(vec![])
+            let mut messages: Vec<_> = self
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|row| row.team_id == team_id)
+                .filter(|row| {
+                    cursor.as_ref().is_none_or(|cursor| {
+                        let row_key = (row.created_at, row.id.as_str());
+                        let cursor_key = (cursor.created_at, cursor.id.as_str());
+                        match direction {
+                            PageDirection::Asc => row_key > cursor_key,
+                            PageDirection::Desc => row_key < cursor_key,
+                        }
+                    })
+                })
+                .cloned()
+                .collect();
+            messages.sort_by(|left, right| {
+                let order = (left.created_at, &left.id).cmp(&(right.created_at, &right.id));
+                match direction {
+                    PageDirection::Asc => order,
+                    PageDirection::Desc => order.reverse(),
+                }
+            });
+            messages.truncate(limit.max(0) as usize);
+            Ok(messages)
         }
 
         async fn list_messages_by_ids(
@@ -838,40 +918,85 @@ pub(crate) mod workspace_harness {
             Ok(())
         }
 
-        async fn create_task(&self, _user_id: &str, _row: &TeamTaskRow) -> Result<(), DbError> {
+        async fn create_task(&self, _user_id: &str, row: &TeamTaskRow) -> Result<(), DbError> {
+            self.tasks.lock().unwrap().push(row.clone());
             Ok(())
         }
 
         async fn find_task_by_id(
             &self,
             _user_id: &str,
-            _team_id: &str,
-            _task_id: &str,
+            team_id: &str,
+            task_id: &str,
         ) -> Result<Option<TeamTaskRow>, DbError> {
-            Ok(None)
+            Ok(self
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|t| t.team_id == team_id && t.id == task_id)
+                .cloned())
         }
 
         async fn update_task(
             &self,
             _user_id: &str,
-            _team_id: &str,
-            _task_id: &str,
-            _params: &aionui_db::UpdateTaskParams,
+            team_id: &str,
+            task_id: &str,
+            params: &aionui_db::UpdateTaskParams,
         ) -> Result<(), DbError> {
+            let mut tasks = self.tasks.lock().unwrap();
+            let task = tasks
+                .iter_mut()
+                .find(|t| t.team_id == team_id && t.id == task_id)
+                .ok_or_else(|| DbError::NotFound(task_id.to_owned()))?;
+            if let Some(ref s) = params.status {
+                task.status = s.clone();
+            }
+            if let Some(ref d) = params.description {
+                task.description = Some(d.clone());
+            }
+            if let Some(ref o) = params.owner {
+                task.owner = Some(o.clone());
+            }
+            if let Some(ref b) = params.blocked_by {
+                task.blocked_by = b.clone();
+            }
+            if let Some(ref m) = params.metadata {
+                task.metadata = Some(m.clone());
+            }
+            task.updated_at = now_ms();
             Ok(())
         }
 
-        async fn list_tasks(&self, _user_id: &str, _team_id: &str) -> Result<Vec<TeamTaskRow>, DbError> {
-            Ok(vec![])
+        async fn list_tasks(&self, _user_id: &str, team_id: &str) -> Result<Vec<TeamTaskRow>, DbError> {
+            if self.fail_task_lists.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DbError::Init("forced task list failure".into()));
+            }
+            Ok(self
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.team_id == team_id)
+                .cloned()
+                .collect())
         }
 
         async fn list_tasks_by_ids(
             &self,
             _user_id: &str,
-            _team_id: &str,
-            _ids: &[String],
+            team_id: &str,
+            ids: &[String],
         ) -> Result<Vec<TeamTaskRow>, DbError> {
-            Ok(vec![])
+            Ok(self
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| t.team_id == team_id && ids.contains(&t.id))
+                .cloned()
+                .collect())
         }
 
         async fn list_tasks_paged(
@@ -905,19 +1030,24 @@ pub(crate) mod workspace_harness {
             Ok(())
         }
 
-        async fn delete_tasks_by_team(&self, _user_id: &str, _team_id: &str) -> Result<(), DbError> {
+        async fn delete_tasks_by_team(&self, _user_id: &str, team_id: &str) -> Result<(), DbError> {
+            self.tasks.lock().unwrap().retain(|t| t.team_id != team_id);
             Ok(())
         }
     }
 
     struct FakeConversationPorts {
+        teams: Arc<FullMockTeamRepo>,
+        switch_before: Mutex<Option<(String, String, ConversationRow)>>,
         repo: Arc<MockConversationRepo>,
         workspace_root: std::path::PathBuf,
     }
 
     impl FakeConversationPorts {
-        fn new(repo: Arc<MockConversationRepo>) -> Self {
+        fn new(repo: Arc<MockConversationRepo>, teams: Arc<FullMockTeamRepo>) -> Self {
             Self {
+                teams,
+                switch_before: Mutex::new(None),
                 repo,
                 workspace_root: std::env::temp_dir().join(format!(
                     "aionui-team-workspace-harness-{}",
@@ -929,6 +1059,88 @@ pub(crate) mod workspace_harness {
 
     #[async_trait]
     impl TeamConversationProvisioningPort for FakeConversationPorts {
+        async fn lookup_team_binding_by_conversation(
+            &self,
+            id: &str,
+        ) -> Result<Option<TeamConversationBindingLookup>, TeamError> {
+            TeamConversationLookupPort::lookup_team_binding_by_conversation(self, id).await
+        }
+        async fn rebind_driver(
+            &self,
+            user: &str,
+            request: &str,
+            agent: &crate::types::TeamAgent,
+            mode: &str,
+        ) -> Result<aionui_db::AcpAnchorTicket, TeamError> {
+            let id = &agent.conversation_id;
+            let row = self.repo.get(user, id).await?.unwrap();
+            let extra: serde_json::Value = serde_json::from_str(&row.extra)?;
+            let team_id = extra["teamId"].as_str().unwrap();
+            let team = self.teams.get_team(user, team_id).await?.unwrap();
+            let mut agents: Vec<crate::types::TeamAgent> = serde_json::from_str(&team.agents)?;
+            *agents.iter_mut().find(|slot| slot.slot_id == agent.slot_id).unwrap() = agent.clone();
+            *self.switch_before.lock().unwrap() = Some((team_id.into(), team.agents, row));
+            self.teams
+                .update_team(
+                    user,
+                    team_id,
+                    &UpdateTeamParams {
+                        agents: Some(serde_json::to_string(&agents)?),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let anchor = aionui_db::AcpAnchorControl {
+                anchor_epoch: agent.context_governance.context_reset_epoch,
+                active_reset_request_id: Some(request.into()),
+                active_attach_attempt: 1,
+                ..Default::default()
+            };
+            self.patch_runtime_config(id,serde_json::json!({"backend":agent.backend,"current_model_id":agent.model,"session_mode":mode,"mock_anchor_control":anchor,"mock_acp_session_id":null})).await?;
+            Ok(anchor.ticket(None))
+        }
+
+        async fn finish_driver_switch(
+            &self,
+            user: &str,
+            id: &str,
+            _request: Option<&str>,
+            rollback: bool,
+        ) -> Result<(), TeamError> {
+            let before = self.switch_before.lock().unwrap().take();
+            if rollback {
+                let (team, agents, row) = before.unwrap();
+                self.teams
+                    .update_team(
+                        user,
+                        &team,
+                        &UpdateTeamParams {
+                            agents: Some(agents),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                self.repo
+                    .update(
+                        user,
+                        id,
+                        &ConversationRowUpdate {
+                            extra: Some(row.extra),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+
+        async fn frozen_rules(&self, _user: &str, id: &str) -> Result<Option<String>, TeamError> {
+            Ok(self
+                .repo
+                .get_extra(id)
+                .and_then(|extra| extra["preset_context"].as_str().map(str::to_owned)))
+        }
+
         async fn create_team_conversation(
             &self,
             request: TeamConversationCreateRequest,
@@ -976,7 +1188,7 @@ pub(crate) mod workspace_harness {
                 }
             }
             let agent_type = request.agent_type.unwrap_or(AgentType::Acp);
-            if agent_type == AgentType::Acp {
+            if matches!(agent_type, AgentType::Acp | AgentType::Antigravity) {
                 extra["mock_has_acp_session"] = serde_json::Value::Bool(true);
                 extra["mock_acp_session_id"] = serde_json::Value::String("anchor".to_owned());
             }
@@ -1118,7 +1330,12 @@ pub(crate) mod workspace_harness {
             })
         }
 
-        async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), TeamError> {
+        async fn save_acp_runtime_mode(
+            &self,
+            conversation_id: &str,
+            mode: &str,
+            _expected: Option<&aionui_db::AcpAnchorTicket>,
+        ) -> Result<(), TeamError> {
             self.patch_runtime_config(conversation_id, serde_json::json!({ "session_mode": mode }))
                 .await
         }
@@ -1183,7 +1400,7 @@ pub(crate) mod workspace_harness {
             conversation_id: &str,
             option_id: &str,
             request: SetConfigOptionRequest,
-        ) -> Result<SetConfigOptionResponse, TeamError> {
+        ) -> Result<(SetConfigOptionResponse, Option<aionui_db::AcpAnchorTicket>), TeamError> {
             let key = match option_id {
                 "model" => "current_model_id",
                 "mode" => "current_mode_id",
@@ -1192,30 +1409,176 @@ pub(crate) mod workspace_harness {
             self.patch_runtime_config(conversation_id, serde_json::json!({ key: request.value }))
                 .await?;
             let config_options = self.get_config_options(conversation_id).await?.config_options;
-            Ok(SetConfigOptionResponse {
-                confirmation: ConfigOptionConfirmation::Observed,
-                config_options: Some(config_options),
+            Ok((
+                SetConfigOptionResponse {
+                    confirmation: ConfigOptionConfirmation::Observed,
+                    config_options: Some(config_options),
+                },
+                None,
+            ))
+        }
+
+        async fn inspect_context_reset_support(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+        ) -> Result<Option<aionui_api_types::ContextResetDiagnostic>, TeamError> {
+            use aionui_api_types::ContextResetDiagnostic;
+            let Some(row) = self.repo.get(user_id, conversation_id).await? else {
+                return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+            };
+            if row.r#type == "aionrs" {
+                return Ok(None);
+            }
+            if !matches!(row.r#type.as_str(), "acp" | "antigravity") {
+                return Ok(Some(ContextResetDiagnostic::UnsupportedAgentType));
+            }
+            let has_anchor = self
+                .repo
+                .get_extra(conversation_id)
+                .and_then(|extra| extra.get("mock_has_acp_session").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            Ok((!has_anchor).then_some(ContextResetDiagnostic::MissingAcpSessionRow))
+        }
+
+        async fn supports_acp_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+            let Some(row) = self.repo.get(user_id, conversation_id).await? else {
+                return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+            };
+            if row.r#type.eq_ignore_ascii_case("aionrs") {
+                return Ok(false);
+            }
+            self.supports_context_reset(user_id, conversation_id).await
+        }
+
+        async fn latest_assistant_message_text(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+            since_ms: Option<i64>,
+        ) -> Result<Option<String>, TeamError> {
+            let Some(row) = self.repo.get(user_id, conversation_id).await? else {
+                return Err(TeamError::AgentNotFound(conversation_id.to_owned()));
+            };
+            let extra: serde_json::Value = serde_json::from_str(&row.extra)?;
+            if let (Some(since), Some(created_at)) = (since_ms, extra["mock_latest_assistant_at_ms"].as_i64())
+                && created_at < since
+            {
+                return Ok(None);
+            }
+            Ok(extra["mock_latest_assistant_text"].as_str().map(str::to_owned))
+        }
+
+        async fn context_reset_anchor(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+        ) -> Result<(aionui_db::AcpAnchorControl, Option<String>), TeamError> {
+            if let Some(diagnostic) = self.inspect_context_reset_support(user_id, conversation_id).await? {
+                return Err(TeamError::ContextResetRejected(diagnostic));
+            }
+            let extra = self.repo.get_extra(conversation_id).unwrap();
+            let control = extra
+                .get("mock_anchor_control")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            Ok((control, extra["mock_acp_session_id"].as_str().map(str::to_owned)))
+        }
+
+        async fn prepare_context_reset(
+            &self,
+            _user_id: &str,
+            conversation_id: &str,
+        ) -> Result<crate::provisioning::TeamResetPreparation, TeamError> {
+            if let Some(live) = self
+                .repo
+                .get_extra(conversation_id)
+                .and_then(|v| v["mock_live_rules"].as_str().map(str::to_owned))
+            {
+                self.patch_runtime_config(conversation_id, serde_json::json!({"preset_context":live}))
+                    .await?;
+            }
+            Ok(crate::provisioning::TeamResetPreparation {
+                transport: None,
+                rules_sha256: "test-rules".to_owned(),
+                boot_generation: 1,
             })
         }
 
-        async fn supports_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
-            let conversation = self.repo.get(user_id, conversation_id).await?;
-            Ok(conversation.is_some_and(|row| {
-                row.r#type == AgentType::Acp.serde_name()
-                    && serde_json::from_str::<serde_json::Value>(&row.extra)
-                        .ok()
-                        .and_then(|extra| extra.get("mock_has_acp_session").and_then(serde_json::Value::as_bool))
-                        .unwrap_or(false)
-            }))
+        async fn commit_context_reset(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+            request: crate::provisioning::TeamResetAnchorRequest<'_>,
+        ) -> Result<aionui_db::AcpAnchorTicket, TeamError> {
+            let (mut control, id) = self.context_reset_anchor(user_id, conversation_id).await?;
+            if control.ticket(id) != *request.expected {
+                return Err(TeamError::ContextResetRejected(
+                    aionui_api_types::ContextResetDiagnostic::AnchorCasConflict,
+                ));
+            }
+            if control.active_reset_request_id.as_deref() == Some(request.request_id) {
+                control.active_attach_attempt += 1;
+            } else {
+                control = aionui_db::AcpAnchorControl {
+                    anchor_epoch: control.anchor_epoch + 1,
+                    active_reset_request_id: Some(request.request_id.to_owned()),
+                    active_attach_attempt: 1,
+                    idempotency_key: request.idempotency_key.map(str::to_owned),
+                    idempotency_scope: Some("team".to_owned()),
+                };
+            }
+            self.patch_runtime_config(
+                conversation_id,
+                serde_json::json!({
+                    "mock_acp_session_id": null,
+                    "mock_anchor_control": control
+                }),
+            )
+            .await?;
+            Ok(control.ticket(None))
         }
 
-        async fn clear_context_anchor(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
-            if !self.supports_context_reset(user_id, conversation_id).await? {
-                return Ok(false);
+        async fn run_context_handoff(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+            ticket: &aionui_db::AcpAnchorTicket,
+            file: &aionui_ai_agent::handoff_guard::VerifiedHandoffFile,
+            role_prompt: &str,
+        ) -> aionui_ai_agent::handoff_guard::HandoffTurnResult {
+            use aionui_ai_agent::handoff_guard::HandoffTurnResult;
+
+            let Ok((control, id)) = self.context_reset_anchor(user_id, conversation_id).await else {
+                return HandoffTurnResult::Failed("mock handoff anchor unavailable");
+            };
+            if !control.ticket(id).same_attempt(ticket) {
+                return HandoffTurnResult::Failed("mock handoff anchor changed");
             }
-            self.patch_runtime_config(conversation_id, serde_json::json!({ "mock_acp_session_id": null }))
-                .await?;
-            Ok(true)
+            let extra = self.repo.get_extra(conversation_id).unwrap();
+            let fail = extra["mock_handoff_fails"].as_bool() == Some(true);
+            let bind = !fail || extra["mock_handoff_bind_on_failure"].as_bool() == Some(true);
+            let Ok(content) = std::fs::read_to_string(&file.canonical_path) else {
+                return HandoffTurnResult::Failed("mock handoff file could not be read");
+            };
+            let patch = serde_json::json!({
+                "mock_acp_session_id": bind.then(|| format!("handoff-{}", control.anchor_epoch)),
+                "mock_handoff_path": file.requested_path.to_string_lossy(),
+                "mock_handoff_read": content,
+                "mock_handoff_role_prompt": role_prompt
+            });
+            if self.patch_runtime_config(conversation_id, patch).await.is_err() {
+                return HandoffTurnResult::Failed("mock handoff could not persist its result");
+            }
+            if fail {
+                HandoffTurnResult::Failed("forced handoff failure")
+            } else if extra["mock_handoff_unconfirmed"].as_bool() == Some(true) {
+                HandoffTurnResult::Unconfirmed
+            } else {
+                HandoffTurnResult::Read
+            }
         }
 
         async fn warmup_agent_process(
@@ -1224,11 +1587,11 @@ pub(crate) mod workspace_harness {
             conversation_id: &str,
             _task_manager: &Arc<dyn IWorkerTaskManager>,
         ) -> Result<(), TeamError> {
-            if self
-                .repo
-                .get_extra(conversation_id)
-                .and_then(|extra| extra.get("runtime_attach_failed").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false)
+            let extra = self.repo.get_extra(conversation_id).unwrap_or_default();
+            if extra["runtime_attach_failed"].as_bool() == Some(true)
+                || extra["mock_fail_backend"]
+                    .as_str()
+                    .is_some_and(|backend| Some(backend) == extra["backend"].as_str())
             {
                 return Err(TeamError::InvalidRequest("forced runtime attach failure".to_owned()));
             }
@@ -1265,8 +1628,20 @@ pub(crate) mod workspace_harness {
     impl TeamConversationLookupPort for FakeConversationPorts {
         async fn lookup_team_binding_by_conversation(
             &self,
-            _conversation_id: &str,
+            conversation_id: &str,
         ) -> Result<Option<TeamConversationBindingLookup>, TeamError> {
+            for row in self.teams.list_teams_for_restore().await? {
+                let agents: Vec<crate::types::TeamAgent> = serde_json::from_str(&row.agents)?;
+                if let Some(a) = agents.into_iter().find(|a| a.conversation_id == conversation_id) {
+                    return Ok(Some(TeamConversationBindingLookup {
+                        conversation_id: conversation_id.into(),
+                        user_id: row.user_id,
+                        team_id: Some(row.id),
+                        slot_id: Some(a.slot_id),
+                        role: Some(a.role.to_string()),
+                    }));
+                }
+            }
             Ok(None)
         }
     }
@@ -1693,24 +2068,27 @@ pub(crate) mod workspace_harness {
                 .await;
             }
             Ok(AgentTurnOutcome {
+                delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-test".into(),
                 status: AgentTurnStatus::Completed,
                 runtime: None,
+                compaction_delta: 0,
             })
         }
     }
 
-    struct NoopCancellationPort;
+    struct RecordingCancellationPort(Arc<MockConversationRepo>);
 
     #[async_trait]
-    impl AgentTurnCancellationPort for NoopCancellationPort {
+    impl AgentTurnCancellationPort for RecordingCancellationPort {
         async fn cancel_agent_turn(
             &self,
             _user_id: &str,
-            _conversation_id: &str,
+            conversation_id: &str,
             _turn_id: &str,
         ) -> Result<(), AgentTurnExecutionError> {
+            self.0.cancelled.lock().unwrap().push(conversation_id.into());
             Ok(())
         }
     }
@@ -1743,16 +2121,51 @@ pub(crate) mod workspace_harness {
         task_manager: Arc<dyn IWorkerTaskManager>,
     ) -> ServiceHarness {
         let team_repo = Arc::new(FullMockTeamRepo::new());
-        let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
         let conv_repo = Arc::new(MockConversationRepo::new());
         let broadcaster = Arc::new(RecordingBroadcaster::new());
-        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster.clone();
-        let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo.clone()));
+        let svc = build_workspace_harness_service(
+            team_repo.clone(),
+            conv_repo.clone(),
+            broadcaster.clone(),
+            task_manager.clone(),
+            Arc::new(NoopTurnPort),
+        );
+        (svc, team_repo, task_manager, conv_repo, broadcaster)
+    }
+
+    pub(crate) fn build_workspace_harness_service(
+        team_repo: Arc<FullMockTeamRepo>,
+        conv_repo: Arc<MockConversationRepo>,
+        broadcaster: Arc<RecordingBroadcaster>,
+        task_manager: Arc<dyn IWorkerTaskManager>,
+        turn_port: Arc<dyn AgentTurnExecutionPort>,
+    ) -> Arc<TeamSessionService> {
+        build_workspace_harness_service_with_metadata(
+            team_repo,
+            conv_repo,
+            broadcaster,
+            task_manager,
+            turn_port,
+            Arc::new(EmptyAgentMetadataRepo),
+        )
+    }
+
+    pub(crate) fn build_workspace_harness_service_with_metadata(
+        team_repo: Arc<FullMockTeamRepo>,
+        conv_repo: Arc<MockConversationRepo>,
+        broadcaster: Arc<RecordingBroadcaster>,
+        task_manager: Arc<dyn IWorkerTaskManager>,
+        turn_port: Arc<dyn AgentTurnExecutionPort>,
+        agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
+    ) -> Arc<TeamSessionService> {
+        let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+        let broadcaster_dyn: Arc<dyn EventBroadcaster> = broadcaster;
+        let conversation_ports = Arc::new(FakeConversationPorts::new(conv_repo.clone(), team_repo));
         let conversation_port: Arc<dyn TeamConversationProvisioningPort> = conversation_ports.clone();
         let projection_store: Arc<dyn TeamProjectionMessageStore> = conversation_ports.clone();
-        let svc = TeamSessionService::new(
+        TeamSessionService::new(
             team_repo_dyn,
-            Arc::new(EmptyAgentMetadataRepo),
+            agent_metadata_repo,
             Arc::new(EmptyTeamAssistantCatalog),
             Arc::new(EmptyAssistantDefinitionRepo),
             Arc::new(EmptyAssistantOverlayRepo),
@@ -1760,12 +2173,11 @@ pub(crate) mod workspace_harness {
             conversation_port,
             projection_store,
             broadcaster_dyn,
-            task_manager.clone(),
-            Arc::new(NoopTurnPort),
-            Arc::new(NoopCancellationPort),
+            task_manager,
+            turn_port,
+            Arc::new(RecordingCancellationPort(conv_repo)),
             Arc::new(std::path::PathBuf::from("/tmp/aioncore-test")),
-        );
-        (svc, team_repo, task_manager, conv_repo, broadcaster)
+        )
     }
 
     pub(crate) async fn force_team_workspace(repo: &Arc<FullMockTeamRepo>, team_id: &str, workspace: &str) {

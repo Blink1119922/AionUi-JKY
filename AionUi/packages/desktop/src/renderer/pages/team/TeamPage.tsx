@@ -1,4 +1,4 @@
-import { Button, Dropdown, Menu, Message, Modal, Spin, Tooltip } from '@arco-design/web-react';
+import { Alert, Button, Dropdown, Menu, Message, Modal, Spin, Tooltip } from '@arco-design/web-react';
 import { FullScreen, Left, MoreOne, OffScreen, Peoples, Right } from '@icon-park/react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -6,7 +6,26 @@ import useSWR, { useSWRConfig } from 'swr';
 import { useAuth } from '@renderer/hooks/context/AuthContext';
 import { useLayoutContext } from '@/renderer/hooks/context/LayoutContext';
 import { ipcBridge } from '@/common';
-import type { ITeamSlotWork, TeamAssistant, TeamContextResetAvailability, TTeam } from '@/common/types/team/teamTypes';
+import {
+  extractContextResetStateFromOutcome,
+  formatContextResetStateIdentity,
+  isConfirmedPreClearRejection,
+  resolveHonestBindingView,
+  type ContextResetState,
+  type MergeContextResetOptions,
+} from '@/common/types/contextReset';
+import type {
+  ITeamSlotWork,
+  LeaderAutoIdleResetReceipt,
+  TeamAssistant,
+  TeamAssistantRuleSlotStatus,
+  TeamAutoResetBlockedReason,
+  TeamContextResetAvailability,
+  TeamContextResetCapability,
+  TeamContextResetResponse,
+  TeamSwitchDriverResponse,
+  TTeam,
+} from '@/common/types/team/teamTypes';
 import type { IProvider, TChatConversation, TProviderWithModel } from '@/common/config/storage';
 import {
   classifyConfigSetError,
@@ -18,7 +37,14 @@ import ChatSlider from '@renderer/pages/conversation/components/ChatSlider.tsx';
 import { useTeamPendingPermissions } from './hooks/useTeamPendingPermissions';
 import { buildTeamRetryStartHandler } from './components/teamSendRuntime';
 import AcpModelSelector, { type AcpWarmupStatus } from '@/renderer/components/agent/AcpModelSelector';
-import AcpRuntimeRestartButton, { useAcpRuntimeRestart } from '@/renderer/components/agent/AcpRuntimeRestartButton';
+import { useAcpRuntimeRestart } from '@/renderer/components/agent/AcpRuntimeRestartButton';
+import {
+  ContextResetStatusBanner,
+  openContextResetConfirmModal,
+  presentContextHandoffRetryToast,
+  useContextResetStateTracker,
+  useStableResetIdempotencyKey,
+} from '@/renderer/components/agent/ContextResetControls';
 import AionrsModelSelector from '@/renderer/pages/conversation/platforms/aionrs/AionrsModelSelector';
 import { useAionrsModelSelection } from '@/renderer/pages/conversation/platforms/aionrs/useAionrsModelSelection';
 import { CronJobManager } from '@/renderer/pages/cron';
@@ -27,18 +53,32 @@ import TeamTabs from './components/TeamTabs';
 import TeamChatView from './components/TeamChatView';
 import TeamAgentIdentity from './components/TeamAgentIdentity';
 import TeamViewToggle from './components/TeamViewToggle';
+import TeamSwitchDriverModal from './components/TeamSwitchDriverModal';
+import TeamLeaderIdleResetModal from './components/TeamLeaderIdleResetModal';
+import { formatMessageTime } from '@/renderer/pages/conversation/Messages/components/MessageText';
 import TeamActivityView from './activity/TeamActivityView';
+import CrossTeamActivitySection from './activity/CrossTeamActivitySection';
 import TeamWarmupOverlay from './components/TeamWarmupOverlay';
 import { useTeamViewMode } from './hooks/useTeamViewMode';
 import { useTeamWarmup, type TeamWarmupMemberState, type TeamWarmupPhase } from './hooks/useTeamWarmup';
+import { useTeamAssistantRules } from './hooks/useTeamAssistantRules';
 import { TeamTabsProvider, useTeamTabs } from './hooks/TeamTabsContext';
 import { TeamIdentityProvider } from './identity/TeamIdentityContext';
 import { TeamPermissionProvider, useTeamPermission } from './hooks/TeamPermissionContext';
 import { useTeamSession } from './hooks/useTeamSession';
 import { useTeamRunView, type TeamRunViewState } from './hooks/useTeamRunView';
+import { formatDriverLabel, isInPlaceSwitchSupportedDriver } from '@/renderer/utils/model/driverModelOptions';
 import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conversationCache';
 import { useActiveLease } from '@/renderer/pages/conversation/hooks/useActiveLease';
 import { resolveTeamWorkspaceView } from './utils/teamWorkspaceView';
+import {
+  attachHorizontalWheelScroller,
+  computeArrowStepScrollLeft,
+  computeMinimalRevealScrollLeft,
+  getHorizontalScrollOverflow,
+  isRtlScrollContainer,
+  scrollContainerToLeft,
+} from './utils/horizontalWheelScroll';
 import { usePreviewContext } from '@/renderer/pages/conversation/Preview';
 import { previewScopeKey } from '@/renderer/pages/conversation/Preview/context/previewScope';
 import { setCurrentProject } from '@/renderer/pages/conversation/explorer/currentProjectStore';
@@ -59,7 +99,10 @@ function isAcpLikeBackend(backend: string | undefined): boolean {
 
 type TeamPageContentProps = {
   team: TTeam;
+  teamSnapshotSeq?: number;
   onRenameTeam: (new_name: string) => Promise<boolean>;
+  onRefreshTeam: () => Promise<unknown>;
+  onSetDeputy: (slot_id: string | null) => Promise<TTeam | undefined>;
   warmupPhase: TeamWarmupPhase;
   warmupRuntimeStatus: Map<string, TeamWarmupMemberState>;
   onRetryWarmup: () => void;
@@ -142,35 +185,83 @@ const contextResetAvailabilityMessageKey = (availability: TeamContextResetAvaila
   }
 };
 
-const resolveRuntimeActionAvailability = ({
+const hasActiveOrQueuedSlotWork = (slotWork?: ITeamSlotWork): boolean =>
+  Boolean(
+    slotWork?.active_turn_id ||
+    slotWork?.state === 'running' ||
+    slotWork?.state === 'queued' ||
+    (slotWork?.queued_foreground_count ?? 0) > 0 ||
+    (slotWork?.queued_background_count ?? 0) > 0
+  );
+
+export const resolveRuntimeActionAvailability = ({
   warmupStatus,
   warmupDisabled,
   slotWork,
   sessionStopped,
   fallbackAvailability,
+  slotOperationBusy = false,
 }: {
   warmupStatus?: AcpWarmupStatus;
   warmupDisabled: boolean;
   slotWork?: ITeamSlotWork;
   sessionStopped: boolean;
   fallbackAvailability: TeamContextResetAvailability;
+  slotOperationBusy?: boolean;
 }): TeamContextResetAvailability => {
-  if (sessionStopped || slotWork?.blocked_reason === 'session_stopped') return 'session_stopped';
-  if (slotWork?.blocked_reason === 'removing') return 'removing';
-  if (warmupDisabled || warmupStatus === 'pending' || slotWork?.blocked_reason === 'runtime_starting') {
+  if (slotWork?.blocked_reason === 'removing' || fallbackAvailability === 'removing') return 'removing';
+  if (
+    warmupDisabled ||
+    warmupStatus === 'pending' ||
+    slotWork?.blocked_reason === 'runtime_starting' ||
+    slotWork?.state === 'starting' ||
+    fallbackAvailability === 'initializing'
+  ) {
     return 'initializing';
   }
-  if (warmupStatus === 'dormant') return 'dormant';
-  if (warmupStatus === 'failed' || slotWork?.blocked_reason === 'runtime_failed') return 'failed';
-  if (
-    slotWork?.active_turn_id ||
-    (slotWork?.queued_foreground_count ?? 0) > 0 ||
-    (slotWork?.queued_background_count ?? 0) > 0
-  ) {
+  if (slotOperationBusy || hasActiveOrQueuedSlotWork(slotWork) || fallbackAvailability === 'busy') {
     return 'busy';
   }
+  if (sessionStopped || slotWork?.blocked_reason === 'session_stopped' || fallbackAvailability === 'session_stopped') {
+    return 'session_stopped';
+  }
+  if (warmupStatus === 'failed' || slotWork?.blocked_reason === 'runtime_failed' || fallbackAvailability === 'failed') {
+    return 'failed';
+  }
+  if (warmupStatus === 'dormant') return 'dormant';
   if (warmupStatus === 'ready') return 'ready';
   return fallbackAvailability;
+};
+
+export const resolveSlotContextResetAvailability = ({
+  capability,
+  warmupStatus,
+  warmupDisabled,
+  slotWork,
+  sessionStopped,
+  slotOperationBusy = false,
+}: {
+  capability: TeamContextResetCapability | undefined;
+  warmupStatus?: AcpWarmupStatus;
+  warmupDisabled: boolean;
+  slotWork?: ITeamSlotWork;
+  sessionStopped: boolean;
+  slotOperationBusy?: boolean;
+}): TeamContextResetAvailability => {
+  if (!capability?.supported) {
+    return capability?.availability ?? 'unsupported';
+  }
+  if (capability.availability === 'unsupported' || capability.availability === 'leader_not_targetable') {
+    return capability.availability;
+  }
+  return resolveRuntimeActionAvailability({
+    warmupStatus,
+    warmupDisabled,
+    slotWork,
+    sessionStopped,
+    fallbackAvailability: capability.availability,
+    slotOperationBusy,
+  });
 };
 
 const runtimeAvailabilityToWarmupStatus = (availability: TeamContextResetAvailability): AcpWarmupStatus => {
@@ -222,71 +313,157 @@ const contextResetErrorMessageKey = (error: unknown) => {
   }
 };
 
-const TeamAgentActions: React.FC<{
+const deputyErrorMessageKey = (error: unknown) => {
+  if (isBackendHttpError(error)) {
+    if (error.code === 'TEAM_DEPUTY_TARGET_AWAITING_RESET') {
+      return 'team.deputy.errorAwaitingReset' as const;
+    }
+    if (error.code === 'TEAM_DEPUTY_TARGET_INVALID' || error.status === 422) {
+      return 'team.deputy.errorTargetInvalid' as const;
+    }
+  }
+  return 'team.deputy.errorFailed' as const;
+};
+
+/**
+ * Owner context-reset availability set (`R2` / Ticket 14):
+ * In addition to `ready`, desktop owners may initiate context reset in `dormant`,
+ * `session_stopped`, and recoverable `failed` states so cold/idle-reclaimed/failed
+ * slots can clear stale anchors and reattach cleanly.
+ */
+const RESETTABLE_TEAM_AVAILABILITIES = new Set<TeamContextResetAvailability>([
+  'ready',
+  'dormant',
+  'session_stopped',
+  'failed',
+]);
+
+const isTeamContextResetSupported = (capability: TeamContextResetCapability | undefined): boolean =>
+  Boolean(
+    capability?.supported &&
+    capability.availability !== 'unsupported' &&
+    capability.availability !== 'leader_not_targetable'
+  );
+
+export const isTeamContextResetClickable = (
+  capability: TeamContextResetCapability | undefined,
+  availability: TeamContextResetAvailability
+): boolean => {
+  if (!isTeamContextResetSupported(capability)) return false;
+  return RESETTABLE_TEAM_AVAILABILITIES.has(availability);
+};
+
+const presentTeamContextResetOutcomeToast = (
+  outcome: TeamContextResetResponse,
+  extractedState: ContextResetState | null,
+  memberName: string,
+  t: ReturnType<typeof useTranslation>['t']
+) => {
+  if (outcome.reset_status === 'not_applied') {
+    Message.error(t('team.agentActions.contextReset.notApplied'));
+    return;
+  }
+  if (outcome.runtime_status === 'failed') {
+    Message.warning(t('team.agentActions.contextReset.partialSuccess', { memberName }));
+    return;
+  }
+  if (outcome.runtime_status === 'dormant') {
+    Message.success(t('team.agentActions.contextReset.dormantSuccess', { memberName }));
+    return;
+  }
+  if (extractedState) {
+    const bindingView = resolveHonestBindingView(extractedState);
+    if (bindingView.kind === 'awaiting_first_turn') {
+      Message.info(t('agent.contextReset.toastAwaitingFirstTurn'));
+      return;
+    }
+    Message.success(t('agent.contextReset.toastBound', { sessionId: bindingView.sessionId }));
+    return;
+  }
+  if (outcome.reset_status === 'completed' && outcome.runtime_status === 'ready') {
+    Message.success(t('team.agentActions.contextReset.success', { memberName }));
+  } else if (outcome.reset_status === 'completed') {
+    Message.warning(t('team.agentActions.contextReset.partialSuccess', { memberName }));
+  } else {
+    Message.error(t('team.agentActions.contextReset.notApplied'));
+  }
+};
+
+const useLeaderContextReset = ({
+  assistant,
+  team_id,
+  availability,
+  observedResetState,
+  onRuntimeChanged,
+  onResetStateUpdated,
+}: {
   assistant: TeamAssistant;
   team_id: string;
-  runtimeAvailability: TeamContextResetAvailability;
-  contextResetAvailability: TeamContextResetAvailability;
+  availability: TeamContextResetAvailability;
+  observedResetState?: ContextResetState | null;
   onRuntimeChanged: () => Promise<void>;
-}> = ({ assistant, team_id, runtimeAvailability, contextResetAvailability, onRuntimeChanged }) => {
+  onResetStateUpdated: (state: ContextResetState | null | undefined, options?: MergeContextResetOptions) => void;
+}) => {
   const { t } = useTranslation();
-  const teamTarget = useMemo(() => ({ team_id, slot_id: assistant.slot_id }), [assistant.slot_id, team_id]);
-  const { restart, restarting } = useAcpRuntimeRestart({
-    conversation_id: assistant.conversation_id,
-    team: teamTarget,
-  });
   const [resetting, setResetting] = useState(false);
-  const reconnectDisabled = runtimeAvailability !== 'ready';
-  const reconnectDisabledReason = reconnectDisabled
-    ? t(contextResetAvailabilityMessageKey(runtimeAvailability))
-    : undefined;
-  const contextResetDisabled = contextResetAvailability !== 'ready';
+  const { getKeyForAttempt, clearKeyAfterSuccess } = useStableResetIdempotencyKey(
+    `${team_id}:${assistant.slot_id}:leader`,
+    observedResetState
+  );
+  const capability = assistant.leader_context_reset ?? { supported: false, availability: 'unsupported' as const };
+  const supported = Boolean(assistant.conversation_id && isTeamContextResetSupported(capability));
+  const clickable = isTeamContextResetClickable(capability, availability);
+  const contextResetDisabled = !assistant.conversation_id || !clickable;
   const contextResetDisabledReason = contextResetDisabled
-    ? t(contextResetAvailabilityMessageKey(contextResetAvailability))
+    ? capability.supported
+      ? t(contextResetAvailabilityMessageKey(availability))
+      : t('team.agentActions.leaderUnsupportedTooltip')
     : undefined;
-
-  const confirmReconnect = useCallback(() => {
-    if (reconnectDisabled || restarting || resetting) return;
-    Modal.confirm({
-      title: t('agent.runtimeRestart.tooltip'),
-      content: t('agent.runtimeRestart.confirmContent'),
-      okText: t('common.confirm'),
-      cancelText: t('common.cancel'),
-      onOk: async () => {
-        try {
-          await restart();
-          await onRuntimeChanged();
-        } catch {
-          // The shared restart action already presents the localized failure.
-        }
-      },
-    });
-  }, [onRuntimeChanged, reconnectDisabled, restart, restarting, resetting, t]);
 
   const confirmContextReset = useCallback(() => {
-    if (contextResetDisabled || restarting || resetting) return;
-    Modal.confirm({
-      title: t('team.agentActions.contextReset.confirmTitle', { memberName: assistant.assistant_name }),
-      content: t('team.agentActions.contextReset.confirmContent'),
+    if (contextResetDisabled || resetting) return;
+    openContextResetConfirmModal({
+      title: t('team.agentActions.contextReset.leaderConfirmTitle', { memberName: assistant.assistant_name }),
+      content: t('team.agentActions.contextReset.leaderConfirmContent'),
       okText: t('team.agentActions.contextReset.confirm'),
       cancelText: t('common.cancel'),
-      okButtonProps: { status: 'danger' },
-      onOk: async () => {
+      handoffLabel: t('agent.contextReset.handoffLabel'),
+      handoffPlaceholder: t('agent.contextReset.handoffPlaceholder'),
+      handoffHint: t('agent.contextReset.handoffHint'),
+      resolveIdempotencyKey: getKeyForAttempt,
+      onSubmit: async ({ handoffPath, idempotencyKey }) => {
         setResetting(true);
+        let outcome: TeamContextResetResponse;
         try {
-          const outcome = await ipcBridge.team.resetAgentContext.invoke(teamTarget);
-          if (outcome.reset_status === 'completed' && outcome.runtime_status === 'ready') {
-            Message.success(t('team.agentActions.contextReset.success', { memberName: assistant.assistant_name }));
-          } else if (outcome.reset_status === 'completed') {
-            Message.warning(
-              t('team.agentActions.contextReset.partialSuccess', { memberName: assistant.assistant_name })
-            );
-          } else {
-            Message.error(t('team.agentActions.contextReset.notApplied'));
-          }
-          await Promise.all([revalidateAcpConfigOptions(assistant.conversation_id), onRuntimeChanged()]);
+          outcome = await ipcBridge.team.selfResetAgentContext.invoke({
+            team_id,
+            slot_id: assistant.slot_id,
+            ...(handoffPath ? { handoff_path: handoffPath } : {}),
+            idempotency_key: idempotencyKey,
+          });
         } catch (error) {
-          Message.error(t(contextResetErrorMessageKey(error)));
+          if (isConfirmedPreClearRejection(error)) {
+            clearKeyAfterSuccess();
+            Message.error(t(contextResetErrorMessageKey(error)));
+          } else {
+            Message.warning(t('agent.contextReset.outcomeUncertain'));
+            void onRuntimeChanged().catch((): void => {});
+          }
+          setResetting(false);
+          return;
+        }
+        try {
+          clearKeyAfterSuccess();
+          const nextState = extractContextResetStateFromOutcome(outcome);
+          if (nextState) {
+            onResetStateUpdated(nextState);
+          }
+          presentTeamContextResetOutcomeToast(outcome, nextState, assistant.assistant_name, t);
+          try {
+            await Promise.all([revalidateAcpConfigOptions(assistant.conversation_id), onRuntimeChanged()]);
+          } catch {
+            // Best-effort post-reset runtime/config refresh.
+          }
         } finally {
           setResetting(false);
         }
@@ -295,61 +472,600 @@ const TeamAgentActions: React.FC<{
   }, [
     assistant.assistant_name,
     assistant.conversation_id,
+    assistant.slot_id,
+    clearKeyAfterSuccess,
     contextResetDisabled,
+    getKeyForAttempt,
+    onResetStateUpdated,
     onRuntimeChanged,
-    restarting,
     resetting,
     t,
-    teamTarget,
+    team_id,
   ]);
 
-  const actionContent = (title: string, description: string, reason?: string) => (
-    <Tooltip content={reason} disabled={!reason} position='right'>
-      <div className='flex min-w-220px flex-col py-2px'>
-        <span className='text-13px'>{title}</span>
-        <span className='text-12px text-t-secondary whitespace-normal'>{reason ?? description}</span>
-      </div>
-    </Tooltip>
+  return {
+    supported,
+    resetting,
+    contextResetDisabled,
+    contextResetDisabledReason,
+    confirmContextReset,
+  };
+};
+
+const renderTeamAgentActionContent = (title: React.ReactNode, description: string, reason?: string) => (
+  <Tooltip content={reason} disabled={!reason} position='right'>
+    <div className='flex min-w-220px flex-col py-2px'>
+      <span className='flex items-center gap-6px text-13px'>{title}</span>
+      <span className='text-12px text-t-secondary whitespace-normal'>{reason ?? description}</span>
+    </div>
+  </Tooltip>
+);
+
+const useTeammateContextReset = ({
+  assistant,
+  team_id,
+  contextResetAvailability,
+  shouldRevalidateAcpConfig,
+  observedResetState,
+  onRuntimeChanged,
+  onResetStateUpdated,
+}: {
+  assistant: TeamAssistant;
+  team_id: string;
+  contextResetAvailability: TeamContextResetAvailability;
+  shouldRevalidateAcpConfig: boolean;
+  observedResetState?: ContextResetState | null;
+  onRuntimeChanged: () => Promise<void>;
+  onResetStateUpdated: (state: ContextResetState | null | undefined, options?: MergeContextResetOptions) => void;
+}) => {
+  const { t } = useTranslation();
+  const [resetting, setResetting] = useState(false);
+  const { getKeyForAttempt, clearKeyAfterSuccess } = useStableResetIdempotencyKey(
+    `${team_id}:${assistant.slot_id}:member`,
+    observedResetState
   );
+  const supported = Boolean(assistant.conversation_id && isTeamContextResetSupported(assistant.context_reset));
+  const contextResetDisabled =
+    !assistant.conversation_id || !isTeamContextResetClickable(assistant.context_reset, contextResetAvailability);
+  const contextResetDisabledReason = contextResetDisabled
+    ? t(contextResetAvailabilityMessageKey(contextResetAvailability))
+    : undefined;
+
+  const confirmContextReset = useCallback(
+    (options?: { initialHandoffPath?: string | null }) => {
+      if (contextResetDisabled || resetting) return;
+      openContextResetConfirmModal({
+        title: t('team.agentActions.contextReset.confirmTitle', { memberName: assistant.assistant_name }),
+        content: t('team.agentActions.contextReset.confirmContent'),
+        okText: t('team.agentActions.contextReset.confirm'),
+        cancelText: t('common.cancel'),
+        handoffLabel: t('agent.contextReset.handoffLabel'),
+        handoffPlaceholder: t('agent.contextReset.handoffPlaceholder'),
+        handoffHint: t('agent.contextReset.handoffHint'),
+        initialHandoffPath: options?.initialHandoffPath,
+        resolveIdempotencyKey: getKeyForAttempt,
+        onSubmit: async ({ handoffPath, idempotencyKey }) => {
+          setResetting(true);
+          let outcome: TeamContextResetResponse;
+          try {
+            outcome = await ipcBridge.team.resetAgentContext.invoke({
+              team_id,
+              slot_id: assistant.slot_id,
+              ...(handoffPath ? { handoff_path: handoffPath } : {}),
+              idempotency_key: idempotencyKey,
+            });
+          } catch (error) {
+            if (isConfirmedPreClearRejection(error)) {
+              clearKeyAfterSuccess();
+              Message.error(t(contextResetErrorMessageKey(error)));
+            } else {
+              Message.warning(t('agent.contextReset.outcomeUncertain'));
+              void onRuntimeChanged().catch((): void => {});
+            }
+            setResetting(false);
+            return;
+          }
+          try {
+            clearKeyAfterSuccess();
+            const nextState = extractContextResetStateFromOutcome(outcome);
+            if (nextState) {
+              onResetStateUpdated(nextState);
+            }
+            presentTeamContextResetOutcomeToast(outcome, nextState, assistant.assistant_name, t);
+            try {
+              await Promise.all([
+                ...(shouldRevalidateAcpConfig ? [revalidateAcpConfigOptions(assistant.conversation_id)] : []),
+                onRuntimeChanged(),
+              ]);
+            } catch {
+              // Best-effort post-reset runtime/config refresh.
+            }
+          } finally {
+            setResetting(false);
+          }
+        },
+      });
+    },
+    [
+      assistant.assistant_name,
+      assistant.conversation_id,
+      assistant.slot_id,
+      clearKeyAfterSuccess,
+      contextResetDisabled,
+      getKeyForAttempt,
+      onResetStateUpdated,
+      onRuntimeChanged,
+      resetting,
+      shouldRevalidateAcpConfig,
+      t,
+      team_id,
+    ]
+  );
+
+  return {
+    supported,
+    resetting,
+    contextResetDisabled,
+    contextResetDisabledReason,
+    confirmContextReset,
+  };
+};
+
+const autoResetBlockedMessageKey = (reason: TeamAutoResetBlockedReason) => {
+  switch (reason) {
+    case 'missing_path':
+      return 'team.contextGovernance.autoResetBlockedMissingPath' as const;
+    case 'ambiguous_paths':
+      return 'team.contextGovernance.autoResetBlockedAmbiguousPaths' as const;
+    case 'unreadable_file':
+      return 'team.contextGovernance.autoResetBlockedUnreadableFile' as const;
+  }
+};
+
+const TeamAwaitingContextResetBanner: React.FC<{
+  slotId: string;
+  completedModuleSubject?: string | null;
+  autoResetBlockedReason?: TeamAutoResetBlockedReason | null;
+  autoResetCandidatePaths?: string[];
+  disabled: boolean;
+  disabledReason?: string;
+  resetting: boolean;
+  onTriggerReset: (options?: { initialHandoffPath?: string | null }) => void;
+}> = ({
+  slotId,
+  completedModuleSubject,
+  autoResetBlockedReason,
+  autoResetCandidatePaths,
+  disabled,
+  disabledReason,
+  resetting,
+  onTriggerReset,
+}) => {
+  const { t } = useTranslation();
+  const subject = completedModuleSubject?.trim() || '';
+  const candidatePaths = useMemo(
+    () => (autoResetCandidatePaths ?? []).map((p) => p.trim()).filter((p) => p.length > 0),
+    [autoResetCandidatePaths]
+  );
+  const isBlocked = Boolean(autoResetBlockedReason);
+  const message = autoResetBlockedReason
+    ? t(autoResetBlockedMessageKey(autoResetBlockedReason))
+    : subject
+      ? t('team.contextGovernance.awaitingResetWithSubject', { subject })
+      : t('team.contextGovernance.awaitingResetGeneric');
+  const buttonLabel = isBlocked
+    ? t('team.contextGovernance.autoResetBlockedAction')
+    : t('team.contextGovernance.startNewContext');
+
+  return (
+    <div
+      className='px-12px py-6px shrink-0 border-b border-solid border-[color:var(--border-base)] bg-1'
+      data-testid={`team-awaiting-reset-banner-${slotId}`}
+      data-blocked-reason={autoResetBlockedReason ?? undefined}
+    >
+      <Alert
+        type={isBlocked ? 'warning' : 'info'}
+        showIcon
+        content={
+          <div className='flex flex-wrap items-center justify-between gap-8px'>
+            <div className='flex min-w-0 flex-1 flex-col gap-2px'>
+              <span className='text-12px text-t-primary leading-relaxed'>{message}</span>
+              {isBlocked && candidatePaths.length > 0 && (
+                <span
+                  className='text-11px text-t-secondary break-all'
+                  data-testid={`team-awaiting-reset-candidates-${slotId}`}
+                >
+                  {candidatePaths.join(', ')}
+                </span>
+              )}
+            </div>
+            <Tooltip content={disabledReason} disabled={!disabledReason}>
+              <span className='inline-flex shrink-0'>
+                <Button
+                  size='mini'
+                  type='primary'
+                  loading={resetting}
+                  disabled={disabled || resetting}
+                  data-testid={`team-awaiting-reset-btn-${slotId}`}
+                  onClick={() =>
+                    onTriggerReset(
+                      isBlocked && candidatePaths[0] ? { initialHandoffPath: candidatePaths[0] } : undefined
+                    )
+                  }
+                >
+                  {buttonLabel}
+                </Button>
+              </span>
+            </Tooltip>
+          </div>
+        }
+      />
+    </div>
+  );
+};
+
+type CompactionYellowRole = 'leader' | 'deputy' | 'teammate';
+
+const compactionYellowBannerMessageKey = (role: CompactionYellowRole) => {
+  switch (role) {
+    case 'leader':
+      return 'team.contextGovernance.compactionYellowBannerLeader' as const;
+    case 'deputy':
+      return 'team.contextGovernance.compactionYellowBannerDeputy' as const;
+    case 'teammate':
+      return 'team.contextGovernance.compactionYellowBanner' as const;
+  }
+};
+
+const TeamCompactionYellowBanner: React.FC<{
+  slotId: string;
+  role: CompactionYellowRole;
+  compactionCount: number;
+  resetSupported: boolean;
+  resetDisabled: boolean;
+  resetDisabledReason?: string;
+  resetting: boolean;
+  onTriggerReset: () => void;
+  onDismiss: () => void;
+}> = ({
+  slotId,
+  role,
+  compactionCount,
+  resetSupported,
+  resetDisabled,
+  resetDisabledReason,
+  resetting,
+  onTriggerReset,
+  onDismiss,
+}) => {
+  const { t } = useTranslation();
+
+  return (
+    <div
+      className='px-12px py-6px shrink-0 border-b border-solid border-[color:var(--border-base)] bg-1'
+      data-testid={`team-compaction-yellow-banner-${slotId}`}
+    >
+      <Alert
+        type='warning'
+        showIcon
+        closable
+        onClose={onDismiss}
+        content={
+          <div className='flex flex-wrap items-center justify-between gap-8px'>
+            <span className='min-w-0 flex-1 text-12px text-t-primary leading-relaxed'>
+              {t(compactionYellowBannerMessageKey(role), { count: compactionCount })}
+            </span>
+            {resetSupported && (
+              <Tooltip content={resetDisabledReason} disabled={!resetDisabledReason}>
+                <span className='inline-flex shrink-0'>
+                  <Button
+                    size='mini'
+                    type='primary'
+                    loading={resetting}
+                    disabled={resetDisabled || resetting}
+                    data-testid={`team-compaction-yellow-reset-${slotId}`}
+                    onClick={() => onTriggerReset()}
+                  >
+                    {t('team.contextGovernance.startNewContext')}
+                  </Button>
+                </span>
+              </Tooltip>
+            )}
+          </div>
+        }
+      />
+    </div>
+  );
+};
+
+const TeamLeaderAutoIdleResetBanner: React.FC<{
+  slotId: string;
+  receipt: LeaderAutoIdleResetReceipt;
+}> = ({ slotId, receipt }) => {
+  const { t } = useTranslation();
+  const formattedTime = formatMessageTime(receipt.reset_at_ms);
+
+  return (
+    <div
+      className='px-12px py-6px shrink-0 border-b border-solid border-[color:var(--border-base)] bg-1'
+      data-testid={`team-leader-auto-idle-reset-banner-${slotId}`}
+      data-reset-at-ms={String(receipt.reset_at_ms)}
+      data-idle-hours={String(receipt.idle_hours)}
+    >
+      <Alert
+        type='info'
+        showIcon
+        content={
+          <span className='text-12px text-t-primary leading-relaxed'>
+            {t('team.contextGovernance.leaderAutoIdleResetBanner', {
+              time: formattedTime,
+              hours: receipt.idle_hours,
+            })}
+          </span>
+        }
+      />
+    </div>
+  );
+};
+
+const TeamAgentActions: React.FC<{
+  assistant: TeamAssistant;
+  effectiveBackend?: string;
+  runtimeAvailability: TeamContextResetAvailability;
+  showContextReset?: boolean;
+  contextResetTitle?: string;
+  contextResetDescription?: string;
+  contextResetDisabled: boolean;
+  contextResetDisabledReason?: string;
+  resetting: boolean;
+  onConfirmContextReset: () => void;
+  showReconnect?: boolean;
+  restarting: boolean;
+  onRestartRuntime: () => Promise<void>;
+  onRuntimeChanged: () => Promise<void>;
+  ruleStatus?: TeamAssistantRuleSlotStatus;
+  applyingRules?: boolean;
+  onApplyRules?: () => void;
+  onOpenSwitchDriver?: () => void;
+  onOpenLeaderIdleReset?: () => void;
+  showDeputyAction?: boolean;
+  deputyDisabled?: boolean;
+  deputyDisabledReason?: string;
+  settingDeputy?: boolean;
+  onToggleDeputy?: () => void;
+}> = ({
+  assistant,
+  effectiveBackend,
+  runtimeAvailability,
+  showContextReset = true,
+  contextResetTitle,
+  contextResetDescription,
+  contextResetDisabled,
+  contextResetDisabledReason,
+  resetting,
+  onConfirmContextReset,
+  showReconnect = true,
+  restarting,
+  onRestartRuntime,
+  onRuntimeChanged,
+  ruleStatus,
+  applyingRules = false,
+  onApplyRules,
+  onOpenSwitchDriver,
+  onOpenLeaderIdleReset,
+  showDeputyAction = false,
+  deputyDisabled = false,
+  deputyDisabledReason,
+  settingDeputy = false,
+  onToggleDeputy,
+}) => {
+  const { t } = useTranslation();
+  const reconnectDisabled = runtimeAvailability !== 'ready';
+  const reconnectDisabledReason = reconnectDisabled
+    ? t(contextResetAvailabilityMessageKey(runtimeAvailability))
+    : undefined;
+  const switchDriverSupported = isInPlaceSwitchSupportedDriver(effectiveBackend ?? assistant.assistant_backend);
+  const switchDriverBlockedByState = runtimeAvailability === 'removing' || runtimeAvailability === 'session_stopped';
+  const switchDriverDisabled = !switchDriverSupported || switchDriverBlockedByState || restarting || resetting;
+  const switchDriverDisabledReason = !switchDriverSupported
+    ? t('team.switchDriver.unsupportedTooltip', {
+        defaultValue: 'In-place driver switching is only supported for Codex, Antigravity, and Claude slots.',
+      })
+    : switchDriverBlockedByState
+      ? t(contextResetAvailabilityMessageKey(runtimeAvailability))
+      : undefined;
+  const applyRulesDisabled =
+    applyingRules ||
+    restarting ||
+    resetting ||
+    runtimeAvailability === 'removing' ||
+    runtimeAvailability === 'session_stopped';
+  const applyRulesDisabledReason =
+    runtimeAvailability === 'removing' || runtimeAvailability === 'session_stopped'
+      ? t(contextResetAvailabilityMessageKey(runtimeAvailability))
+      : undefined;
+  const hasStaleRules = Boolean(ruleStatus?.stale);
+  const applyRulesDescription = hasStaleRules
+    ? t('team.rulesSync.staleMenuDescription', {
+        defaultValue: 'Assistant rules have updates. Apply now for the next turn without resetting context.',
+      })
+    : ruleStatus?.pendingDelivery
+      ? t('team.rulesSync.pendingDeliveryDescription', {
+          defaultValue: 'Latest rules are queued and will take effect on the next turn.',
+        })
+      : t('team.rulesSync.applyDescription', {
+          defaultValue: 'Apply the latest assistant rules on the next turn without resetting context.',
+        });
+
+  const confirmReconnect = useCallback(() => {
+    if (reconnectDisabled || restarting || resetting || settingDeputy) return;
+    Modal.confirm({
+      title: t('agent.runtimeRestart.tooltip'),
+      content: t('agent.runtimeRestart.confirmContent'),
+      okText: t('common.confirm'),
+      cancelText: t('common.cancel'),
+      onOk: async () => {
+        try {
+          await onRestartRuntime();
+          await onRuntimeChanged();
+        } catch {
+          // The shared restart action already presents the localized failure.
+        }
+      },
+    });
+  }, [onRestartRuntime, onRuntimeChanged, reconnectDisabled, restarting, resetting, settingDeputy, t]);
+
+  const leaderIdleResetDisabled = Boolean(restarting || resetting || runtimeAvailability === 'removing');
+  const leaderIdleResetDisabledReason =
+    runtimeAvailability === 'removing' ? t(contextResetAvailabilityMessageKey('removing')) : undefined;
+  const deputyItemDisabled = Boolean(deputyDisabled || settingDeputy || restarting || resetting);
+  const hasAnyAction = Boolean(
+    (showDeputyAction && onToggleDeputy) ||
+    onApplyRules ||
+    onOpenSwitchDriver ||
+    onOpenLeaderIdleReset ||
+    showReconnect ||
+    showContextReset
+  );
+  if (!hasAnyAction) return null;
+
+  const resolvedContextResetTitle = contextResetTitle ?? t('team.agentActions.contextReset.title');
+  const resolvedContextResetDescription = contextResetDescription ?? t('team.agentActions.contextReset.description');
+
   const menu = (
     <Menu
       onClickMenuItem={(key) => {
-        if (key === 'reconnect') confirmReconnect();
-        if (key === 'context-reset') confirmContextReset();
+        if (key === 'deputy' && showDeputyAction && !deputyItemDisabled) onToggleDeputy?.();
+        if (key === 'apply-rules' && !applyRulesDisabled) onApplyRules?.();
+        if (key === 'switch-driver' && !switchDriverDisabled) onOpenSwitchDriver?.();
+        if (key === 'leader-idle-reset' && !leaderIdleResetDisabled) onOpenLeaderIdleReset?.();
+        if (key === 'reconnect' && showReconnect) confirmReconnect();
+        if (key === 'context-reset' && showContextReset && !contextResetDisabled && !resetting) {
+          onConfirmContextReset();
+        }
       }}
     >
-      <Menu.Item key='reconnect' disabled={reconnectDisabled || restarting || resetting}>
-        {actionContent(
-          t('agent.runtimeRestart.tooltip'),
-          t('team.agentActions.reconnectDescription'),
-          reconnectDisabledReason
-        )}
-      </Menu.Item>
-      <Menu.Item
-        key='context-reset'
-        disabled={contextResetDisabled || restarting || resetting}
-        style={{ color: 'rgb(var(--danger-6))' }}
-      >
-        {actionContent(
-          t('team.agentActions.contextReset.title'),
-          t('team.agentActions.contextReset.description'),
-          contextResetDisabledReason
-        )}
-      </Menu.Item>
+      {showDeputyAction && onToggleDeputy && (
+        <Menu.Item
+          key='deputy'
+          disabled={deputyItemDisabled}
+          data-testid={`team-agent-action-deputy-${assistant.slot_id}`}
+        >
+          {renderTeamAgentActionContent(
+            assistant.deputy
+              ? t('team.deputy.unsetAction', { defaultValue: 'Remove Deputy Leader' })
+              : t('team.deputy.setAction', { defaultValue: 'Set as Deputy Leader' }),
+            assistant.deputy
+              ? t('team.deputy.unsetDescription', {
+                  defaultValue: 'Return to regular teammate; daily reports will go back to the Team Leader.',
+                })
+              : t('team.deputy.setDescription', {
+                  defaultValue: 'Coordinate daily tasks and report key milestones to the Team Leader.',
+                }),
+            deputyDisabledReason
+          )}
+        </Menu.Item>
+      )}
+      {onApplyRules && (
+        <Menu.Item
+          key='apply-rules'
+          disabled={applyRulesDisabled}
+          data-testid={`team-agent-action-apply-rules-${assistant.slot_id}`}
+        >
+          {renderTeamAgentActionContent(
+            <>
+              <span>{t('team.rulesSync.applyLatest', { defaultValue: 'Apply latest rules' })}</span>
+              {hasStaleRules ? (
+                <span
+                  data-testid={`menu-rules-stale-dot-${assistant.slot_id}`}
+                  className='inline-block h-7px w-7px rounded-full bg-warning'
+                />
+              ) : null}
+            </>,
+            applyRulesDescription,
+            applyRulesDisabledReason
+          )}
+        </Menu.Item>
+      )}
+      {onOpenSwitchDriver && (
+        <Menu.Item
+          key='switch-driver'
+          disabled={switchDriverDisabled}
+          data-testid={`team-agent-action-switch-driver-${assistant.slot_id}`}
+        >
+          {renderTeamAgentActionContent(
+            t('team.switchDriver.actionTitle', { defaultValue: 'Switch driver…' }),
+            t('team.switchDriver.actionDescription', {
+              defaultValue: 'Switch runtime driver in place while keeping this slot and chat history.',
+            }),
+            switchDriverDisabledReason
+          )}
+        </Menu.Item>
+      )}
+      {onOpenLeaderIdleReset && (
+        <Menu.Item
+          key='leader-idle-reset'
+          disabled={leaderIdleResetDisabled}
+          data-testid={`team-agent-action-leader-idle-reset-${assistant.slot_id}`}
+        >
+          {renderTeamAgentActionContent(
+            t('team.leaderIdleReset.menuTitle'),
+            t('team.leaderIdleReset.menuDescription'),
+            leaderIdleResetDisabledReason
+          )}
+        </Menu.Item>
+      )}
+      {showReconnect && (
+        <Menu.Item
+          key='reconnect'
+          disabled={reconnectDisabled || restarting || resetting || settingDeputy}
+          data-testid={`team-agent-action-reconnect-${assistant.slot_id}`}
+        >
+          {renderTeamAgentActionContent(
+            t('agent.runtimeRestart.tooltip'),
+            t('team.agentActions.reconnectDescription'),
+            reconnectDisabledReason
+          )}
+        </Menu.Item>
+      )}
+      {showContextReset && (
+        <Menu.Item
+          key='context-reset'
+          disabled={contextResetDisabled || resetting}
+          data-testid={`team-agent-action-context-reset-${assistant.slot_id}`}
+          style={{ color: 'rgb(var(--danger-6))' }}
+        >
+          {renderTeamAgentActionContent(
+            resolvedContextResetTitle,
+            resolvedContextResetDescription,
+            contextResetDisabledReason
+          )}
+        </Menu.Item>
+      )}
     </Menu>
   );
 
   return (
-    <Dropdown trigger='click' droplist={menu} position='br' disabled={restarting || resetting}>
+    <Dropdown trigger='click' droplist={menu} position='br' disabled={restarting || resetting || settingDeputy}>
       <Tooltip content={t('team.agentActions.label')}>
-        <Button
-          type='text'
-          size='mini'
-          className='h-28px w-28px'
-          loading={restarting || resetting}
-          icon={<MoreOne theme='outline' size='14' fill='currentColor' />}
-          aria-label={t('team.agentActions.label')}
-        />
+        <span className='relative inline-flex'>
+          <Button
+            type='text'
+            size='mini'
+            className='h-28px w-28px'
+            loading={restarting || resetting || applyingRules || settingDeputy}
+            icon={<MoreOne theme='outline' size='14' fill='currentColor' />}
+            aria-label={t('team.agentActions.label')}
+            data-testid={`team-agent-actions-trigger-${assistant.slot_id}`}
+          />
+          {hasStaleRules ? (
+            <span
+              data-testid={`slot-rules-stale-dot-${assistant.slot_id}`}
+              aria-label={t('team.rulesSync.staleTooltip', { defaultValue: 'Assistant rules have updates' })}
+              className='pointer-events-none absolute top-3px right-3px h-7px w-7px rounded-full bg-warning'
+            />
+          ) : null}
+        </span>
       </Tooltip>
     </Dropdown>
   );
@@ -359,6 +1075,7 @@ const TeamAgentActions: React.FC<{
 const AssistantChatSlot: React.FC<{
   assistant: TeamAssistant;
   team_id: string;
+  teamSnapshotSeq?: number;
   isLeader: boolean;
   /** 成员身份色（列头名字 / 列身淡底）。 */
   color: string;
@@ -368,15 +1085,31 @@ const AssistantChatSlot: React.FC<{
   onTeamRunAck: ReturnType<typeof useTeamRunView>['applyAck'];
   onTeamSlotPaused: ReturnType<typeof useTeamRunView>['applyLocalPause'];
   onRunStateStale: ReturnType<typeof useTeamRunView>['reconcile'];
+  onRefreshTeam: () => Promise<unknown>;
   /** Teammate runtime status observed after subscribing to warmup events. */
   warmupStatus?: AcpWarmupStatus;
   /** Server-derived fallback used when the renderer subscribed after the runtime event. */
   fallbackAvailability: TeamContextResetAvailability;
   /** 整队 warming 期间为 true —— 此时不下发手动触发器。 */
   warmupDisabled?: boolean;
+  /** Locally dismissed yellow compaction banner keys (`${team_id}:${slot_id}:${context_reset_epoch}`). */
+  dismissedCompactionWarnings: Set<string>;
+  onDismissCompactionWarning: (slotEpochKey: string) => void;
+  /** Parallel horizontal scroll container ref for top header wheel scrolling. */
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  onHorizontalScroll?: () => void;
+  ruleStatus?: TeamAssistantRuleSlotStatus;
+  applyingRules?: boolean;
+  onApplyRules?: (assistant: TeamAssistant) => void;
+  onOpenSwitchDriver?: (assistant: TeamAssistant) => void;
+  onOpenLeaderIdleReset?: (assistant: TeamAssistant, effectiveBackend?: string) => void;
+  settingDeputy?: boolean;
+  settingDeputyForSlot?: boolean;
+  onToggleDeputy?: (assistant: TeamAssistant) => void;
 }> = ({
   assistant,
   team_id,
+  teamSnapshotSeq,
   isLeader,
   color,
   isFullscreen = false,
@@ -385,11 +1118,25 @@ const AssistantChatSlot: React.FC<{
   onTeamRunAck,
   onTeamSlotPaused,
   onRunStateStale,
+  onRefreshTeam,
   warmupStatus,
   fallbackAvailability,
   warmupDisabled,
+  dismissedCompactionWarnings,
+  onDismissCompactionWarning,
+  scrollContainerRef,
+  onHorizontalScroll,
+  ruleStatus,
+  applyingRules = false,
+  onApplyRules,
+  onOpenSwitchDriver,
+  onOpenLeaderIdleReset,
+  settingDeputy = false,
+  settingDeputyForSlot = false,
+  onToggleDeputy,
 }) => {
   const { t } = useTranslation();
+  const headerRef = useRef<HTMLDivElement>(null);
   const layout = useLayoutContext();
   const teamPermission = useTeamPermission();
   const isMobile = layout?.isMobile ?? false;
@@ -398,9 +1145,33 @@ const AssistantChatSlot: React.FC<{
     () => getConversationOrNull(assistant.conversation_id)
   );
 
-  const isAionrs = conversation?.type === 'aionrs';
+  const effectiveBackend =
+    assistant.assistant_backend || (conversation?.extra as { backend?: string } | undefined)?.backend;
+  const isAionrs = effectiveBackend ? effectiveBackend === 'aionrs' : conversation?.type === 'aionrs';
+  const aionrsInitialModel =
+    conversation?.type === 'aionrs' ? (conversation.model as TProviderWithModel | undefined) : undefined;
   const initialModelId = (conversation?.extra as { current_model_id?: string })?.current_model_id;
-  const isAcpLike = conversation?.type === 'acp' || isAcpLikeBackend(assistant.assistant_backend);
+  const isAcpLike =
+    isAcpLikeBackend(effectiveBackend) ||
+    (!effectiveBackend && (conversation?.type === 'acp' || conversation?.type === 'antigravity'));
+  const canReconnectRuntime = Boolean(assistant.conversation_id && !isAionrs && isAcpLike);
+  const canResetContext = Boolean(
+    assistant.conversation_id && !isLeader && (assistant.context_reset.supported || canReconnectRuntime)
+  );
+  const showLeaderContextReset = Boolean(isLeader && canReconnectRuntime);
+  const showLeaderIdleReset = Boolean(assistant.conversation_id && isLeader && onOpenLeaderIdleReset);
+  const showLeaderActions = Boolean(
+    assistant.conversation_id &&
+    isLeader &&
+    (showLeaderContextReset || showLeaderIdleReset || onApplyRules || onOpenSwitchDriver)
+  );
+  const showTeammateDeputy = Boolean(assistant.conversation_id && !isLeader && onToggleDeputy);
+  const showTeammateActions = Boolean(
+    assistant.conversation_id &&
+    !isLeader &&
+    (canResetContext || showTeammateDeputy || onApplyRules || onOpenSwitchDriver)
+  );
+  const showAgentActions = isLeader ? showLeaderActions : showTeammateActions;
   const cronJobId = resolveCronJobId(conversation?.extra);
   // No model-change handler here on purpose: the team config-option request that
   // switches the runtime also persists the selection onto the roster, so there is
@@ -415,44 +1186,197 @@ const AssistantChatSlot: React.FC<{
     }),
     [warmupStatus, fallbackAvailability, warmupDisabled, team_id, assistant.slot_id]
   );
+  const slotWork = teamRunView.slotWorkBySlot[assistant.slot_id];
+  const teamTarget = useMemo(() => ({ team_id, slot_id: assistant.slot_id }), [assistant.slot_id, team_id]);
+  const { restart: restartRuntime, restarting } = useAcpRuntimeRestart({
+    conversation_id: canReconnectRuntime ? assistant.conversation_id : '',
+    team: teamTarget,
+  });
+  // Share same-slot in-flight mutations across both the three-dot menu and banner reset triggers.
+  const slotOperationBusy = restarting || settingDeputyForSlot;
   const runtimeActionAvailability = resolveRuntimeActionAvailability({
     warmupStatus,
     warmupDisabled: Boolean(warmupDisabled),
-    slotWork: teamRunView.slotWorkBySlot[assistant.slot_id],
+    slotWork,
     sessionStopped: teamRunView.sessionStopped,
     fallbackAvailability,
   });
-  const restartDisabled = runtimeActionAvailability !== 'ready';
   const contextResetAvailability =
     assistant.role === 'leader'
       ? 'leader_not_targetable'
-      : assistant.context_reset.supported
-        ? runtimeActionAvailability
-        : assistant.context_reset.availability;
+      : resolveSlotContextResetAvailability({
+          capability: assistant.context_reset,
+          warmupStatus,
+          warmupDisabled: Boolean(warmupDisabled),
+          slotWork,
+          sessionStopped: teamRunView.sessionStopped,
+          slotOperationBusy,
+        });
+  const leaderCapability = assistant.leader_context_reset ?? { supported: false, availability: 'unsupported' as const };
+  const leaderContextResetAvailability = resolveSlotContextResetAvailability({
+    capability: leaderCapability,
+    warmupStatus,
+    warmupDisabled: Boolean(warmupDisabled),
+    slotWork,
+    sessionStopped: teamRunView.sessionStopped,
+    slotOperationBusy,
+  });
+  const { state: slotContextResetState, applyIncomingState: applySlotContextResetState } = useContextResetStateTracker(
+    `${team_id}:${assistant.slot_id}`,
+    assistant.context_reset_state
+  );
+  const [dismissedResetIdentity, setDismissedResetIdentity] = useState<string | null>(null);
+  const resetStatusIdentity = slotContextResetState ? formatContextResetStateIdentity(slotContextResetState) : null;
+  const isResetStatusBannerVisible = Boolean(slotContextResetState && dismissedResetIdentity !== resetStatusIdentity);
   const handleRuntimeChanged = useCallback(async () => {
-    await Promise.all([mutateConversation(), onRunStateStale('context-reset.result')]);
-  }, [mutateConversation, onRunStateStale]);
+    await Promise.all([mutateConversation(), onRunStateStale('context-reset.result'), onRefreshTeam()]);
+  }, [mutateConversation, onRefreshTeam, onRunStateStale]);
+  const teammateContextReset = useTeammateContextReset({
+    assistant,
+    team_id,
+    contextResetAvailability,
+    shouldRevalidateAcpConfig: canReconnectRuntime,
+    observedResetState: slotContextResetState,
+    onRuntimeChanged: handleRuntimeChanged,
+    onResetStateUpdated: applySlotContextResetState,
+  });
+  const leaderContextReset = useLeaderContextReset({
+    assistant,
+    team_id,
+    availability: leaderContextResetAvailability,
+    observedResetState: slotContextResetState,
+    onRuntimeChanged: handleRuntimeChanged,
+    onResetStateUpdated: applySlotContextResetState,
+  });
+  const activeContextReset = isLeader ? leaderContextReset : teammateContextReset;
+  const compactionCount = Math.max(0, Math.trunc(assistant.compaction_count ?? 0));
+  const hasCompactionYellowWarning = assistant.context_warning === 'yellow' || compactionCount >= 2;
+  const compactionWarningKey = `${assistant.slot_id}:${assistant.context_reset_epoch ?? 0}`;
+  const isCompactionYellowDismissed = dismissedCompactionWarnings.has(`${team_id}:${compactionWarningKey}`);
+  const showAwaitingContextResetBanner =
+    !isLeader && assistant.awaiting_context_reset === true && !isResetStatusBannerVisible;
+  const compactionYellowRole: CompactionYellowRole = isLeader
+    ? 'leader'
+    : assistant.deputy === true
+      ? 'deputy'
+      : 'teammate';
+  const showCompactionYellowBanner =
+    assistant.awaiting_context_reset !== true &&
+    !isResetStatusBannerVisible &&
+    hasCompactionYellowWarning &&
+    !isCompactionYellowDismissed;
+  const retryStart = warmup.trigger;
+  // A ready runtime may still have queued work held by the reset gate.
+  const resumeUnboundHandoff =
+    retryStart && slotWork?.blocked_reason === null && !teamRunView.sessionStopped
+      ? async () => {
+          try {
+            await retryStart();
+          } catch {
+            Message.error(t('agent.contextReset.status.resumeHandoffFailed'));
+          } finally {
+            await handleRuntimeChanged().catch((): void => {});
+          }
+        }
+      : undefined;
+  const handleRetryHandoff = useCallback(
+    async ({ handoff_path, idempotency_key }: { handoff_path?: string; idempotency_key: string }): Promise<boolean> => {
+      try {
+        const outcome = await ipcBridge.team.retryAgentContextHandoff.invoke({
+          team_id,
+          slot_id: assistant.slot_id,
+          ...(handoff_path ? { handoff_path } : {}),
+          idempotency_key,
+        });
+        if (outcome.reset_status === 'not_applied') {
+          Message.error(t('agent.contextReset.status.retryFailed'));
+          return false;
+        }
+        const nextState = extractContextResetStateFromOutcome(outcome);
+        if (nextState) {
+          applySlotContextResetState(nextState);
+          presentContextHandoffRetryToast(nextState, t);
+        }
+        void handleRuntimeChanged().catch((): void => {});
+        return true;
+      } catch {
+        Message.error(t('agent.contextReset.status.retryFailed'));
+        return false;
+      }
+    },
+    [applySlotContextResetState, assistant.slot_id, handleRuntimeChanged, t, team_id]
+  );
+  const handleSkipHandoff = useCallback(
+    async ({ idempotency_key }: { idempotency_key: string }): Promise<boolean> => {
+      try {
+        const outcome = await ipcBridge.team.skipAgentContextHandoff.invoke({
+          team_id,
+          slot_id: assistant.slot_id,
+          idempotency_key,
+        });
+        if (outcome.reset_status === 'not_applied') {
+          Message.error(t('agent.contextReset.status.skipFailed'));
+          return false;
+        }
+        const nextState = extractContextResetStateFromOutcome(outcome);
+        if (nextState) applySlotContextResetState(nextState);
+        Message.success(t('agent.contextReset.status.skipSuccess'));
+        void handleRuntimeChanged().catch((): void => {});
+        return true;
+      } catch {
+        Message.error(t('agent.contextReset.status.skipFailed'));
+        return false;
+      }
+    },
+    [applySlotContextResetState, assistant.slot_id, handleRuntimeChanged, t, team_id]
+  );
+  useEffect(() => {
+    const headerEl = headerRef.current;
+    if (!headerEl || !scrollContainerRef) return;
+    return attachHorizontalWheelScroller(headerEl, {
+      getScrollContainer: () => scrollContainerRef.current,
+      shouldIgnore: (event) => {
+        const target = event.target;
+        return (
+          target instanceof Element && Boolean(target.closest('.arco-trigger-popup, [role="menu"], [role="listbox"]'))
+        );
+      },
+      onScrolled: onHorizontalScroll,
+    });
+  }, [onHorizontalScroll, scrollContainerRef]);
+
   // 抬头不叠身份色底（避免压低彩色名字的可读性）；成员身份仅由抬头里的“彩色名字”承担。
   // 列身体保留极淡身份色底作弱提示，不影响气泡阅读。
   return (
-    <div className='flex flex-col h-full' style={{ background: `color-mix(in srgb, ${color} 4%, var(--bg-base))` }}>
-      <div className='flex items-center justify-between gap-8px px-12px h-40px shrink-0 border-b border-solid border-[color:var(--border-base)] relative z-10 bg-1'>
+    <div
+      className='flex flex-col h-full min-w-0'
+      style={{ background: `color-mix(in srgb, ${color} 4%, var(--bg-base))` }}
+    >
+      <div
+        ref={headerRef}
+        data-testid={`team-slot-header-${assistant.slot_id}`}
+        className='flex items-center justify-between gap-8px px-12px h-40px shrink-0 border-b border-solid border-[color:var(--border-base)] relative z-10 bg-1 min-w-0'
+      >
         <TeamAgentIdentity
           assistant_name={assistant.assistant_name}
           assistant_backend={assistant.assistant_backend}
           icon={assistant.icon}
           conversation_id={assistant.conversation_id}
           isLeader={isLeader}
-          className='min-w-0'
+          isDeputy={!isLeader && assistant.deputy === true}
+          className='min-w-0 flex-1 overflow-hidden'
           nameClassName='text-13px font-600'
           nameStyle={{ color }}
         />
-        <div className='flex items-center gap-8px shrink-0'>
+        <div
+          data-testid={`team-slot-header-actions-${assistant.slot_id}`}
+          className='flex items-center gap-6px min-w-0 shrink [&_.cron-job-manager-button]:shrink-0'
+        >
           {conversation && <CronJobManager conversation_id={conversation.id} cron_job_id={cronJobId} />}
           {!isMobile && assistant.conversation_id && !isAionrs && isAcpLike && (
-            <div className='min-w-0 max-w-140px [&_button]:max-w-full [&_button_span]:truncate'>
+            <div className='min-w-0 shrink max-w-140px [&_button]:max-w-full [&_button_span]:truncate'>
               <AcpModelSelector
-                key={assistant.conversation_id}
+                key={`${assistant.conversation_id}:${assistant.assistant_backend}:${assistant.context_reset_epoch ?? 0}`}
                 conversation_id={assistant.conversation_id}
                 backend={assistant.assistant_backend}
                 initialModelId={initialModelId}
@@ -462,41 +1386,56 @@ const AssistantChatSlot: React.FC<{
               />
             </div>
           )}
-          {assistant.conversation_id && !isAionrs && isAcpLike && isLeader && (
-            <div className='shrink-0'>
-              <AcpRuntimeRestartButton
-                conversation_id={assistant.conversation_id}
-                team={{ team_id, slot_id: assistant.slot_id }}
-                availability={restartDisabled ? 'initializing' : 'ready'}
-                disabled={restartDisabled}
-                disabledReason={
-                  restartDisabled ? t(contextResetAvailabilityMessageKey(runtimeActionAvailability)) : undefined
-                }
-              />
-            </div>
-          )}
-          {assistant.conversation_id && !isAionrs && isAcpLike && !isLeader && (
-            <div className='shrink-0'>
-              <TeamAgentActions
-                assistant={assistant}
-                team_id={team_id}
-                runtimeAvailability={runtimeActionAvailability}
-                contextResetAvailability={contextResetAvailability}
-                onRuntimeChanged={handleRuntimeChanged}
-              />
-            </div>
-          )}
           {!isMobile && isAionrs && assistant.conversation_id && (
-            <div className='min-w-0 max-w-140px [&_button]:max-w-full [&_button_span]:truncate'>
+            <div className='min-w-0 shrink max-w-140px [&_button]:max-w-full [&_button_span]:truncate'>
               <AionrsHeaderModelSelector
                 key={assistant.conversation_id}
                 conversation_id={assistant.conversation_id}
-                initialModel={conversation?.model as TProviderWithModel | undefined}
+                initialModel={aionrsInitialModel}
+              />
+            </div>
+          )}
+          {showAgentActions && (
+            <div className='shrink-0'>
+              <TeamAgentActions
+                assistant={assistant}
+                effectiveBackend={effectiveBackend}
+                runtimeAvailability={runtimeActionAvailability}
+                showContextReset={isLeader ? showLeaderContextReset : canResetContext}
+                contextResetTitle={isLeader ? t('team.agentActions.leaderResetTitle') : undefined}
+                contextResetDescription={isLeader ? t('team.agentActions.leaderResetTooltip') : undefined}
+                contextResetDisabled={activeContextReset.contextResetDisabled}
+                contextResetDisabledReason={activeContextReset.contextResetDisabledReason}
+                resetting={activeContextReset.resetting}
+                onConfirmContextReset={activeContextReset.confirmContextReset}
+                showReconnect={canReconnectRuntime}
+                restarting={restarting}
+                onRestartRuntime={restartRuntime}
+                onRuntimeChanged={handleRuntimeChanged}
+                ruleStatus={ruleStatus}
+                applyingRules={applyingRules}
+                onApplyRules={onApplyRules ? () => onApplyRules(assistant) : undefined}
+                onOpenSwitchDriver={onOpenSwitchDriver ? () => onOpenSwitchDriver(assistant) : undefined}
+                onOpenLeaderIdleReset={
+                  showLeaderIdleReset && onOpenLeaderIdleReset
+                    ? () => onOpenLeaderIdleReset(assistant, effectiveBackend)
+                    : undefined
+                }
+                showDeputyAction={showTeammateDeputy}
+                deputyDisabled={settingDeputy || runtimeActionAvailability === 'removing'}
+                deputyDisabledReason={
+                  runtimeActionAvailability === 'removing'
+                    ? t(contextResetAvailabilityMessageKey('removing'))
+                    : undefined
+                }
+                settingDeputy={settingDeputyForSlot}
+                onToggleDeputy={showTeammateDeputy && onToggleDeputy ? () => onToggleDeputy(assistant) : undefined}
               />
             </div>
           )}
           {/* 移除入口统一到顶部胶囊（team-tab-remove-*），抬头这里不再重复放 X。 */}
           <div
+            data-testid={`team-slot-fullscreen-toggle-${assistant.slot_id}`}
             className='shrink-0 flex items-center justify-center leading-none cursor-pointer hover:bg-[var(--fill-3)] p-4px rd-4px text-[color:var(--color-text-3)] hover:text-[color:var(--color-text-1)] transition-colors'
             onClick={() => onToggleFullscreen?.()}
           >
@@ -504,6 +1443,44 @@ const AssistantChatSlot: React.FC<{
           </div>
         </div>
       </div>
+      <ContextResetStatusBanner
+        state={slotContextResetState}
+        onRetryHandoff={handleRetryHandoff}
+        onSkipHandoff={handleSkipHandoff}
+        onResumeUnboundHandoff={resumeUnboundHandoff}
+        startupRetryLabel={t('team.work.retryStart')}
+        testIdPrefix={`team-context-reset-banner-${assistant.slot_id}`}
+        onDismiss={setDismissedResetIdentity}
+      />
+      {isLeader && assistant.last_auto_idle_reset && (
+        <TeamLeaderAutoIdleResetBanner slotId={assistant.slot_id} receipt={assistant.last_auto_idle_reset} />
+      )}
+      {showAwaitingContextResetBanner && (
+        <TeamAwaitingContextResetBanner
+          slotId={assistant.slot_id}
+          completedModuleSubject={assistant.completed_module_subject}
+          autoResetBlockedReason={assistant.auto_reset_blocked_reason}
+          autoResetCandidatePaths={assistant.auto_reset_candidate_paths}
+          disabled={teammateContextReset.contextResetDisabled}
+          disabledReason={teammateContextReset.contextResetDisabledReason}
+          resetting={teammateContextReset.resetting}
+          onTriggerReset={teammateContextReset.confirmContextReset}
+        />
+      )}
+      {showCompactionYellowBanner && (
+        <TeamCompactionYellowBanner
+          key={compactionWarningKey}
+          slotId={assistant.slot_id}
+          role={compactionYellowRole}
+          compactionCount={compactionCount}
+          resetSupported={activeContextReset.supported}
+          resetDisabled={activeContextReset.contextResetDisabled}
+          resetDisabledReason={activeContextReset.contextResetDisabledReason}
+          resetting={activeContextReset.resetting}
+          onTriggerReset={activeContextReset.confirmContextReset}
+          onDismiss={() => onDismissCompactionWarning(compactionWarningKey)}
+        />
+      )}
       <div className='relative flex flex-col flex-1 min-h-0'>
         {conversation ? (
           <TeamChatView
@@ -514,6 +1491,10 @@ const AssistantChatSlot: React.FC<{
             assistant_backend={assistant.assistant_backend}
             agent_icon={assistant.icon}
             isLeader={isLeader}
+            compactionCount={compactionCount}
+            contextResetEpoch={assistant.context_reset_epoch ?? 0}
+            lastAutoIdleResetAtMs={assistant.last_auto_idle_reset?.reset_at_ms ?? null}
+            teamSnapshotSeq={teamSnapshotSeq}
             teamRunView={teamRunView}
             onTeamRunAck={onTeamRunAck}
             onTeamSlotPaused={onTeamSlotPaused}
@@ -532,20 +1513,66 @@ const AssistantChatSlot: React.FC<{
 /** Inner component that reads active tab from context and renders the chat layout */
 const TeamPageContent: React.FC<TeamPageContentProps> = ({
   team,
+  teamSnapshotSeq,
   onRenameTeam,
+  onRefreshTeam,
+  onSetDeputy,
   warmupPhase,
   warmupRuntimeStatus,
   onRetryWarmup,
 }) => {
   const { t } = useTranslation();
+  const { mutate: globalMutate } = useSWRConfig();
   useActiveLease({ type: 'team', id: team.id });
   const { assistants, activeSlotId, switchTab, colorOf, colorOfConversation } = useTeamTabs();
   const [, messageContext] = Message.useMessage({ maxCount: 1 });
+  const {
+    statusBySlotId: ruleStatusBySlotId,
+    staleCount: staleRuleSlotsCount,
+    applyingSlotIds,
+    applyingAll: applyingAllRules,
+    refreshRulesStatus,
+    applySlotRules,
+    applyAllRules,
+  } = useTeamAssistantRules(team.id);
+  const [switchDriverTarget, setSwitchDriverTarget] = useState<TeamAssistant | null>(null);
+  const [leaderIdleResetModalTarget, setLeaderIdleResetModalTarget] = useState<{
+    leader: TeamAssistant;
+    effectiveBackend?: string;
+  } | null>(null);
+  useEffect(() => {
+    setSwitchDriverTarget(null);
+    setLeaderIdleResetModalTarget(null);
+  }, [team.id]);
+  const [settingDeputySlotId, setSettingDeputySlotId] = useState<string | null>(null);
+  const settingDeputyRef = useRef(false);
+  const [teamActionFeedback, setTeamActionFeedback] = useState<{
+    type: 'success' | 'info' | 'warning' | 'error';
+    message: string;
+    testId: string;
+  } | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const assistantRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const activeSlotIdRef = useRef(activeSlotId);
+  activeSlotIdRef.current = activeSlotId;
+  const suppressNextAutoScrollRef = useRef<string | null>(null);
+  const pendingRevealSlotRef = useRef<string | null>(null);
   const [showLeftArrow, setShowLeftArrow] = useState(false);
   const [showRightArrow, setShowRightArrow] = useState(false);
+  const [dismissedCompactionWarnings, setDismissedCompactionWarnings] = useState<Set<string>>(() => new Set());
+  const handleDismissCompactionWarning = useCallback(
+    (slotEpochKey: string) => {
+      const scopedKey = `${team.id}:${slotEpochKey}`;
+      setDismissedCompactionWarnings((prev) => {
+        if (prev.has(scopedKey)) return prev;
+        const next = new Set(prev);
+        next.add(scopedKey);
+        return next;
+      });
+    },
+    [team.id]
+  );
   // 视图模式（并行/单聊），按团队记忆。单聊 = 全屏当前选中成员。
   const [viewMode, setViewMode] = useTeamViewMode(team.id);
   const isSingleView = viewMode === 'single';
@@ -663,12 +1690,13 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
   const updateScrollArrows = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
-    const hasOverflow = container.scrollWidth > container.clientWidth + 1;
-    setShowLeftArrow(hasOverflow && container.scrollLeft > 10);
-    setShowRightArrow(hasOverflow && container.scrollLeft + container.clientWidth < container.scrollWidth - 10);
+    const { canScrollLeft, canScrollRight } = getHorizontalScrollOverflow(container, 10);
+    setShowLeftArrow(canScrollLeft);
+    setShowRightArrow(canScrollRight);
   }, []);
 
   useEffect(() => {
+    if (viewMode !== 'parallel') return;
     const container = scrollContainerRef.current;
     if (!container) return;
     container.addEventListener('scroll', updateScrollArrows, { passive: true });
@@ -681,78 +1709,147 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
       window.removeEventListener('resize', updateScrollArrows);
       observer.disconnect();
     };
-  }, [updateScrollArrows]);
+  }, [updateScrollArrows, viewMode]);
+
+  const revealSlotMinimally = useCallback(
+    (slot_id: string, behavior: ScrollBehavior = 'smooth'): boolean => {
+      const container = scrollContainerRef.current;
+      const el = assistantRefs.current[slot_id];
+      if (!container || !el) return false;
+      const containerRect = container.getBoundingClientRect();
+      const itemRect = el.getBoundingClientRect();
+      if (itemRect.width <= 0) return false;
+      const nextScrollLeft = computeMinimalRevealScrollLeft({
+        containerScrollLeft: container.scrollLeft,
+        containerClientWidth: container.clientWidth,
+        containerScrollWidth: container.scrollWidth,
+        containerRectLeft: containerRect.left,
+        itemRectLeft: itemRect.left,
+        itemRectWidth: itemRect.width,
+        isRtl: isRtlScrollContainer(container),
+      });
+      if (scrollContainerToLeft(container, nextScrollLeft, behavior)) {
+        updateScrollArrows();
+      }
+      return true;
+    },
+    [updateScrollArrows]
+  );
+
+  const flashSlotElement = useCallback((el: HTMLElement) => {
+    setTimeout(() => {
+      el.style.transition = 'opacity 150ms ease-out';
+      el.style.opacity = '0';
+      setTimeout(() => {
+        el.style.transition = 'opacity 150ms ease-in';
+        el.style.opacity = '1';
+        setTimeout(() => {
+          el.style.transition = '';
+        }, 200);
+      }, 150);
+    }, 200);
+  }, []);
+
+  const activateSlotFromPane = useCallback(
+    (slot_id: string) => {
+      if (activeSlotIdRef.current !== slot_id) {
+        suppressNextAutoScrollRef.current = slot_id;
+        switchTab(slot_id);
+      }
+    },
+    [switchTab]
+  );
 
   const handleTabClick = useCallback(
     (slot_id: string) => {
+      suppressNextAutoScrollRef.current = null;
+      pendingRevealSlotRef.current = null;
       switchTab(slot_id);
-      // 单聊视图只显示选中成员，无需滚动定位/闪动；并行视图滚动到对应列并闪一下。
+      // 单聊视图只显示选中成员，无需滚动定位/闪动；并行视图按最小可见位移滚入可视区并闪一下。
       if (isSingleView) return;
       requestAnimationFrame(() => {
         const el = assistantRefs.current[slot_id];
         if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'start' });
-          // Flash: opacity 1→0→1
-          setTimeout(() => {
-            el.style.transition = 'opacity 150ms ease-out';
-            el.style.opacity = '0';
-            setTimeout(() => {
-              el.style.transition = 'opacity 150ms ease-in';
-              el.style.opacity = '1';
-              setTimeout(() => {
-                el.style.transition = '';
-              }, 200);
-            }, 150);
-          }, 200);
+          revealSlotMinimally(slot_id, 'smooth');
+          flashSlotElement(el);
         }
       });
     },
-    [switchTab, isSingleView]
+    [flashSlotElement, isSingleView, revealSlotMinimally, switchTab]
   );
 
-  const scrollToPrev = useCallback(() => {
-    const idx = assistants.findIndex((assistant) => assistant.slot_id === activeSlotId);
-    const target = idx > 0 ? idx - 1 : 0;
-    if (assistants[target]) handleTabClick(assistants[target].slot_id);
-  }, [assistants, activeSlotId, handleTabClick]);
+  const stepScrollByArrow = useCallback(
+    (direction: 'prev' | 'next') => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const containerRect = container.getBoundingClientRect();
+      const itemRects = assistants
+        .map((assistant) => assistantRefs.current[assistant.slot_id]?.getBoundingClientRect())
+        .filter((rect): rect is DOMRect => Boolean(rect && rect.width > 0))
+        .map((rect) => ({ left: rect.left, width: rect.width }));
+      const nextScrollLeft = computeArrowStepScrollLeft(direction, {
+        containerScrollLeft: container.scrollLeft,
+        containerClientWidth: container.clientWidth,
+        containerScrollWidth: container.scrollWidth,
+        containerRectLeft: containerRect.left,
+        itemRects,
+        isRtl: isRtlScrollContainer(container),
+      });
+      if (scrollContainerToLeft(container, nextScrollLeft, 'smooth')) {
+        updateScrollArrows();
+      }
+    },
+    [assistants, updateScrollArrows]
+  );
 
-  const scrollToNext = useCallback(() => {
-    const idx = assistants.findIndex((assistant) => assistant.slot_id === activeSlotId);
-    const target = idx >= 0 && idx < assistants.length - 1 ? idx + 1 : 0;
-    if (assistants[target]) handleTabClick(assistants[target].slot_id);
-  }, [assistants, activeSlotId, handleTabClick]);
+  const scrollPhysicalLeft = useCallback(() => {
+    stepScrollByArrow(isRtlScrollContainer(scrollContainerRef.current) ? 'next' : 'prev');
+  }, [stepScrollByArrow]);
 
-  // Every time the page mounts, scroll + flash the active tab
+  const scrollPhysicalRight = useCallback(() => {
+    stepScrollByArrow(isRtlScrollContainer(scrollContainerRef.current) ? 'prev' : 'next');
+  }, [stepScrollByArrow]);
+
+  // Every time the page mounts, minimally reveal + flash the active tab
   useEffect(() => {
     if (activeSlotId && assistants.length > 0) {
       const timer = setTimeout(() => {
         const el = assistantRefs.current[activeSlotId];
         if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'start' });
-          setTimeout(() => {
-            el.style.transition = 'opacity 150ms ease-out';
-            el.style.opacity = '0';
-            setTimeout(() => {
-              el.style.transition = 'opacity 150ms ease-in';
-              el.style.opacity = '1';
-              setTimeout(() => {
-                el.style.transition = '';
-              }, 200);
-            }, 150);
-          }, 200);
+          revealSlotMinimally(activeSlotId, 'smooth');
+          flashSlotElement(el);
         }
       }, 100);
       return () => clearTimeout(timer);
     }
   }, []); // empty deps = only on mount
 
-  // 并行视图下：当 activeSlotId 因程序化切换而变化（如「告诉 Leader」切到 Leader），
-  // 把对应列滚动到可视区，避免选中的成员列不在画面中。
+  // 并行视图下：当 activeSlotId 因程序化切换而变化（如「告诉 Leader」切到 Leader 或新增成员定位），
+  // 以最小可见位移把对应列滚入可视区；窗格内点击/聚焦输入框触发时经 suppressNextAutoScrollRef 保持 0 位移。
   useEffect(() => {
-    if (isSingleView || !activeSlotId) return;
-    const el = assistantRefs.current[activeSlotId];
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'start' });
-  }, [activeSlotId, isSingleView]);
+    const suppressedSlot = suppressNextAutoScrollRef.current;
+    suppressNextAutoScrollRef.current = null;
+    if (isSingleView || !activeSlotId) {
+      pendingRevealSlotRef.current = null;
+      return;
+    }
+    if (suppressedSlot === activeSlotId) {
+      pendingRevealSlotRef.current = null;
+      return;
+    }
+    if (!revealSlotMinimally(activeSlotId, 'smooth')) {
+      pendingRevealSlotRef.current = activeSlotId;
+    } else {
+      pendingRevealSlotRef.current = null;
+    }
+  }, [activeSlotId, isSingleView, revealSlotMinimally]);
+
+  useEffect(() => {
+    if (isSingleView || !pendingRevealSlotRef.current) return;
+    if (revealSlotMinimally(pendingRevealSlotRef.current, 'smooth')) {
+      pendingRevealSlotRef.current = null;
+    }
+  }, [assistants, isSingleView, revealSlotMinimally]);
 
   // Track pending permission confirmation counts per assistant (requirements 5, 6, 7, 8)
   const { pendingCounts } = useTeamPendingPermissions(team.id, allConversationIds);
@@ -790,6 +1887,294 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
     [handleTabClick, slotPendingCounts, isWarmingUp, warmupFailedSlotIds]
   );
 
+  const handleApplySlotRules = useCallback(
+    async (targetAssistant: TeamAssistant) => {
+      if (!ipcBridge.team?.applyAgentAssistantRules?.invoke) return;
+      try {
+        const result = await applySlotRules(targetAssistant.slot_id);
+        await onRefreshTeam();
+        switch (result.outcome) {
+          case 'applied':
+            setTeamActionFeedback({
+              type: 'success',
+              testId: 'team-rules-sync-feedback',
+              message: t('team.rulesSync.slotApplied', {
+                memberName: targetAssistant.assistant_name,
+                defaultValue: 'Applied latest assistant rules to {{memberName}} (takes effect on the next turn).',
+              }),
+            });
+            break;
+          case 'unchanged':
+            setTeamActionFeedback({
+              type: 'info',
+              testId: 'team-rules-sync-feedback',
+              message: t('team.rulesSync.slotUnchanged', {
+                memberName: targetAssistant.assistant_name,
+                defaultValue: '{{memberName}} is already using the latest assistant rules.',
+              }),
+            });
+            break;
+          case 'skipped_no_assistant':
+            setTeamActionFeedback({
+              type: 'warning',
+              testId: 'team-rules-sync-feedback',
+              message: t('team.rulesSync.slotSkippedNoAssistant', {
+                memberName: targetAssistant.assistant_name,
+                defaultValue: 'Skipped {{memberName}}: no assistant is linked to this slot.',
+              }),
+            });
+            break;
+          case 'skipped_assistant_deleted':
+            setTeamActionFeedback({
+              type: 'warning',
+              testId: 'team-rules-sync-feedback',
+              message: t('team.rulesSync.slotSkippedAssistantDeleted', {
+                memberName: targetAssistant.assistant_name,
+                defaultValue: 'Skipped {{memberName}}: the linked assistant has been deleted.',
+              }),
+            });
+            break;
+        }
+      } catch (error) {
+        const detail = isBackendHttpError(error) ? error.backendMessage : error instanceof Error ? error.message : '';
+        setTeamActionFeedback({
+          type: 'error',
+          testId: 'team-rules-sync-feedback',
+          message: detail
+            ? `${t('team.rulesSync.applyFailed', { defaultValue: 'Failed to apply latest assistant rules.' })} (${detail})`
+            : t('team.rulesSync.applyFailed', { defaultValue: 'Failed to apply latest assistant rules.' }),
+        });
+      }
+    },
+    [applySlotRules, onRefreshTeam, t]
+  );
+
+  const handleApplyAllTeamRules = useCallback(async () => {
+    if (!ipcBridge.team?.applyTeamAssistantRules?.invoke) return;
+    try {
+      const result = await applyAllRules();
+      await onRefreshTeam();
+      setTeamActionFeedback({
+        type: result.summary.applied > 0 ? 'success' : 'info',
+        testId: 'team-rules-sync-feedback',
+        message: t('team.rulesSync.teamSummary', {
+          applied: result.summary.applied,
+          unchanged: result.summary.unchanged,
+          skipped: result.summary.skipped,
+          defaultValue:
+            'Team rules synced: {{applied}} applied (effective next turn), {{unchanged}} unchanged, {{skipped}} skipped.',
+        }),
+      });
+    } catch (error) {
+      const detail = isBackendHttpError(error) ? error.backendMessage : error instanceof Error ? error.message : '';
+      setTeamActionFeedback({
+        type: 'error',
+        testId: 'team-rules-sync-feedback',
+        message: detail
+          ? `${t('team.rulesSync.applyFailed', { defaultValue: 'Failed to apply latest assistant rules.' })} (${detail})`
+          : t('team.rulesSync.applyFailed', { defaultValue: 'Failed to apply latest assistant rules.' }),
+      });
+    }
+  }, [applyAllRules, onRefreshTeam, t]);
+
+  const handleDriverSwitched = useCallback(
+    async (response: TeamSwitchDriverResponse, targetAssistant: TeamAssistant) => {
+      await Promise.all([
+        targetAssistant.conversation_id
+          ? globalMutate(['team-conversation', targetAssistant.conversation_id])
+          : Promise.resolve(),
+        targetAssistant.conversation_id
+          ? revalidateAcpConfigOptions(targetAssistant.conversation_id).catch((): void => {})
+          : Promise.resolve(),
+        teamRun.reconcile('driver-switch.result'),
+        onRefreshTeam(),
+        refreshRulesStatus(),
+      ]);
+
+      const fromLabel = formatDriverLabel(response.from.backend);
+      const toLabel = formatDriverLabel(response.to.backend);
+      if (response.outcome === 'unchanged') {
+        setTeamActionFeedback({
+          type: 'info',
+          testId: 'team-driver-switch-feedback',
+          message: t('team.switchDriver.unchangedNotice', {
+            memberName: targetAssistant.assistant_name,
+            driver: toLabel,
+            defaultValue: '{{memberName}} is already running on {{driver}}.',
+          }),
+        });
+        return;
+      }
+
+      if (response.reviewConflicts.length > 0) {
+        setTeamActionFeedback({
+          type: 'warning',
+          testId: 'team-driver-switch-feedback',
+          message: t('team.switchDriver.switchedWithConflictsNotice', {
+            memberName: targetAssistant.assistant_name,
+            fromDriver: fromLabel,
+            toDriver: toLabel,
+            conflicts: response.reviewConflicts.join('; '),
+            defaultValue:
+              'Switched {{memberName}} from {{fromDriver}} to {{toDriver}}. Cross-vendor review conflicts: {{conflicts}}',
+          }),
+        });
+        return;
+      }
+
+      setTeamActionFeedback({
+        type: 'success',
+        testId: 'team-driver-switch-feedback',
+        message: t('team.switchDriver.switchedNotice', {
+          memberName: targetAssistant.assistant_name,
+          fromDriver: fromLabel,
+          toDriver: toLabel,
+          defaultValue: 'Switched {{memberName}} from {{fromDriver}} to {{toDriver}} in place.',
+        }),
+      });
+    },
+    [globalMutate, onRefreshTeam, refreshRulesStatus, t, teamRun]
+  );
+
+  const canSyncTeamRules = Boolean(ipcBridge.team?.applyTeamAssistantRules?.invoke);
+  const canApplySlotRules = Boolean(ipcBridge.team?.applyAgentAssistantRules?.invoke);
+  const canSwitchSlotDriver = Boolean(ipcBridge.team?.switchAgentDriver?.invoke);
+  const canConfigureLeaderIdleReset = Boolean(
+    ipcBridge.team?.getLeaderIdleResetPolicy?.invoke && ipcBridge.team?.setLeaderIdleResetPolicy?.invoke
+  );
+  const canSetDeputy = Boolean(ipcBridge.team?.setDeputy?.invoke);
+
+  const currentDeputy = useMemo(
+    () => assistants.find((assistant) => assistant.role !== 'leader' && assistant.deputy === true) ?? null,
+    [assistants]
+  );
+
+  const submitSetDeputy = useCallback(
+    async (targetAssistant: TeamAssistant, nextSlotId: string | null, previousDeputy: TeamAssistant | null) => {
+      if (settingDeputyRef.current) return;
+      settingDeputyRef.current = true;
+      setSettingDeputySlotId(targetAssistant.slot_id);
+      try {
+        await onSetDeputy(nextSlotId);
+        if (nextSlotId === null) {
+          Message.success(
+            t('team.deputy.unsetSuccess', {
+              memberName: targetAssistant.assistant_name,
+              defaultValue: 'Removed Deputy Leader role from {{memberName}}.',
+            })
+          );
+        } else if (previousDeputy && previousDeputy.slot_id !== targetAssistant.slot_id) {
+          Message.success(
+            t('team.deputy.replaceSuccess', {
+              previousName: previousDeputy.assistant_name,
+              memberName: targetAssistant.assistant_name,
+              defaultValue: 'Switched Deputy Leader to {{memberName}} ({{previousName}} returned to regular teammate).',
+            })
+          );
+        } else {
+          Message.success(
+            t('team.deputy.setSuccess', {
+              memberName: targetAssistant.assistant_name,
+              defaultValue: 'Set {{memberName}} as Deputy Leader.',
+            })
+          );
+        }
+      } catch (error) {
+        Message.error(
+          t(deputyErrorMessageKey(error), {
+            memberName: targetAssistant.assistant_name,
+          })
+        );
+      } finally {
+        settingDeputyRef.current = false;
+        setSettingDeputySlotId(null);
+      }
+    },
+    [onSetDeputy, t]
+  );
+
+  const handleToggleDeputy = useCallback(
+    (targetAssistant: TeamAssistant) => {
+      if (settingDeputyRef.current) return;
+      if (targetAssistant.role === 'leader') return;
+
+      if (targetAssistant.deputy) {
+        void submitSetDeputy(targetAssistant, null, targetAssistant);
+        return;
+      }
+
+      if (currentDeputy && currentDeputy.slot_id !== targetAssistant.slot_id) {
+        const previousDeputy = currentDeputy;
+        Modal.confirm({
+          title: t('team.deputy.replaceConfirmTitle', { defaultValue: 'Change Deputy Leader' }),
+          content: t('team.deputy.replaceConfirmContent', {
+            currentName: previousDeputy.assistant_name,
+            nextName: targetAssistant.assistant_name,
+            defaultValue:
+              '{{currentName}} is currently the Deputy Leader. Switch Deputy Leader to {{nextName}}? {{currentName}} will return to a regular teammate.',
+          }),
+          okText: t('team.deputy.replaceConfirmOk', { defaultValue: 'Switch Deputy' }),
+          cancelText: t('common.cancel'),
+          onOk: () => submitSetDeputy(targetAssistant, targetAssistant.slot_id, previousDeputy),
+        });
+        return;
+      }
+
+      void submitSetDeputy(targetAssistant, targetAssistant.slot_id, null);
+    },
+    [currentDeputy, submitSetDeputy, t]
+  );
+
+  const headerExtraNode = useMemo(() => {
+    const syncButton = canSyncTeamRules ? (
+      <Tooltip
+        content={t('team.rulesSync.syncAllTooltip', {
+          defaultValue: 'Apply the latest assistant rules to all team slots without interrupting context.',
+        })}
+      >
+        <Button
+          size='mini'
+          type='secondary'
+          loading={applyingAllRules}
+          disabled={isWarmingUp || applyingAllRules}
+          data-testid='team-sync-all-rules-btn'
+          onClick={() => void handleApplyAllTeamRules()}
+          className='!flex !items-center !gap-6px !rounded-8px'
+        >
+          <span>{t('team.rulesSync.syncAll', { defaultValue: 'Sync team rules' })}</span>
+          {staleRuleSlotsCount > 0 ? (
+            <span
+              data-testid='team-sync-all-rules-stale-badge'
+              className='inline-flex h-16px min-w-16px items-center justify-center rounded-999px bg-warning px-4px text-10px font-600 text-white'
+            >
+              {staleRuleSlotsCount}
+            </span>
+          ) : null}
+        </Button>
+      </Tooltip>
+    ) : null;
+
+    const viewToggle = assistants.length > 1 ? <TeamViewToggle value={viewMode} onChange={setViewMode} /> : null;
+    if (!syncButton && !viewToggle) return undefined;
+
+    return (
+      <div className='flex items-center gap-8px'>
+        {syncButton}
+        {viewToggle}
+      </div>
+    );
+  }, [
+    applyingAllRules,
+    assistants.length,
+    canSyncTeamRules,
+    handleApplyAllTeamRules,
+    isWarmingUp,
+    setViewMode,
+    staleRuleSlotsCount,
+    t,
+    viewMode,
+  ]);
+
   return (
     <TeamPermissionProvider
       team_id={team.id}
@@ -813,144 +2198,220 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
           isTemporaryWorkspace={isTeamWorkspaceTemporary}
           workspacePreferenceKey={team.id}
           onRenameTitle={onRenameTeam}
-          headerExtra={assistants.length > 1 ? <TeamViewToggle value={viewMode} onChange={setViewMode} /> : undefined}
+          headerExtra={headerExtraNode}
           headerLeading={
             <span className='inline-flex w-16px h-16px items-center justify-center shrink-0 leading-none text-t-primary'>
               <Peoples theme='outline' size='16' fill='currentColor' style={{ lineHeight: 0 }} />
             </span>
           }
         >
-          <div className='relative flex h-full'>
-            <TeamWarmupOverlay
-              phase={warmupPhase}
-              assistants={assistants}
-              runtimeStatus={warmupRuntimeStatus}
-              colorOf={colorOf}
-              onRetry={onRetryWarmup}
-            />
-            {viewMode === 'board' ? (
-              // 看板视图：只读展现全队 mailbox 与 task-board。
-              <div className='flex-1 h-full min-w-0'>
-                <TeamActivityView team={team} />
+          <div className='relative flex flex-col h-full'>
+            {teamActionFeedback ? (
+              <div
+                data-testid={teamActionFeedback.testId}
+                className='px-12px py-6px shrink-0 border-b border-solid border-[color:var(--border-base)] bg-1'
+              >
+                <Alert
+                  type={teamActionFeedback.type}
+                  showIcon
+                  closable
+                  onClose={() => setTeamActionFeedback(null)}
+                  content={<span className='text-12px text-t-primary'>{teamActionFeedback.message}</span>}
+                />
               </div>
-            ) : isSingleView ? (
-              // 单聊视图：全屏显示当前选中成员（activeSlotId），找不到时回退到 Leader。
-              (() => {
-                const assistant =
-                  assistants.find((candidate) => candidate.slot_id === activeSlotId) ?? leadAssistant ?? assistants[0];
-                if (!assistant) return null;
-                const isLeaderSlot = assistant.slot_id === leadAssistant?.slot_id;
-                return (
-                  <div className='flex-1 h-full'>
-                    <AssistantChatSlot
-                      assistant={assistant}
-                      team_id={team.id}
-                      isLeader={isLeaderSlot}
-                      color={colorOf(assistant.slot_id)}
-                      isFullscreen
-                      onToggleFullscreen={() => setViewMode('parallel')}
-                      teamRunView={teamRun.state}
-                      onTeamRunAck={teamRun.applyAck}
-                      onTeamSlotPaused={teamRun.applyLocalPause}
-                      onRunStateStale={teamRun.reconcile}
-                      warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
-                      fallbackAvailability={
-                        isLeaderSlot ? teamWarmupPhaseAvailability(warmupPhase) : assistant.context_reset.availability
-                      }
-                      warmupDisabled={isWarmingUp}
-                    />
-                  </div>
-                );
-              })()
-            ) : (
-              <>
-                {showLeftArrow && (
-                  <div
-                    className='absolute start-0 top-0 bottom-0 w-48px z-20 flex items-center justify-center cursor-pointer opacity-80 hover:opacity-100 transition-opacity'
-                    style={{ background: 'linear-gradient(90deg, var(--color-bg-1) 40%, transparent)' }}
-                    onClick={scrollToPrev}
-                  >
-                    <div
-                      className='w-32px h-32px rd-full flex items-center justify-center'
-                      style={{ background: 'rgba(0,0,0,0.5)', lineHeight: 0 }}
-                    >
-                      <Left size='24' fill='#fff' />
-                    </div>
-                  </div>
-                )}
-                <div
-                  ref={scrollContainerRef}
-                  className='flex h-full w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none]'
-                  style={{ scrollSnapType: 'x proximity' }}
-                >
-                  {assistants.map((assistant, index) => {
-                    const isSingle = assistants.length <= 2;
-                    const isLeaderSlot = assistant.slot_id === leadAssistant?.slot_id;
-                    const isLastColumn = index === assistants.length - 1;
-                    return (
-                      <div
-                        key={assistant.slot_id}
-                        ref={(el) => {
-                          assistantRefs.current[assistant.slot_id] = el;
-                        }}
-                        data-slot-id={assistant.slot_id}
-                        data-role={isLeaderSlot ? 'leader' : 'member'}
-                        // 列间灰色隔离线：除最后一列外，右侧加一条分隔线，避免多列浅底粘连看不清边界。
-                        className={`relative h-full ${isLastColumn ? '' : 'border-e border-solid border-[color:var(--border-base)]'}`}
-                        style={{
-                          // Always flex-grow to fill available space; each slot starts at 400px
-                          // basis so the layout is stable, but spare room is distributed evenly
-                          // instead of leaving empty gaps to the right. When the team is wider
-                          // than the viewport we preserve the 400px floor (prevents shrinking
-                          // into unreadable cards) so horizontal scroll kicks in naturally.
-                          flex: '1 1 400px',
-                          minWidth: isSingle ? '240px' : '400px',
-                          scrollSnapAlign: 'start',
-                        }}
-                      >
-                        <AssistantChatSlot
-                          assistant={assistant}
-                          team_id={team.id}
-                          isLeader={isLeaderSlot}
-                          color={colorOf(assistant.slot_id)}
-                          onToggleFullscreen={() => {
-                            switchTab(assistant.slot_id);
-                            setViewMode('single');
-                          }}
-                          teamRunView={teamRun.state}
-                          onTeamRunAck={teamRun.applyAck}
-                          onTeamSlotPaused={teamRun.applyLocalPause}
-                          onRunStateStale={teamRun.reconcile}
-                          warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
-                          fallbackAvailability={
-                            isLeaderSlot
-                              ? teamWarmupPhaseAvailability(warmupPhase)
-                              : assistant.context_reset.availability
-                          }
-                          warmupDisabled={isWarmingUp}
-                        />
-                      </div>
-                    );
-                  })}
+            ) : null}
+            <CrossTeamActivitySection teamId={team.id} defaultExpanded={viewMode === 'board'} />
+            <div className='relative flex flex-1 min-h-0'>
+              <TeamWarmupOverlay
+                phase={warmupPhase}
+                assistants={assistants}
+                runtimeStatus={warmupRuntimeStatus}
+                colorOf={colorOf}
+                onRetry={onRetryWarmup}
+              />
+              {viewMode === 'board' ? (
+                // 看板视图：只读展现全队 mailbox 与 task-board。
+                <div className='flex-1 h-full min-w-0'>
+                  <TeamActivityView team={team} />
                 </div>
-                {showRightArrow && (
-                  <div
-                    className='absolute end-0 top-0 bottom-0 w-48px z-20 flex items-center justify-center cursor-pointer opacity-80 hover:opacity-100 transition-opacity'
-                    style={{ background: 'linear-gradient(270deg, var(--color-bg-1) 40%, transparent)' }}
-                    onClick={scrollToNext}
-                  >
-                    <div
-                      className='w-32px h-32px rd-full flex items-center justify-center'
-                      style={{ background: 'rgba(0,0,0,0.5)', lineHeight: 0 }}
-                    >
-                      <Right size='24' fill='#fff' />
+              ) : isSingleView ? (
+                // 单聊视图：全屏显示当前选中成员（activeSlotId），找不到时回退到 Leader。
+                (() => {
+                  const assistant =
+                    assistants.find((candidate) => candidate.slot_id === activeSlotId) ??
+                    leadAssistant ??
+                    assistants[0];
+                  if (!assistant) return null;
+                  const isLeaderSlot = assistant.slot_id === leadAssistant?.slot_id;
+                  return (
+                    <div className='flex-1 h-full min-w-0'>
+                      <AssistantChatSlot
+                        key={assistant.slot_id}
+                        assistant={assistant}
+                        team_id={team.id}
+                        teamSnapshotSeq={teamSnapshotSeq}
+                        isLeader={isLeaderSlot}
+                        color={colorOf(assistant.slot_id)}
+                        isFullscreen
+                        onToggleFullscreen={() => setViewMode('parallel')}
+                        teamRunView={teamRun.state}
+                        onTeamRunAck={teamRun.applyAck}
+                        onTeamSlotPaused={teamRun.applyLocalPause}
+                        onRunStateStale={teamRun.reconcile}
+                        onRefreshTeam={onRefreshTeam}
+                        warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
+                        fallbackAvailability={
+                          isLeaderSlot ? teamWarmupPhaseAvailability(warmupPhase) : assistant.context_reset.availability
+                        }
+                        warmupDisabled={isWarmingUp}
+                        dismissedCompactionWarnings={dismissedCompactionWarnings}
+                        onDismissCompactionWarning={handleDismissCompactionWarning}
+                        ruleStatus={ruleStatusBySlotId.get(assistant.slot_id)}
+                        applyingRules={applyingSlotIds.has(assistant.slot_id)}
+                        onApplyRules={canApplySlotRules ? (target) => void handleApplySlotRules(target) : undefined}
+                        onOpenSwitchDriver={canSwitchSlotDriver ? setSwitchDriverTarget : undefined}
+                        onOpenLeaderIdleReset={
+                          canConfigureLeaderIdleReset && isLeaderSlot
+                            ? (target, backend) =>
+                                setLeaderIdleResetModalTarget({ leader: target, effectiveBackend: backend })
+                            : undefined
+                        }
+                        settingDeputy={Boolean(settingDeputySlotId)}
+                        settingDeputyForSlot={settingDeputySlotId === assistant.slot_id}
+                        onToggleDeputy={canSetDeputy && !isLeaderSlot ? handleToggleDeputy : undefined}
+                      />
                     </div>
+                  );
+                })()
+              ) : (
+                <>
+                  {showLeftArrow && (
+                    <div
+                      data-testid='team-scroll-arrow-left'
+                      // 避开 40px 工位顶栏（h-40px），防止窄并排视图下遮挡顶栏左端入口
+                      className='absolute left-0 top-40px bottom-0 w-48px z-20 flex items-center justify-center cursor-pointer opacity-80 hover:opacity-100 transition-opacity'
+                      style={{ background: 'linear-gradient(90deg, var(--color-bg-1) 40%, transparent)' }}
+                      onClick={scrollPhysicalLeft}
+                    >
+                      <div
+                        className='w-32px h-32px rd-full flex items-center justify-center'
+                        style={{ background: 'rgba(0,0,0,0.5)', lineHeight: 0 }}
+                      >
+                        <Left size='24' fill='#fff' />
+                      </div>
+                    </div>
+                  )}
+                  <div
+                    ref={scrollContainerRef}
+                    data-testid='team-slots-scroll-container'
+                    className='flex h-full w-full overflow-x-auto overflow-y-hidden [scrollbar-width:none]'
+                  >
+                    {assistants.map((assistant, index) => {
+                      const isSingle = assistants.length <= 2;
+                      const isLeaderSlot = assistant.slot_id === leadAssistant?.slot_id;
+                      const isLastColumn = index === assistants.length - 1;
+                      return (
+                        <div
+                          key={assistant.slot_id}
+                          ref={(el) => {
+                            assistantRefs.current[assistant.slot_id] = el;
+                          }}
+                          data-slot-id={assistant.slot_id}
+                          data-role={isLeaderSlot ? 'leader' : 'member'}
+                          onPointerDownCapture={() => activateSlotFromPane(assistant.slot_id)}
+                          onClickCapture={() => activateSlotFromPane(assistant.slot_id)}
+                          onFocusCapture={() => activateSlotFromPane(assistant.slot_id)}
+                          // 列间灰色隔离线：除最后一列外，右侧加一条分隔线，避免多列浅底粘连看不清边界。
+                          className={`relative h-full ${isLastColumn ? '' : 'border-e border-solid border-[color:var(--border-base)]'}`}
+                          style={{
+                            // Always flex-grow to fill available space; each slot starts at 400px
+                            // basis so the layout is stable, but spare room is distributed evenly
+                            // instead of leaving empty gaps to the right. When the team is wider
+                            // than the viewport we preserve the 400px floor (prevents shrinking
+                            // into unreadable cards) so horizontal scroll kicks in naturally.
+                            flex: '1 1 400px',
+                            minWidth: isSingle ? '240px' : '400px',
+                          }}
+                        >
+                          <AssistantChatSlot
+                            assistant={assistant}
+                            team_id={team.id}
+                            teamSnapshotSeq={teamSnapshotSeq}
+                            isLeader={isLeaderSlot}
+                            color={colorOf(assistant.slot_id)}
+                            onToggleFullscreen={() => {
+                              switchTab(assistant.slot_id);
+                              setViewMode('single');
+                            }}
+                            teamRunView={teamRun.state}
+                            onTeamRunAck={teamRun.applyAck}
+                            onTeamSlotPaused={teamRun.applyLocalPause}
+                            onRunStateStale={teamRun.reconcile}
+                            onRefreshTeam={onRefreshTeam}
+                            warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
+                            fallbackAvailability={
+                              isLeaderSlot
+                                ? teamWarmupPhaseAvailability(warmupPhase)
+                                : assistant.context_reset.availability
+                            }
+                            warmupDisabled={isWarmingUp}
+                            dismissedCompactionWarnings={dismissedCompactionWarnings}
+                            onDismissCompactionWarning={handleDismissCompactionWarning}
+                            scrollContainerRef={scrollContainerRef}
+                            onHorizontalScroll={updateScrollArrows}
+                            ruleStatus={ruleStatusBySlotId.get(assistant.slot_id)}
+                            applyingRules={applyingSlotIds.has(assistant.slot_id)}
+                            onApplyRules={canApplySlotRules ? (target) => void handleApplySlotRules(target) : undefined}
+                            onOpenSwitchDriver={canSwitchSlotDriver ? setSwitchDriverTarget : undefined}
+                            onOpenLeaderIdleReset={
+                              canConfigureLeaderIdleReset && isLeaderSlot
+                                ? (target, backend) =>
+                                    setLeaderIdleResetModalTarget({ leader: target, effectiveBackend: backend })
+                                : undefined
+                            }
+                            settingDeputy={Boolean(settingDeputySlotId)}
+                            settingDeputyForSlot={settingDeputySlotId === assistant.slot_id}
+                            onToggleDeputy={canSetDeputy && !isLeaderSlot ? handleToggleDeputy : undefined}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
-                )}
-              </>
-            )}
+                  {showRightArrow && (
+                    <div
+                      data-testid='team-scroll-arrow-right'
+                      // 避开 40px 工位顶栏（h-40px），防止窄并排视图下遮挡顶栏右端操作与全屏按钮
+                      className='absolute right-0 top-40px bottom-0 w-48px z-20 flex items-center justify-center cursor-pointer opacity-80 hover:opacity-100 transition-opacity'
+                      style={{ background: 'linear-gradient(270deg, var(--color-bg-1) 40%, transparent)' }}
+                      onClick={scrollPhysicalRight}
+                    >
+                      <div
+                        className='w-32px h-32px rd-full flex items-center justify-center'
+                        style={{ background: 'rgba(0,0,0,0.5)', lineHeight: 0 }}
+                      >
+                        <Right size='24' fill='#fff' />
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </ChatLayout>
+        <TeamSwitchDriverModal
+          visible={Boolean(switchDriverTarget)}
+          teamId={team.id}
+          assistant={switchDriverTarget}
+          onClose={() => setSwitchDriverTarget(null)}
+          onSwitched={handleDriverSwitched}
+        />
+        <TeamLeaderIdleResetModal
+          visible={Boolean(leaderIdleResetModalTarget)}
+          teamId={team.id}
+          leader={leaderIdleResetModalTarget?.leader ?? null}
+          effectiveBackend={leaderIdleResetModalTarget?.effectiveBackend}
+          onClose={() => setLeaderIdleResetModalTarget(null)}
+        />
       </TeamIdentityProvider>
     </TeamPermissionProvider>
   );
@@ -959,11 +2420,20 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
 const TeamPage: React.FC<Props> = ({ team }) => {
   const { t } = useTranslation();
   const { phase: warmupPhase, runtimeStatus: warmupRuntimeStatus, retry: retryWarmup } = useTeamWarmup(team.id);
-  const { statusMap, membershipMutationBusy, addAssistant, renameAssistant, removeAssistant, mutateTeam } =
-    useTeamSession(team, warmupPhase);
+  const {
+    effectiveTeam,
+    teamSnapshotSeq,
+    statusMap,
+    membershipMutationBusy,
+    addAssistant,
+    renameAssistant,
+    removeAssistant,
+    setDeputy,
+    mutateTeam,
+  } = useTeamSession(team, warmupPhase);
   const { user } = useAuth();
   const { mutate: globalMutate } = useSWRConfig();
-  const defaultSlotId = team.assistants[0]?.slot_id ?? '';
+  const defaultSlotId = effectiveTeam.assistants[0]?.slot_id ?? '';
 
   const handleRemoveAssistantWithConfirm = useCallback(
     (slot_id: string) => {
@@ -1011,18 +2481,21 @@ const TeamPage: React.FC<Props> = ({ team }) => {
 
   return (
     <TeamTabsProvider
-      assistants={team.assistants}
+      assistants={effectiveTeam.assistants}
       statusMap={statusMap}
       defaultActiveSlotId={defaultSlotId}
-      team_id={team.id}
+      team_id={effectiveTeam.id}
       addAssistant={addAssistant}
       renameAssistant={renameAssistant}
       removeAssistant={handleRemoveAssistantWithConfirm}
       membershipMutationBusy={membershipMutationBusy}
     >
       <TeamPageContent
-        team={team}
+        team={effectiveTeam}
+        teamSnapshotSeq={teamSnapshotSeq}
         onRenameTeam={handleRenameTeam}
+        onRefreshTeam={mutateTeam}
+        onSetDeputy={setDeputy}
         warmupPhase={warmupPhase}
         warmupRuntimeStatus={warmupRuntimeStatus}
         onRetryWarmup={retryWarmup}

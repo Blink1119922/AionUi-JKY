@@ -83,6 +83,19 @@ impl ChannelStreamRelay {
         }
     }
 
+    async fn send_weixin(&self, message: UnifiedOutgoingMessage) {
+        crate::error::report_chat(
+            self.sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    message,
+                )
+                .await,
+        );
+    }
+
     /// WeChat-specific relay: no edit support, accumulate text then send once.
     async fn run_weixin(self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
         let mut text_buffer = String::new();
@@ -99,15 +112,7 @@ impl ChannelStreamRelay {
                     Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                flush_msg,
-                            )
-                            .await;
+                        self.send_weixin(flush_msg).await;
                         text_buffer.clear();
                         has_content = false;
                     }
@@ -116,15 +121,7 @@ impl ChannelStreamRelay {
                         if has_content && !text_buffer.trim().is_empty() {
                             let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                             let final_msg = ChannelMessageService::build_final_message(&formatted);
-                            let _ = self
-                                .sender
-                                .send_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    final_msg,
-                                )
-                                .await;
+                            self.send_weixin(final_msg).await;
                         }
                         info!(
                             plugin_id = %self.config.plugin_id,
@@ -148,15 +145,7 @@ impl ChannelStreamRelay {
                             reply_to_message_id: None,
                             silent: None,
                         };
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                error_msg,
-                            )
-                            .await;
+                        self.send_weixin(error_msg).await;
                         break;
                     }
                     None => {}
@@ -165,15 +154,7 @@ impl ChannelStreamRelay {
                     if has_content && !text_buffer.trim().is_empty() {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        let _ = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                final_msg,
-                            )
-                            .await;
+                        self.send_weixin(final_msg).await;
                     }
                     break;
                 }

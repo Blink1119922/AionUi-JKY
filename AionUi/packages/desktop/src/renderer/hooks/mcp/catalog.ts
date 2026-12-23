@@ -67,13 +67,21 @@ export const toSessionMcpServer = (server: Pick<IMcpServer, 'id' | 'name' | 'tra
   transport: server.transport,
 });
 
-export const ensureBackendMcpCatalog = async (): Promise<{
+export type EnsureBackendMcpCatalogOptions = {
+  strict?: boolean;
+};
+
+export const ensureBackendMcpCatalog = async (
+  options?: EnsureBackendMcpCatalogOptions
+): Promise<{
   userServers: IMcpServer[];
   builtinServers: IMcpServer[];
   allServers: IMcpServer[];
 }> => {
-  const localServers = ((await getClientBusinessSetting('mcp.config').catch((): IMcpServer[] => [])) ||
-    []) as IMcpServer[];
+  const rawLocalServers = options?.strict
+    ? await getClientBusinessSetting('mcp.config')
+    : await getClientBusinessSetting('mcp.config').catch((): IMcpServer[] => []);
+  const localServers = (rawLocalServers || []) as IMcpServer[];
   const builtinServers = dedupeServers(localServers.filter(isBuiltinServer));
   const userServers = dedupeServers(await mcpService.listServers.invoke());
 

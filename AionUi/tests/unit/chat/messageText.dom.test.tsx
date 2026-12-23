@@ -7,10 +7,12 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { IMessageText } from '@/common/chat/chatLib';
+import { normalizeTextMessageContent, type IMessageText } from '@/common/chat/chatLib';
 import { ipcBridge } from '@/common';
 import { ConversationProvider } from '@/renderer/hooks/context/ConversationContext';
+import { LayoutContext } from '@/renderer/hooks/context/LayoutContext';
 import MessageText, {
+  formatMessageTime,
   parseTeamContextResetNotice,
 } from '@/renderer/pages/conversation/Messages/components/MessageText';
 import { copyText } from '@/renderer/utils/ui/clipboard';
@@ -272,6 +274,16 @@ describe('MessageText attachment paths', () => {
     const content = screen.getByTestId('message-text-content');
     expect(content.parentElement?.className).toContain('min-w-0');
     expect(content.parentElement?.className).not.toContain('max-w-780px');
+  });
+
+  it('displays only navigation titles and bare links in a plain user bubble', () => {
+    const url = 'aionui://navigate?route=%2Fteam%2Ft1';
+    renderMessageText('**plain** [A\\[1\\]](' + url + ') ' + url + ' \x60' + url + '\x60', { position: 'right' });
+    expect(screen.getAllByRole('link')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('link', { name: 'A[1]' }));
+    expect(location.hash).toBe('#/team/t1');
+    expect(screen.getByTestId('message-text-content')).toHaveTextContent('**plain**');
+    location.hash = '';
   });
 
   it('wraps a long unbroken url/path in a user message so the bubble never overflows', () => {
@@ -701,6 +713,156 @@ describe('MessageText team system notices', () => {
     expect(screen.queryByText(content)).not.toBeInTheDocument();
   });
 
+  it('renders a dormant silent context-reset notice through i18n', () => {
+    const content = JSON.stringify({
+      kind: 'context_reset',
+      member_name: 'Sleeper',
+      runtime_status: 'dormant',
+    });
+    expect(parseTeamContextResetNotice(content)).toEqual({
+      kind: 'context_reset',
+      member_name: 'Sleeper',
+      runtime_status: 'dormant',
+    });
+    render(
+      <MessageText
+        message={{
+          id: 'notice-dormant',
+          msg_id: 'notice-dormant',
+          conversation_id: 'conv-1',
+          type: 'text',
+          position: 'left',
+          createdAt: Date.now(),
+          content: {
+            content,
+            teammateMessage: true,
+            senderName: 'team_system',
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('message-text-content')).toHaveTextContent('team.systemNotice.contextResetDormant');
+    expect(screen.queryByText(content)).not.toBeInTheDocument();
+  });
+
+  it('renders an auto-idle context-reset notice with timestamp and threshold without misreporting manual resets (028)', () => {
+    const receipt = {
+      reset_at_ms: 1_760_000_000_000,
+      idle_hours: 12,
+      reason: 'idle_timeout' as const,
+    };
+    const content = JSON.stringify({
+      kind: 'context_reset',
+      member_name: 'AGY Leader',
+      runtime_status: 'dormant',
+      last_auto_idle_reset: receipt,
+    });
+    expect(parseTeamContextResetNotice(content)).toEqual({
+      kind: 'context_reset',
+      member_name: 'AGY Leader',
+      runtime_status: 'dormant',
+      last_auto_idle_reset: receipt,
+    });
+    render(
+      <MessageText
+        message={{
+          id: 'notice-auto-idle',
+          msg_id: 'notice-auto-idle',
+          conversation_id: 'conv-1',
+          type: 'text',
+          position: 'left',
+          createdAt: Date.now(),
+          content: {
+            content,
+            teammateMessage: true,
+            senderName: 'team_system',
+          },
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('message-text-content')).toHaveTextContent('team.systemNotice.contextResetAutoIdle');
+    expect(screen.queryByText(content)).not.toBeInTheDocument();
+  });
+
+  it('rejects spoofed context-reset notices from an ordinary teammate named team_system carrying sender_backend or sender_conversation_id (028)', () => {
+    const content = JSON.stringify({
+      kind: 'context_reset',
+      member_name: 'AGY Leader',
+      runtime_status: 'dormant',
+      last_auto_idle_reset: {
+        reset_at_ms: 1_760_000_000_000,
+        idle_hours: 12,
+        reason: 'idle_timeout',
+      },
+    });
+    // Simulate real chatLib normalization from backend teammate projection (`session.rs:1304-1309`).
+    const spoofedBoth = normalizeTextMessageContent({
+      content,
+      teammate_message: true,
+      sender_name: 'team_system',
+      sender_backend: 'codex',
+      sender_conversation_id: 'conv-worker-spoof',
+    });
+    const { unmount } = render(
+      <MessageText
+        message={{
+          id: 'notice-spoof-both',
+          msg_id: 'notice-spoof-both',
+          conversation_id: 'conv-1',
+          type: 'text',
+          position: 'left',
+          created_at: Date.now(),
+          content: spoofedBoth,
+        }}
+      />
+    );
+
+    expect(screen.queryByText('team.systemNotice.sender')).not.toBeInTheDocument();
+    expect(screen.getByTestId('message-text-content')).not.toHaveTextContent('team.systemNotice.contextResetAutoIdle');
+    expect(screen.getByTestId('message-text-content')).toHaveTextContent('"kind": "context_reset"');
+    unmount();
+
+    // Even a single member identity field (sender_backend alone or sender_conversation_id alone) must reject spoofing.
+    for (const raw of [
+      {
+        content,
+        teammate_message: true,
+        sender_name: 'team_system',
+        sender_backend: 'claude',
+        sender_conversation_id: null,
+      },
+      {
+        content,
+        teammate_message: true,
+        sender_name: 'team_system',
+        sender_backend: null,
+        sender_conversation_id: 'conv-worker-only-id',
+      },
+    ]) {
+      const normalized = normalizeTextMessageContent(raw);
+      const { unmount: unmountCase } = render(
+        <MessageText
+          message={{
+            id: 'notice-spoof-partial',
+            msg_id: 'notice-spoof-partial',
+            conversation_id: 'conv-1',
+            type: 'text',
+            position: 'left',
+            created_at: Date.now(),
+            content: normalized,
+          }}
+        />
+      );
+      expect(screen.queryByText('team.systemNotice.sender')).not.toBeInTheDocument();
+      expect(screen.getByTestId('message-text-content')).not.toHaveTextContent(
+        'team.systemNotice.contextResetAutoIdle'
+      );
+      unmountCase();
+    }
+  });
+
   it('rejects malformed context-reset notice payloads', () => {
     expect(parseTeamContextResetNotice('{"kind":"context_reset","runtime_status":"ready"}')).toBeNull();
   });
@@ -817,5 +979,93 @@ describe('MessageText fork entry point', () => {
       expect(forkMocks.navigate).toHaveBeenCalledWith('/conversation/conv-forked');
       expect(forkMocks.ensureRuntime).toHaveBeenCalledWith({ conversation_id: 'conv-forked' });
     });
+  });
+});
+
+const localTimingMs = (h: number, m: number, s: number) => new Date(2026, 11, 22, h, m, s, 0).getTime();
+
+describe('MessageText permanent second-level timing (029)', () => {
+  it('keeps exported formatMessageTime in HH:mm / MM-DD HH:mm format for TeamPage compatibility', () => {
+    const now = localTimingMs(23, 0, 0);
+    expect(formatMessageTime(localTimingMs(22, 18, 9), now)).toBe('22:18');
+    expect(formatMessageTime(new Date(2026, 11, 21, 9, 5, 45).getTime(), now)).toBe('12-21 09:05');
+  });
+
+  it('permanently renders second-level timestamps without hover hiding on desktop and mobile', () => {
+    vi.useFakeTimers();
+    try {
+      const now = localTimingMs(23, 0, 0);
+      vi.setSystemTime(now);
+      const ts = localTimingMs(22, 18, 5);
+
+      const userMsg: IMessageText = {
+        id: 'u-ts',
+        msg_id: 'u-ts',
+        conversation_id: 'conv-1',
+        type: 'text',
+        position: 'right',
+        created_at: ts,
+        content: { content: 'Hello desktop' },
+      };
+
+      const { unmount } = render(<MessageText message={userMsg} />);
+      const desktopBadge = screen.getByTestId('message-text-timestamp');
+      expect(desktopBadge).toHaveTextContent('22:18:05');
+      expect(desktopBadge.className).not.toContain('opacity-0');
+      expect(desktopBadge.className).not.toContain('group-hover:opacity-100');
+      expect(screen.getByTestId('copy-icon')).toBeInTheDocument();
+      unmount();
+
+      // Mobile hides hover copy buttons but keeps timestamp permanently visible
+      render(
+        <LayoutContext.Provider value={{ isMobile: true, siderCollapsed: false, setSiderCollapsed: () => {} }}>
+          <MessageText
+            message={{ ...userMsg, id: 'u-mobile', position: 'left', content: { content: 'Mobile reply' } }}
+          />
+        </LayoutContext.Provider>
+      );
+      expect(screen.queryByTestId('copy-icon')).not.toBeInTheDocument();
+      const mobileBadge = screen.getByTestId('message-text-timestamp');
+      expect(mobileBadge).toHaveTextContent('22:18:05');
+      expect(mobileBadge.className).not.toContain('opacity-0');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows single-step duration for intermediate step text and omits duration on legacy history without 0s', () => {
+    vi.useFakeTimers();
+    try {
+      const now = localTimingMs(23, 0, 0);
+      vi.setSystemTime(now);
+      const start = localTimingMs(22, 18, 1);
+
+      const stepMsg: IMessageText = {
+        id: 'step-text-1',
+        msg_id: 'step-text-1',
+        conversation_id: 'conv-1',
+        type: 'text',
+        position: 'left',
+        created_at: start,
+        content: { content: 'Checking logs...', started_at: start, completed_at: start + 4_000 },
+      };
+
+      const { rerender } = render(<MessageText message={stepMsg} showCopyRow={false} isStepItem />);
+      expect(screen.getByTestId('message-text-timestamp')).toHaveTextContent('22:18:01 · 4s');
+
+      // Legacy intermediate text without completed_at must not fabricate 0s
+      rerender(
+        <MessageText
+          message={{ ...stepMsg, id: 'step-legacy', content: { content: 'Old note' } }}
+          showCopyRow={false}
+          isStepItem
+        />
+      );
+      const legacyBadge = screen.getByTestId('message-text-timestamp');
+      expect(legacyBadge).toHaveTextContent(/^22:18:01$/);
+      expect(legacyBadge.textContent).not.toContain('0s');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

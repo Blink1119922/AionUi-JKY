@@ -1429,8 +1429,14 @@ async fn skill_batch_import_reports_partial_failures_without_rolling_back_succes
         .await
         .unwrap()
         .expect("imported skill row should exist for the importing user");
-    assert!(
-        alpha_row.path.contains("/skills/users/"),
+    let expected = paths
+        .user_skills_dir
+        .join("users")
+        .join(aionui_common::user_dir_name(&user.id).unwrap())
+        .join("sample-alpha");
+    assert_eq!(
+        std::path::Path::new(&alpha_row.path),
+        expected,
         "import must use user-scoped storage: {}",
         alpha_row.path
     );

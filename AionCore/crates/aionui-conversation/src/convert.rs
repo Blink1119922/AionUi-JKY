@@ -52,8 +52,12 @@ pub fn row_to_response_with_extra(
         !ws.is_empty() && is_temp_session_workspace(Path::new(ws))
     };
     if let Some(obj) = extra.as_object_mut() {
+        obj.remove("driver_switch");
         obj.remove("preset_context");
         obj.remove("preset_rules");
+        obj.remove("team_mcp_stdio_config");
+        obj.remove("legacy_team_mcp_stdio_config");
+        obj.remove("teamMcpStdioConfig");
         obj.insert(
             "is_temporary_workspace".to_owned(),
             serde_json::Value::Bool(is_temporary_workspace),

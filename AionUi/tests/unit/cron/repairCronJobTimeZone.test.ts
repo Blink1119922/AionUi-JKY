@@ -95,4 +95,37 @@ describe('repairCronJobTimeZone', () => {
     resolveListJobs?.([]);
     await expect(first).resolves.toEqual([]);
   });
+
+  it('does not include delivery in updateJob payload when repairing timezone', async () => {
+    Intl.DateTimeFormat = vi.fn(
+      () =>
+        ({
+          resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }),
+        }) as Intl.DateTimeFormat
+    ) as unknown as typeof Intl.DateTimeFormat;
+    const { ipcBridge } = await loadBridge();
+    const jobWithDelivery = {
+      id: 'job-delivery',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *', description: 'Daily at 9 AM' },
+      state: {},
+      metadata: { conversation_id: 'conv-1' },
+      delivery: {
+        channel: 'weixin',
+        user_id: 'auth-row-1',
+      },
+    };
+    vi.mocked(ipcBridge.cron.updateJob.invoke).mockResolvedValue({
+      ...jobWithDelivery,
+      schedule: { ...jobWithDelivery.schedule, tz: 'Asia/Shanghai' },
+    } as never);
+
+    const { repairCronJobTimeZone } = await loadModule();
+    await repairCronJobTimeZone(jobWithDelivery as never);
+
+    expect(ipcBridge.cron.updateJob.invoke).toHaveBeenCalledTimes(1);
+    const [{ updates }] = vi.mocked(ipcBridge.cron.updateJob.invoke).mock.calls[0];
+    expect(updates).not.toHaveProperty('delivery');
+    expect(Object.keys(updates)).toEqual(['schedule']);
+  });
 });

@@ -9,6 +9,7 @@ import React from 'react';
  */
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { SWRConfig } from 'swr';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -19,9 +20,17 @@ const mocks = vi.hoisted(() => ({
   importSkills: vi.fn(),
   deleteSkill: vi.fn(),
   showOpen: vi.fn(),
+  assistantsList: vi.fn(),
+  governanceOverview: vi.fn(),
+  governancePreview: vi.fn(),
+  governanceApply: vi.fn(),
+  governanceRollback: vi.fn(),
+  governanceRefreshSuggestions: vi.fn(),
+  governanceColdStandby: vi.fn(),
   messageError: vi.fn(),
   messageSuccess: vi.fn(),
   messageWarning: vi.fn(),
+  messageInfo: vi.fn(),
   modalConfirm: vi.fn(),
 }));
 
@@ -46,6 +55,17 @@ vi.mock('@/common', () => ({
     dialog: {
       showOpen: { invoke: mocks.showOpen },
     },
+    assistants: {
+      list: { invoke: mocks.assistantsList },
+    },
+    skillGovernance: {
+      overview: { invoke: mocks.governanceOverview },
+      preview: { invoke: mocks.governancePreview },
+      apply: { invoke: mocks.governanceApply },
+      rollback: { invoke: mocks.governanceRollback },
+      refreshSuggestions: { invoke: mocks.governanceRefreshSuggestions },
+      coldStandby: { invoke: mocks.governanceColdStandby },
+    },
   },
 }));
 
@@ -58,6 +78,7 @@ vi.mock('@arco-design/web-react', async (importOriginal) => {
       error: mocks.messageError,
       success: mocks.messageSuccess,
       warning: mocks.messageWarning,
+      info: mocks.messageInfo,
     },
     Modal: {
       ...actual.Modal,
@@ -72,20 +93,26 @@ vi.mock('react-router-dom', () => ({
   useSearchParams: () => [searchParamsMock.current, searchParamsMock.setSearchParams],
 }));
 
+const mockTranslate = vi.hoisted(() => {
+  const translations: Record<string, string> = {
+    'settings.skillsHub.importError': 'Error importing skill',
+    'settings.skillsHub.importPartialSuccess':
+      'Imported {{successCount}} skill(s), {{failureCount}} failed: {{failures}}',
+    'settings.skillsHub.importErrors.SKILL_IMPORT_FILE_TOO_LARGE':
+      'A file in this skill is over the size limit. Remove the large file and try again.',
+  };
+  return (k: string, options?: Record<string, unknown>) => {
+    const template = translations[k] ?? (typeof options?.defaultValue === 'string' ? options.defaultValue : k);
+    return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => String(options?.[key] ?? ''));
+  };
+});
+
+const mockI18n = vi.hoisted(() => ({ language: 'en' }));
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (k: string, options?: Record<string, unknown>) => {
-      const translations: Record<string, string> = {
-        'settings.skillsHub.importError': 'Error importing skill',
-        'settings.skillsHub.importPartialSuccess':
-          'Imported {{successCount}} skill(s), {{failureCount}} failed: {{failures}}',
-        'settings.skillsHub.importErrors.SKILL_IMPORT_FILE_TOO_LARGE':
-          'A file in this skill is over the size limit. Remove the large file and try again.',
-      };
-      const template = translations[k] ?? (typeof options?.defaultValue === 'string' ? options.defaultValue : k);
-      return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => String(options?.[key] ?? ''));
-    },
-    i18n: { language: 'en' },
+    t: mockTranslate,
+    i18n: mockI18n,
   }),
 }));
 
@@ -115,6 +142,8 @@ describe('SkillsHubSettings', () => {
       max_total_bytes: 64 * 1024 * 1024,
     });
     mocks.listSkillImportHistory.mockResolvedValue([]);
+    mocks.assistantsList.mockResolvedValue([]);
+    mocks.governanceOverview.mockResolvedValue(undefined);
   });
 
   it('exports a component (smoke)', () => {
@@ -570,6 +599,534 @@ describe('SkillsHubSettings', () => {
       // Re-entering batch mode starts with a clean selection.
       fireEvent.click(screen.getByTestId('btn-batch-manage'));
       expect(screen.getByText('0 selected')).toBeInTheDocument();
+    });
+  });
+
+  describe('skill governance status bar, filters, rollback conflict, and standby actions', () => {
+    const governanceOverviewFixture = {
+      revision: 20,
+      settings: { observationDays: 21 },
+      indexFixedChars: 312,
+      skills: [
+        {
+          name: 'ast-grep',
+          description: 'Structural code search.',
+          source: 'custom',
+          isBuiltin: false,
+          isAutoInject: false,
+          tier: 'role',
+          tierSource: 'default',
+          promptCost: {
+            rawDescriptionChars: 240,
+            injectedDescriptionChars: 200,
+            indexLineChars: 215,
+            truncated: true,
+          },
+          usage30d: {
+            status: 'ok',
+            runtimeSessions: 5,
+            runtimeShowCount: 6,
+            runtimeCatCount: 1,
+            memorySessions: 2,
+            observedActiveDays: 4,
+            lastUsedAt: 1797870000000,
+            ageDays: 40,
+            observationDays: 21,
+            silentReadsUnobserved: true,
+          },
+          usedByAssistantIds: ['a-auto'],
+          usedByDisabledAssistantCount: 1,
+          canArchiveToExtra: false,
+          archiveBlockers: ['STILL_ATTACHED'],
+        },
+        {
+          name: 'cold-candidate',
+          description: 'Rarely used skill.',
+          source: 'custom',
+          isBuiltin: false,
+          isAutoInject: false,
+          tier: 'dormant',
+          tierSource: 'user',
+          promptCost: {
+            rawDescriptionChars: 18,
+            injectedDescriptionChars: 18,
+            indexLineChars: 38,
+            truncated: false,
+          },
+          usage30d: {
+            status: 'observing',
+            runtimeSessions: 0,
+            runtimeShowCount: 0,
+            runtimeCatCount: 0,
+            memorySessions: 0,
+            observedActiveDays: 0,
+            lastUsedAt: null,
+            ageDays: 10,
+            observationDays: 21,
+            silentReadsUnobserved: true,
+          },
+          usedByAssistantIds: [],
+          usedByDisabledAssistantCount: 0,
+          canArchiveToExtra: true,
+          archiveBlockers: [],
+        },
+      ],
+      roleTemplates: {
+        controller: { skills: [], disabledAutoInjectSkills: [] },
+        executor: { skills: ['ast-grep'], disabledAutoInjectSkills: [] },
+        scout: { skills: [], disabledAutoInjectSkills: [] },
+        specialist: { skills: [], disabledAutoInjectSkills: [] },
+      },
+      assistants: [
+        {
+          assistantId: 'a-auto',
+          name: 'Auto Assistant',
+          source: 'builtin',
+          enabled: true,
+          role: 'executor',
+          skillsMode: 'auto',
+          effectiveSkills: ['ast-grep'],
+          templateDiff: { added: [], removed: [] },
+        },
+      ],
+      auditSnapshot: {
+        runId: 'gov-daily-1',
+        generatedAt: '2026-12-22T06:30:10+09:00',
+        stale: false,
+        coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+        suggestions: [
+          {
+            id: 'sug-1',
+            skillName: 'cold-candidate',
+            action: 'demote_to_dormant',
+            reason: 'unused_30d',
+            estimatedSavedChars: 38,
+            affectedAssistantIds: [],
+            canSuggestArchive: true,
+          },
+        ],
+      },
+      lastBackup: {
+        backupId: 'bk-prev',
+        createdAt: 1797871000000,
+        summary: 'Synced executor template',
+        canRollback: true,
+      },
+      dormantExtras: [
+        {
+          skillName: 'archived-old',
+          description: 'Moved to extra-skills.',
+          archivedAt: 1797872000000,
+          extraPath: 'J:\\.agents\\extra-skills\\archived-old',
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      mocks.listAvailableSkills.mockResolvedValue([
+        {
+          name: 'ast-grep',
+          description: 'Structural code search.',
+          location: '/tmp/user-skills/ast-grep',
+          is_auto_inject: false,
+          is_custom: true,
+          source: 'custom',
+        },
+        {
+          name: 'cold-candidate',
+          description: 'Rarely used skill.',
+          location: '/tmp/user-skills/cold-candidate',
+          is_auto_inject: false,
+          is_custom: true,
+          source: 'custom',
+        },
+      ]);
+      mocks.assistantsList.mockResolvedValue([
+        {
+          id: 'a-auto',
+          source: 'builtin',
+          name: 'Auto Assistant',
+          name_i18n: {},
+          description_i18n: {},
+          enabled: true,
+          sort_order: 0,
+          agent_id: 'a1',
+          enabled_skills: [],
+          custom_skill_names: [],
+          disabled_builtin_skills: [],
+          context_i18n: {},
+          prompts: [],
+          prompts_i18n: {},
+          models: [],
+          agent_status: 'ready',
+          team_selectable: true,
+          deletable: false,
+        },
+      ]);
+      mocks.governanceOverview.mockResolvedValue(governanceOverviewFixture);
+      mocks.governanceApply.mockResolvedValue({
+        revision: 21,
+        operationId: 'op-1',
+        backupId: 'bk-2',
+        updatedAssistantIds: [],
+        skippedSuggestions: [],
+        warnings: [],
+      });
+      mocks.governanceRefreshSuggestions.mockResolvedValue({
+        status: 'ingested',
+        auditSnapshot: governanceOverviewFixture.auditSnapshot,
+      });
+    });
+
+    const renderIsolated = () =>
+      render(
+        <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+          <SkillsHubSettings withWrapper={false} />
+        </SWRConfig>
+      );
+
+    it('renders status bar with suggestion banner, card badges, Arco tier filter buttons, and archived standby list', async () => {
+      renderIsolated();
+
+      expect(await screen.findByTestId('skill-governance-status-bar')).toBeInTheDocument();
+      expect(screen.queryByTestId('governance-insufficient-data-banner')).not.toBeInTheDocument();
+      expect(screen.getByTestId('btn-open-suggestions-drawer')).toHaveTextContent('Review & preview (1)');
+
+      // S1: tier filter controls use Arco Button and tier select uses Arco Select (no raw <select>)
+      const filterAllBtn = screen.getByTestId('tier-filter-all');
+      expect(filterAllBtn.classList.contains('arco-btn')).toBe(true);
+      const tierSelectEl = screen.getByTestId('select-skill-tier-ast-grep');
+      expect(tierSelectEl.tagName).not.toBe('SELECT');
+      expect(tierSelectEl.classList.contains('arco-select')).toBe(true);
+
+      // Card metrics: prompt cost + truncated badge + observing/active badges + authoritative auto-mode stack
+      expect(screen.getByTestId('skill-prompt-cost-ast-grep')).toHaveTextContent('215 chars');
+      expect(screen.getByTestId('skill-truncated-badge-ast-grep')).toHaveTextContent('Truncated (>200)');
+      expect(screen.getByTestId('skill-usage-badge-ast-grep')).toHaveTextContent('Active (7)');
+      expect(screen.getByTestId('skill-usage-badge-cold-candidate')).toHaveTextContent('Observing 10/21d');
+      expect(screen.getByTestId('skill-disabled-used-by-ast-grep')).toHaveTextContent('+1 disabled');
+      expect(screen.getByTestId('btn-archive-skill-cold-candidate')).toBeInTheDocument();
+
+      // Quick tier filter capsules
+      fireEvent.click(screen.getByTestId('tier-filter-dormant'));
+      expect(screen.queryByTestId('my-skill-card-ast-grep')).not.toBeInTheDocument();
+      expect(screen.getByTestId('my-skill-card-cold-candidate')).toBeInTheDocument();
+
+      // Archived standby pill renders dormantExtras with restore button
+      fireEvent.click(screen.getByTestId('tier-filter-archived'));
+      expect(screen.getByTestId('dormant-extra-card-archived-old')).toBeInTheDocument();
+      expect(screen.getByTestId('btn-restore-skill-archived-old')).toBeInTheDocument();
+
+      // Refresh suggestions button triggers POST /suggestions/refresh
+      fireEvent.click(screen.getByTestId('btn-refresh-suggestions'));
+      await waitFor(() => expect(mocks.governanceRefreshSuggestions).toHaveBeenCalledTimes(1));
+      expect(mocks.messageSuccess).toHaveBeenCalledWith('Latest daily governance snapshot ingested');
+    });
+
+    it('shows insufficient-data banner when either memoryComplete or runtimeLedger is false (A2)', async () => {
+      mocks.governanceOverview.mockResolvedValueOnce({
+        ...governanceOverviewFixture,
+        auditSnapshot: {
+          runId: 'gov-daily-incomplete-ledger',
+          generatedAt: '2026-12-22T06:30:10+09:00',
+          stale: false,
+          coverage: { runtimeLedger: false, memoryComplete: true, gaps: ['runtime_ledger_incomplete'] },
+          suggestions: [],
+        },
+      });
+
+      const { unmount } = renderIsolated();
+      expect(await screen.findByTestId('governance-insufficient-data-banner')).toHaveTextContent(
+        'Insufficient data — automatic demotion was skipped in this run.'
+      );
+      unmount();
+
+      mocks.governanceOverview.mockResolvedValueOnce({
+        ...governanceOverviewFixture,
+        auditSnapshot: {
+          runId: 'gov-daily-incomplete-memory',
+          generatedAt: '2026-12-22T06:30:10+09:00',
+          stale: false,
+          coverage: { runtimeLedger: true, memoryComplete: false, gaps: ['stale_index'] },
+          suggestions: [],
+        },
+      });
+
+      renderIsolated();
+      expect(await screen.findByTestId('governance-insufficient-data-banner')).toHaveTextContent(
+        'Insufficient data — automatic demotion was skipped in this run.'
+      );
+    });
+
+    it('updates skill tier via Arco Select click and keyboard without opening detail page (S1)', async () => {
+      renderIsolated();
+
+      const tierSelect = await screen.findByTestId('select-skill-tier-ast-grep');
+      expect(tierSelect.tagName).not.toBe('SELECT');
+
+      // Click interaction: open dropdown and select "Core pinned"
+      fireEvent.click(tierSelect);
+      const coreOption = await screen.findByRole('option', { name: 'Core pinned' });
+      fireEvent.click(coreOption);
+
+      await waitFor(() =>
+        expect(mocks.governanceApply).toHaveBeenCalledWith({
+          expectedRevision: 20,
+          action: { type: 'set_config', skillTiers: { 'ast-grep': 'core' } },
+        })
+      );
+      expect(searchParamsMock.navigate).not.toHaveBeenCalled();
+
+      // Keyboard interaction: Enter opens Arco Select popup, ArrowUp selects previous tier, Enter commits without card navigation
+      mocks.governanceApply.mockClear();
+      const coldTierSelect = screen.getByTestId('select-skill-tier-cold-candidate');
+      fireEvent.focus(coldTierSelect);
+      fireEvent.keyDown(coldTierSelect, { key: 'Enter', code: 'Enter', keyCode: 13 });
+      fireEvent.keyDown(coldTierSelect, { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 });
+      fireEvent.keyDown(coldTierSelect, { key: 'Enter', code: 'Enter', keyCode: 13 });
+
+      await waitFor(() =>
+        expect(mocks.governanceApply).toHaveBeenCalledWith({
+          expectedRevision: 20,
+          action: { type: 'set_config', skillTiers: { 'cold-candidate': 'role' } },
+        })
+      );
+      expect(searchParamsMock.navigate).not.toHaveBeenCalled();
+    });
+
+    it('locks rollback target backup and revision and invalidates modal when refreshed backup changes (B1)', async () => {
+      const rev21Overview = {
+        ...governanceOverviewFixture,
+        revision: 21,
+        lastBackup: {
+          backupId: 'bk-21',
+          createdAt: 1797875000000,
+          summary: 'Newer apply backup',
+          canRollback: true,
+        },
+      };
+      mocks.governanceOverview
+        .mockResolvedValueOnce(governanceOverviewFixture)
+        .mockResolvedValueOnce(rev21Overview)
+        .mockResolvedValue(rev21Overview);
+      mocks.governanceRollback.mockRejectedValueOnce(
+        Object.assign(new Error('undo conflict'), {
+          name: 'BackendHttpError',
+          status: 409,
+          code: 'SKILL_GOVERNANCE_UNDO_CONFLICT',
+          details: { conflicts: ['a-auto'] },
+        })
+      );
+
+      renderIsolated();
+
+      const rollbackBtn = await screen.findByTestId('btn-rollback-governance');
+      fireEvent.click(rollbackBtn);
+
+      await waitFor(() => expect(mocks.modalConfirm).toHaveBeenCalled());
+      const confirmCfg = mocks.modalConfirm.mock.calls.at(-1)?.[0] as { onOk?: () => Promise<void> };
+      await confirmCfg.onOk?.();
+
+      // First rollback MUST carry locked revision 20 and NEVER include backupId
+      expect(mocks.governanceRollback).toHaveBeenCalledTimes(1);
+      expect(mocks.governanceRollback).toHaveBeenCalledWith({ expectedRevision: 20 });
+      expect(mocks.governanceRollback.mock.calls[0]?.[0]).not.toHaveProperty('backupId');
+
+      // Because refresh saw backup change from bk-prev -> bk-21, force-rollback modal MUST be invalidated
+      await waitFor(() => expect(mocks.messageWarning).toHaveBeenCalled());
+      expect(screen.queryByTestId('rollback-conflict-modal')).not.toBeInTheDocument();
+      // Must NEVER send expectedRevision=21, force=true against the newer backup
+      expect(mocks.governanceRollback).not.toHaveBeenCalledWith(
+        expect.objectContaining({ expectedRevision: 21, force: true })
+      );
+    });
+
+    it('handles rollback 409 SKILL_GOVERNANCE_UNDO_CONFLICT when backup is unchanged by sending original locked revision without backupId', async () => {
+      mocks.governanceRollback
+        .mockRejectedValueOnce(
+          Object.assign(new Error('undo conflict'), {
+            name: 'BackendHttpError',
+            status: 409,
+            code: 'SKILL_GOVERNANCE_UNDO_CONFLICT',
+            details: { conflicts: ['a-auto'] },
+          })
+        )
+        .mockResolvedValueOnce({
+          revision: 21,
+          restoredAssistantIds: ['a-auto'],
+          skippedDeletedAssistants: [],
+          conflicts: ['a-auto'],
+        });
+
+      renderIsolated();
+
+      const rollbackBtn = await screen.findByTestId('btn-rollback-governance');
+      fireEvent.click(rollbackBtn);
+
+      await waitFor(() => expect(mocks.modalConfirm).toHaveBeenCalled());
+      const confirmCfg = mocks.modalConfirm.mock.calls.at(-1)?.[0] as { onOk?: () => Promise<void> };
+      await confirmCfg.onOk?.();
+
+      expect(await screen.findByTestId('rollback-conflict-modal')).toHaveTextContent('Auto Assistant');
+      fireEvent.click(screen.getByTestId('btn-force-rollback'));
+
+      await waitFor(() =>
+        expect(mocks.governanceRollback).toHaveBeenLastCalledWith({
+          expectedRevision: 20,
+          force: true,
+        })
+      );
+      expect(mocks.governanceRollback.mock.calls.at(-1)?.[0]).not.toHaveProperty('backupId');
+    });
+
+    it('refreshes main skill cards immediately after cold standby archive and keeps card untouched on preflight cancel (B4)', async () => {
+      let currentSkills = [
+        {
+          name: 'ast-grep',
+          description: 'Structural code search.',
+          location: '/tmp/user-skills/ast-grep',
+          is_auto_inject: false,
+          is_custom: true,
+          source: 'custom',
+        },
+        {
+          name: 'cold-candidate',
+          description: 'Rarely used skill.',
+          location: '/tmp/user-skills/cold-candidate',
+          is_auto_inject: false,
+          is_custom: true,
+          source: 'custom',
+        },
+      ];
+      mocks.listAvailableSkills.mockImplementation(() => Promise.resolve(currentSkills));
+      mocks.governanceColdStandby.mockImplementation(
+        async (params: { action: 'archive' | 'restore'; skillName: string; dryRun?: boolean }) => {
+          if (params.dryRun) {
+            return {
+              dryRun: true,
+              revision: 20,
+              skillName: params.skillName,
+              location: 'primary',
+              blockers: [],
+              cliTargets: [],
+            };
+          }
+          currentSkills = currentSkills.filter((s) => s.name !== params.skillName);
+          return {
+            dryRun: false,
+            revision: 21,
+            skillName: params.skillName,
+            location: 'extra',
+            blockers: [],
+            cliTargets: [],
+          };
+        }
+      );
+
+      renderIsolated();
+
+      expect(await screen.findByTestId('my-skill-card-cold-candidate')).toBeInTheDocument();
+      expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(1);
+
+      // Open archive modal -> preflight dryRun only, then cancel -> no real archive, no list reload
+      fireEvent.click(screen.getByTestId('btn-archive-skill-cold-candidate'));
+      await waitFor(() => expect(screen.getByTestId('cold-standby-ready')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('btn-cancel-cold-standby'));
+      expect(mocks.governanceColdStandby).toHaveBeenCalledTimes(1);
+      expect(mocks.governanceColdStandby).toHaveBeenCalledWith(expect.objectContaining({ dryRun: true }));
+      expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId('my-skill-card-cold-candidate')).toBeInTheDocument();
+
+      // Reopen and confirm archive -> main skill list refreshes and archived card disappears immediately
+      fireEvent.click(screen.getByTestId('btn-archive-skill-cold-candidate'));
+      await waitFor(() => expect(screen.getByTestId('cold-standby-ready')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('btn-confirm-cold-standby'));
+
+      await waitFor(() => expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByTestId('my-skill-card-cold-candidate')).not.toBeInTheDocument());
+      expect(screen.getByTestId('my-skill-card-ast-grep')).toBeInTheDocument();
+    });
+
+    it('refreshes main skill cards immediately after restoring a skill from archived standby (B4)', async () => {
+      let currentSkills = [
+        {
+          name: 'ast-grep',
+          description: 'Structural code search.',
+          location: '/tmp/user-skills/ast-grep',
+          is_auto_inject: false,
+          is_custom: true,
+          source: 'custom',
+        },
+      ];
+      mocks.listAvailableSkills.mockImplementation(() => Promise.resolve(currentSkills));
+      mocks.governanceColdStandby.mockImplementation(
+        async (params: { action: 'archive' | 'restore'; skillName: string; dryRun?: boolean }) => {
+          if (params.dryRun) {
+            return {
+              dryRun: true,
+              revision: 20,
+              skillName: params.skillName,
+              location: 'extra',
+              blockers: [],
+              cliTargets: [],
+            };
+          }
+          currentSkills = [
+            ...currentSkills,
+            {
+              name: params.skillName,
+              description: 'Moved to extra-skills.',
+              location: `/tmp/user-skills/${params.skillName}`,
+              is_auto_inject: false,
+              is_custom: true,
+              source: 'custom',
+            },
+          ];
+          return {
+            dryRun: false,
+            revision: 21,
+            skillName: params.skillName,
+            location: 'primary',
+            blockers: [],
+            cliTargets: [],
+          };
+        }
+      );
+
+      renderIsolated();
+
+      expect(await screen.findByTestId('my-skill-card-ast-grep')).toBeInTheDocument();
+      expect(screen.queryByTestId('my-skill-card-archived-old')).not.toBeInTheDocument();
+      expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByTestId('tier-filter-archived'));
+      fireEvent.click(await screen.findByTestId('btn-restore-skill-archived-old'));
+      await waitFor(() => expect(screen.getByTestId('cold-standby-ready')).toBeInTheDocument());
+      fireEvent.click(screen.getByTestId('btn-confirm-cold-standby'));
+
+      await waitFor(() => expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(screen.getByTestId('tier-filter-all'));
+      expect(await screen.findByTestId('my-skill-card-archived-old')).toBeInTheDocument();
+    });
+
+    it('saves updated observation window days within 14-30 range via set_config', async () => {
+      renderIsolated();
+
+      const inputContainer = await screen.findByTestId('input-observation-days');
+      const input = inputContainer.querySelector('input') ?? inputContainer;
+      fireEvent.change(input, { target: { value: '14' } });
+      fireEvent.blur(input);
+
+      const saveBtn = await screen.findByTestId('btn-save-observation-days');
+      fireEvent.click(saveBtn);
+
+      await waitFor(() =>
+        expect(mocks.governanceApply).toHaveBeenCalledWith({
+          expectedRevision: 20,
+          action: { type: 'set_config', observationDays: 14 },
+        })
+      );
     });
   });
 });

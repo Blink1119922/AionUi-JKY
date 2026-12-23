@@ -12,9 +12,10 @@ pub struct ResolvedTeamToolContext {
     pub context: Option<TeamToolContext>,
 }
 
-pub(crate) fn role_to_tool_role(role: TeammateRole) -> TeamToolRole {
-    match role {
+pub(crate) fn role_to_tool_role(agent: &TeamAgent) -> TeamToolRole {
+    match agent.role {
         TeammateRole::Lead => TeamToolRole::Lead,
+        TeammateRole::Teammate if agent.deputy => TeamToolRole::Deputy,
         TeammateRole::Teammate => TeamToolRole::Teammate,
     }
 }

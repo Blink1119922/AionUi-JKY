@@ -132,8 +132,10 @@ impl Drop for ManagedProcess {
             // also do this, but an explicit synchronous terminate here guarantees
             // teardown before the dereg hook fires.
             #[cfg(windows)]
-            if let Some(job) = &self.job {
-                job.terminate();
+            if let Some(job) = &self.job
+                && let Err(e) = job.terminate_now()
+            {
+                warn!(pid = self.pid, error = %e, "drop: TerminateJobObject failed");
             }
         }
         // Stop draining stderr eagerly (its fd/buffer/task would otherwise be
@@ -178,6 +180,8 @@ impl ManagedProcess {
         if let Some(cwd) = cwd {
             builder.current_dir(cwd);
         }
+        #[cfg(windows)]
+        builder.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
 
         let mut child = builder
             .spawn()
@@ -413,18 +417,35 @@ impl ManagedProcess {
         })
         .await;
         if exited.is_ok() && self.exit_rx.borrow().is_some() {
-            debug!(pid = self.pid, "exited within grace");
+            // Even when the direct wrapper process (e.g. `WindowsApps\agy.exe` /
+            // `agy-local.exe`) exits promptly on stdin EOF within `grace`, an inner
+            // `agy.exe` or tool/MCP child may still be running inside the Windows
+            // Job Object (or in an escaped Unix process group) while callers still
+            // hold an `Arc<ManagedProcess>`. Always terminate the Job Object and
+            // confirm zero active job processes before returning (`🔴 #5`).
+            #[cfg(windows)]
+            if let Some(job) = &self.job {
+                job.terminate_and_wait().await.map_err(ProcessError::internal)?;
+            }
+            let strays = crate::proc_tree::reap(&escaped);
+            if strays > 0 {
+                warn!(
+                    pid = self.pid,
+                    strays, "descendants outside the group survived graceful exit sweep"
+                );
+            }
+            debug!(pid = self.pid, "exited within grace (subtree reaped)");
             return Ok(());
         }
 
         warn!(pid = self.pid, "grace expired, force-killing subtree");
-        // Unix: group-SIGKILL. Windows: terminate the whole Job (subtree), not
-        // the single process — the live handle holds the job (hot path).
+        // Unix: group-SIGKILL. Windows: terminate the whole Job (subtree) and
+        // confirm zero active processes in the job before returning (`🔴 #5`).
         #[cfg(unix)]
         crate::force_kill(self.pid, self.process_group_id)?;
         #[cfg(windows)]
         if let Some(job) = &self.job {
-            job.terminate();
+            job.terminate_and_wait().await.map_err(ProcessError::internal)?;
         } else {
             crate::force_kill(self.pid, self.process_group_id)?;
         }
@@ -508,8 +529,9 @@ pub(crate) mod job_windows {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
@@ -528,8 +550,9 @@ pub(crate) mod job_windows {
     impl JobObject {
         /// Create a job, set `KILL_ON_JOB_CLOSE`, assign the (suspended) child to
         /// it, then resume the child's threads. The child MUST have been spawned
-        /// with `CREATE_SUSPENDED` (runtime's `configure_platform_spawn`) so it
-        /// has not yet run any instruction — closing the assign-vs-fork race.
+        /// with `CREATE_SUSPENDED` (`ManagedProcess::spawn` ORs it onto runtime's
+        /// default `CREATE_NO_WINDOW`) so it has not yet run any instruction —
+        /// closing the assign-vs-fork race while isolating its console.
         ///
         /// `child_raw` is tokio's `Child::raw_handle()` — we use it read-only for
         /// `AssignProcessToJobObject` and NEVER close it (tokio owns it; a
@@ -585,10 +608,46 @@ pub(crate) mod job_windows {
             Ok(this)
         }
 
-        /// Synchronously terminate every process in the job (the whole subtree).
-        pub(crate) fn terminate(&self) {
+        /// Synchronously issue `TerminateJobObject` without sleeping (safe for `Drop`).
+        pub(crate) fn terminate_now(&self) -> Result<(), String> {
             // SAFETY: self.job is a valid job handle for our lifetime.
-            unsafe { TerminateJobObject(self.job, 1) };
+            let ok = unsafe { TerminateJobObject(self.job, 1) };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("TerminateJobObject failed: {err}"));
+            }
+            Ok(())
+        }
+
+        /// Terminate every process in the job and asynchronously poll
+        /// `JobObjectBasicAccountingInformation` until `ActiveProcesses == 0`
+        /// so `kill()` never returns while a descendant is still alive (`🔴 #5`).
+        pub(crate) async fn terminate_and_wait(&self) -> Result<(), String> {
+            self.terminate_now()?;
+            for _ in 0..200 {
+                let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { core::mem::zeroed() };
+                // SAFETY: accounting is a valid fixed-size struct for JobObjectBasicAccountingInformation.
+                let qok = unsafe {
+                    QueryInformationJobObject(
+                        self.job,
+                        JobObjectBasicAccountingInformation,
+                        core::ptr::from_mut(&mut accounting).cast(),
+                        core::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if qok == 0 {
+                    return Err(format!(
+                        "QueryInformationJobObject(ActiveProcesses) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if accounting.ActiveProcesses == 0 {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err("Windows JobObject still has active processes 2s after TerminateJobObject".into())
         }
     }
 
@@ -613,6 +672,7 @@ pub(crate) mod job_windows {
             return Err(std::io::Error::last_os_error());
         }
         let result = (|| {
+            let mut resumed_count = 0usize;
             let mut entry: THREADENTRY32 = unsafe { core::mem::zeroed() };
             entry.dwSize = core::mem::size_of::<THREADENTRY32>() as u32;
             // SAFETY: entry is a valid, dwSize-initialized THREADENTRY32.
@@ -623,19 +683,28 @@ pub(crate) mod job_windows {
                 if entry.th32OwnerProcessID == pid {
                     // SAFETY: open the thread for suspend/resume by tid.
                     let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                    if !th.is_null() {
-                        // SAFETY: th is a valid thread handle; resume + close it.
-                        let rc = unsafe { ResumeThread(th) };
-                        unsafe { CloseHandle(th) };
-                        if rc == u32::MAX {
-                            return Err(std::io::Error::last_os_error());
-                        }
+                    if th.is_null() {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SAFETY: th is a valid thread handle; resume + close it.
+                    let rc = unsafe { ResumeThread(th) };
+                    unsafe { CloseHandle(th) };
+                    if rc == u32::MAX {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if rc > 0 {
+                        resumed_count += 1;
                     }
                 }
                 // SAFETY: entry stays valid; Thread32Next advances or signals end.
                 if unsafe { Thread32Next(snap, &mut entry) } == 0 {
                     break; // no more threads
                 }
+            }
+            if resumed_count == 0 {
+                return Err(std::io::Error::other(format!(
+                    "no suspended threads found for CREATE_SUSPENDED child pid={pid}"
+                )));
             }
             Ok(())
         })();
@@ -714,6 +783,267 @@ mod tests {
         assert!(
             matches!(err, ProcessError::WorkspaceUnavailable(ref p) if p == &file.display().to_string()),
             "expected WorkspaceUnavailable(path), got {err:?}"
+        );
+    }
+
+    /// Regression pin for 23 `P-5` / ticket 19: on Windows, `agy` is launched via
+    /// wrapper binaries (`WindowsApps\agy.exe` -> `agy-local.exe` -> `agy.exe` ->
+    /// MCP/tool children). If the outer wrapper exits immediately on stdin EOF
+    /// within `grace` while an `Arc<ManagedProcess>` is still retained (before
+    /// `Drop`), `ManagedProcess::kill()` must STILL terminate the Windows Job
+    /// Object so inner children do not survive.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn kill_terminates_windows_job_subtree_even_when_wrapper_exits_within_grace() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        fn pid_is_alive(pid: u32) -> bool {
+            // SAFETY: queries kernel exit code on a limited-info handle and closes it immediately.
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code);
+                CloseHandle(handle);
+                ok != 0 && exit_code == STILL_ACTIVE as u32
+            }
+        }
+
+        let script = "$p = Start-Process -FilePath 'ping.exe' -ArgumentList @('-n','120','127.0.0.1') -WindowStyle Hidden -PassThru; \
+                      [Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); \
+                      $null = [Console]::In.ReadToEnd(); exit 0";
+        let spec = CommandSpec {
+            command: PathBuf::from("powershell.exe"),
+            args: vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script.into(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+
+        let proc = Arc::new(ManagedProcess::spawn(spec, &[]).await.expect("spawn wrapper"));
+        let (_stdin, stdout) = proc.take_stdio().await.expect("stdio available");
+        // Put `_stdin` back? Wait: `take_stdio` moves stdin out of `self.stdin`!
+        // Hold `_stdin` until we want to drop it right before `proc.kill()`,
+        // simulating stdin EOF causing graceful wrapper exit within `grace`.
+        let mut lines = BufReader::new(stdout).lines();
+        let inner_pid: u32 = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("inner pid line timeout")
+            .expect("read stdout")
+            .expect("inner pid line")
+            .trim()
+            .parse()
+            .expect("valid inner pid");
+
+        assert!(pid_is_alive(inner_pid), "precondition: inner child is alive");
+
+        // Drop extracted stdin so the wrapper observes EOF and exits within `grace`,
+        // while `Arc<ManagedProcess>` (`proc` + `hold`) remains alive (Drop NOT called).
+        let hold = Arc::clone(&proc);
+        drop(_stdin);
+        proc.kill(Duration::from_secs(3)).await.expect("kill succeeds");
+
+        // Poll briefly (~500ms max) for kernel process state settlement after TerminateJobObject.
+        let mut inner_dead = false;
+        for _ in 0..25 {
+            if !pid_is_alive(inner_pid) {
+                inner_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            inner_dead,
+            "inner child pid={inner_pid} must be terminated by JobObject even before ManagedProcess::drop"
+        );
+        drop(hold);
+    }
+
+    /// Regression pin for `🔴 #5`: a fast native wrapper (`cmd.exe /d /c ...`) spawns
+    /// its child (`ping.exe`) within milliseconds of its first user-mode instruction
+    /// and exits immediately. Only `CREATE_SUSPENDED` -> `AssignProcessToJobObject` ->
+    /// `ResumeThread` guarantees `ping.exe` is trapped inside the Job Object before
+    /// `cmd.exe` executes a single instruction, and `JobObject::terminate()` waits
+    /// until `ActiveProcesses == 0` before `kill()` returns.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn create_suspended_job_traps_fast_wrapper_grandchild_before_first_instruction() {
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        fn pid_is_alive(pid: u32) -> bool {
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code);
+                CloseHandle(handle);
+                ok != 0 && exit_code == STILL_ACTIVE as u32
+            }
+        }
+
+        fn find_child_pids(parent_pid: u32) -> Vec<u32> {
+            let mut out = Vec::new();
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                    return out;
+                }
+                let mut entry: PROCESSENTRY32W = core::mem::zeroed();
+                entry.dwSize = core::mem::size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        if entry.th32ParentProcessID == parent_pid {
+                            out.push(entry.th32ProcessID);
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+            out
+        }
+
+        // `cmd.exe /d /c start /b ping.exe -n 60 127.0.0.1 >nul` spawns `ping.exe` on
+        // its very first instruction (~1ms) and exits immediately without reading stdin.
+        let spec = CommandSpec {
+            command: PathBuf::from("cmd.exe"),
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                "start /b ping.exe -n 60 127.0.0.1 >nul".into(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+        };
+
+        let proc = Arc::new(ManagedProcess::spawn(spec, &[]).await.expect("spawn fast cmd wrapper"));
+        let wrapper_pid = proc.pid();
+        let mut child_pids = Vec::new();
+        for _ in 0..50 {
+            child_pids = find_child_pids(wrapper_pid);
+            if !child_pids.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !child_pids.is_empty(),
+            "fast cmd.exe wrapper must have spawned background ping.exe"
+        );
+        for &cpid in &child_pids {
+            assert!(pid_is_alive(cpid), "precondition: background child {cpid} is alive");
+        }
+
+        // Hold an extra Arc so Drop does NOT run; `kill()` alone must reap the entire job
+        // synchronously (returning ONLY once `ActiveProcesses == 0`).
+        let hold = Arc::clone(&proc);
+        proc.kill(Duration::from_secs(2)).await.expect("kill fast wrapper job");
+        for &cpid in &child_pids {
+            assert!(
+                !pid_is_alive(cpid),
+                "background child {cpid} must already be dead immediately when kill() returns"
+            );
+        }
+        drop(hold);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn managed_process_isolates_parent_console_codepage_windows() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AllocConsole() -> i32;
+            fn FreeConsole() -> i32;
+            fn GetConsoleCP() -> u32;
+            fn SetConsoleCP(wCodePageID: u32) -> i32;
+        }
+
+        struct ConsoleCpRestore {
+            orig_cp: u32,
+            allocated: bool,
+        }
+        impl Drop for ConsoleCpRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    if self.orig_cp != 0 {
+                        let _ = SetConsoleCP(self.orig_cp);
+                    }
+                    if self.allocated {
+                        let _ = FreeConsole();
+                    }
+                }
+            }
+        }
+
+        let initial_cp = unsafe { GetConsoleCP() };
+        let allocated = if initial_cp == 0 {
+            unsafe { AllocConsole() != 0 }
+        } else {
+            false
+        };
+        let orig_cp = unsafe { GetConsoleCP() };
+        let _restore = ConsoleCpRestore { orig_cp, allocated };
+        assert_ne!(
+            orig_cp, 0,
+            "test process must hold a console to verify code-page isolation"
+        );
+        let baseline_cp = if orig_cp == 65001 {
+            assert_ne!(
+                unsafe { SetConsoleCP(437) },
+                0,
+                "SetConsoleCP(437) must succeed to establish non-65001 baseline"
+            );
+            unsafe { GetConsoleCP() }
+        } else {
+            orig_cp
+        };
+        assert_ne!(baseline_cp, 65001, "precondition: parent console CP is non-65001");
+
+        let spec = CommandSpec {
+            command: PathBuf::from("cmd.exe"),
+            args: vec!["/d".into(), "/c".into(), "chcp 65001 >nul".into()],
+            env: Vec::new(),
+            cwd: None,
+        };
+        let proc = ManagedProcess::spawn(spec, &[])
+            .await
+            .expect("spawn cmd.exe chcp 65001");
+        let status = tokio::time::timeout(Duration::from_secs(5), proc.wait_for_exit())
+            .await
+            .expect("cmd.exe chcp 65001 must exit promptly")
+            .expect("cmd.exe exit status must be recorded");
+        assert!(status.success(), "chcp 65001 must exit cleanly: {status:?}");
+        proc.kill(Duration::from_secs(2))
+            .await
+            .expect("job cleanup with CREATE_NO_WINDOW | CREATE_SUSPENDED must succeed");
+
+        let after_cp = unsafe { GetConsoleCP() };
+        assert_eq!(
+            after_cp, baseline_cp,
+            "child `chcp 65001` must not mutate parent console code page when CREATE_NO_WINDOW is active"
         );
     }
 }

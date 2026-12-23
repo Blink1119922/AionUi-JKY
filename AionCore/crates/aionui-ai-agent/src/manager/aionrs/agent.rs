@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use aion_agent::bootstrap::AgentBootstrap;
+use aion_agent::context_usage::{ContextStatus, ContextUsageSource};
 use aion_agent::engine::AgentEngine;
 use aion_agent::output::OutputSink;
 use aion_agent::session::Session;
@@ -16,11 +17,13 @@ use aion_protocol::commands::{ApprovalScope, SessionMode};
 use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
 use aionui_api_types::{
     AcpConfigOptionDto, AcpConfigSelectOptionDto, AgentModeResponse, ConfigOptionConfirmation,
-    GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem,
+    GetConfigOptionsResponse, SetConfigOptionResponse, SlashCommandItem, WebSocketMessage,
 };
 use aionui_common::{
     AgentKillReason, AgentType, Confirmation, ConversationStatus, ErrorChain, TimestampMs, generate_short_id, now_ms,
 };
+use aionui_db::{ConversationRowUpdate, IConversationRepository, lock_acp_session_anchor};
+use aionui_realtime::EventBroadcaster;
 use serde_json::Value;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio::time::timeout;
@@ -103,7 +106,60 @@ fn build_aionrs_final_input_dump_value(
     })
 }
 
+pub const AIONRS_CONTEXT_USAGE_EXTRA_KEY: &str = "aionrs_context_usage";
+
+/// Runtime context window occupancy snapshot reported by `aion-agent`.
+///
+/// Persisted under `conversations.extra.aionrs_context_usage` (never creates
+/// `acp_session` rows) and exposed over `acp_context_usage` and
+/// `GET /api/conversations/{id}/usage`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AionrsUsageSnapshot {
+    pub used: u64,
+    pub size: u64,
+    pub source: String,
+    pub estimated: bool,
+    pub compact_count: u64,
+}
+
+impl AionrsUsageSnapshot {
+    pub fn from_context_status(status: &ContextStatus) -> Option<Self> {
+        if status.context_usage == 0 {
+            return None;
+        }
+        let (source, estimated) = match status.source {
+            ContextUsageSource::ProviderExact => ("provider_exact", false),
+            ContextUsageSource::LocalProjected => ("local_projected", true),
+        };
+        Some(Self {
+            used: status.context_usage,
+            size: status.context_window,
+            source: source.to_owned(),
+            estimated,
+            compact_count: status.compact_count,
+        })
+    }
+
+    pub fn to_wire_usage_value(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("used".into(), serde_json::json!(self.used));
+        if self.size > 0 {
+            obj.insert("size".into(), serde_json::json!(self.size));
+        }
+        obj.insert(
+            "_meta".into(),
+            serde_json::json!({
+                "source": self.source,
+                "estimated": self.estimated,
+                "compact_count": self.compact_count,
+            }),
+        );
+        Value::Object(obj)
+    }
+}
+
 pub struct AionrsAgentManager {
+    pub(crate) provider_model: String,
     runtime: AgentRuntime,
     engine: Mutex<AgentEngine>,
     /// Static slash command metadata captured at bootstrap so UI lookups do
@@ -124,6 +180,13 @@ pub struct AionrsAgentManager {
     cancel_notify: Arc<Notify>,
     /// Signalled after an in-flight turn emits its terminal event.
     turn_finished_notify: Arc<Notify>,
+    /// Optional team context-reset attempt ticket captured at session build.
+    anchor_ticket: Option<aionui_db::AcpAnchorTicket>,
+    /// Latest runtime context-window occupancy captured on resume and after each turn.
+    usage_snapshot: Arc<RwLock<Option<AionrsUsageSnapshot>>>,
+    usage_user_id: Option<String>,
+    conversation_repo: Option<Arc<dyn IConversationRepository>>,
+    broadcaster: Option<Arc<dyn EventBroadcaster>>,
 }
 
 impl Drop for AionrsAgentManager {
@@ -197,6 +260,9 @@ impl AionrsAgentManager {
         let mut config = resolve_aionui_config(&cli_args)?;
 
         // Backend-specific overrides
+        if let Some(context_window) = config_extra.context_window.filter(|&w| w > 0) {
+            config.compact.context_window = context_window;
+        }
         config.bedrock = config_extra.bedrock_config;
         config.session.enabled = true;
         config.session.directory = config_extra.session_directory.to_string_lossy().into_owned();
@@ -218,6 +284,7 @@ impl AionrsAgentManager {
 
         let is_resume = resume_session.is_some();
         let provider_label = config.provider_label.clone();
+        let provider_model = config.model.clone();
 
         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink).runtime_env(runtime_env);
         if let Some(session) = resume_session {
@@ -272,9 +339,15 @@ impl AionrsAgentManager {
             })
             .collect();
 
+        let initial_usage = if is_resume {
+            AionrsUsageSnapshot::from_context_status(&engine.context_status())
+        } else {
+            None
+        };
         runtime.transition_to(ConversationStatus::Pending);
 
         Ok(Self {
+            provider_model,
             runtime,
             engine: Mutex::new(engine),
             slash_commands,
@@ -284,7 +357,140 @@ impl AionrsAgentManager {
             final_input_dump,
             cancel_notify: Arc::new(Notify::new()),
             turn_finished_notify: Arc::new(Notify::new()),
+            anchor_ticket: None,
+            usage_snapshot: Arc::new(RwLock::new(initial_usage)),
+            usage_user_id: None,
+            conversation_repo: None,
+            broadcaster: None,
         })
+    }
+
+    pub fn with_anchor_ticket(mut self, anchor_ticket: Option<aionui_db::AcpAnchorTicket>) -> Self {
+        self.anchor_ticket = anchor_ticket;
+        self
+    }
+
+    pub fn with_usage_persistence(
+        mut self,
+        user_id: String,
+        conversation_repo: Option<Arc<dyn IConversationRepository>>,
+        broadcaster: Option<Arc<dyn EventBroadcaster>>,
+    ) -> Self {
+        self.usage_user_id = Some(user_id);
+        self.conversation_repo = conversation_repo;
+        self.broadcaster = broadcaster;
+        self
+    }
+
+    pub async fn sync_initial_context_usage(&self) {
+        let snapshot = self.usage_snapshot();
+        if snapshot.is_some() {
+            self.publish_context_usage(snapshot, false).await;
+        }
+    }
+
+    pub fn usage_snapshot(&self) -> Option<AionrsUsageSnapshot> {
+        self.usage_snapshot.read().ok().and_then(|slot| slot.clone())
+    }
+
+    pub fn get_usage(&self) -> Option<Value> {
+        self.usage_snapshot
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(AionrsUsageSnapshot::to_wire_usage_value))
+    }
+
+    async fn publish_context_usage(&self, snapshot: Option<AionrsUsageSnapshot>, emit_stream: bool) {
+        if let Ok(mut slot) = self.usage_snapshot.write() {
+            *slot = snapshot.clone();
+        }
+        let Some(snap) = snapshot else {
+            return;
+        };
+        let wire = snap.to_wire_usage_value();
+        let conversation_id = self.runtime.conversation_id();
+
+        if let (Some(repo), Some(user_id)) = (self.conversation_repo.as_ref(), self.usage_user_id.as_deref()) {
+            let _commit = lock_acp_session_anchor(conversation_id).await;
+            match repo.get(user_id, conversation_id).await {
+                Ok(Some(row)) => {
+                    let mut extra = serde_json::from_str::<Value>(&row.extra)
+                        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+                    if let Some(ticket) = self.anchor_ticket.as_ref()
+                        && let Some(reset_meta) = extra.get("aionrs_context_reset")
+                        && !reset_meta.is_null()
+                    {
+                        let current_epoch = reset_meta
+                            .get("anchor_control")
+                            .and_then(|c| c.get("anchor_epoch"))
+                            .and_then(Value::as_u64);
+                        let current_attempt = reset_meta
+                            .get("anchor_control")
+                            .and_then(|c| c.get("active_attach_attempt"))
+                            .and_then(Value::as_u64);
+                        if current_epoch.is_some_and(|e| e != ticket.anchor_epoch)
+                            || current_attempt.is_some_and(|a| a != ticket.attach_attempt)
+                        {
+                            debug!(
+                                conversation_id = %conversation_id,
+                                "Skipping stale aionrs_context_usage persist after context reset"
+                            );
+                            return;
+                        }
+                    }
+                    if let Some(obj) = extra.as_object_mut() {
+                        obj.insert(AIONRS_CONTEXT_USAGE_EXTRA_KEY.to_owned(), wire.clone());
+                        if let Ok(serialized) = serde_json::to_string(&extra)
+                            && let Err(err) = repo
+                                .update(
+                                    user_id,
+                                    conversation_id,
+                                    &ConversationRowUpdate {
+                                        extra: Some(serialized),
+                                        updated_at: Some(now_ms()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                        {
+                            warn!(
+                                conversation_id = %conversation_id,
+                                error = %err,
+                                "Failed to persist aionrs_context_usage"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        conversation_id = %conversation_id,
+                        error = %err,
+                        "Failed to load conversation for aionrs_context_usage persist"
+                    );
+                }
+            }
+        }
+
+        if emit_stream {
+            let _ = self
+                .runtime
+                .event_sender()
+                .send(AgentStreamEvent::AcpContextUsage(wire.clone()));
+        }
+
+        if let (Some(bus), Some(user_id)) = (self.broadcaster.as_ref(), self.usage_user_id.as_deref()) {
+            let payload = serde_json::json!({
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "msg_id": "",
+                "turn_id": "",
+                "type": "acp_context_usage",
+                "data": wire,
+                "hidden": false,
+            });
+            bus.broadcast(WebSocketMessage::new("message.stream", payload));
+        }
     }
 
     fn request_stop(&self, reason: Option<AgentKillReason>, operation: &'static str) -> bool {
@@ -382,6 +588,16 @@ impl IAgentTask for AionrsAgentManager {
         self.runtime.subscribe()
     }
 
+    async fn matches_anchor_attempt(&self, ticket: &aionui_db::AcpAnchorTicket) -> bool {
+        self.anchor_ticket
+            .as_ref()
+            .is_some_and(|current| current.same_attempt(ticket))
+    }
+
+    async fn acp_anchor_ticket(&self) -> Option<aionui_db::AcpAnchorTicket> {
+        self.anchor_ticket.clone()
+    }
+
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         let started_at = now_ms();
         info!(
@@ -434,6 +650,11 @@ impl IAgentTask for AionrsAgentManager {
                 None
             }
         };
+
+        let context_status = engine.context_status();
+        drop(engine);
+        self.publish_context_usage(AionrsUsageSnapshot::from_context_status(&context_status), true)
+            .await;
 
         let elapsed_ms = now_ms() - started_at;
         self.runtime.bump_activity();

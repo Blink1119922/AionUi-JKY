@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { findNavigationLinks } from '@renderer/utils/deepLink';
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,10 +25,6 @@ vi.mock('@/renderer/components/Markdown/CodeBlock', () => ({
 vi.mock('@/renderer/components/media/LocalImageView', () => ({
   __esModule: true,
   default: ({ src, alt }: { src: string; alt: string }) => <img src={src} alt={alt} />,
-}));
-
-vi.mock('@/renderer/utils/chat/latexDelimiters', () => ({
-  convertLatexDelimiters: (text: string) => text,
 }));
 
 vi.mock('@/renderer/utils/platform', () => ({
@@ -204,5 +201,57 @@ describe('MarkdownView local file links', () => {
     const image = container.querySelector('img');
     expect(image).toHaveAttribute('src', 'https://example.com/generated.png');
     expect(image).toHaveAttribute('alt', '');
+  });
+});
+
+describe('chat navigation links', () => {
+  it('keeps escaped title delimiters out of math across links', () => {
+    const labels = ['项目(一期)', '任务\\[032\\]', '费用(\\$100)', 'A(1', '2)B', 'A\\[1', '2\\]B', '旧\\(标题\\)'];
+    const text = labels.map((label, i) => '[' + label + '](aionui://navigate?route=%2Fteam%2Ft' + i + ')').join(' 和 ');
+    const titles = ['项目(一期)', '任务[032]', '费用($100)', 'A(1', '2)B', 'A[1', '2]B', '旧(标题)'];
+    expect(findNavigationLinks(text).map((link) => link.label)).toEqual(titles);
+    const { container } = render(<MarkdownView>{text + '\n\n\\(x\\)\n\n\\[y\\]'}</MarkdownView>);
+    const links = container.querySelectorAll('a[href]');
+    expect(Array.from(links, (a) => a.textContent)).toEqual(titles);
+    expect(container.querySelector('a .katex, .katex-error')).toBeNull();
+    expect(container.querySelectorAll('.katex')).toHaveLength(2);
+    links.forEach((link, i) => {
+      fireEvent.click(link);
+      expect(location.hash).toBe('#/team/t' + i);
+    });
+    location.hash = '';
+  });
+  it('navigates in place from bare text and Markdown, skipping code and unsafe actions', async () => {
+    const { openExternalUrl } = await import('@/renderer/utils/platform');
+    const bare = 'aionui://navigate?route=%2Fteam%2Ft1';
+    const { container } = render(
+      <MarkdownView>
+        {[
+          '查看：' + bare + '。 [chat](aionui://navigate?route=%2Fconversation%2Fc1)',
+          '[bad](aionui://add-provider?key=secret) [blocked](aionui://navigate?route=/settings/model)',
+          'aionui://navigate?route=/team/x/extra aionui://navigate?route=/team/x&data=bad',
+          '`' + bare + '`',
+          '~~~',
+          bare,
+          '~~~',
+        ].join('\n')}
+      </MarkdownView>
+    );
+    expect(container.querySelectorAll('a[href]')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('link', { name: bare }));
+    expect(location.hash).toBe('#/team/t1');
+    fireEvent.click(screen.getByRole('link', { name: 'chat' }));
+    expect(location.hash).toBe('#/conversation/c1');
+    fireEvent.click(screen.getByText('blocked'));
+    fireEvent.click(screen.getByText('bad'));
+    expect(openExternalUrl).not.toHaveBeenCalled();
+    location.hash = '';
+  });
+  it('handles same-base WebUI hash links in this window', () => {
+    const url = location.origin + location.pathname + '#/team/web';
+    render(<MarkdownView>{url}</MarkdownView>);
+    fireEvent.click(screen.getByRole('link', { name: url }));
+    expect(location.hash).toBe('#/team/web');
+    location.hash = '';
   });
 });

@@ -141,4 +141,34 @@ describe('createBrowserNotificationController.onStreamMessage', () => {
     controller.onStreamMessage({ conversation_id: 'c1' });
     expect(show).not.toHaveBeenCalled();
   });
+
+  it('suppresses per-member finish notifications for team conversations while preserving confirmation notifications', () => {
+    const show = vi.fn();
+    const bodyFor = vi.fn((kind: string) => kind);
+    const controller = createBrowserNotificationController({
+      shouldShow: () => shouldShowNotification(openGate),
+      show,
+      bodyFor,
+      isTeamMemberConversation: (id) => id === 'team-member-conv',
+    });
+
+    controller.onStreamMessage({ type: 'finish', conversation_id: 'team-member-conv', turn_id: 't1' });
+    expect(show).not.toHaveBeenCalled();
+
+    controller.onStreamMessage({ type: 'acp_permission', conversation_id: 'team-member-conv', msg_id: 'm1' });
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(show).toHaveBeenCalledWith({
+      body: 'confirmation',
+      conversationId: 'team-member-conv',
+      kind: 'confirmation',
+    });
+
+    controller.onStreamMessage({ type: 'finish', conversation_id: 'solo-conv', turn_id: 't2' });
+    expect(show).toHaveBeenCalledTimes(2);
+    expect(show).toHaveBeenLastCalledWith({
+      body: 'turnCompleted',
+      conversationId: 'solo-conv',
+      kind: 'turnCompleted',
+    });
+  });
 });

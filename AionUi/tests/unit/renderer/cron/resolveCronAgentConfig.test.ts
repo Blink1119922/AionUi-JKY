@@ -47,6 +47,45 @@ describe('resolveCronAgentConfig', () => {
     });
   });
 
+  it('preserves existing config_options when submitting an aionrs assistant cron job', () => {
+    const result = resolveCronAgentConfig({
+      agentValue: 'assistant-1',
+      presetAssistants: [
+        assistant({
+          id: 'assistant-1',
+          name: '文件规划助手',
+          agent_id: 'agent-aionrs',
+          agent: agent('agent-aionrs', 'aionrs'),
+        }),
+      ],
+      selectedAionrsProvider: {
+        id: 'provider-gemini',
+        name: 'Gemini',
+      },
+      model_id: 'gemini-3.1-pro-preview',
+      config_options: { effort: 'high' },
+      workspace: '/tmp/project',
+      getMode: () => 'yolo',
+      aionrsModelRequiredMessage: 'provider required',
+    });
+
+    expect(result).toEqual({
+      agent_config: {
+        name: '文件规划助手',
+        assistant_id: 'assistant-1',
+        mode: 'yolo',
+        model_id: 'gemini-3.1-pro-preview',
+        model: {
+          provider_id: 'provider-gemini',
+          model: 'gemini-3.1-pro-preview',
+          use_model: 'gemini-3.1-pro-preview',
+        },
+        config_options: { effort: 'high' },
+        workspace: '/tmp/project',
+      },
+    });
+  });
+
   it('keeps preset acp assistants on their backend slug', () => {
     const result = resolveCronAgentConfig({
       agentValue: 'assistant-2',

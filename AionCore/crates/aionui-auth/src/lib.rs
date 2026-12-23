@@ -68,6 +68,15 @@ pub use middleware::{
     RUNTIME_TOKEN_HEADER, RUNTIME_USER_ID_HEADER, auth_middleware, local_auth_middleware,
 };
 
+// This module implements HTTP middleware.
+#[allow(clippy::disallowed_types)]
+mod runtime_helper_policy;
+pub use runtime_helper_policy::{
+    ContextOwnerRequired, OWNER_ROUTES, RuntimeHelperCaller, RuntimeHelperRoutePolicy, WEB_HOST_PROXY_HEADER,
+    check_context_owner, reject_quota_runtime_helper, require_context_owner, require_quota_owner,
+    runtime_helper_owner_route_guard,
+};
+
 // QR token store
 pub use qr_token::QrTokenStore;
 

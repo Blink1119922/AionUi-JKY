@@ -8,27 +8,31 @@
  * SkillDetailPage — detail view for a single skill, styled after the
  * assistant editor page (sticky top bar + centered section cards).
  *
- * A single "used by" list is the source of truth for the skill↔assistant
- * relation (GitHub-collaborators pattern): rows link to the assistant and
- * expose an inline remove; an "Add assistant" dropdown lists only the
- * assistants not yet attached. Builtin assistants are read-only because
- * their update path only accepts agent/defaults fields.
+ * Uses the Skill Governance overview as the authoritative source for
+ * skill↔assistant relations (including `auto`-mode and auto-injected skills),
+ * supports attaching/detaching both custom and built-in assistants through the
+ * unified `update_assistants` governance action, and surfaces tier, first-turn
+ * prompt character cost, and 30-day usage health.
  */
 
 import { ipcBridge } from '@/common';
-import type { Assistant, UpdateAssistantRequest } from '@/common/types/agent/assistantTypes';
+import type { Assistant } from '@/common/types/agent/assistantTypes';
+import type { SkillTier } from '@/common/types/skillGovernance';
 import { resolveLocaleKey } from '@/common/utils';
 import { useTalkToButler } from '@/renderer/hooks/assistant/useTalkToButler';
+import { isHandledGovernanceConflictWarning, useSkillGovernance } from '@/renderer/hooks/skills/useSkillGovernance';
 import AssistantAvatar from '@/renderer/pages/settings/AssistantSettings/AssistantAvatar';
 import { Button, Dropdown, Menu, Message, Spin, Typography } from '@arco-design/web-react';
 import { ArrowLeft, Close, Plus, Right } from '@icon-park/react';
 import React, { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import useSWR, { mutate as swrMutate } from 'swr';
+import useSWR from 'swr';
 import SettingsPageWrapper from '../components/SettingsPageWrapper';
+import SkillColdStandbyModal from './SkillColdStandbyModal';
 import SkillFileBrowser from './SkillFileBrowser';
-import { getAssistantsUsingSkill } from './SkillUsedByStack';
+import { SkillPromptCostBadge, SkillTierSelect, SkillUsageBadge, getSkillTierLabel } from './SkillGovernanceBadges';
+import { isProtectedCoreSkill, resolveUsedByAssistants } from './skillGovernanceHelpers';
 
 interface SkillInfo {
   name: string;
@@ -80,25 +84,32 @@ const SkillDetailPage: React.FC = () => {
   const { skillName = '' } = useParams<{ skillName: string }>();
   const decodedName = decodeURIComponent(skillName);
   const [saving, setSaving] = useState(false);
+  const [updatingTier, setUpdatingTier] = useState(false);
+  const [coldStandbyOpen, setColdStandbyOpen] = useState(false);
 
   const { data: skills, isLoading: skillsLoading } = useSWR<SkillInfo[]>('skills.list', () =>
     ipcBridge.fs.listAvailableSkills.invoke()
   );
+  const { data: assistants, isLoading: assistantsLoading } = useSWR<Assistant[]>('assistants.list', () =>
+    ipcBridge.assistants.list.invoke()
+  );
   const {
-    data: assistants,
-    isLoading: assistantsLoading,
-    mutate: mutateAssistants,
-  } = useSWR<Assistant[]>('assistants.list', () => ipcBridge.assistants.list.invoke());
+    overview: governanceOverview,
+    skillMap: governanceSkillMap,
+    applyAction: applyGovernanceAction,
+    coldStandby: runColdStandby,
+  } = useSkillGovernance();
 
   const skill = useMemo(() => (skills ?? []).find((s) => s.name === decodedName), [skills, decodedName]);
+  const govSkill = governanceSkillMap.get(decodedName);
+
   const usingAssistants = useMemo(
-    () => getAssistantsUsingSkill(decodedName, assistants ?? []),
-    [assistants, decodedName]
+    () => resolveUsedByAssistants(decodedName, assistants ?? [], govSkill, governanceOverview?.assistants),
+    [assistants, decodedName, govSkill, governanceOverview?.assistants]
   );
-  // Attachment editing covers user + generated assistants; builtin assistants'
-  // update endpoint only accepts agent_id/defaults (see useAssistantEditor).
-  const editableAssistants = useMemo(() => (assistants ?? []).filter((a) => a.source !== 'builtin'), [assistants]);
-  const readonlyUsers = useMemo(() => usingAssistants.filter((a) => a.source === 'builtin'), [usingAssistants]);
+
+  // All assistants (including built-in) are editable via the unified governance write path.
+  const editableAssistants = useMemo(() => assistants ?? [], [assistants]);
 
   const assistantLabel = useCallback(
     (assistant: Assistant): string => assistant.name_i18n?.[localeKey] || assistant.name,
@@ -141,37 +152,71 @@ const SkillDetailPage: React.FC = () => {
     return t('settings.skillsHub.tabOfficial', { defaultValue: 'Official' });
   };
 
-  /** Attach or detach this skill on a single assistant. */
+  /** Attach or detach this skill on a single assistant via unified governance `update_assistants`. */
   const setAttachment = useCallback(
     async (assistant: Assistant, attach: boolean) => {
       setSaving(true);
       try {
-        const update: UpdateAssistantRequest = {
-          id: assistant.id,
-          enabled_skills: attach
-            ? Array.from(new Set([...(assistant.enabled_skills ?? []), decodedName]))
-            : (assistant.enabled_skills ?? []).filter((n) => n !== decodedName),
-        };
-        await ipcBridge.assistants.update.invoke(update);
+        await applyGovernanceAction({
+          type: 'update_assistants',
+          operations: [
+            attach
+              ? { assistantId: assistant.id, mode: 'delta', addSkills: [decodedName] }
+              : { assistantId: assistant.id, mode: 'delta', removeSkills: [decodedName] },
+          ],
+        });
         Message.success(t('settings.skillsHub.detailAttachSuccess', { defaultValue: 'Assistants updated' }));
-        await Promise.all([mutateAssistants(), swrMutate('agents.boundAssistants.list')]);
       } catch (error) {
         console.error('Failed to update assistant skills:', error);
-        Message.error(t('settings.skillsHub.detailAttachError', { defaultValue: 'Failed to update assistants' }));
+        if (!isHandledGovernanceConflictWarning(error)) {
+          Message.error(t('settings.skillsHub.detailAttachError', { defaultValue: 'Failed to update assistants' }));
+        }
       } finally {
         setSaving(false);
       }
     },
-    [decodedName, mutateAssistants, t]
+    [applyGovernanceAction, decodedName, t]
   );
 
-  // Assistants that can still be added: editable and not yet using the skill.
+  const handleTierChange = useCallback(
+    async (nextTier: SkillTier) => {
+      setUpdatingTier(true);
+      try {
+        await applyGovernanceAction({
+          type: 'set_config',
+          skillTiers: { [decodedName]: nextTier },
+        });
+        Message.success(
+          t('settings.skillGovernance.tierUpdated', {
+            name: decodedName,
+            tier: getSkillTierLabel(nextTier, t),
+            defaultValue: 'Updated "{{name}}" tier to {{tier}}',
+          })
+        );
+      } catch (error) {
+        console.error('Failed to update skill tier:', error);
+        if (!isHandledGovernanceConflictWarning(error)) {
+          Message.error(
+            t('settings.skillGovernance.actionFailed', { defaultValue: 'Failed to update skill governance' })
+          );
+        }
+      } finally {
+        setUpdatingTier(false);
+      }
+    },
+    [applyGovernanceAction, decodedName, t]
+  );
+
+  // Assistants that can still be added: all assistants not yet using the skill (including built-in).
   const addableAssistants = useMemo(() => {
     const usingIds = new Set(usingAssistants.map((a) => a.id));
     return editableAssistants.filter((a) => !usingIds.has(a.id));
   }, [editableAssistants, usingAssistants]);
 
   const loading = skillsLoading || assistantsLoading;
+  const showArchiveAction = Boolean(
+    govSkill && !govSkill.isBuiltin && (govSkill.canArchiveToExtra || govSkill.tier === 'dormant')
+  );
 
   return (
     <SettingsPageWrapper>
@@ -201,10 +246,32 @@ const SkillDetailPage: React.FC = () => {
           </div>
         ) : (
           <div className='mx-auto flex w-full max-w-760px flex-col gap-16px'>
-            {/* Basic info */}
+            {/* Basic info + governance tier, prompt cost, and 30d usage health */}
             <SectionCard
               title={t('settings.skillsHub.detailInfoTitle', { defaultValue: 'Skill info' })}
               data-testid='skill-detail-info'
+              extra={
+                govSkill ? (
+                  <div className='flex flex-wrap items-center gap-8px'>
+                    <SkillTierSelect
+                      value={govSkill.tier}
+                      disabled={updatingTier || isProtectedCoreSkill(skill.name)}
+                      testId='detail-select-skill-tier'
+                      onChange={(nextTier) => void handleTierChange(nextTier)}
+                    />
+                    {showArchiveAction ? (
+                      <Button
+                        size='mini'
+                        type='outline'
+                        data-testid='detail-btn-archive-skill'
+                        onClick={() => setColdStandbyOpen(true)}
+                      >
+                        {t('settings.skillGovernance.archiveToExtra', { defaultValue: 'Archive to extra' })}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null
+              }
             >
               <div className='flex gap-16px'>
                 <div
@@ -212,8 +279,8 @@ const SkillDetailPage: React.FC = () => {
                 >
                   {skill.name.charAt(0).toUpperCase()}
                 </div>
-                <div className='min-w-0 flex flex-col gap-6px'>
-                  <div className='flex items-center gap-8px'>
+                <div className='min-w-0 flex-1 flex flex-col gap-6px'>
+                  <div className='flex flex-wrap items-center gap-8px'>
                     <span className='text-16px font-600 text-t-primary'>{skill.name}</span>
                     <span className='rounded-4px border border-border-2 bg-fill-1 px-6px py-1px text-11px text-t-secondary'>
                       {sourceLabel(skill)}
@@ -223,14 +290,40 @@ const SkillDetailPage: React.FC = () => {
                     {skill.description ||
                       t('settings.skillsHub.detailNoDescription', { defaultValue: 'No description.' })}
                   </p>
+                  {govSkill ? (
+                    <div
+                      className='mt-4px flex flex-wrap items-center gap-8px'
+                      data-testid='skill-detail-governance-meta'
+                    >
+                      <SkillPromptCostBadge skillName={skill.name} promptCost={govSkill.promptCost} />
+                      <SkillUsageBadge
+                        skillName={skill.name}
+                        usage30d={govSkill.usage30d}
+                        auditSnapshot={governanceOverview?.auditSnapshot}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               </div>
             </SectionCard>
 
-            {/* Single source of truth: assistants using this skill, with inline add/remove */}
+            {/* Authoritative used-by list (includes auto-mode & auto-injected; built-in assistants editable) */}
             <SectionCard
               title={
-                t('settings.skillsHub.detailUsedByTitle', { defaultValue: 'Used by' }) + ` (${usingAssistants.length})`
+                <span className='inline-flex items-center gap-8px'>
+                  <span>
+                    {t('settings.skillsHub.detailUsedByTitle', { defaultValue: 'Used by' }) +
+                      ` (${usingAssistants.length})`}
+                  </span>
+                  {govSkill && govSkill.usedByDisabledAssistantCount > 0 ? (
+                    <span className='text-11px font-400 text-t-tertiary'>
+                      {t('settings.skillGovernance.disabledUsedByHint', {
+                        count: govSkill.usedByDisabledAssistantCount,
+                        defaultValue: '+{{count}} disabled',
+                      })}
+                    </span>
+                  ) : null}
+                </span>
               }
               data-testid='skill-detail-used-by'
               extra={
@@ -249,6 +342,11 @@ const SkillDetailPage: React.FC = () => {
                           <span className='flex items-center gap-8px'>
                             <AssistantAvatar assistant={assistant} size={20} />
                             <span className='truncate'>{assistantLabel(assistant)}</span>
+                            {assistant.source === 'builtin' ? (
+                              <span className='rounded-4px border border-border-2 bg-fill-1 px-5px py-1px text-10px text-t-tertiary'>
+                                {t('settings.skillsHub.detailBuiltinAssistant', { defaultValue: 'Built-in' })}
+                              </span>
+                            ) : null}
                           </span>
                         </Menu.Item>
                       ))}
@@ -280,7 +378,7 @@ const SkillDetailPage: React.FC = () => {
               ) : (
                 <div className='flex flex-col gap-4px'>
                   {usingAssistants.map((assistant) => {
-                    const isReadonly = readonlyUsers.some((a) => a.id === assistant.id);
+                    const isBuiltin = assistant.source === 'builtin';
                     return (
                       <div
                         key={assistant.id}
@@ -292,25 +390,24 @@ const SkillDetailPage: React.FC = () => {
                         <Typography.Text className='flex-1 truncate text-13px font-500 text-t-primary'>
                           {assistantLabel(assistant)}
                         </Typography.Text>
-                        {isReadonly ? (
+                        {isBuiltin ? (
                           <span className='rounded-4px border border-border-2 bg-fill-1 px-6px py-1px text-11px text-t-tertiary'>
                             {t('settings.skillsHub.detailBuiltinAssistant', { defaultValue: 'Built-in' })}
                           </span>
-                        ) : (
-                          <Button
-                            size='mini'
-                            type='text'
-                            icon={<Close size={13} />}
-                            data-testid={`btn-detach-${assistant.id}`}
-                            className='!h-22px !px-6px !text-12px !text-t-tertiary hover:!text-danger-6 opacity-0 group-hover:opacity-100 transition-opacity'
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void setAttachment(assistant, false);
-                            }}
-                          >
-                            {t('settings.skillsHub.detailDetach', { defaultValue: 'Remove' })}
-                          </Button>
-                        )}
+                        ) : null}
+                        <Button
+                          size='mini'
+                          type='text'
+                          icon={<Close size={13} />}
+                          data-testid={`btn-detach-${assistant.id}`}
+                          className='!h-22px !px-6px !text-12px !text-t-tertiary hover:!text-danger-6 opacity-0 group-hover:opacity-100 transition-opacity'
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void setAttachment(assistant, false);
+                          }}
+                        >
+                          {t('settings.skillsHub.detailDetach', { defaultValue: 'Remove' })}
+                        </Button>
                         <span className='flex items-center gap-2px text-12px text-t-tertiary group-hover:text-t-secondary'>
                           {t('settings.agentManagement.viewAssistant', { defaultValue: 'View' })}
                           <Right size={13} fill='currentColor' />
@@ -341,6 +438,14 @@ const SkillDetailPage: React.FC = () => {
             </SectionCard>
           </div>
         )}
+
+        <SkillColdStandbyModal
+          visible={coldStandbyOpen}
+          action='archive'
+          skillName={decodedName || null}
+          onColdStandby={runColdStandby}
+          onClose={() => setColdStandbyOpen(false)}
+        />
       </div>
     </SettingsPageWrapper>
   );

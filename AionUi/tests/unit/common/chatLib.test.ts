@@ -10,13 +10,20 @@ import {
   composeMessage,
   normalizeAgentStreamError,
   normalizeTextMessageContent,
+  preferTextMessageVersion,
   transformMessage,
+  type IMessagePlan,
   type IMessageText,
   type IMessageTips,
   type IMessageAcpToolCall,
   type IMessageThinking,
+  type IMessageToolCall,
+  type IMessageToolGroup,
   type TMessage,
 } from '@/common/chat/chatLib';
+import { normalizeAcpToolCall } from '@/common/chat/normalizeToolCall';
+import { getAcpToolCallMessageTiming } from '@/renderer/utils/chat/messageTime';
+import { groupTurnSteps } from '@/renderer/utils/chat/turnStepsGrouping';
 
 const CONVERSATION_ID = 'conversation-1';
 
@@ -177,6 +184,593 @@ describe('composeMessage', () => {
     list = composeMessage(createTipsMessage('tip-2', 'second'), list);
 
     expect(list.filter((message) => message.type === 'tips')).toHaveLength(2);
+  });
+
+  it('preserves earlier created_at, started_at, and first frozen completed_at when merging same msg_id text chunks (029)', () => {
+    const first: IMessageText = {
+      id: 'text-1',
+      msg_id: 'msg-text-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'text',
+      position: 'left',
+      created_at: 10_000,
+      content: { content: 'Part A', started_at: 10_000 },
+    };
+    const second: IMessageText = {
+      id: 'text-2',
+      msg_id: 'msg-text-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'text',
+      position: 'left',
+      created_at: 15_000,
+      content: { content: ' Part B', started_at: 15_000, completed_at: 15_000 },
+    };
+    const lateReplace: IMessageText = {
+      id: 'text-3',
+      msg_id: 'msg-text-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'text',
+      position: 'left',
+      created_at: 18_000,
+      content: { content: 'Part A Part B', replace: true, completed_at: 18_000 },
+    };
+
+    let list = composeMessage(first, []);
+    list = composeMessage(second, list);
+    list = composeMessage(lateReplace, list);
+
+    expect(list).toHaveLength(1);
+    const merged = list[0] as IMessageText;
+    expect(merged.created_at).toBe(10_000);
+    expect(merged.content).toMatchObject({
+      content: 'Part A Part B',
+      started_at: 10_000,
+      completed_at: 15_000,
+    });
+
+    // Also verify preferTextMessageVersion retains timestamps across persisted/live reconciliation
+    const chosen = preferTextMessageVersion(
+      { ...first, created_at: 12_000, content: { content: 'Part A' } },
+      { ...second, created_at: 10_000, content: { content: 'Part A Part B', started_at: 10_000, completed_at: 15_000 } }
+    );
+    expect(chosen.created_at).toBe(10_000);
+    expect(chosen.content.started_at).toBe(10_000);
+    expect(chosen.content.completed_at).toBe(15_000);
+  });
+
+  it('merges empty-delta segment close frames into matching text even across intervening steps and ignores orphan empty close frames (029)', () => {
+    const startDelta = transformMessage({
+      type: 'content',
+      msg_id: 'seg-close-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: 'Working on step 1...',
+    });
+    const closeFrame = transformMessage({
+      type: 'content',
+      msg_id: 'seg-close-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      status: 'finish',
+      data: { content: '', started_at: 10_000, completed_at: 13_500 },
+    });
+
+    // 1. Contiguous close frame
+    let list = composeMessage(startDelta, []);
+    list = composeMessage(closeFrame, list);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      type: 'text',
+      status: 'finish',
+      created_at: 10_000,
+      content: {
+        content: 'Working on step 1...',
+        started_at: 10_000,
+        completed_at: 13_500,
+      },
+    });
+
+    // 2. Non-contiguous close frame arriving after an intervening tool call
+    let interleaved = composeMessage(startDelta, []);
+    interleaved = composeMessage(createToolCallMessage('tool-mid'), interleaved);
+    interleaved = composeMessage(closeFrame, interleaved);
+    expect(interleaved).toHaveLength(2);
+    expect(interleaved[0]).toMatchObject({
+      type: 'text',
+      status: 'finish',
+      created_at: 10_000,
+      content: {
+        content: 'Working on step 1...',
+        started_at: 10_000,
+        completed_at: 13_500,
+      },
+    });
+
+    // 3. Orphan empty close frame with no prior text must not append an empty bubble
+    const orphanClose = transformMessage({
+      type: 'content',
+      msg_id: 'seg-missing',
+      conversation_id: CONVERSATION_ID,
+      created_at: 20_000,
+      status: 'finish',
+      data: { content: '', started_at: 20_000, completed_at: 20_500 },
+    });
+    const afterOrphan = composeMessage(orphanClose, interleaved);
+    expect(afterOrphan).toHaveLength(2);
+  });
+
+  it('protects tool_call, acp_tool_call, tool_group (per call_id), and thinking timestamps from late or duplicate frames (029)', () => {
+    // 1. tool_call
+    const tcRunning: IMessageToolCall = {
+      id: 'tc-1',
+      msg_id: 'tc-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'tool_call',
+      position: 'left',
+      created_at: 10_000,
+      content: { call_id: 'c1', name: 'Read', args: {}, status: 'running', started_at: 10_000 },
+    };
+    const tcDone: IMessageToolCall = {
+      id: 'tc-1-done',
+      msg_id: 'tc-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'tool_call',
+      position: 'left',
+      created_at: 13_000,
+      content: { call_id: 'c1', name: 'Read', args: {}, status: 'completed', completed_at: 13_000 },
+    };
+    const tcLateRunning: IMessageToolCall = {
+      id: 'tc-1-late',
+      msg_id: 'tc-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'tool_call',
+      position: 'left',
+      created_at: 14_000,
+      content: { call_id: 'c1', name: 'Read', args: {}, status: 'running', started_at: 14_000 },
+    };
+    let list = composeMessage(tcRunning, []);
+    list = composeMessage(tcDone, list);
+    list = composeMessage(tcLateRunning, list);
+    const mergedTc = list[0] as IMessageToolCall;
+    expect(mergedTc.created_at).toBe(10_000);
+    expect(mergedTc.content.status).toBe('completed');
+    expect(mergedTc.content.started_at).toBe(10_000);
+    expect(mergedTc.content.completed_at).toBe(13_000);
+
+    // 2. tool_group per call_id
+    const tg1: IMessageToolGroup = {
+      id: 'tg-1',
+      msg_id: 'tg-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'tool_group',
+      created_at: 20_000,
+      content: [
+        {
+          call_id: 'g1',
+          name: 'Shell',
+          description: 'cmd1',
+          render_output_as_markdown: false,
+          status: 'Success',
+          started_at: 20_000,
+          completed_at: 22_000,
+        },
+        {
+          call_id: 'g2',
+          name: 'Shell',
+          description: 'cmd2',
+          render_output_as_markdown: false,
+          status: 'Executing',
+          started_at: 21_000,
+        },
+      ],
+    };
+    const tg2: IMessageToolGroup = {
+      id: 'tg-2',
+      msg_id: 'tg-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'tool_group',
+      created_at: 25_000,
+      content: [
+        {
+          call_id: 'g1',
+          name: 'Shell',
+          description: 'cmd1',
+          render_output_as_markdown: false,
+          status: 'Executing', // late out-of-order frame without completed_at
+          started_at: 25_000,
+        },
+        {
+          call_id: 'g2',
+          name: 'Shell',
+          description: 'cmd2',
+          render_output_as_markdown: false,
+          status: 'Success',
+          completed_at: 25_000,
+        },
+      ],
+    };
+    let tgList = composeMessage(tg1, []);
+    tgList = composeMessage(tg2, tgList);
+    const mergedTg = tgList[0] as IMessageToolGroup;
+    expect(mergedTg.created_at).toBe(20_000);
+    expect(mergedTg.content[0]).toMatchObject({
+      call_id: 'g1',
+      status: 'Success',
+      started_at: 20_000,
+      completed_at: 22_000,
+    });
+    expect(mergedTg.content[1]).toMatchObject({
+      call_id: 'g2',
+      status: 'Success',
+      started_at: 21_000,
+      completed_at: 25_000,
+    });
+
+    // 3. acp_tool_call
+    const acpDone: IMessageAcpToolCall = {
+      id: 'acp-1',
+      msg_id: 'acp-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'acp_tool_call',
+      position: 'left',
+      created_at: 30_000,
+      content: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'a1',
+          status: 'completed',
+          title: 'Read',
+          kind: 'read',
+          started_at: 30_000,
+          completed_at: 32_000,
+        },
+      },
+    };
+    const acpLate: IMessageAcpToolCall = {
+      id: 'acp-1-late',
+      msg_id: 'acp-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'acp_tool_call',
+      position: 'left',
+      created_at: 33_000,
+      content: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'a1',
+          status: 'in_progress',
+          title: 'Read',
+          kind: 'read',
+          started_at: 33_000,
+        },
+      },
+    };
+    let acpList = composeMessage(acpDone, []);
+    acpList = composeMessage(acpLate, acpList);
+    const mergedAcp = acpList[0] as IMessageAcpToolCall;
+    expect(mergedAcp.created_at).toBe(30_000);
+    expect(mergedAcp.content.update.status).toBe('completed');
+    expect(mergedAcp.content.update.started_at).toBe(30_000);
+    expect(mergedAcp.content.update.completed_at).toBe(32_000);
+
+    // 4. thinking
+    const thStart: IMessageThinking = {
+      id: 'th-1',
+      msg_id: 'm1',
+      conversation_id: CONVERSATION_ID,
+      type: 'thinking',
+      position: 'left',
+      created_at: 40_000,
+      content: { content: 'first', status: 'thinking', started_at: 40_000 },
+    };
+    const thDone: IMessageThinking = {
+      id: 'th-done',
+      msg_id: 'm1',
+      conversation_id: CONVERSATION_ID,
+      type: 'thinking',
+      position: 'left',
+      created_at: 43_000,
+      content: { content: '', status: 'done', duration: 3_000, completed_at: 43_000 },
+    };
+    const thLateChunk: IMessageThinking = {
+      id: 'th-late',
+      msg_id: 'm1',
+      conversation_id: CONVERSATION_ID,
+      type: 'thinking',
+      position: 'left',
+      created_at: 44_000,
+      content: { content: ' late', status: 'thinking', started_at: 44_000 },
+    };
+    let thList = composeMessage(thStart, []);
+    thList = composeMessage(thDone, thList);
+    thList = composeMessage(thLateChunk, thList);
+    const mergedTh = thList[0] as IMessageThinking;
+    expect(mergedTh.created_at).toBe(40_000);
+    expect(mergedTh.content).toMatchObject({
+      status: 'done',
+      duration: 3_000,
+      started_at: 40_000,
+      completed_at: 43_000,
+    });
+  });
+
+  it('preserves existing ACP status when partial tool_call_update omits status and keeps running until completed/failed (029 B1)', () => {
+    const startFrame = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          tool_call_id: 'acp-partial-1',
+          status: 'in_progress',
+          title: 'Run checks',
+          kind: 'execute',
+          started_at: 10_000,
+        },
+      },
+    }) as IMessageAcpToolCall;
+
+    // Core partial update omits status/kind and updates title/content only
+    const titleOnlyUpdate = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-partial-1',
+          title: 'Run checks (2/5)',
+          started_at: 10_000,
+        },
+      },
+    }) as IMessageAcpToolCall;
+
+    let list = composeMessage(startFrame, []);
+    list = composeMessage(titleOnlyUpdate, list);
+
+    expect(list).toHaveLength(1);
+    const runningAcp = list[0] as IMessageAcpToolCall;
+    expect(runningAcp.content.update.status).toBe('in_progress');
+    expect(runningAcp.content.update.title).toBe('Run checks (2/5)');
+    expect(runningAcp.content.update.kind).toBe('execute');
+    expect(normalizeAcpToolCall(runningAcp)?.status).toBe('running');
+    expect(getAcpToolCallMessageTiming(runningAcp)).toEqual({
+      startedAt: 10_000,
+      completedAt: undefined,
+      durationMs: undefined,
+      isRunning: true,
+    });
+
+    // Terminal completed freezes status and completed_at; late status-less or running frames cannot roll back
+    const completedUpdate = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-partial-1',
+          status: 'completed',
+          started_at: 10_000,
+          completed_at: 16_000,
+        },
+      },
+    }) as IMessageAcpToolCall;
+
+    list = composeMessage(completedUpdate, list);
+    list = composeMessage(titleOnlyUpdate, list);
+    const doneAcp = list[0] as IMessageAcpToolCall;
+    expect(doneAcp.content.update.status).toBe('completed');
+    expect(doneAcp.content.update.completed_at).toBe(16_000);
+    expect(getAcpToolCallMessageTiming(doneAcp)).toEqual({
+      startedAt: 10_000,
+      completedAt: 16_000,
+      durationMs: 6_000,
+      isRunning: false,
+    });
+
+    // Failed terminal also stops running and resists rollback
+    const failedStart = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 20_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          tool_call_id: 'acp-partial-fail',
+          status: 'in_progress',
+          title: 'Build',
+          kind: 'execute',
+          started_at: 20_000,
+        },
+      },
+    }) as IMessageAcpToolCall;
+    const failedPartial = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 20_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-partial-fail',
+          title: 'Build step 2',
+        },
+      },
+    }) as IMessageAcpToolCall;
+    const failedEnd = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 20_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-partial-fail',
+          status: 'failed',
+          started_at: 20_000,
+          completed_at: 24_000,
+        },
+      },
+    }) as IMessageAcpToolCall;
+
+    let failList = composeMessage(failedStart, []);
+    failList = composeMessage(failedPartial, failList);
+    expect(getAcpToolCallMessageTiming(failList[0] as IMessageAcpToolCall).isRunning).toBe(true);
+    failList = composeMessage(failedEnd, failList);
+    failList = composeMessage(failedPartial, failList);
+    expect((failList[0] as IMessageAcpToolCall).content.update.status).toBe('failed');
+    expect(getAcpToolCallMessageTiming(failList[0] as IMessageAcpToolCall)).toEqual({
+      startedAt: 20_000,
+      completedAt: 24_000,
+      durationMs: 4_000,
+      isRunning: false,
+    });
+  });
+
+  it('merges same-segment text across non-segmenting plan snapshots without crossing tool or thinking boundaries (029 B4)', () => {
+    const userMsg: IMessageText = {
+      id: 'u-1',
+      msg_id: 'u-1',
+      conversation_id: CONVERSATION_ID,
+      type: 'text',
+      position: 'right',
+      created_at: 9_000,
+      content: { content: 'Inspect repo' },
+    };
+    const part1 = transformMessage({
+      type: 'content',
+      msg_id: 'seg-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: { content: 'working', started_at: 10_000 },
+    });
+    const planFrame = transformMessage({
+      type: 'plan',
+      msg_id: 'seg-1',
+      turn_id: 'turn-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 11_000,
+      data: {
+        session_id: 's1',
+        entries: [{ content: 'Step 1', status: 'in_progress' }],
+      },
+    }) as IMessagePlan;
+    const part2 = transformMessage({
+      type: 'content',
+      msg_id: 'seg-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      data: { content: ' more', started_at: 10_000 },
+    });
+    const closeSeg1 = transformMessage({
+      type: 'content',
+      msg_id: 'seg-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 10_000,
+      status: 'finish',
+      data: { content: '', started_at: 10_000, completed_at: 14_000 },
+    });
+    const toolFrame = transformMessage({
+      type: 'acp_tool_call',
+      msg_id: 'seg-1',
+      conversation_id: CONVERSATION_ID,
+      created_at: 14_000,
+      data: {
+        session_id: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          tool_call_id: 'tool-after-plan',
+          status: 'completed',
+          title: 'Read file',
+          kind: 'read',
+          started_at: 14_000,
+          completed_at: 17_000,
+        },
+      },
+    });
+    const finalReply = transformMessage({
+      type: 'content',
+      msg_id: 'seg-2',
+      conversation_id: CONVERSATION_ID,
+      created_at: 17_000,
+      status: 'finish',
+      data: { content: 'Final answer', started_at: 17_000, completed_at: 19_000 },
+    });
+
+    let liveList: TMessage[] = [userMsg];
+    for (const frame of [part1, planFrame, part2, closeSeg1, toolFrame, finalReply]) {
+      liveList = composeMessage(frame, liveList);
+    }
+
+    const visibleLive = liveList.filter((m) => m.type !== 'plan');
+    expect(visibleLive).toHaveLength(4);
+    expect((visibleLive[1] as IMessageText).content).toMatchObject({
+      content: 'working more',
+      started_at: 10_000,
+      completed_at: 14_000,
+    });
+
+    const groupedLive = groupTurnSteps(visibleLive);
+    const liveSteps = groupedLive.find((item) => item.type === 'turn_steps');
+    expect(liveSteps).toMatchObject({
+      type: 'turn_steps',
+      stepCount: 2,
+      startedAt: 10_000,
+      completedAt: 17_000,
+      durationMs: 7_000,
+    });
+
+    // Reloaded history has single merged text row + tool + final answer -> identical 2 steps and timing
+    const reloadedVisible: TMessage[] = [
+      userMsg,
+      {
+        id: 'seg-1',
+        msg_id: 'seg-1',
+        conversation_id: CONVERSATION_ID,
+        type: 'text',
+        position: 'left',
+        status: 'finish',
+        created_at: 10_000,
+        content: { content: 'working more', started_at: 10_000, completed_at: 14_000 },
+      },
+      toolFrame!,
+      finalReply!,
+    ];
+    const groupedReloaded = groupTurnSteps(reloadedVisible);
+    const reloadedSteps = groupedReloaded.find((item) => item.type === 'turn_steps');
+    expect(reloadedSteps).toMatchObject({
+      type: 'turn_steps',
+      stepCount: 2,
+      startedAt: 10_000,
+      completedAt: 17_000,
+      durationMs: 7_000,
+    });
+
+    // Real tool or thinking boundaries are NEVER crossed even if a plan follows them
+    let toolBoundaryList = composeMessage(part1, []);
+    toolBoundaryList = composeMessage(toolFrame, toolBoundaryList);
+    toolBoundaryList = composeMessage(planFrame, toolBoundaryList);
+    toolBoundaryList = composeMessage(part2, toolBoundaryList);
+    expect(toolBoundaryList.filter((m) => m.type === 'text')).toHaveLength(2);
+
+    let thinkingBoundaryList = composeMessage(part1, []);
+    thinkingBoundaryList = composeMessage(createThinkingMessage('th-1', 'reason'), thinkingBoundaryList);
+    thinkingBoundaryList = composeMessage(planFrame, thinkingBoundaryList);
+    thinkingBoundaryList = composeMessage(part2, thinkingBoundaryList);
+    expect(thinkingBoundaryList.filter((m) => m.type === 'text')).toHaveLength(2);
   });
 });
 
@@ -368,6 +962,44 @@ describe('normalizeTextMessageContent', () => {
     expect(normalizeTextMessageContent('replacement text', { replace: true })).toEqual({
       content: 'replacement text',
       replace: true,
+    });
+  });
+
+  it('preserves valid started_at and completed_at on text content payloads and ignores invalid values (029)', () => {
+    expect(
+      normalizeTextMessageContent({
+        content: 'step note',
+        started_at: 10_000,
+        completed_at: 12_500,
+      })
+    ).toEqual({
+      content: 'step note',
+      started_at: 10_000,
+      completed_at: 12_500,
+    });
+
+    expect(
+      normalizeTextMessageContent(
+        JSON.stringify({
+          content: 'persisted note',
+          started_at: 20_000,
+          completed_at: 21_000,
+        })
+      )
+    ).toEqual({
+      content: 'persisted note',
+      started_at: 20_000,
+      completed_at: 21_000,
+    });
+
+    expect(
+      normalizeTextMessageContent({
+        content: 'legacy',
+        started_at: 0,
+        completed_at: null,
+      })
+    ).toEqual({
+      content: 'legacy',
     });
   });
 });

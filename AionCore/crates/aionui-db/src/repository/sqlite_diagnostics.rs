@@ -1881,3 +1881,36 @@ fn mailbox_rows_to_counts(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Value, s
         "by_type": by_type,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IClientPreferenceRepository, SqliteClientPreferenceRepository};
+
+    #[tokio::test]
+    async fn diagnostics_exclude_server_preferences() {
+        let db = crate::init_database_memory().await.unwrap();
+        sqlx::query("INSERT INTO users (id,user_type,username,password_hash,status,session_generation,created_at,updated_at) VALUES ('alice','local','alice','','active',0,1,1)")
+            .execute(db.pool()).await.unwrap();
+        SqliteClientPreferenceRepository::new(db.pool().clone())
+            .upsert_batch(
+                "alice",
+                &[
+                    ("server.weixin_context", "secret"),
+                    ("server.cron_delivery.job", "secret"),
+                    ("appearance.theme", "dark"),
+                ],
+            )
+            .await
+            .unwrap();
+        let data = SqliteFeedbackDiagnosticsRepository::new(db.pool().clone())
+            .collect_client_ui_settings("alice")
+            .await
+            .unwrap()
+            .data;
+        let report = data.to_string();
+        assert!(report.contains("appearance.theme"));
+        assert!(!report.contains("server."));
+        assert!(!report.contains("secret"));
+    }
+}

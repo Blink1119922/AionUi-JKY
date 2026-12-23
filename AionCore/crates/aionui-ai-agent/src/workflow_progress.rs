@@ -343,6 +343,8 @@ impl WorkflowCard {
             return None;
         }
         let card = ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: self.call_id.clone(),
             name: self.tool_name.clone(),
             args: self.args.clone(),
@@ -503,6 +505,8 @@ impl WorkflowCard {
                     bits.push(format!("{:.1}s", ms as f64 / 1000.0));
                 }
                 ToolGroupEntry {
+                    started_at: None,
+                    completed_at: None,
                     // MUST be globally unique, not the bare roster key. The roster
                     // keys agents by `index` ("1", "2", …) — fine for dedup, fatal
                     // as a `call_id`: `persist_tool_group` uses the FIRST entry's

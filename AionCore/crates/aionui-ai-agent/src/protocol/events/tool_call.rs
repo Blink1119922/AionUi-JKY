@@ -5,6 +5,10 @@ use serde_json::Value;
 /// Data for the `ToolCall` event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallEventData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
     pub call_id: String,
     /// Skipped when empty: downstream storage merges frames with RFC 7396
     /// merge-patch, so an empty name would ERASE the stored one (the terminal
@@ -42,6 +46,10 @@ pub struct AcpToolCallEventData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpToolCallUpdateData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
     #[serde(rename = "sessionUpdate")]
     pub session_update: AcpToolCallSessionUpdateKind,
     pub tool_call_id: String,
@@ -171,9 +179,40 @@ impl ToolGroupStatus {
 /// A single entry in a `ToolGroup` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolGroupEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
     pub call_id: String,
     pub name: String,
     pub status: ToolGroupStatus,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_call_timing_is_optional_and_round_trips() {
+        fn check<T: serde::de::DeserializeOwned + Serialize>(mut data: Value) {
+            let round_trip = |v: &Value| serde_json::to_value(serde_json::from_value::<T>(v.clone()).unwrap()).unwrap();
+            let old = round_trip(&data);
+            assert!(old.get("started_at").is_none());
+            assert!(old.get("completed_at").is_none());
+            data["started_at"] = json!(123);
+            assert!(round_trip(&data).get("completed_at").is_none());
+            data["completed_at"] = json!(456);
+            let new = round_trip(&data);
+            assert_eq!(new["started_at"], 123);
+            assert_eq!(new["completed_at"], 456);
+        }
+        check::<ToolCallEventData>(json!({"call_id":"x","status":"completed"}));
+        check::<AcpToolCallUpdateData>(
+            json!({"sessionUpdate":"tool_call_update","tool_call_id":"x","status":"failed"}),
+        );
+        check::<ToolGroupEntry>(json!({"call_id":"x","name":"read","status":"Success"}));
+    }
 }

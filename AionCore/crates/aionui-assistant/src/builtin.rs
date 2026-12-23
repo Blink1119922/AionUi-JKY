@@ -192,8 +192,18 @@ impl BuiltinAssistantRegistry {
     /// `{locale}` in the manifest-declared `rule_file` path. Returns `None`
     /// when the assistant has no declared rule or the file is missing.
     pub fn rule_bytes(&self, id: &str, locale: &str) -> Option<Vec<u8>> {
-        let rel = self.assistants.get(id)?.rule_file.as_ref()?;
-        self.read_asset(&rel.replace("{locale}", locale))
+        self.try_rule_bytes(id, locale).ok().flatten()
+    }
+
+    pub(crate) fn try_rule_bytes(&self, id: &str, locale: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let Some(rel) = self
+            .assistants
+            .get(id)
+            .and_then(|assistant| assistant.rule_file.as_ref())
+        else {
+            return Ok(None);
+        };
+        self.try_read_asset(&rel.replace("{locale}", locale))
     }
 
     /// Read the avatar asset for a built-in assistant along with its
@@ -221,9 +231,17 @@ impl BuiltinAssistantRegistry {
 
     /// Dispatch read to embedded bundle or disk, depending on source.
     fn read_asset(&self, rel: &str) -> Option<Vec<u8>> {
+        self.try_read_asset(rel).ok().flatten()
+    }
+
+    fn try_read_asset(&self, rel: &str) -> std::io::Result<Option<Vec<u8>>> {
         match &self.source {
-            Source::Embedded => BUILTIN_ASSETS.get_file(rel).map(|f| f.contents().to_vec()),
-            Source::Disk(root) => std::fs::read(root.join(rel)).ok(),
+            Source::Embedded => Ok(BUILTIN_ASSETS.get_file(rel).map(|f| f.contents().to_vec())),
+            Source::Disk(root) => match std::fs::read(root.join(rel)) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            },
         }
     }
 }

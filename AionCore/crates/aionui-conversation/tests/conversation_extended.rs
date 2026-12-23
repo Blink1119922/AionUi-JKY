@@ -1264,3 +1264,382 @@ async fn get_projects_fork_capability_for_aionrs_on_detail_path() {
         "detail path projects the aionrs fork capability via the builtin binding ladder"
     );
 }
+
+#[tokio::test]
+async fn context_reset_capability_and_missing_row_are_distinct() {
+    use aionui_api_types::ContextResetDiagnostic;
+    use aionui_conversation::AcpContextResetSupport;
+
+    let (svc, _repo, acp_repo) = setup_fork().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let request = |kind, backend| {
+        serde_json::from_value(json!({
+            "type": kind,
+            "extra": {"workspace": workspace.path(), "backend": backend},
+        }))
+        .unwrap()
+    };
+    let agy = svc
+        .create(USER_ID, request("antigravity", "antigravity"))
+        .await
+        .unwrap();
+    let acp = svc.create(USER_ID, request("acp", "codex")).await.unwrap();
+    let aionrs = svc.create(USER_ID, request("aionrs", "aionrs")).await.unwrap();
+    for conv in [&agy, &acp] {
+        assert!(svc.supports_acp_context_reset(USER_ID, &conv.id).await.unwrap());
+        assert_eq!(
+            svc.inspect_acp_context_reset_support(USER_ID, &conv.id).await.unwrap(),
+            AcpContextResetSupport::Supported {
+                session_id: None,
+                control: Default::default()
+            },
+        );
+    }
+    assert!(!svc.supports_acp_context_reset(USER_ID, &aionrs.id).await.unwrap());
+    assert_eq!(
+        svc.inspect_acp_context_reset_support(USER_ID, &aionrs.id)
+            .await
+            .unwrap(),
+        AcpContextResetSupport::UnsupportedAgentType
+    );
+    assert!(matches!(
+        svc.inspect_acp_context_reset_support("other_user", &agy.id).await,
+        Err(ConversationError::NotFound { .. })
+    ));
+
+    assert!(acp_repo.delete_for_user(USER_ID, &agy.id).await.unwrap());
+    assert!(!svc.supports_acp_context_reset(USER_ID, &agy.id).await.unwrap());
+    let diagnostic = svc.inspect_acp_context_reset_support(USER_ID, &agy.id).await.unwrap();
+    assert_eq!(diagnostic, AcpContextResetSupport::MissingAcpSessionRow);
+    assert_eq!(diagnostic.diagnostic().unwrap().as_str(), "missing_acp_session_row");
+    let error = svc.clear_acp_context_anchor(USER_ID, &agy.id).await.unwrap_err();
+    assert!(matches!(
+        error,
+        ConversationError::ContextReset(ContextResetDiagnostic::MissingAcpSessionRow)
+    ));
+}
+
+#[tokio::test]
+async fn context_reset_same_key_recovers_each_phase_and_zero_row_conflicts() {
+    use aionui_api_types::ContextResetDiagnostic;
+    use aionui_conversation::{AcpAnchorResetOutcome, AcpAnchorResetRequest};
+    use aionui_db::{
+        AcpAnchorControl, AcpAnchorTicket, AcpAnchorWrite, SaveRuntimeStateParams, lock_acp_session_anchor,
+    };
+
+    let (svc, _repo, acp_repo) = setup_fork().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let conv = svc
+        .create(
+            USER_ID,
+            serde_json::from_value(json!({
+                "type": "acp",
+                "extra": {"workspace": workspace.path(), "backend": "codex",
+                    "current_model_id": "gpt-5.3-codex", "session_mode": "auto", "thought_level": "low"},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cid = &conv.id;
+    assert!(acp_repo.update_session_id_for_user(USER_ID, cid, "old").await.unwrap());
+    assert!(
+        acp_repo
+            .save_runtime_state_for_user(
+                USER_ID,
+                cid,
+                &SaveRuntimeStateParams {
+                    current_model_id: Some(Some("gpt-5.5")),
+                    current_mode_id: Some(Some("read-only")),
+                    config_selections_json: Some(Some(r#"{"thought_level":"high","verbosity":"compact"}"#)),
+                    context_usage_json: Some(Some(r#"{"used":27}"#)),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let old = AcpAnchorTicket {
+        expected_prev_session_id: Some("old".into()),
+        ..Default::default()
+    };
+    let wrong_epoch = AcpAnchorTicket {
+        anchor_epoch: 1,
+        ..old.clone()
+    };
+    let wrong_sid = AcpAnchorTicket::default();
+    for expected in [&wrong_epoch, &wrong_sid] {
+        let attempt = svc
+            .begin_acp_anchor_reset(
+                USER_ID,
+                cid,
+                AcpAnchorResetRequest {
+                    request_id: "bad",
+                    scope: "conversation",
+                    idempotency_key: Some("main"),
+                    expected,
+                },
+            )
+            .await;
+        assert!(matches!(
+            attempt,
+            Err(ConversationError::ContextReset(
+                ContextResetDiagnostic::AnchorCasConflict
+            ))
+        ));
+    }
+    assert_eq!(
+        acp_repo
+            .get_for_user(USER_ID, cid)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("old")
+    );
+
+    let AcpAnchorResetOutcome::Cleared(first) = svc
+        .begin_acp_anchor_reset(
+            USER_ID,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "original",
+                scope: "conversation",
+                idempotency_key: Some("main"),
+                expected: &old,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("first request should clear the anchor")
+    };
+    assert_eq!((first.anchor_epoch, first.attach_attempt), (1, 1));
+    let wrong_scope = svc
+        .begin_acp_anchor_reset(
+            USER_ID,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "different",
+                scope: "team",
+                idempotency_key: Some("main"),
+                expected: &old,
+            },
+        )
+        .await;
+    assert!(matches!(
+        wrong_scope,
+        Err(ConversationError::ContextReset(
+            ContextResetDiagnostic::AnchorCasConflict
+        ))
+    ));
+    let AcpAnchorResetOutcome::AlreadyClearedReattach(second) = svc
+        .begin_acp_anchor_reset(
+            USER_ID,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "retry",
+                scope: "conversation",
+                idempotency_key: Some("main"),
+                expected: &old,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("same key must resume the cleared phase")
+    };
+    assert_eq!((second.anchor_epoch, second.attach_attempt), (1, 2));
+    assert_eq!(second.request_id.as_deref(), Some("original"));
+    let row = acp_repo.get_for_user(USER_ID, cid).await.unwrap().unwrap();
+    assert!(row.session_id.is_none());
+    let state = aionui_db::PersistedSessionState::decode(&row.session_config).unwrap();
+    assert_eq!(state.current_model_id.as_deref(), Some("gpt-5.5"));
+    assert_eq!(state.current_mode_id.as_deref(), Some("read-only"));
+    let selections: serde_json::Value = serde_json::from_str(&state.config_selections_json.unwrap()).unwrap();
+    assert_eq!(selections["thought_level"], "high");
+    assert_eq!(selections["verbosity"], "compact");
+    assert!(state.context_usage_json.is_none());
+
+    svc.revoke_acp_anchor_attempt(USER_ID, cid, &second).await.unwrap();
+    let AcpAnchorResetOutcome::AlreadyClearedReattach(active) = svc
+        .begin_acp_anchor_reset(
+            USER_ID,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "original",
+                scope: "conversation",
+                idempotency_key: None,
+                expected: &old,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("same request ID must resume the cleared phase")
+    };
+    assert_eq!((active.anchor_epoch, active.attach_attempt), (1, 4));
+    {
+        let _commit = lock_acp_session_anchor(cid).await;
+        assert!(
+            !acp_repo
+                .compare_and_swap_anchor_for_user(USER_ID, cid, &second, AcpAnchorWrite::Bind("stale"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            acp_repo
+                .compare_and_swap_anchor_for_user(USER_ID, cid, &active, AcpAnchorWrite::Bind("new"))
+                .await
+                .unwrap()
+        );
+    }
+    let repeated = svc
+        .begin_acp_anchor_reset(
+            USER_ID,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "reconnected",
+                scope: "conversation",
+                idempotency_key: Some("main"),
+                expected: &old,
+            },
+        )
+        .await
+        .unwrap();
+    let row = acp_repo.get_for_user(USER_ID, cid).await.unwrap().unwrap();
+    let control = AcpAnchorControl::decode(&row.session_config).unwrap();
+    assert_eq!((control.anchor_epoch, control.active_attach_attempt), (1, 4));
+    assert_eq!(
+        repeated,
+        AcpAnchorResetOutcome::AlreadyBound {
+            new_backend_session_id: "new".into(),
+            ticket: control.ticket(Some("new".into())),
+        }
+    );
+}
+
+#[tokio::test]
+async fn team_aionrs_context_reset_archives_without_acp_session_row_and_supports_revoke() {
+    use aionui_conversation::{AcpAnchorResetRequest, AcpContextResetSupport};
+    use aionui_db::ConversationRowUpdate;
+
+    let (svc, repo, acp_repo) = setup_fork().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let svc = svc.with_data_dir(data_dir.path().to_path_buf());
+
+    let conv = svc
+        .create(
+            USER_ID,
+            serde_json::from_value(json!({
+                "type": "aionrs",
+                "extra": {
+                    "workspace": workspace.path(),
+                    "backend": "aionrs",
+                    "session_mode": "yolo"
+                },
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Seed team binding + fork + usage metadata directly on the conversation row
+    // (teamId/teamAgentSlotId/teamRole are managed by team provisioning, not client create).
+    let mut seeded_extra: serde_json::Value =
+        serde_json::from_str(&repo.get(USER_ID, &conv.id).await.unwrap().unwrap().extra).unwrap();
+    seeded_extra["teamId"] = json!("team-1");
+    seeded_extra["teamAgentSlotId"] = json!("worker-1");
+    seeded_extra["teamRole"] = json!("teammate");
+    seeded_extra["fork"] = json!({
+        "parent_conversation_id": "p1",
+        "parent_message_id": "m1",
+        "parent_session_id": "p1"
+    });
+    seeded_extra["last_token_usage"] = json!({ "totalTokens": 999 });
+    seeded_extra["aionrs_context_usage"] = json!({ "used": 999, "size": 200000 });
+    repo.update(
+        USER_ID,
+        &conv.id,
+        &ConversationRowUpdate {
+            extra: Some(seeded_extra.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Single-chat ACP check still excludes aionrs; team check allows it with zero acp_session row.
+    assert!(!svc.supports_acp_context_reset(USER_ID, &conv.id).await.unwrap());
+    let AcpContextResetSupport::Supported { session_id, control } =
+        svc.inspect_team_context_reset_support(USER_ID, &conv.id).await.unwrap()
+    else {
+        panic!("team aionrs must be supported");
+    };
+    assert!(session_id.is_none());
+    assert!(acp_repo.get_for_user(USER_ID, &conv.id).await.unwrap().is_none());
+
+    let session_file = data_dir
+        .path()
+        .join("aionrs-sessions")
+        .join("sessions")
+        .join(&conv.id)
+        .join("state.json");
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(&session_file, r#"{"id":"old"}"#).unwrap();
+
+    let (transport, rules_sha256, _boot_gen) = svc.prepare_team_context_reset(USER_ID, &conv.id).await.unwrap();
+    assert!(transport.is_none());
+    let expected = control.ticket(None);
+    let ticket = svc
+        .commit_team_context_reset(
+            USER_ID,
+            &conv.id,
+            AcpAnchorResetRequest {
+                request_id: "req-aionrs-1",
+                scope: "team",
+                idempotency_key: Some("req-aionrs-1"),
+                expected: &expected,
+            },
+            None,
+            &rules_sha256,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ticket.anchor_epoch, 1);
+    assert_eq!(ticket.attach_attempt, 1);
+    assert!(!session_file.exists());
+    assert!(
+        data_dir
+            .path()
+            .join("aionrs-sessions")
+            .join(".reset-archive")
+            .join(format!("{}.reset-req-aionrs-1", conv.id))
+            .join("primary/state.json")
+            .is_file()
+    );
+    assert!(acp_repo.get_for_user(USER_ID, &conv.id).await.unwrap().is_none());
+
+    let after_extra: serde_json::Value =
+        serde_json::from_str(&repo.get(USER_ID, &conv.id).await.unwrap().unwrap().extra).unwrap();
+    assert!(after_extra.get("fork").is_none());
+    assert!(after_extra.get("last_token_usage").is_none());
+    assert!(after_extra.get("aionrs_context_usage").is_none());
+    assert_eq!(
+        after_extra["aionrs_context_reset"]["anchor_control"]["active_reset_request_id"],
+        "req-aionrs-1"
+    );
+
+    // Revoking an unbound attempt advances active_attach_attempt without touching acp_session.
+    svc.revoke_acp_anchor_attempt(USER_ID, &conv.id, &ticket).await.unwrap();
+    let AcpContextResetSupport::Supported { control, .. } =
+        svc.inspect_team_context_reset_support(USER_ID, &conv.id).await.unwrap()
+    else {
+        panic!("team aionrs must remain supported");
+    };
+    assert_eq!((control.anchor_epoch, control.active_attach_attempt), (1, 2));
+    assert!(acp_repo.get_for_user(USER_ID, &conv.id).await.unwrap().is_none());
+}

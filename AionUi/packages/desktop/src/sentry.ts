@@ -10,6 +10,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { getOrCreateAnalyticsId } from './process/utils/analyticsId';
+import {
+  readVerifiedIsolatedFileSync,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from './process/utils/isolatedRuntime';
 import { readAutoUpdateDiagnostics } from './process/services/autoUpdateDiagnostics';
 import { collectBackendInstallDiagnostics } from './process/startup/backendInstallDiagnostics';
 import { classifyBackendStartupFailure } from './process/startup/backendStartupFailure';
@@ -413,8 +418,12 @@ type State = { lastReportAt?: number };
 
 function readState(): State {
   try {
-    const p = path.join(app.getPath('userData'), STATE_FILE);
-    return JSON.parse(fs.readFileSync(p, 'utf8')) as State;
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const statePath = path.join(verifiedRoot ?? app.getPath('userData'), STATE_FILE);
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, statePath, { label: 'sentryLogReportStateFile' })
+      : fs.readFileSync(statePath);
+    return raw ? ((JSON.parse(raw.toString('utf8')) as State | null) ?? {}) : {};
   } catch {
     return {};
   }
@@ -422,8 +431,14 @@ function readState(): State {
 
 function writeState(state: State): void {
   try {
-    const p = path.join(app.getPath('userData'), STATE_FILE);
-    fs.writeFileSync(p, JSON.stringify(state), 'utf8');
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const statePath = path.join(verifiedRoot ?? app.getPath('userData'), STATE_FILE);
+    const payload = JSON.stringify(state);
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, statePath, payload, { label: 'sentryLogReportStateFile' });
+    } else {
+      fs.writeFileSync(statePath, payload, 'utf8');
+    }
   } catch {
     // best-effort; failure to persist throttle state is not fatal
   }

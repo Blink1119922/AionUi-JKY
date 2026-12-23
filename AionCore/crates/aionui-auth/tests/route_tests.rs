@@ -4,17 +4,19 @@
 //! T7 (current user), T8 (change password), T9 (refresh token),
 //! T10 (ws token), T11 (QR login).
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use aionui_auth::{
-    AuthIdentityMode, AuthRouterState, CookieConfig, JwtService, QrTokenStore, RefreshCoalescer, SessionRevokedHook,
-    auth_routes, hash_password,
+    AuthIdentityMode, AuthRouterState, CookieConfig, JwtService, QrTokenStore, RUNTIME_TOKEN_HEADER, RefreshCoalescer,
+    RuntimeHelperCaller, SessionRevokedHook, WEB_HOST_PROXY_HEADER, auth_routes, hash_password,
 };
 use aionui_db::{IUserRepository, SqliteUserRepository, UserStatus, init_database_memory};
 
@@ -86,6 +88,138 @@ struct TestContext {
     user_repo: Arc<dyn IUserRepository>,
     qr_token_store: Arc<QrTokenStore>,
     _db: aionui_db::Database,
+}
+
+#[tokio::test]
+async fn webui_auto_session_issues_generation_bound_cookies_without_a_password() {
+    let (app, ctx) = test_app_with_local(true).await;
+    let user = ctx.user_repo.get_primary_webui_user().await.unwrap().unwrap();
+    assert!(user.password_hash.as_deref().is_none_or(str::is_empty));
+    let generation = ctx.user_repo.increment_session_generation(&user.id).await.unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(webui_request("/api/webui/auto-session", Some("127.0.0.1:51000")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookies: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(cookies.len(), 2);
+    for cookie in &cookies {
+        assert!(!cookie.contains("; Secure"));
+        assert!(cookie.contains("; HttpOnly"));
+    }
+    let access = cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix("aionui-session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let refresh = cookies
+        .iter()
+        .find_map(|cookie| cookie.strip_prefix("aionui-refresh="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    for claims in [
+        ctx.jwt_service.verify_access(access).unwrap(),
+        ctx.jwt_service.verify_refresh(refresh).unwrap(),
+    ] {
+        assert_eq!(claims.user_id, user.id);
+        assert_eq!(claims.session_generation, generation);
+    }
+    let current_user = || {
+        Request::builder()
+            .uri("/api/auth/user")
+            .header(header::COOKIE, format!("aionui-session={access}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(current_user()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    ctx.user_repo.increment_session_generation(&user.id).await.unwrap();
+    assert_eq!(
+        app.oneshot(current_user()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+fn webui_request(path: &str, peer: Option<&str>) -> Request<Body> {
+    let mut request = Request::post(path).body(Body::empty()).unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    }
+    request
+}
+
+#[tokio::test]
+async fn webui_management_requires_a_direct_loopback_owner() {
+    let (app, _) = test_app_with_local(true).await;
+    let loopback = Some("[::1]:51000");
+    for path in [
+        "/api/webui/auto-session",
+        "/api/webui/change-password",
+        "/api/webui/change-username",
+        "/api/webui/reset-password",
+        "/api/webui/generate-qr-token",
+    ] {
+        let mut proxy = webui_request(path, loopback);
+        proxy.headers_mut().insert(WEB_HOST_PROXY_HEADER, "".parse().unwrap());
+        let mut helper = webui_request(path, loopback);
+        helper.headers_mut().insert(RUNTIME_TOKEN_HEADER, "".parse().unwrap());
+        let mut helper_caller = webui_request(path, loopback);
+        helper_caller.extensions_mut().insert(RuntimeHelperCaller {
+            user_id: "user".into(),
+            conversation_id: "conversation".into(),
+        });
+        for request in [
+            proxy,
+            helper,
+            helper_caller,
+            webui_request(path, Some("192.0.2.50:51000")),
+            webui_request(path, None),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+    let response = app
+        .clone()
+        .oneshot(webui_request("/api/webui/generate-qr-token", loopback))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut browser = webui_request("/api/webui/auto-session", loopback);
+    browser
+        .headers_mut()
+        .insert(header::ORIGIN, "https://example.test".parse().unwrap());
+    assert_eq!(app.oneshot(browser).await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn webui_auto_session_rejects_non_local_and_aionpro_modes() {
+    for (local, aionpro) in [(false, false), (true, true)] {
+        let (app, _) = test_app_with_options_and_hook(local, None, aionpro, None).await;
+        let response = app
+            .oneshot(webui_request("/api/webui/auto-session", Some("127.0.0.1:51000")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
 }
 
 /// Helper: create a test user with known credentials.

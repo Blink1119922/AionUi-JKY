@@ -286,10 +286,12 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-test".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -314,10 +316,12 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
         }
         self.requests.lock().unwrap().push(request.clone());
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-recorded".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -676,7 +680,12 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
         })
     }
 
-    async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), aionui_team::TeamError> {
+    async fn save_acp_runtime_mode(
+        &self,
+        conversation_id: &str,
+        mode: &str,
+        _expected: Option<&aionui_db::AcpAnchorTicket>,
+    ) -> Result<(), aionui_team::TeamError> {
         self.patch_runtime_config(conversation_id, serde_json::json!({ "session_mode": mode }))
             .await
     }
@@ -723,7 +732,7 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
         conversation_id: &str,
         option_id: &str,
         request: SetConfigOptionRequest,
-    ) -> Result<SetConfigOptionResponse, aionui_team::TeamError> {
+    ) -> Result<(SetConfigOptionResponse, Option<aionui_db::AcpAnchorTicket>), aionui_team::TeamError> {
         self.config_option_calls.lock().unwrap().push((
             conversation_id.to_owned(),
             option_id.to_owned(),
@@ -739,10 +748,35 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
                 description: None,
             });
         }
-        Ok(SetConfigOptionResponse {
-            confirmation: ConfigOptionConfirmation::PendingNextTurn,
-            config_options: Some(options),
-        })
+        Ok((
+            SetConfigOptionResponse {
+                confirmation: ConfigOptionConfirmation::PendingNextTurn,
+                config_options: Some(options),
+            },
+            None,
+        ))
+    }
+
+    async fn inspect_context_reset_support(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<aionui_api_types::ContextResetDiagnostic>, aionui_team::TeamError> {
+        use aionui_api_types::ContextResetDiagnostic;
+        let row = self
+            .repo
+            .get(user_id, conversation_id)
+            .await?
+            .ok_or_else(|| aionui_team::TeamError::AgentNotFound(conversation_id.to_owned()))?;
+        if !matches!(row.r#type.as_str(), "acp" | "antigravity") {
+            return Ok(Some(ContextResetDiagnostic::UnsupportedAgentType));
+        }
+        let has_anchor = self
+            .repo
+            .get_extra(conversation_id)
+            .and_then(|extra| extra.get("mock_has_acp_session").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        Ok((!has_anchor).then_some(ContextResetDiagnostic::MissingAcpSessionRow))
     }
 
     async fn warmup_agent_process(
@@ -798,6 +832,7 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
                 belongs_to_team: team.is_some(),
                 session_id: None,
                 session_snapshot: None,
+                anchor_ticket: None,
             })),
         };
         task_manager
@@ -1622,6 +1657,7 @@ fn test_acp_build_options(conversation_id: String, workspace: String) -> BuildTa
             belongs_to_team: false,
             session_id: None,
             session_snapshot: None,
+            anchor_ticket: None,
         })),
     })
 }
@@ -3147,7 +3183,7 @@ async fn create_team_without_workspace_uses_leader_auto_workspace_for_all_initia
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(!got.workspace.trim().is_empty(), "teams.workspace must be set");
     assert!(
-        got.workspace.contains("/conversations/acp-temp-"),
+        got.workspace.replace('\\', "/").contains("/conversations/acp-temp-"),
         "unexpected auto workspace: {}",
         got.workspace
     );
@@ -5573,6 +5609,7 @@ async fn add_agent_uses_team_temp_workspace_when_team_and_leader_workspaces_are_
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(
         got.workspace
+            .replace('\\', "/")
             .contains(&format!("/conversations/team-temp-{}", created.id)),
         "unexpected team temp workspace: {}",
         got.workspace
@@ -5687,6 +5724,7 @@ async fn add_agent_continues_when_team_temp_leader_patch_fails() {
     let got = svc.get_team("user1", &created.id).await.unwrap();
     assert!(
         got.workspace
+            .replace('\\', "/")
             .contains(&format!("/conversations/team-temp-{}", created.id))
     );
     let added_extra = conv_repo.get_extra(&added.conversation_id).unwrap();
@@ -7071,7 +7109,7 @@ async fn dispose_all_cleans_up_sessions() {
     svc.ensure_session("user1", &t1.id).await.unwrap();
     svc.ensure_session("user1", &t2.id).await.unwrap();
 
-    svc.dispose_all();
+    svc.dispose_all().await;
 
     // After dispose, sessions are cleaned up.
     assert!(svc.get_session_scheduler(&t1.id).is_none());

@@ -113,7 +113,10 @@ async fn resolve_and_validate_command(command: &str) -> Result<PathBuf, ProbeFai
     Ok(path)
 }
 
-async fn validate_version_with_timeout(path: &std::path::Path, budget: Duration) -> Result<ProbeSuccess, ProbeFailure> {
+pub(crate) async fn validate_version_with_timeout(
+    path: &std::path::Path,
+    budget: Duration,
+) -> Result<ProbeSuccess, ProbeFailure> {
     let mut command = Builder::clean_cli(path);
     command.arg("--version");
 

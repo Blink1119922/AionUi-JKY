@@ -1,0 +1,181 @@
+{
+  "title": "Background Tasks",
+  "description": "Monitor and manage local maintenance and daemon tasks independently from AI scheduled prompts.",
+  "addTask": "Add Background Task",
+  "resetSeed": "Restore Presets",
+  "overallStatus": "Overall Status",
+  "stale": "Stale",
+  "lastUpdated": "Updated {{time}}",
+  "autoRefresh": "Auto refresh",
+  "autoRefreshOff": "Off",
+  "everyMinutes": "Every {{minutes}} min",
+  "refreshing": "Refreshing...",
+  "loading": "Loading...",
+  "lastRun": "Last run",
+  "nextRun": "Next scheduled",
+  "emptyTasks": "No background tasks configured yet.",
+  "emptyFiltered": "No background tasks match the selected status filter.",
+  "readOnlyMonitor": "Monitor only (no control actions bound)",
+  "readOnlyOnDemand": "On-demand monitor only (no start/stop actions)",
+  "readOnlyTooltip": "This task is configured for read-only health monitoring and troubleshooting without one-click start/stop.",
+  "filters": {
+    "all": "All"
+  },
+  "levels": {
+    "red": "Critical",
+    "yellow": "Warning",
+    "green": "Healthy",
+    "inactive": "Inactive"
+  },
+  "modes": {
+    "scheduled": "Scheduled",
+    "resident": "Resident",
+    "onDemand": "On demand"
+  },
+  "sider": {
+    "countRed": "{{count}} critical",
+    "countYellow": "{{count}} warning",
+    "countGreen": "{{count}} healthy",
+    "countInactive": "{{count}} inactive",
+    "allHealthy": "All active background tasks are healthy.",
+    "allInactive": "No active background tasks are currently running.",
+    "loadFailed": "Failed to read background task status.",
+    "clickToView": "Click to open background task monitor."
+  },
+  "actions": {
+    "runNow": "Run Now",
+    "pause": "Pause",
+    "resume": "Enable",
+    "edit": "Edit",
+    "detailAndTroubleshoot": "Details & Troubleshoot",
+    "actionSuccess": "{{task}}: {{action}} completed."
+  },
+  "confirmModal": {
+    "title": "Confirm Action",
+    "subtitle": "Please review the impact before running \"{{action}}\" on \"{{task}}\":",
+    "confirmAction": "Confirm {{action}}",
+    "defaultWarning": "This action may affect a running background task. Continue?",
+    "currentState": "Current state"
+  },
+  "deleteModal": {
+    "title": "Delete Background Task",
+    "content": "Delete \"{{name}}\" ({{id}}) from the background task registry? This only removes its monitor entry.",
+    "success": "Deleted \"{{name}}\".",
+    "failed": "Failed to delete background task."
+  },
+  "resetSeedModal": {
+    "title": "Restore Default Presets",
+    "content": "This will restore any missing default preset tasks while keeping all of your custom tasks untouched.",
+    "success": "Default preset background tasks restored.",
+    "failed": "Failed to restore default presets."
+  },
+  "detail": {
+    "title": "Background Task Details",
+    "troubleshoot": "Troubleshoot in Chat",
+    "copyDiagnostic": "Copy Diagnostic Summary",
+    "copySuccess": "Diagnostic summary copied.",
+    "copyFailed": "Failed to copy diagnostic summary.",
+    "loadFailed": "Failed to load full task details.",
+    "alerts": "Alerts",
+    "noAlerts": "No active alerts.",
+    "probes": "Probe Results",
+    "scheduledTasks": "Scheduled Task Snapshots",
+    "recentRuns": "Recent Control Runs",
+    "noRuns": "No recent control actions recorded.",
+    "rawDetails": "Diagnostic Details",
+    "spec": "Task Specification",
+    "emptySection": "No data available.",
+    "exitCode": "Last result",
+    "runSuccess": "Succeeded",
+    "runFailed": "Failed",
+    "runStarted": "Started"
+  },
+  "diagnostic": {
+    "heading": "Background Task Diagnostic",
+    "taskId": "Task ID",
+    "level": "Health Level",
+    "status": "Status",
+    "mode": "Mode",
+    "summary": "Summary",
+    "troubleshootIntro": "Please help me diagnose this background task issue based on the sanitized snapshot below:",
+    "troubleshootFooter": "Please analyze the likely root cause and suggest safe verification or recovery steps."
+  },
+  "editor": {
+    "createTitle": "Add Background Task",
+    "editTitle": "Edit Background Task",
+    "formMode": "Guided Form",
+    "jsonMode": "Advanced JSON",
+    "formatJson": "Format JSON",
+    "jsonHint": "Edit the full BackgroundTaskSpec JSON directly. Required fields: id, name, probes.",
+    "probeSection": "Primary Health Probe",
+    "extraProbesNotice": "This task also has {{count}} additional probe(s) preserved automatically. Switch to Advanced JSON to edit all probes.",
+    "actionsSection": "Control Actions (Optional)",
+    "createSuccess": "Added background task \"{{name}}\".",
+    "updateSuccess": "Updated background task \"{{name}}\".",
+    "saveFailed": "Failed to save background task.",
+    "fields": {
+      "id": "Task ID",
+      "name": "Task Name",
+      "description": "Description",
+      "mode": "Mode",
+      "enabled": "Enabled",
+      "program": "Program",
+      "args": "Arguments (one per line)",
+      "cwd": "Working Directory (optional)",
+      "timeoutMs": "Timeout (ms)",
+      "scheduledTasks": "Task Paths (one per line)",
+      "folder": "Task Folder (optional)",
+      "namePrefix": "Name Prefix (optional)",
+      "cronJobId": "Cron Job ID (optional)",
+      "cronNameContains": "Cron Name Contains",
+      "filePath": "Target File / Directory Path",
+      "maxAgeMinutes": "Max Age (minutes)",
+      "reportSource": "Shared Report Source",
+      "reportSelectId": "Select ID"
+    },
+    "placeholders": {
+      "name": "e.g. Nightly Backup Check",
+      "description": "Briefly explain what this task monitors",
+      "confirmWarning": "Optional confirmation warning shown before executing this action"
+    },
+    "probeKinds": {
+      "command": "Custom Command (JSON)",
+      "scheduledTask": "Windows Scheduled Task",
+      "aionuiCron": "AionUi Cron Job",
+      "fileFreshness": "File Freshness",
+      "reportSelect": "Shared Report Select"
+    },
+    "actionKinds": {
+      "none": "Not bound",
+      "scheduledTask": "Windows Scheduled Task",
+      "aionuiCron": "AionUi Cron Job",
+      "command": "Custom Command"
+    },
+    "errors": {
+      "invalidJson": "Invalid JSON syntax. Please check brackets, quotes, and commas.",
+      "invalidObject": "Task specification must be a JSON object.",
+      "missingId": "Task ID is required.",
+      "missingName": "Task name is required.",
+      "missingProbes": "At least one health probe is required.",
+      "missingProgram": "Probe program is required.",
+      "missingFilePath": "File path is required for file freshness probe.",
+      "missingReportSelect": "Both report source and select ID are required.",
+      "missingScheduledTarget": "Provide at least one task path, folder, or name prefix.",
+      "missingCronTarget": "Provide a Cron Job ID or a name match keyword.",
+      "missingActionProgram": "Command action requires a program path."
+    },
+    "commandCliHint": "To register a custom command probe or action, run the local CLI:",
+    "existingCommandReadOnly": "Existing custom command configuration is kept read-only in the UI; you can still update basic fields safely.",
+    "reloadLatest": "Reload latest"
+  },
+  "errors": {
+    "alreadyRunning": "This task is already running. Please wait until it finishes.",
+    "actionNotBound": "This control action is not bound for the task.",
+    "isolatedForbidden": "Host task control is disabled in isolated test runtime.",
+    "revisionConflict": "Task registry was updated elsewhere. Refresh and try again.",
+    "actionFailed": "Action failed.",
+    "loadFailed": "Unable to load background task status.",
+    "refreshFailedCached": "Refresh failed; showing the last known status.",
+    "commandRequiresLocalCli": "Custom command tasks must be registered via the local CLI: aioncore config background-tasks add --spec <file.json>"
+  }
+}

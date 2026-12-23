@@ -57,3 +57,14 @@ pub enum TurnCancelCause {
 pub trait OnConversationTurnCancelled: Send + Sync {
     async fn on_turn_cancelled(&self, user_id: &str, conversation_id: &str, turn_id: &str, cause: TurnCancelCause);
 }
+
+/// Notified when a non-team-scheduled conversation turn completes (for example,
+/// a user directly triggering `/compact` outside the team event loop) or when
+/// an out-of-turn compaction milestone arrives on the background stream.
+///
+/// Hooks run sequentially in registration order; failures must be logged inside
+/// the hook and never propagated.
+#[async_trait]
+pub trait OnConversationCompactionObserved: Send + Sync {
+    async fn on_compaction_observed(&self, user_id: &str, conversation_id: &str, compaction_delta: u64);
+}

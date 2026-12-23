@@ -1,0 +1,266 @@
+{
+  "schemaVersion": 1,
+  "revision": 4,
+  "updatedAt": "2026-12-17T14:07:18Z",
+  "sources": {
+    "jky_bg_status": {
+      "program": "python",
+      "args": [
+        "-I",
+        "-B",
+        "-X",
+        "utf8",
+        "J:\\ExampleWorkspace\\L\\ExampleProject\\scripts\\bg_status.py",
+        "--json",
+        "--no-aionui-cli"
+      ],
+      "timeoutMs": 30000
+    }
+  },
+  "tasks": [
+    {
+      "id": "dream_consolidation",
+      "name": "夜间梦境整编",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "dream_consolidation"
+        },
+        {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AISharedMemory\\DreamConsolidation"
+          ]
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AISharedMemory\\DreamConsolidation"
+          ],
+          "confirmWarning": "立即开始本次梦境整编？"
+        },
+        "pause": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AISharedMemory\\DreamConsolidation"
+          ]
+        },
+        "resume": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AISharedMemory\\DreamConsolidation"
+          ]
+        }
+      }
+    },
+    {
+      "id": "jky_backup",
+      "name": "自动备份",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "jky_backup"
+        },
+        {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\JKYBackup\\DailyCollect"
+          ]
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\JKYBackup\\DailyCollect"
+          ]
+        },
+        "pause": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\JKYBackup\\DailyCollect"
+          ]
+        },
+        "resume": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\JKYBackup\\DailyCollect"
+          ]
+        }
+      }
+    },
+    {
+      "id": "backup_auto_cleanup",
+      "name": "备份自动清理",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "backup_auto_cleanup"
+        },
+        {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\BackupAutoCleanup"
+          ]
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\BackupAutoCleanup"
+          ],
+          "confirmWarning": "立即按现有清理规则清理备份？"
+        },
+        "pause": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\BackupAutoCleanup"
+          ]
+        },
+        "resume": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\BackupAutoCleanup"
+          ]
+        }
+      }
+    },
+    {
+      "id": "aionui_cli_auto_update",
+      "name": "CLI 自动更新",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "aionui_cli_auto_update"
+        },
+        {
+          "kind": "aionui_cron",
+          "jobId": "cron_01a227be-cb49-7b33-9b72-8e0f7dfd883a",
+          "nameContains": "CLI 自动更新"
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "aionui_cron",
+          "jobId": "cron_01a227be-cb49-7b33-9b72-8e0f7dfd883a",
+          "nameContains": "CLI 自动更新"
+        },
+        "pause": {
+          "kind": "aionui_cron",
+          "jobId": "cron_01a227be-cb49-7b33-9b72-8e0f7dfd883a",
+          "nameContains": "CLI 自动更新"
+        },
+        "resume": {
+          "kind": "aionui_cron",
+          "jobId": "cron_01a227be-cb49-7b33-9b72-8e0f7dfd883a",
+          "nameContains": "CLI 自动更新"
+        }
+      }
+    },
+    {
+      "id": "touliu_hub",
+      "name": "抖音投流调度中枢",
+      "mode": "on_demand",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "touliu_hub"
+        }
+      ],
+      "actions": {}
+    },
+    {
+      "id": "test_health_nightly",
+      "name": "夜间测试体检",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "test_health"
+        },
+        {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\TestHealthNightly"
+          ]
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\TestHealthNightly"
+          ],
+          "confirmWarning": "立即执行一次夜间全量 Rung 3 与测试健康体检（遇在途重锁将限时等待或礼让）？"
+        },
+        "pause": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\TestHealthNightly"
+          ]
+        },
+        "resume": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\TestHealthNightly"
+          ]
+        }
+      }
+    },
+    {
+      "id": "periodic_governance_retro",
+      "name": "周期治理与回顾",
+      "mode": "scheduled",
+      "probes": [
+        {
+          "kind": "report_select",
+          "source": "jky_bg_status",
+          "selectId": "periodic_governance_retro"
+        },
+        {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\DailyGovernanceCheck",
+            "\\AIMaintenance\\WeeklyGovernanceRetro"
+          ]
+        }
+      ],
+      "actions": {
+        "runNow": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\DailyGovernanceCheck"
+          ],
+          "confirmWarning": "立即运行每日治理体检（零大模型额度；命中阈值且过 48h 冷却时自动唤醒深度回顾）？"
+        },
+        "pause": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\DailyGovernanceCheck",
+            "\\AIMaintenance\\WeeklyGovernanceRetro"
+          ]
+        },
+        "resume": {
+          "kind": "scheduled_task",
+          "tasks": [
+            "\\AIMaintenance\\DailyGovernanceCheck",
+            "\\AIMaintenance\\WeeklyGovernanceRetro"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,4 +1,6 @@
 {
+  "notFound": "تیم یافت نشد یا دسترسی ندارید.",
+  "loadError": "بارگیری تیم ناموفق بود.",
   "sider": {
     "title": "تیم‌ها",
     "createTeam": "تیم جدید",
@@ -18,7 +20,11 @@
     "deleteSuccess": "تیم حذف شد",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "علامت‌گذاری همه به‌عنوان دیده‌شده",
+    "unreadCompleted": "تکمیل شد، دیده‌نشده",
+    "unreadFailed": "ناموفق، دیده‌نشده",
+    "unreadCancelled": "متوقف شد، دیده‌نشده"
   },
   "newAgent": "عامل جدید",
   "noMessages": "هنوز پیامی وجود ندارد.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "درایور اجرا",
+    "modelLabel": "مدل",
+    "modelAuto": "خودکار (پیش‌فرض)",
+    "driverAssistantDefault": "پیش‌فرض دستیار ({{driver}})",
+    "driverAssistantDefaultPlain": "پیش‌فرض دستیار"
   },
   "removeAgent": {
     "confirmTitle": "حذف عضو تیم",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "افزودن به تیم"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "راه‌اندازی معاون {{name}} ناموفق بود",
+    "deputySuffix": " (معاون)"
   },
   "reorderMember": "برای تغییر ترتیب عضو بکشید",
   "interruptAndSend": "توقف و ارسال",
@@ -143,15 +157,23 @@
       "confirmContent": "نشست فعلی عامل متوقف می‌شود و با پیام بعدی یک نشست پشتیبان جدید ساخته خواهد شد. تاریخچه گفتگو، وظایف، فایل‌ها، مدل و تنظیمات عضو حفظ می‌شوند، اما عامل دیگر زمینه استدلال نشست قبلی را نخواهد داشت.",
       "confirm": "شروع زمینه جدید",
       "success": "برای {{memberName}} زمینه جدید آغاز شد.",
+      "dormantSuccess": "زمینه قبلی برای {{memberName}} پاک شد. در بیدار شدن بعدی با زمینه جدید آغاز می‌شود.",
       "partialSuccess": "زمینه {{memberName}} بازنشانی شد، اما عامل دوباره راه‌اندازی نشد. از «تلاش دوباره برای شروع» استفاده کنید.",
       "notApplied": "زمینه جدید آغاز نشد. زمینه فعلی حفظ شد.",
-      "failed": "شروع زمینه جدید ناموفق بود. دوباره تلاش کنید."
-    }
+      "failed": "شروع زمینه جدید ناموفق بود. دوباره تلاش کنید.",
+      "leaderConfirmTitle": "برای رهبر تیم {{memberName}} زمینه جدید آغاز شود؟",
+      "leaderConfirmContent": "یک اتصال زمینه تازه برای رهبر تیم ایجاد می‌کند. تاریخچه گفتگو، وظایف، تنظیمات اعضا، مدل انتخابی و فضای کاری حفظ می‌شوند، اما حافظه استدلال نشست قبلی پاک می‌شود."
+    },
+    "leaderResetTitle": "شروع زمینه جدید برای رهبر تیم",
+    "leaderResetTooltip": "شروع زمینه جدید برای رهبر تیم (تاریخچه گفتگو، وظایف و تنظیمات حفظ می‌شوند)",
+    "leaderUnsupportedTooltip": "شروع زمینه جدید برای این رهبر تیم پشتیبانی نمی‌شود (فقط رهبران Antigravity، Codex و Claude)."
   },
   "systemNotice": {
     "sender": "تیم",
     "contextResetSuccess": "برای {{memberName}} زمینه جدید آغاز شد.",
-    "contextResetRuntimeFailed": "زمینه {{memberName}} بازنشانی شد، اما عامل دوباره راه‌اندازی نشد."
+    "contextResetDormant": "زمینه قبلی برای {{memberName}} به‌صورت بی‌صدا پاک شد (در حالت خواب؛ در بیدار شدن بعدی تازه آغاز می‌شود).",
+    "contextResetRuntimeFailed": "زمینه {{memberName}} بازنشانی شد، اما عامل دوباره راه‌اندازی نشد.",
+    "contextResetAutoIdle": "زمینه قبلی {{memberName}} در ساعت {{time}} پس از {{hours}} ساعت بی‌کاری به‌طور خودکار پاک شد (در حالت خواب؛ در بیداری بعدی تازه آغاز می‌شود)."
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "پیام",
       "idle_notification": "اعلان بی‌کاری",
       "shutdown_request": "درخواست توقف"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "ماژول قبلی «{{subject}}» تکمیل شد. پیش از شروع ماژول بعدی، زمینه جدید را شروع کنید.",
+    "awaitingResetGeneric": "وظیفه ماژول قبلی تکمیل شده است. پیش از شروع ماژول بعدی، زمینه جدید را شروع کنید.",
+    "startNewContext": "شروع زمینه جدید",
+    "tabAwaitingResetTooltip": "ماژول قبلی تکمیل شد — پیشنهاد می‌شود زمینه جدید شروع کنید",
+    "compactionYellowBanner": "فشرده‌سازی زمینه تاکنون {{count}} بار فعال شده است. روی تکمیل و ادغام ماژول فعلی تمرکز کنید و پس از بستن آن، زمینه جدید شروع کنید (همکاری فعلی ماژول قطع نخواهد شد).",
+    "tabCompactionYellowTooltip": "{{count}} بار فشرده‌سازی زمینه — روی تکمیل ماژول فعلی تمرکز کنید و پس از بستن آن زمینه جدید شروع کنید",
+    "compactionYellowBannerDeputy": "فشرده‌سازی زمینه تاکنون {{count}} بار فعال شده است (معاون رهبر تیم به‌صورت خودکار با پایان هر ماژول زمینه را بازنشانی نمی‌کند). در پایان موج فعلی یک سند تحویل ذخیره کنید و سپس زمینه جدید شروع کنید.",
+    "tabCompactionYellowTooltipDeputy": "{{count}} بار فشرده‌سازی زمینه — در پایان موج فعلی سند تحویل ذخیره کنید و سپس زمینه جدید شروع کنید",
+    "compactionYellowBannerLeader": "فشرده‌سازی زمینه تاکنون {{count}} بار فعال شده است. در مرز مرحله یا نقطه عطف یک سند تحویل ذخیره کنید و سپس زمینه جدید شروع کنید.",
+    "tabCompactionYellowTooltipLeader": "{{count}} بار فشرده‌سازی زمینه — در مرز مرحله سند تحویل ذخیره کنید و سپس زمینه جدید شروع کنید",
+    "autoResetBlockedMissingPath": "نشانگر تحویل بدون مسیر معتبر فایل .md شناسایی شد؛ زمینه فعلی حفظ شد. مسیر را وارد کرده و زمینه جدید را شروع کنید.",
+    "autoResetBlockedAmbiguousPaths": "چند مسیر متناقض برای فایل تحویل شناسایی شد؛ زمینه فعلی حفظ شد. مسیر را تأیید کرده و زمینه جدید را شروع کنید.",
+    "autoResetBlockedUnreadableFile": "فایل تحویل مشخص‌شده یافت نشد یا قابل خواندن نیست؛ زمینه فعلی حفظ شد. مسیر را بررسی کرده و زمینه جدید را شروع کنید.",
+    "autoResetBlockedAction": "تعیین فایل تحویل و شروع زمینه جدید",
+    "leaderAutoIdleResetBanner": "در ساعت {{time}} پس از {{hours}} ساعت بی‌کاری به‌طور خودکار زمینه جدید آغاز شد"
+  },
+  "driver": {
+    "customRuleBadge": "قانون"
+  },
+  "switchDriver": {
+    "actionTitle": "تغییر درایور…",
+    "actionDescription": "تغییر درایور در همان جایگاه با حفظ تاریخچه گفتگو و وظایف.",
+    "unsupportedTooltip": "تغییر درایور درجا فقط برای جایگاه‌های Codex، Antigravity و Claude پشتیبانی می‌شود.",
+    "modalTitle": "تغییر درایور برای {{memberName}}",
+    "preservedHint": "حفظ می‌شود: شناسه جایگاه، مالکیت وظایف و تمام تاریخچه گفتگوی قابل مشاهده.",
+    "freshSessionHint": "تغییر می‌کند: درایور مقصد یک نشست مدل تازه آغاز می‌کند. در صورت نیاز مسیر فایل handoff را زیر وارد کنید.",
+    "targetDriverLabel": "درایور مقصد",
+    "currentDriverLabel": "فعلی: {{driver}}",
+    "currentBadge": "فعلی",
+    "handoffLabel": "مسیر فایل handoff (اختیاری)",
+    "handoffPlaceholder": "مثلاً .scratch/handoff.md",
+    "handoffHint": "فایل Markdown تحویل اختیاری برای خواندن در اولین نوبت نشست جدید.",
+    "confirm": "تغییر درایور",
+    "interruptAndSwitch": "توقف نوبت فعلی و تغییر",
+    "busyConfirmMessage": "این جایگاه در حال اجرای یک نوبت است. آیا نوبت فعلی متوقف و درایور تغییر یابد؟",
+    "rolledBackMessage": "تغییر درایور ناموفق بود و جایگاه به‌طور خودکار به {{driver}} بازگردانده شد. تاریخچه و وظایف سالم هستند.",
+    "unsupportedMessage": "تغییر درایور درجا برای درایور انتخاب‌شده پشتیبانی نمی‌شود.",
+    "failedMessage": "تغییر درایور ناموفق بود. لطفاً تنظیمات را بررسی کرده و دوباره تلاش کنید.",
+    "unchangedNotice": "{{memberName}} هم‌اکنون روی {{driver}} اجرا می‌شود.",
+    "switchedNotice": "{{memberName}} به‌صورت درجا از {{fromDriver}} به {{toDriver}} تغییر یافت.",
+    "switchedWithConflictsNotice": "{{memberName}} از {{fromDriver}} به {{toDriver}} تغییر یافت. تداخل‌های بررسی: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "اعمال آخرین قوانین دستیار",
+    "applyLatestShort": "اعمال قوانین",
+    "applyDescription": "اعمال آخرین قوانین دستیار در نوبت بعدی بدون ریست کردن زمینه.",
+    "staleMenuDescription": "قوانین دستیار به‌روزرسانی شده است. بدون ریست زمینه اعمال کنید.",
+    "staleTooltip": "به‌روزرسانی قوانین دستیار موجود است",
+    "pendingDeliveryDescription": "آخرین قوانین در صف است و در نوبت بعدی اعمال می‌شود.",
+    "syncAll": "همگام‌سازی قوانین تیم",
+    "syncAllTooltip": "اعمال آخرین قوانین دستیار برای همه جایگاه‌های تیم بدون قطع زمینه.",
+    "slotApplied": "آخرین قوانین دستیار برای {{memberName}} اعمال شد (از نوبت بعدی مؤثر است).",
+    "slotUnchanged": "{{memberName}} هم‌اکنون از آخرین قوانین استفاده می‌کند.",
+    "slotSkippedNoAssistant": "{{memberName}} رد شد: دستیاری متصل نیست.",
+    "slotSkippedAssistantDeleted": "{{memberName}} رد شد: دستیار متصل حذف شده است.",
+    "teamSummary": "قوانین تیم همگام شد: {{applied}} اعمال شد (نوبت بعدی)، {{unchanged}} بدون تغییر، {{skipped}} رد شد.",
+    "applyFailed": "اعمال آخرین قوانین دستیار ناموفق بود."
+  },
+  "deputy": {
+    "badge": "معاون",
+    "badgeShort": "م",
+    "badgeTooltip": "معاون رهبر تیم",
+    "setAction": "تعیین به‌عنوان معاون رهبر",
+    "setDescription": "کارهای روزانه را هماهنگ می‌کند و نقاط عطف کلیدی را به رهبر تیم گزارش می‌دهد.",
+    "unsetAction": "لغو نقش معاون رهبر",
+    "unsetDescription": "به عضو عادی بازمی‌گردد؛ گزارش‌های روزانه دوباره به رهبر تیم ارسال می‌شود.",
+    "replaceConfirmTitle": "تغییر معاون رهبر",
+    "replaceConfirmContent": "در حال حاضر {{currentName}} معاون رهبر است. آیا معاون رهبر به {{nextName}} تغییر کند؟ {{currentName}} به عضو عادی بازمی‌گردد.",
+    "replaceConfirmOk": "تغییر معاون",
+    "setSuccess": "{{memberName}} به‌عنوان معاون رهبر تعیین شد.",
+    "replaceSuccess": "معاون رهبر به {{memberName}} تغییر یافت ({{previousName}} به عضو عادی بازگشت).",
+    "unsetSuccess": "نقش معاون رهبر از {{memberName}} برداشته شد.",
+    "errorAwaitingReset": "{{memberName}} پس از تکمیل ماژول در انتظار زمینه جدید است. پیش از تعیین به‌عنوان معاون، ابتدا زمینه جدید شروع کنید.",
+    "errorTargetInvalid": "این عضو نمی‌تواند معاون رهبر شود (ممکن است رهبر تیم باشد، وجود نداشته باشد یا در حال حذف باشد).",
+    "errorFailed": "به‌روزرسانی معاون رهبر ناموفق بود. لطفاً دوباره تلاش کنید."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "تنظیمات بازنشانی خودکار تیم",
+    "menuDescription": "سیاست بازنشانی خودکار زمینه هنگام بی‌کاری را برای رهبر این تیم پیکربندی کنید.",
+    "modalTitle": "تنظیمات بازنشانی خودکار رهبر تیم",
+    "modalHint": "فقط زمانی که کل تیم بی‌کار است و پیام خوانده‌نشدهٔ بیدارکننده‌ای ندارد، زمینه قبلی رهبر تیم را در حالت خواب بدون مصرف توکن LLM پاک می‌کند. تاریخچه گفتگو و وظایف حفظ می‌شوند.",
+    "unsupportedNotice": "درایور فعلی رهبر تیم (Aion CLI یا درایور پشتیبانی‌نشده) از بازنشانی خودکار هنگام بی‌کاری پشتیبانی نمی‌کند. فقط رهبران Antigravity، Codex و Claude پشتیبانی می‌شوند.",
+    "modeLabel": "حالت سیاست",
+    "modeInherit": "پیروی از تنظیم سراسری",
+    "modeInheritDesc": "از سیاست پیش‌فرض تنظیم‌شده در تنظیمات سیستم پیروی می‌کند.",
+    "globalEnabledSummary": "سراسری: فعال · {{hours}} ساعت",
+    "globalDisabledSummary": "سراسری: خاموش",
+    "modeDisabled": "غیرفعال برای این تیم",
+    "modeDisabledDesc": "هرگز زمینه رهبر این تیم را هنگام بی‌کاری به‌طور خودکار پاک نکن.",
+    "modeCustom": "سفارشی برای این تیم",
+    "modeCustomDesc": "بازنشانی خودکار هنگام بی‌کاری را با آستانه ساعتی و محافظ وظایف سفارشی برای این تیم فعال کن.",
+    "idleHours": "آستانه بی‌کاری",
+    "idleHoursHint": "عدد صحیح بین ۱ تا ۷۲۰ ساعت وارد کنید.",
+    "hoursSuffix": "ساعت",
+    "requireNoActiveTasks": "فقط هنگام نبود وظیفه فعال بازنشانی شود",
+    "requireNoActiveTasksDesc": "تا زمانی که وظیفه در انتظار یا در حال انجام وجود دارد، بازنشانی خودکار انجام نشود.",
+    "save": "ذخیره",
+    "saveSuccess": "تنظیمات بازنشانی خودکار رهبر تیم ذخیره شد.",
+    "saveFailed": "ذخیره تنظیمات بازنشانی خودکار رهبر تیم ناموفق بود.",
+    "loadFailed": "بارگذاری تنظیمات بازنشانی خودکار رهبر تیم ناموفق بود."
+  },
+  "notification": {
+    "runCompleted": "تیم کار را به پایان رساند",
+    "runCompletedNamed": "«{{name}}» کار را به پایان رساند",
+    "runFailed": "اجرای تیم با خطا مواجه شد",
+    "runFailedNamed": "اجرای «{{name}}» با خطا مواجه شد",
+    "runCancelled": "اجرای تیم متوقف شد",
+    "runCancelledNamed": "«{{name}}» متوقف شد"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "اعلان‌های بین‌تیمی",
+    "siderTooltip": "اعلان‌های بین‌تیمی: {{unread}} خوانده‌نشده · {{pending}} در صف · {{failed}} ناموفق",
+    "siderTooltipStale": "اعلان‌های بین‌تیمی (منقضی): {{unread}} خوانده‌نشده · {{pending}} در صف · {{failed}} ناموفق",
+    "siderStaleTooltip": "به‌روزرسانی اعلان‌های بین‌تیمی ناموفق بود. داده کش‌شده نمایش داده می‌شود؛ برای تلاش مجدد کلیک کنید.",
+    "countUnread": "{{count}} خوانده‌نشده",
+    "countPending": "{{count}} در صف",
+    "countFailed": "{{count}} ناموفق",
+    "persisted": "ذخیره‌شده",
+    "markRead": "علامت به‌عنوان خوانده‌شده",
+    "markReadFailed": "علامت‌گذاری اعلان بین‌تیمی به‌عنوان خوانده‌شده ناموفق بود. دوباره تلاش کنید.",
+    "read": "خوانده‌شده",
+    "unread": "خوانده‌نشده",
+    "fromTeam": "از {{source}}",
+    "resource": "منبع: {{resource}}",
+    "coordRef": "ثبت #{{id}}",
+    "acceptedAt": "پذیرش {{time}}",
+    "startedAt": "شروع {{time}}",
+    "readAt": "خواندن {{time}}",
+    "staleBanner": "به‌روزرسانی اعلان‌های بین‌تیمی ناموفق بود. داده‌های کش‌شده (منقضی) نمایش داده می‌شوند.",
+    "staleBannerWithCode": "به‌روزرسانی اعلان‌های بین‌تیمی ناموفق بود ({{code}}). داده‌های کش‌شده (منقضی) نمایش داده می‌شوند.",
+    "staleTag": "منقضی",
+    "retry": "تلاش مجدد",
+    "expand": "باز کردن",
+    "collapse": "جمع کردن",
+    "executionError": "خطای اجرا پس از بیدار شدن: {{detail}}",
+    "reason": {
+      "exception": "استثنا",
+      "urgent": "فوری"
+    },
+    "status": {
+      "queued_busy": "در صف · تیم مقصد مشغول است",
+      "queued_dormant": "در صف · تیم در حالت خواب است",
+      "queued_resetting": "در صف · در حال بازنشانی زمینه",
+      "woken": "بیدار شد",
+      "failed": "ارسال ناموفق"
+    },
+    "errorCode": {
+      "TARGET_GONE": "تیم مقصد حذف شده یا در دسترس نیست",
+      "REVOKED": "مجوز فرستنده لغو شده است",
+      "LEAD_CHANGED": "سرپرست تیم مقصد تغییر کرده است",
+      "REVIEW_BLOCKED": "توسط دروازه بررسی مسدود شد",
+      "ATTACH_FAILED": "اتصال به سرپرست تیم مقصد ناموفق بود",
+      "DISPATCH_UNKNOWN": "نتیجه ارسال نامشخص است؛ بررسی دستی لازم است",
+      "STORE_UNAVAILABLE": "صندوق بین‌تیمی موقتاً در دسترس نیست",
+      "STORE_CORRUPT": "داده‌های صندوق بین‌تیمی خراب است",
+      "NETWORK_ERROR": "اتصال به سرویس پس‌زمینه برقرار نشد",
+      "UNKNOWN": "کد خطا: {{code}}"
+    },
+    "notification": {
+      "pending": "اعلان بین‌تیمی جدید در انتظار تحویل است",
+      "failed": "تحویل یک اعلان بین‌تیمی ناموفق بود"
     }
   }
 }

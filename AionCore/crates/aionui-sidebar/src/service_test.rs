@@ -36,6 +36,10 @@ impl Fixture {
         self.db.pool()
     }
 
+    fn repo_path(&self, name: &str) -> String {
+        self._tmp.path().join("repo").join(name).display().to_string()
+    }
+
     /// A temp-session workspace path under
     /// `work_dir/conversations/<label>-temp-<leaf>` — the same shape the write
     /// side auto-assigns (`{label}-temp-{id}`), which classifies to chats
@@ -137,8 +141,10 @@ async fn insert_team(
     .unwrap();
 }
 
-/// Standard project with a workspace-root folder whose canonical is `canon`.
-async fn insert_std_project(pool: &SqlitePool, user: &str, project_id: &str, name: &str, canon: &str, uri: &str) {
+/// Standard project with a workspace-root folder at the given native path.
+async fn insert_std_project(pool: &SqlitePool, user: &str, project_id: &str, name: &str, path: &str) {
+    let uri = canonical::to_file_uri(Path::new(path)).unwrap();
+    let canon = canonical::canonicalize(&uri).unwrap();
     sqlx::query("INSERT INTO projects (project_id, user_id, name, kind, created_at, updated_at) VALUES (?, ?, ?, 'standard', 0, 0)")
         .bind(project_id)
         .bind(user)
@@ -149,8 +155,8 @@ async fn insert_std_project(pool: &SqlitePool, user: &str, project_id: &str, nam
     let folder_id = format!("f-{project_id}");
     sqlx::query("INSERT INTO folders (folder_id, resource_uri, resource_canonical, created_at, updated_at) VALUES (?, ?, ?, 0, 0)")
         .bind(&folder_id)
-        .bind(uri)
-        .bind(canon)
+        .bind(&uri)
+        .bind(canon.as_str())
         .execute(pool)
         .await
         .unwrap();
@@ -176,15 +182,6 @@ async fn insert_temp_project(pool: &SqlitePool, user: &str, project_id: &str) {
 }
 
 // -- Assertion helpers -------------------------------------------------------
-
-fn canon_of(path: &str) -> String {
-    let uri = canonical::to_file_uri(Path::new(path)).unwrap();
-    canonical::canonicalize(&uri).unwrap().as_str().to_owned()
-}
-
-fn file_uri(path: &str) -> String {
-    canonical::to_file_uri(Path::new(path)).unwrap()
-}
 
 fn conv_ids(items: &[SidebarItem]) -> Vec<String> {
     let mut ids: Vec<String> = items
@@ -243,15 +240,7 @@ fn find_pinned(resp: &aionui_api_types::SidebarResponse) -> Option<&aionui_api_t
 async fn classifies_five_cases_for_conversations() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
     insert_temp_project(pool, USER, "proj-temp").await;
 
     // case 1: bound to standard project.
@@ -259,9 +248,9 @@ async fn classifies_five_cases_for_conversations() {
     // case 2: bound to temp project => chats.
     insert_conv(pool, USER, "c2", Some("proj-temp"), "{}", 90).await;
     // case 3: unbound, workspace canonicalizes onto the standard project root.
-    insert_conv_ws(pool, USER, "c3", "/repo/std", 80).await;
+    insert_conv_ws(pool, USER, "c3", &fx.repo_path("std"), 80).await;
     // case 4: unbound, non-temp path with no matching project => pseudo-dir.
-    insert_conv_ws(pool, USER, "c4", "/repo/other", 70).await;
+    insert_conv_ws(pool, USER, "c4", &fx.repo_path("other"), 70).await;
     // case 5: unbound, temp-session workspace => chats.
     insert_conv_ws(pool, USER, "c5", &fx.temp_workspace("sess-a"), 60).await;
 
@@ -323,16 +312,8 @@ async fn migrated_root_temp_workspace_still_classifies_to_chats() {
 async fn path_merge_does_not_write_the_db() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
-    insert_conv_ws(pool, USER, "c3", "/repo/std", 80).await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
+    insert_conv_ws(pool, USER, "c3", &fx.repo_path("std"), 80).await;
 
     let resp = fx
         .service
@@ -357,18 +338,10 @@ async fn path_merge_does_not_write_the_db() {
 async fn dangling_project_id_falls_through_to_path() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
     // project_id points at a project that does not exist -> treat as NULL, then
     // classify by workspace path (which merges onto proj-std).
-    let extra = serde_json::json!({ "workspace": "/repo/std" }).to_string();
+    let extra = serde_json::json!({ "workspace": fx.repo_path("std") }).to_string();
     insert_conv(pool, USER, "ghost", Some("no-such-proj"), &extra, 80).await;
 
     let resp = fx
@@ -387,15 +360,7 @@ async fn archived_scope_reads_only_archived_without_pinned_or_spine() {
     let pool = fx.pool();
     // A standard project spine that surfaces (possibly empty) in the active view;
     // the archived slice must not carry it (no empty archived project groups).
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
     // One active chat (pinned) and one archived chat, both plain (no workspace).
     insert_conv(pool, USER, "active", None, "{}", 100).await;
     insert_conv(pool, USER, "gone", None, "{}", 90).await;
@@ -445,15 +410,7 @@ async fn archived_scope_reads_only_archived_without_pinned_or_spine() {
 async fn teams_classify_and_fold_members_orphans_downgrade() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
 
     // Live team bound to the standard project.
     insert_team(pool, USER, "T1", "", Some("proj-std"), 200).await;
@@ -499,7 +456,7 @@ async fn teams_classify_and_fold_members_orphans_downgrade() {
 async fn pinned_item_leaves_its_natural_group() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_conv_ws(pool, USER, "c4", "/repo/other", 70).await;
+    insert_conv_ws(pool, USER, "c4", &fx.repo_path("other"), 70).await;
 
     // Before pin: c4 lives in its dir group, no pinned group.
     let before = fx
@@ -539,7 +496,7 @@ async fn pinned_item_leaves_its_natural_group() {
 #[tokio::test]
 async fn pin_unpin_is_idempotent_and_validated() {
     let fx = fixture().await;
-    insert_conv_ws(fx.pool(), USER, "c1", "/repo/other", 70).await;
+    insert_conv_ws(fx.pool(), USER, "c1", &fx.repo_path("other"), 70).await;
 
     // Unknown scene / item_type -> 400, never a silent no-op.
     assert!(matches!(
@@ -681,18 +638,10 @@ async fn first_screen_is_user_scoped() {
     let fx = fixture().await;
     let pool = fx.pool();
     // Another user owns a project + conversation on a workspace USER also uses.
-    insert_std_project(
-        pool,
-        OTHER,
-        "proj-foreign",
-        "Foreign",
-        &canon_of("/repo/shared"),
-        &file_uri("/repo/shared"),
-    )
-    .await;
+    insert_std_project(pool, OTHER, "proj-foreign", "Foreign", &fx.repo_path("shared")).await;
     insert_conv(pool, OTHER, "foreign-c", Some("proj-foreign"), "{}", 100).await;
     // USER's own single conversation.
-    insert_conv_ws(pool, USER, "mine", "/repo/mine", 50).await;
+    insert_conv_ws(pool, USER, "mine", &fx.repo_path("mine"), 50).await;
 
     let resp = fx
         .service
@@ -754,7 +703,7 @@ async fn chats_paging_is_continuous_no_dup_no_miss() {
 #[tokio::test]
 async fn items_on_missing_scope_is_scope_gone() {
     let fx = fixture().await;
-    insert_conv_ws(fx.pool(), USER, "c1", "/repo/other", 70).await;
+    insert_conv_ws(fx.pool(), USER, "c1", &fx.repo_path("other"), 70).await;
 
     let err = fx
         .service
@@ -954,22 +903,14 @@ async fn user_order_count(pool: &SqlitePool, user: &str, item_id: &str) -> i64 {
 async fn remove_project_deletes_the_visible_construct_and_orphan_rows() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
 
     insert_conv(pool, USER, "c1", Some("proj-std"), "{}", 100).await; // bound (case 1)
-    insert_conv_ws(pool, USER, "c3", "/repo/std", 90).await; // path-merged (case 3)
+    insert_conv_ws(pool, USER, "c3", &fx.repo_path("std"), 90).await; // path-merged (case 3)
     insert_team(pool, USER, "T1", "", Some("proj-std"), 200).await; // bound team
     insert_member(pool, USER, "m1", "T1", 150).await;
     insert_member(pool, USER, "m2", "T1", 160).await;
-    insert_conv_ws(pool, USER, "c4", "/repo/other", 70).await; // dir group -> keep
+    insert_conv_ws(pool, USER, "c4", &fx.repo_path("other"), 70).await; // dir group -> keep
     insert_conv_ws(pool, USER, "c5", &fx.temp_workspace("s"), 60).await; // chats -> keep
 
     // Pin a conversation and the team so we can assert orphan cleanup.
@@ -1054,15 +995,7 @@ async fn remove_project_deletes_the_visible_construct_and_orphan_rows() {
 async fn remove_project_is_best_effort_on_port_failure() {
     let fx = fixture().await;
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
     insert_conv(pool, USER, "c1", Some("proj-std"), "{}", 100).await;
     insert_conv(pool, USER, "c2", Some("proj-std"), "{}", 90).await;
 
@@ -1531,21 +1464,13 @@ async fn delete_archived_team_cascades_and_gates_foreign() {
 /// conversation that must stay outside the project group.
 async fn seed_project_construct(fx: &Fixture) {
     let pool = fx.pool();
-    insert_std_project(
-        pool,
-        USER,
-        "proj-std",
-        "Std",
-        &canon_of("/repo/std"),
-        &file_uri("/repo/std"),
-    )
-    .await;
+    insert_std_project(pool, USER, "proj-std", "Std", &fx.repo_path("std")).await;
     insert_conv(pool, USER, "c1", Some("proj-std"), "{}", 100).await; // bound (case 1)
-    insert_conv_ws(pool, USER, "c3", "/repo/std", 90).await; // path-merged (case 3)
+    insert_conv_ws(pool, USER, "c3", &fx.repo_path("std"), 90).await; // path-merged (case 3)
     insert_team(pool, USER, "T1", "", Some("proj-std"), 200).await; // bound team
     insert_member(pool, USER, "m1", "T1", 150).await;
     insert_member(pool, USER, "m2", "T1", 160).await;
-    insert_conv_ws(pool, USER, "c4", "/repo/other", 70).await; // dir group -> keep
+    insert_conv_ws(pool, USER, "c4", &fx.repo_path("other"), 70).await; // dir group -> keep
     insert_conv_ws(pool, USER, "c5", &fx.temp_workspace("s"), 60).await; // chats -> keep
 }
 
@@ -1611,15 +1536,7 @@ async fn archive_project_on_missing_or_nonstandard_scope_is_scope_gone() {
     let fx = fixture().await;
     let pool = fx.pool();
     insert_temp_project(pool, USER, "proj-temp").await;
-    insert_std_project(
-        pool,
-        OTHER,
-        "proj-foreign",
-        "Foreign",
-        &canon_of("/repo/foreign"),
-        &file_uri("/repo/foreign"),
-    )
-    .await;
+    insert_std_project(pool, OTHER, "proj-foreign", "Foreign", &fx.repo_path("foreign")).await;
     insert_conv(pool, OTHER, "fc", Some("proj-foreign"), "{}", 100).await;
 
     let err = fx.service.archive_project(USER, "no-such").await.unwrap_err();

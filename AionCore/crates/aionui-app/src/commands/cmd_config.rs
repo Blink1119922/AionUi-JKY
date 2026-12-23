@@ -23,8 +23,8 @@ const ENV_CONVERSATION_ID: &str = "AIONUI_CONVERSATION_ID";
 const ENV_USER_ID: &str = "AIONUI_USER_ID";
 const ENV_RUNTIME_TOKEN: &str = "AIONUI_RUNTIME_TOKEN";
 
-pub async fn run_config(args: ConfigArgs) -> ExitCode {
-    match run(args).await {
+pub async fn run_config(args: ConfigArgs, root: &std::path::Path) -> ExitCode {
+    match run(args, root).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error.log_failure();
@@ -34,9 +34,147 @@ pub async fn run_config(args: ConfigArgs) -> ExitCode {
     }
 }
 
-async fn run(args: ConfigArgs) -> Result<(), ConfigError> {
-    let client = reqwest::Client::new();
+async fn run_background_tasks(
+    args: crate::cli::ConfigBackgroundTasksArgs,
+    root: &std::path::Path,
+) -> Result<(), ConfigError> {
+    use crate::cli::ConfigBackgroundCommand::*;
+    use aionui_system::background_tasks::{
+        registry::{Channel, Intent, Registry},
+        types::{TaskError, TaskSpec},
+    };
+    let cmd = "config background-tasks";
+    let parse = |input: String| -> Result<TaskSpec, TaskError> {
+        let raw = if input.trim_start_matches('\u{feff}').trim_start().starts_with('{') {
+            input
+        } else {
+            std::fs::read_to_string(input).map_err(|e| TaskError::invalid(e.to_string()))?
+        };
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| TaskError::invalid(e.to_string()))
+    };
+    if [ENV_RUNTIME_TOKEN, ENV_CONVERSATION_ID]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        if args.data_dir.is_some() || !args.use_desktop_default {
+            return Err(ConfigError::new(
+                ConfigErrorCode::PayloadInvalid,
+                cmd,
+                "--data-dir is unavailable because the data directory is bound to the running instance",
+            ));
+        }
+        let mut env = ConfigEnv::from_env(cmd)?;
+        env.runtime_token = Some(required_env(cmd, ENV_RUNTIME_TOKEN)?);
+        let (method, path, body) = match args.command {
+            List => (Method::GET, "registry".into(), None),
+            Get { id } => (Method::GET, format!("tasks/{}", encode_path_segment(&id)), None),
+            Plan => (Method::GET, "plan".into(), None),
+            Validate { spec } => {
+                let spec = parse(spec).map_err(|_| {
+                    ConfigError::new(ConfigErrorCode::PayloadInvalid, cmd, "Invalid task specification")
+                })?;
+                (Method::POST, "validate".into(), Some(json!({"spec":spec})))
+            }
+            Retire {
+                id,
+                reason,
+                expected_revision,
+            } => (
+                Method::POST,
+                format!("tasks/{}/retire", encode_path_segment(&id)),
+                Some(json!({"reason":reason,"expectedRevision":expected_revision})),
+            ),
+            PruneArtifacts {
+                apply,
+                expected_revision,
+            } => (
+                Method::POST,
+                "artifacts/prune".into(),
+                Some(json!({"apply":apply,"expectedRevision":expected_revision})),
+            ),
+            _ => {
+                return Err(ConfigError::new(
+                    ConfigErrorCode::OwnerSessionRequired,
+                    cmd,
+                    "Standalone local owner session required",
+                ));
+            }
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ConfigError::new(ConfigErrorCode::HttpRequestFailed, cmd, "Cannot build HTTP client"))?;
+        let data = request_json(
+            &client,
+            &env,
+            method,
+            &format!("/api/runtime/background-tasks/{path}"),
+            body,
+            cmd,
+        )
+        .await?;
+        return print_envelope(data, meta(None), cmd);
+    }
+    let dir = args
+        .registry_dir(root)
+        .ok_or_else(|| ConfigError::new(ConfigErrorCode::PayloadInvalid, cmd, "Pass --data-dir for this runtime"))?;
+    let registry = Registry::new(&dir);
+    let result = (|| -> Result<Value, TaskError> {
+        Ok(match args.command {
+            List => json!(registry.read()?),
+            Plan => registry.plan()?,
+            Retire {
+                id,
+                reason,
+                expected_revision,
+            } => registry
+                .maintain(
+                    Channel::LocalCli,
+                    Intent::Retire { id, reason },
+                    Some(expected_revision),
+                )?
+                .receipt(),
+            Restore { id } => registry
+                .maintain(Channel::LocalCli, Intent::Restore(id), None)?
+                .receipt(),
+            PruneArtifacts {
+                apply,
+                expected_revision,
+            } => registry
+                .maintain(Channel::LocalCli, Intent::PruneArtifacts { apply }, expected_revision)?
+                .receipt(),
+            Get { id } => json!(registry.read()?.task(&id)?),
+            Add { spec } => json!(registry.add(parse(spec)?, None)?),
+            Update { id, spec } => json!(registry.update(&id, parse(spec)?, None)?),
+            Remove { id } => json!(registry.remove(&id, None)?),
+            Validate { spec } => {
+                registry.read()?.validate_task(&parse(spec)?)?;
+                json!({"valid":true})
+            }
+        })
+    })()
+    .map_err(|e| background_registry_error(cmd, e))?;
+    print_envelope(result, meta(None), cmd)
+}
+
+fn background_registry_error(cmd: &str, e: aionui_system::background_tasks::types::TaskError) -> ConfigError {
+    let mut error = ConfigError::new(
+        ConfigErrorCode::PayloadInvalid,
+        cmd,
+        "Background task registry operation failed",
+    )
+    .field("code", e.code)
+    .field("reason", e.message);
+    if let Some(committed) = e.details.and_then(|details| details["committed"].as_bool()) {
+        error = error.field("committed", committed.to_string());
+    }
+    error
+}
+
+async fn run(args: ConfigArgs, root: &std::path::Path) -> Result<(), ConfigError> {
+    let client = std::sync::LazyLock::new(reqwest::Client::new);
     match args.command {
+        ConfigCommand::BackgroundTasks(args) => run_background_tasks(args, root).await,
         ConfigCommand::Capabilities => print_envelope(config_capabilities::data(), meta(None), "config capabilities"),
         ConfigCommand::Context => run_context(&client).await,
         ConfigCommand::Conversation(args) => run_conversation(&client, args).await,
@@ -1438,13 +1576,24 @@ async fn request_json(
             status = status.as_u16(),
             "config CLI backend returned error status"
         );
-        return Err(ConfigError::new(
+        let mut error = ConfigError::new(
             ConfigErrorCode::HttpStatusError,
             command,
             "AionUi backend returned an error status",
         )
         .field("path", path)
-        .field("status", status.as_u16().to_string()));
+        .field("status", status.as_u16().to_string());
+        if path.starts_with("/api/runtime/background-tasks/")
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+        {
+            if let Some(code) = value["code"].as_str() {
+                error = error.field("code", code);
+            }
+            if let Some(committed) = value["details"]["committed"].as_bool() {
+                error = error.field("committed", committed.to_string());
+            }
+        }
+        return Err(error);
     }
 
     if text.trim().is_empty() {
@@ -1701,6 +1850,7 @@ fn percent_encode(input: &str, encode_space_as_plus: bool) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigErrorCode {
+    OwnerSessionRequired,
     EnvMissing,
     ContextAssistantMissing,
     PayloadMissing,
@@ -1715,6 +1865,7 @@ enum ConfigErrorCode {
 impl ConfigErrorCode {
     fn as_str(self) -> &'static str {
         match self {
+            Self::OwnerSessionRequired => "CONFIG_OWNER_SESSION_REQUIRED",
             Self::EnvMissing => "CONFIG_ENV_MISSING",
             Self::ContextAssistantMissing => "CONFIG_CONTEXT_ASSISTANT_MISSING",
             Self::PayloadMissing => "CONFIG_PAYLOAD_MISSING",
@@ -1729,9 +1880,11 @@ impl ConfigErrorCode {
 
     fn exit_code(self) -> ExitCode {
         match self {
-            Self::EnvMissing | Self::ContextAssistantMissing | Self::PayloadMissing | Self::PayloadInvalid => {
-                ExitCode::from(2)
-            }
+            Self::OwnerSessionRequired
+            | Self::EnvMissing
+            | Self::ContextAssistantMissing
+            | Self::PayloadMissing
+            | Self::PayloadInvalid => ExitCode::from(2),
             Self::HttpRequestFailed | Self::HttpStatusError => ExitCode::from(3),
             Self::ResponseReadFailed | Self::ResponseJsonInvalid | Self::StdoutWriteFailed => ExitCode::from(1),
         }
@@ -1809,6 +1962,24 @@ mod tests {
             error.stderr_line(),
             "CONFIG_ENV_MISSING command=\"config context\" field=\"AIONUI_CONVERSATION_ID\": missing required environment variable"
         );
+    }
+
+    #[test]
+    fn local_background_error_reports_only_boolean_committed() {
+        use aionui_system::background_tasks::types::TaskError;
+
+        for (details, expected) in [
+            (Some(json!({"committed": true})), Some("true")),
+            (Some(json!({"committed": false})), Some("false")),
+            (Some(json!({"committed": "true"})), None),
+            (Some(json!({})), None),
+            (None, None),
+        ] {
+            let mut error = TaskError::new(500, "BACKGROUND_TASK_AUDIT_INCOMPLETE", "Audit failed");
+            error.details = details;
+            let mapped = background_registry_error("config background-tasks", error);
+            assert_eq!(mapped.fields.get("committed").map(String::as_str), expected);
+        }
     }
 
     #[test]

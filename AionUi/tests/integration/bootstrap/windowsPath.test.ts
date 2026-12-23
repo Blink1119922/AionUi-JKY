@@ -144,4 +144,105 @@ HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environ
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('preserves controlled test-root PATH entries ahead of registry and WindowsApps in isolated mode (R1)', () => {
+    const controlledBin = 'L:\\ExampleProject\\projects\\AIONUI修复\\tmp\\隔离\\需求2-样例\\bin';
+    const windowsApps = 'C:\\Users\\blink\\AppData\\Local\\Microsoft\\WindowsApps';
+
+    const hydratedByNamespace = buildWindowsHydratedPath({
+      currentPath: `${controlledBin};C:\\Windows\\System32`,
+      userRegistryOutput: `
+HKEY_CURRENT_USER\\Environment
+    Path    REG_EXPAND_SZ    %USERPROFILE%\\AppData\\Local\\Microsoft\\WindowsApps;D:\\UserBin
+`,
+      machineRegistryOutput: `
+HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment
+    Path    REG_EXPAND_SZ    C:\\Program Files\\Git\\cmd;C:\\Windows\\System32
+`,
+      profileContents: [`$env:Path = "D:\\ProfileBin;$env:Path"`],
+      fallbackPathEntries: [windowsApps],
+      env: {
+        USERPROFILE: 'C:\\Users\\blink',
+        AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-需求2-样例',
+      },
+    });
+
+    const partsByNs = hydratedByNamespace.split(';');
+    expect(partsByNs[0]).toBe(controlledBin);
+    expect(partsByNs.indexOf(controlledBin)).toBeLessThan(partsByNs.indexOf(windowsApps));
+
+    const hydratedByCliArg = buildWindowsHydratedPath({
+      currentPath: `${controlledBin};C:\\Windows\\System32`,
+      userRegistryOutput: `
+HKEY_CURRENT_USER\\Environment
+    Path    REG_EXPAND_SZ    ${windowsApps}
+`,
+      machineRegistryOutput: '',
+      profileContents: [],
+      fallbackPathEntries: [windowsApps],
+      env: {
+        USERPROFILE: 'C:\\Users\\blink',
+      },
+      argv: ['AionUi.exe', '--user-data-dir="L:\\ExampleProject\\projects\\AIONUI修复\\tmp\\隔离\\需求2-样例\\user-data"'],
+    });
+
+    const partsByArg = hydratedByCliArg.split(';');
+    expect(partsByArg[0]).toBe(controlledBin);
+    expect(partsByArg.indexOf(controlledBin)).toBeLessThan(partsByArg.indexOf(windowsApps));
+  });
+
+  windowsOnlyIt(
+    'skips reading shell profile files unconditionally in isolated mode even when USERPROFILE is nested inside userData (Y1 / #1)',
+    () => {
+      const root = mkdtempSync(path.join(tmpdir(), 'aionui-windows-path-y1-'));
+      const realUserProfile = path.join(root, 'RealUser');
+      const isolatedUd = path.join(root, 'IsolatedData');
+      const nestedIsoProfile = path.join(isolatedUd, 'UserProfile');
+      const realProfileDir = path.join(realUserProfile, 'Documents', 'PowerShell');
+      const nestedProfileDir = path.join(nestedIsoProfile, 'Documents', 'PowerShell');
+      const externalInjectedBin = path.join(realUserProfile, 'external-profile-bin');
+      const nestedInjectedBin = path.join(root, 'nested-profile-bin');
+
+      try {
+        mkdirSync(realProfileDir, { recursive: true });
+        mkdirSync(nestedProfileDir, { recursive: true });
+        mkdirSync(externalInjectedBin, { recursive: true });
+        mkdirSync(nestedInjectedBin, { recursive: true });
+        writeFileSync(
+          path.join(realProfileDir, 'Microsoft.PowerShell_profile.ps1'),
+          `$env:Path += ';${externalInjectedBin}'\n`,
+          'utf8'
+        );
+        writeFileSync(
+          path.join(nestedProfileDir, 'Microsoft.PowerShell_profile.ps1'),
+          `$env:Path += ';${nestedInjectedBin}'\n`,
+          'utf8'
+        );
+
+        const envExternal: NodeJS.ProcessEnv = {
+          Path: `${path.join(isolatedUd, 'bin')};C:\\Windows\\System32`,
+          USERPROFILE: realUserProfile,
+          AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-y1-check',
+        };
+        const hydratedExternal = hydrateWindowsProcessPath(envExternal, [
+          'AionUi.exe',
+          `--user-data-dir=${isolatedUd}`,
+        ]);
+        expect(hydratedExternal.split(';')[0]).toBe(path.join(isolatedUd, 'bin'));
+        expect(hydratedExternal.toLowerCase()).not.toContain(externalInjectedBin.toLowerCase());
+
+        const envNested: NodeJS.ProcessEnv = {
+          Path: `${path.join(isolatedUd, 'bin')};C:\\Windows\\System32`,
+          USERPROFILE: nestedIsoProfile,
+          HOME: nestedIsoProfile,
+          AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-y1-nested',
+        };
+        const hydratedNested = hydrateWindowsProcessPath(envNested, ['AionUi.exe', `--user-data-dir=${isolatedUd}`]);
+        expect(hydratedNested.split(';')[0]).toBe(path.join(isolatedUd, 'bin'));
+        expect(hydratedNested.toLowerCase()).not.toContain(nestedInjectedBin.toLowerCase());
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
 });

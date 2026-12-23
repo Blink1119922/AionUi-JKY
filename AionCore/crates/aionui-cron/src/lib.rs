@@ -17,3 +17,5 @@ pub mod types;
 pub use events::CronEventEmitter;
 pub use routes::cron_routes;
 pub use state::CronRouterState;
+
+pub use service::delivery;

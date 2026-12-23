@@ -10,26 +10,41 @@
 
 mod acp_conn;
 mod antigravity;
+mod catalog_probe;
 mod claude_conn;
 mod cli_version;
 mod codex_conn;
+pub use antigravity::store_antigravity_models;
+pub use catalog_probe::probe_cli_models;
 mod codex_title;
 mod conversation_session;
 mod descriptor;
 mod orchestrator;
+mod private_mcp_config;
 mod rehydrate;
 mod suspend;
 mod types;
 
-pub use acp_conn::{AcpConnection, AcpSessionBackend, acp_capabilities};
+pub use acp_conn::{
+    AcpConnection, AcpDialectOptions, AcpSessionBackend, acp_capabilities, acp_capabilities_for_dialect,
+};
 // Shared plan-status normalizer: the claude adapter's TodoWrite translation
 // reuses it rather than adding a third copy of the same match.
 pub(crate) use acp_conn::map_plan_status;
-pub use antigravity::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};
+#[cfg(test)]
+pub(crate) use antigravity::reset_probed_transport_hint_for_test;
+pub use antigravity::{
+    AntigravityConnection, AntigravitySessionBackend, AntigravityTransport, ENV_ANTIGRAVITY_LEGACY_CLI,
+    ENV_ANTIGRAVITY_TEAM_MCP, antigravity_acp_capabilities, antigravity_acp_connection, antigravity_acp_dialect,
+    antigravity_capabilities, antigravity_legacy_override_enabled, antigravity_resolved_backend_capabilities,
+    antigravity_team_mcp_enabled, build_antigravity_acp_argv, current_antigravity_transport_sync,
+    prepare_antigravity_spawn_env, resolve_antigravity_transport, resolve_antigravity_transport_from_version,
+};
 pub use claude_conn::{ClaudeConnection, ClaudeSessionBackend};
 pub use cli_version::{
-    VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict,
-    classify as classify_cli_version, parse_version as parse_cli_version, version_drift,
+    MIN_AGY_ACP_VERSION, VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift,
+    VersionVerdict, classify as classify_cli_version, parse_version as parse_cli_version, probe_cli_version,
+    supports_agy_acp, version_drift,
 };
 pub use codex_conn::{
     CodexConnection, CodexSessionBackend, codex_capabilities, codex_shell_environment_policy_args, slash_command_name,
@@ -85,6 +100,12 @@ pub trait SessionBackend: Send + Sync {
     /// returns `BackendError::CommandNotSupported`.
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError>;
 
+    /// Admission barrier for explicit scheduled selections. Adapters with
+    /// asynchronous settings receipts must wait for the correlated RPC result.
+    async fn dispatch_required_config(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.dispatch(command).await
+    }
+
     /// The upward event stream, wrapped in `SessionEnvelope{session_id, turn_gen,
     /// event}`. A process crash flows OUT as `Detached{exit}` (no `wait_for_exit`
     /// on the trait). The orchestrator unwraps `.event` before `step()`.
@@ -101,14 +122,13 @@ pub trait SessionBackend: Send + Sync {
     /// the adapter's transient pending registry; NOT reducer/FSM/persisted.
     ///
     /// Default empty: only backends with no unanswered-permission registry and every
-    /// test double need no change. claude and codex both override it (claude from its
-    /// `can_use_tool` pending map; codex from its `*/requestApproval` + elicitation
-    /// registry). NOTE: the ACP `SessionBackend` (`acp_conn`) DOES keep such a
-    /// registry (`pending_perm_options`, populated on `session/request_permission`)
-    /// but does not yet override this — a latent recovery gap for the day the ACP
-    /// SessionBackend is routed into `AgentInstance::Session` (today only claude/codex
-    /// are; opencode/gemini/hermes still use the legacy `AgentInstance::Acp` path,
-    /// which recovers via its own `permission_router`).
+    /// test double need no change. claude, codex, and the ACP `SessionBackend`
+    /// (`acp_conn`) all override it (claude from its `can_use_tool` pending map; codex
+    /// from its `*/requestApproval` + elicitation registry; `acp_conn` from its
+    /// `pending_perm_options` registry populated on `session/request_permission`, which
+    /// feeds `GET /confirmations` recovery for persistent `agy acp` sessions routed into
+    /// `AgentInstance::Session`). Legacy `AgentInstance::Acp` backends still recover via
+    /// their own `permission_router`.
     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
         Vec::new()
     }
@@ -123,6 +143,67 @@ pub trait SessionBackend: Send + Sync {
     /// purely Drop-driven (and every test double) are unchanged — only the
     /// direct-CLI claude/codex backends override this.
     async fn terminate(&self) {}
+
+    /// Force-terminate this session's process tree and return an explicit error
+    /// if subtree teardown (e.g. Windows JobObject termination / drain) could
+    /// not be confirmed (`B07`). Default delegates to `terminate()` and returns
+    /// `Ok(())` for non-process test doubles.
+    async fn terminate_checked(&self) -> Result<(), BackendError> {
+        self.terminate().await;
+        Ok(())
+    }
+
+    /// Whether this session backend has been irreversibly terminated (`🔴 #11`).
+    /// Used by background tasks (`spawn_catalog_writeback`) to stop polling and drop
+    /// their `Arc<dyn SessionBackend>` immediately instead of publishing stale state.
+    fn is_terminated(&self) -> bool {
+        false
+    }
+
+    /// Most recent backend-assigned session ID observed on this handle (`🔴 #11`).
+    /// Allows `SessionAgentTask` to seed `acp_sessions.session_id` immediately after
+    /// subscribing to `events()` even when `open_session`'s `session/new` response
+    /// arrived before the broadcast subscriber attached.
+    fn current_backend_session_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Explicit model selection currently pinned on this handle (if any), for
+    /// same-model retry stability checks without confusing transient server-side
+    /// default discovery resets on idle-wake with an explicit user model switch.
+    fn selected_model(&self) -> Option<String> {
+        self.capabilities().current_model
+    }
+
+    /// Pin the expected effective/observed model for an in-flight same-model retry
+    /// dispatch (`🔴 2`), verified inside `dispatch(Command::Send)` AFTER any
+    /// Dormant->Active wake handshake and startup calibration complete and BEFORE
+    /// writing `session/prompt` onto the wire.
+    fn set_expected_turn_model(&self, _expected: Option<Option<String>>) {}
+
+    /// Positive instance-level evidence of failure before a resume bound.
+    /// Async event consumers use the evidence carried by each TurnResult.
+    fn has_positive_resume_failure_proof(&self) -> bool {
+        false
+    }
+
+    /// Whether the backend currently has a wire turn in flight (or pending turn
+    /// bind). Defaults to `true` so backends without explicit wire-turn tracking
+    /// wait for their normal cancel terminal; `CodexSessionBackend` overrides this
+    /// to `false` when `active_turn_id` is `None` and `turn_in_flight` is `false`,
+    /// allowing `SessionAgentTask::cancel` to converge an orphaned `StreamRelay`
+    /// immediately instead of waiting 15s for `UserCancelTimeout`.
+    async fn has_active_turn(&self) -> bool {
+        true
+    }
+
+    /// Whether `dispatch(Command::Send)` can fold into an already-active wire turn
+    /// (`Admission::NoTurn`) without advancing `turn_gen`. Defaults to `false` so
+    /// backends that always open a new turn on `Command::Send` (such as
+    /// `ClaudeSessionBackend`) never pre-arm `NoTurn` terminal deduplication bypass.
+    fn can_fold_send_into_active_turn(&self) -> bool {
+        false
+    }
 
     /// Raise a permission request that originated OUTSIDE this backend's own
     /// wire, and block until the user answers it.
@@ -161,6 +242,15 @@ pub trait BackendConnection: Send + Sync {
     fn capabilities(&self) -> Capabilities;
 }
 
+async fn close_failed_open(backend: &dyn SessionBackend, error: BackendError) -> BackendError {
+    let teardown = backend.terminate_checked().await.map_err(|error| error.to_string());
+    crate::StartupCleanup::record_current_confirmation(&teardown);
+    match teardown {
+        Ok(()) => error,
+        Err(teardown) => BackendError::Transport(format!("{error}; startup process teardown unconfirmed: {teardown}")),
+    }
+}
+
 /// A neutral, SDK-free MCP server spec (Wave 0c). Carries one resolved MCP server
 /// into `open_session` so each backend serializes it into ITS OWN wire shape (acp
 /// → `session/new`|`session/load` `mcpServers[]`; codex → `thread/start`; aionrs →
@@ -176,7 +266,7 @@ pub struct McpServerSpec {
 }
 
 /// MCP transport variants (SDK-free mirror of the neutral session-snapshot shape).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum McpTransport {
     /// stdio: a resolved launch command + args + env (already runtime-resolved by
     /// the app boundary — NOT re-resolved here).
@@ -195,6 +285,52 @@ pub enum McpTransport {
         url: String,
         headers: Vec<(String, String)>,
     },
+}
+
+impl std::fmt::Debug for McpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio { command, .. } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("env", &"<redacted>")
+                .finish_non_exhaustive(),
+            Self::Http { .. } => f
+                .debug_struct("Http")
+                .field("headers", &"<redacted>")
+                .finish_non_exhaustive(),
+            Self::Sse { .. } => f
+                .debug_struct("Sse")
+                .field("headers", &"<redacted>")
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Resolves one runtime-owned MCP server on every new process handshake.
+#[derive(Clone)]
+pub struct DynamicMcpServer(std::sync::Arc<dyn Fn() -> Option<McpServerSpec> + Send + Sync>);
+
+impl DynamicMcpServer {
+    pub fn new(resolve: impl Fn() -> Option<McpServerSpec> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(resolve))
+    }
+
+    pub fn resolve(&self) -> Option<McpServerSpec> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for DynamicMcpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DynamicMcpServer(<redacted>)")
+    }
+}
+
+impl PartialEq for DynamicMcpServer {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// One resolved skill: its bare snapshot name and its real on-disk directory.
@@ -263,6 +399,9 @@ pub struct SessionConfig {
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// Optional desired reasoning effort / `thought_level` calibrated before the
+    /// first prompt on ACP open and idle-wake respawn.
+    pub effort: Option<String>,
     pub extra_args: Vec<String>,
     /// F-4 idle self-suspend TTL (ms). `None` (default) = never suspend: the
     /// backend keeps its process resident for life, byte-identical to the pre-F-4
@@ -276,6 +415,7 @@ pub struct SessionConfig {
     /// / resume). `Default` (empty) = pre-0c handshake byte-identical, so existing
     /// callers that `..Default::default()` are unaffected until they populate it.
     pub init: SessionInit,
+    pub dynamic_mcp_server: Option<DynamicMcpServer>,
     /// #103: extra environment variables injected into the spawned backend
     /// process's `CommandSpec.env`. The orchestration layer (app registry) fills
     /// this — e.g. the claude direct-CLI path injects the cc-switch provider env
@@ -295,6 +435,10 @@ pub struct SessionConfig {
     /// it lets a later switch OUT of full auto restore the gate; without it that
     /// switch would silently leave the session running unattended.
     pub permission_hook_body: Option<String>,
+    /// Antigravity legacy direct-CLI only: ownership-scoped `.agents/hooks.json`
+    /// registration handle so mode switches and teardown preserve user hooks and
+    /// sibling Core instances sharing the workspace.
+    pub antigravity_hook: Option<aionui_api_types::AntigravityHookRegistration>,
     /// G1-A: the codex sandbox policy injected into `thread/start` (the native
     /// codex app-server `sandbox` field; codex_conn serializes it data-driven
     /// instead of the hardcoded `"workspace-write"`). `None` (default) ⇒
@@ -335,4 +479,17 @@ pub struct SessionConfig {
     /// SESSION-cumulative across process recycles and app restarts. `None`
     /// (default) = fresh conversation, base 0. Other backends ignore it.
     pub initial_cost_usd: Option<f64>,
+}
+
+impl SessionConfig {
+    pub(crate) fn resolved_mcp_servers(&self) -> std::borrow::Cow<'_, [McpServerSpec]> {
+        let Some(server) = self.dynamic_mcp_server.as_ref().and_then(DynamicMcpServer::resolve) else {
+            return std::borrow::Cow::Borrowed(&self.init.mcp_servers);
+        };
+        std::borrow::Cow::Owned(
+            std::iter::once(server)
+                .chain(self.init.mcp_servers.iter().cloned())
+                .collect(),
+        )
+    }
 }

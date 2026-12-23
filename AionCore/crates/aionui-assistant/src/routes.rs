@@ -14,6 +14,9 @@ use aionui_api_types::{
     ApiResponse, AssistantDetailResponse, AssistantResponse, CreateAssistantRequest, ImportAssistantsRequest,
     ImportAssistantsResult, SetAssistantStateRequest, UpdateAssistantRequest,
 };
+use aionui_api_types::{
+    AssistantDriverProfiles, DeleteDriverProfileResponse, DriverProfileDto, UpdateDriverProfileRequest,
+};
 use aionui_auth::CurrentUser;
 use aionui_common::ApiError;
 
@@ -27,6 +30,11 @@ pub fn assistant_routes(state: AssistantRouterState) -> Router {
         .route("/api/assistants/{id}", get(get_one).put(update).delete(delete_one))
         .route("/api/assistants/{id}/state", patch(set_state))
         .route("/api/assistants/{id}/avatar", get(get_avatar))
+        .route("/api/assistants/{id}/driver-profiles", get(list_driver_profiles))
+        .route(
+            "/api/assistants/{id}/driver-profiles/{driver_id}",
+            axum::routing::put(put_driver_profile).delete(delete_driver_profile),
+        )
         .route("/api/assistants/import", post(import))
         .with_state(state)
 }
@@ -92,6 +100,41 @@ async fn update(
     let Json(req) = body.map_err(ApiError::from)?;
     let updated = state.service.update_for_user(&current_user.id, &id, req).await?;
     Ok(Json(ApiResponse::ok(updated)))
+}
+
+async fn list_driver_profiles(
+    State(state): State<AssistantRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<AssistantDriverProfiles>>, ApiError> {
+    let profiles = state.service.list_driver_profiles_for_user(&user.id, &id).await?;
+    Ok(Json(ApiResponse::ok(profiles)))
+}
+
+async fn put_driver_profile(
+    State(state): State<AssistantRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, driver)): Path<(String, String)>,
+    body: Result<Json<UpdateDriverProfileRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<DriverProfileDto>>, ApiError> {
+    let Json(request) = body.map_err(ApiError::from)?;
+    let profile = state
+        .service
+        .put_driver_profile_for_user(&user.id, &id, &driver, request)
+        .await?;
+    Ok(Json(ApiResponse::ok(profile)))
+}
+
+async fn delete_driver_profile(
+    State(state): State<AssistantRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, driver)): Path<(String, String)>,
+) -> Result<Json<ApiResponse<DeleteDriverProfileResponse>>, ApiError> {
+    let deleted = state
+        .service
+        .delete_driver_profile_for_user(&user.id, &id, &driver)
+        .await?;
+    Ok(Json(ApiResponse::ok(DeleteDriverProfileResponse { deleted })))
 }
 
 async fn delete_one(

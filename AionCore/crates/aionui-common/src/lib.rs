@@ -7,18 +7,22 @@ pub mod user_paths;
 mod backend_capabilities;
 mod case_convert;
 mod crypto;
+mod delivery_attempt;
 mod enums;
 mod error;
 pub mod error_extract;
 mod hooks;
 mod id;
+mod model_selection;
 mod pagination;
+pub mod thought_level;
 mod timestamp;
 mod types;
 
 pub use backend_capabilities::{CapabilityOrigin, McpTransportCapabilities, ResolvedBackendCapabilities};
 pub use case_convert::{camel_to_snake, normalize_keys_to_snake_case};
 pub use crypto::{CryptoError, decrypt_string, encrypt_string};
+pub use delivery_attempt::{DeliveryAttemptBudget, DeliveryAttemptOutcome, MAX_DELIVERY_ATTEMPTS};
 pub use enums::{
     AgentKillReason, AgentType, ConversationSource, ConversationStatus, FileChangeOperation, McpServerStatus,
     McpSource, MessagePosition, MessageStatus, MessageType, ProtocolType, RemoteAgentAuthType, RemoteAgentProtocol,
@@ -28,8 +32,9 @@ pub use enums::{
 pub use error::{
     ApiError, ApiErrorLogContext, ErrorChain, WorkspacePathValidationError, validate_workspace_path_availability,
 };
-pub use hooks::{OnConversationDelete, OnConversationTurnCancelled, TurnCancelCause};
+pub use hooks::{OnConversationCompactionObserved, OnConversationDelete, OnConversationTurnCancelled, TurnCancelCause};
 pub use id::{fnv1a_hex8, generate_id, generate_id_with_length, generate_prefixed_id, generate_short_id};
+pub use model_selection::{ModelSelectionKind, UI_PLACEHOLDER_MODEL};
 pub use pagination::PaginatedResult;
 pub use timestamp::{TimestampMs, now_ms};
 pub use types::{CommandSpec, Confirmation, ConfirmationOption, EnvVar, ProviderWithModel, UpdateType, VersionInfo};

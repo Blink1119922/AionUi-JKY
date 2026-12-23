@@ -164,5 +164,33 @@
     "conversationNotFound": "대화를 찾을 수 없음",
     "scheduledTimePassed": "예약 시간이 지났습니다",
     "conversationBusy": "대화가 사용 중이며 {{count}}번 시도 후 건너뜁니다"
+  },
+  "delivery": {
+    "title": "WeChat 전송",
+    "notSentYet": "아직 전송되지 않음",
+    "redelivered": "재전송 시도",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "코드 {{code}}",
+    "partialWithParts": "일부 구간만 수락됨({{count}}개)",
+    "partsCount": "총 {{count}}개 구간",
+    "waitingRetryUntil": "재전송 대기 중(다음 WeChat 메시지 수신 시 시도), 마감 {{time}}",
+    "status": {
+      "sending": "전송 중",
+      "accepted": "WeChat에서 수락됨(수신 여부는 휴대폰에서 확인)",
+      "failed": "전송 실패",
+      "unknown": "결과 알 수 없음"
+    },
+    "reason": {
+      "rejected": "WeChat에서 거부됨",
+      "http_error": "HTTP 오류",
+      "not_running": "WeChat 채널이 실행 중이 아님",
+      "unreachable": "WeChat 서비스에 연결할 수 없음",
+      "no_context": "사용 가능한 WeChat 대화 컨텍스트가 없음",
+      "unauthorized": "수신자가 승인되지 않았거나 해제됨",
+      "bot_changed": "WeChat 봇 계정이 변경됨",
+      "no_text": "전송할 본문이 없음",
+      "unconfirmed": "WeChat 응답을 확인할 수 없음",
+      "interrupted": "전송이 중단됨"
+    }
   }
 }

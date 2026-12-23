@@ -1,0 +1,181 @@
+{
+  "title": "后台任务",
+  "description": "独立于 AI 定时任务，集中查看电脑上的后台运维、同步与守护任务健康状态，并支持一键排障与动态增删。",
+  "addTask": "新增后台任务",
+  "resetSeed": "恢复默认预置",
+  "overallStatus": "总体健康状态",
+  "stale": "数据待刷新",
+  "lastUpdated": "更新于 {{time}}",
+  "autoRefresh": "自动刷新",
+  "autoRefreshOff": "关闭",
+  "everyMinutes": "每 {{minutes}} 分钟",
+  "refreshing": "刷新中...",
+  "loading": "正在读取后台任务状态...",
+  "lastRun": "上次运行",
+  "nextRun": "下次计划",
+  "emptyTasks": "暂未配置任何后台任务。",
+  "emptyFiltered": "当前筛选状态下没有匹配的后台任务。",
+  "readOnlyMonitor": "仅监控（未绑定控制动作）",
+  "readOnlyOnDemand": "按需只读监控（不提供一键启停）",
+  "readOnlyTooltip": "该任务默认仅用于健康监控与排障，不开放盲目一键启停，避免误操作。",
+  "filters": {
+    "all": "全部"
+  },
+  "levels": {
+    "red": "异常",
+    "yellow": "需关注",
+    "green": "正常",
+    "inactive": "未激活"
+  },
+  "modes": {
+    "scheduled": "定时",
+    "resident": "常驻",
+    "onDemand": "按需"
+  },
+  "sider": {
+    "countRed": "{{count}} 项异常",
+    "countYellow": "{{count}} 项需关注",
+    "countGreen": "{{count}} 项正常",
+    "countInactive": "{{count}} 项未激活",
+    "allHealthy": "所有启用中的后台任务均运行正常。",
+    "allInactive": "当前暂无启用中的后台任务。",
+    "loadFailed": "读取后台任务状态失败。",
+    "clickToView": "点击查看后台任务监控与排障。"
+  },
+  "actions": {
+    "runNow": "立即运行",
+    "pause": "暂停",
+    "resume": "启用",
+    "edit": "编辑",
+    "detailAndTroubleshoot": "详情与排障",
+    "actionSuccess": "「{{task}}」已执行「{{action}}」。"
+  },
+  "confirmModal": {
+    "title": "操作风险确认",
+    "subtitle": "对「{{task}}」执行「{{action}}」前，请先确认以下影响说明：",
+    "confirmAction": "确认{{action}}",
+    "defaultWarning": "该操作可能影响正在运行的后台任务，确定继续吗？",
+    "currentState": "当前状态"
+  },
+  "deleteModal": {
+    "title": "删除后台任务",
+    "content": "确定从监控注册表中移除「{{name}}」（{{id}}）吗？这只会删除监控纳管项，不会卸载系统原有脚本。",
+    "success": "已删除后台任务「{{name}}」。",
+    "failed": "删除后台任务失败。"
+  },
+  "resetSeedModal": {
+    "title": "恢复默认预置",
+    "content": "将补齐缺失的默认预置后台任务，你自行新增或修改过的任务都会完整保留。",
+    "success": "已补齐默认预置后台任务。",
+    "failed": "恢复默认预置失败。"
+  },
+  "detail": {
+    "title": "后台任务详情",
+    "troubleshoot": "带上下文排障",
+    "copyDiagnostic": "一键复制诊断摘要",
+    "copySuccess": "已复制脱敏诊断摘要。",
+    "copyFailed": "复制诊断摘要失败。",
+    "loadFailed": "读取任务完整详情失败。",
+    "alerts": "告警原因",
+    "noAlerts": "当前无告警。",
+    "probes": "探针检查详情",
+    "scheduledTasks": "计划任务快照",
+    "recentRuns": "最近动作记录",
+    "noRuns": "暂无近期控制动作记录。",
+    "rawDetails": "扩展指标与回执",
+    "spec": "任务配置规格",
+    "emptySection": "暂无数据。",
+    "exitCode": "上次结果码",
+    "runSuccess": "成功",
+    "runFailed": "失败",
+    "runStarted": "进行中"
+  },
+  "diagnostic": {
+    "heading": "后台任务诊断摘要",
+    "taskId": "任务 ID",
+    "level": "健康等级",
+    "status": "当前状态",
+    "mode": "运行模式",
+    "summary": "核心摘要",
+    "troubleshootIntro": "请根据以下已脱敏的后台任务运行快照，帮我排查异常原因并给出安全处理建议：",
+    "troubleshootFooter": "请先分析最可能的根因，再列出只读核查步骤与修复方案（不要直接执行不可逆动作）。"
+  },
+  "editor": {
+    "createTitle": "新增后台任务",
+    "editTitle": "编辑后台任务",
+    "formMode": "表单向导",
+    "jsonMode": "高级 JSON",
+    "formatJson": "格式化 JSON",
+    "jsonHint": "可直接编辑完整 BackgroundTaskSpec JSON（必填字段：id、name、probes）。",
+    "probeSection": "主健康探针",
+    "extraProbesNotice": "该任务还包含另外 {{count}} 个探针，表单保存时会自动保留；如需修改请切到「高级 JSON」。",
+    "actionsSection": "控制动作（可选）",
+    "createSuccess": "已新增后台任务「{{name}}」。",
+    "updateSuccess": "已更新后台任务「{{name}}」。",
+    "saveFailed": "保存后台任务失败。",
+    "fields": {
+      "id": "任务 ID",
+      "name": "任务名称",
+      "description": "说明（可选）",
+      "mode": "运行模式",
+      "enabled": "是否启用",
+      "program": "可执行程序",
+      "args": "参数列表（每行一个）",
+      "cwd": "工作目录（可选）",
+      "timeoutMs": "超时时间（毫秒）",
+      "scheduledTasks": "计划任务路径（每行一个）",
+      "folder": "计划任务目录（可选）",
+      "namePrefix": "名称前缀（可选）",
+      "cronJobId": "AionUi 定时任务 ID（可选）",
+      "cronNameContains": "名称关键词",
+      "filePath": "检查文件或目录路径",
+      "maxAgeMinutes": "允许最大陈旧分钟数",
+      "reportSource": "共享报告源名称",
+      "reportSelectId": "报告项 ID"
+    },
+    "placeholders": {
+      "name": "例如：夜间自动备份检查",
+      "description": "用一句话说明这个后台任务监控什么",
+      "confirmWarning": "可选：执行该动作前弹出的风险确认提示语"
+    },
+    "probeKinds": {
+      "command": "自定义命令（JSON 输出）",
+      "scheduledTask": "Windows 计划任务",
+      "aionuiCron": "AionUi 定时任务",
+      "fileFreshness": "文件新鲜度检查",
+      "reportSelect": "共享报告摘取"
+    },
+    "actionKinds": {
+      "none": "不绑定",
+      "scheduledTask": "Windows 计划任务",
+      "aionuiCron": "AionUi 定时任务",
+      "command": "自定义命令"
+    },
+    "errors": {
+      "invalidJson": "JSON 格式有误，请检查括号、引号与逗号。",
+      "invalidObject": "任务配置必须是 JSON 对象。",
+      "missingId": "请填写任务 ID。",
+      "missingName": "请填写任务名称。",
+      "missingProbes": "请至少配置一个健康探针。",
+      "missingProgram": "请填写探针可执行程序。",
+      "missingFilePath": "请填写要检查的文件或目录路径。",
+      "missingReportSelect": "请同时填写共享报告源名称和报告项 ID。",
+      "missingScheduledTarget": "请至少填写一个计划任务路径、目录或名称前缀。",
+      "missingCronTarget": "请填写定时任务 ID 或名称关键词。",
+      "missingActionProgram": "自定义命令动作必须填写程序路径。"
+    },
+    "commandCliHint": "如需注册自定义命令（command）探针或动作，请在本机终端执行离线 CLI：",
+    "existingCommandReadOnly": "已存在的自定义命令配置在界面中保持只读原样，你可以安全修改名称、描述、模式等基础信息。",
+    "reloadLatest": "重新载入最新配置"
+  },
+  "errors": {
+    "alreadyRunning": "该任务当前正在运行中，请等待本次执行完成。",
+    "actionNotBound": "该任务未绑定此控制动作。",
+    "isolatedForbidden": "当前处于隔离测试环境，已禁止控制宿主机后台任务。",
+    "revisionConflict": "后台任务列表已被其他入口更新，请先刷新后重试。",
+    "actionFailed": "执行任务动作失败。",
+    "loadFailed": "读取后台任务列表失败。",
+    "refreshFailedCached": "本次刷新失败，当前显示的是上次缓存的状态。",
+    "commandRequiresLocalCli": "自定义命令（command）类型任务需通过本机离线 CLI 注册：aioncore config background-tasks add --spec <file.json>"
+  }
+}

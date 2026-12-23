@@ -545,7 +545,11 @@
     "output": "Ausgabe",
     "thought": "Denken",
     "cachedRead": "Cache-Lesen",
-    "cachedWrite": "Cache-Schreiben"
+    "cachedWrite": "Cache-Schreiben",
+    "estimatedHint": "Geschätzt aus lokaler Kontextverfolgung",
+    "compactionCount": "Automatisch komprimiert: {{count}}×",
+    "teamNormalHint": "Das aktuelle Modul kann normal abgeschlossen werden; nahe dem Limit wird der Kontext automatisch komprimiert.",
+    "teamCompactionWarningHint": "Mehrfach automatisch komprimiert. Konzentrieren Sie sich auf den sauberen Abschluss des aktuellen Moduls und starten Sie nach Abschluss einen neuen Kontext."
   },
   "skill_generator": {
     "title": "Skill/Regel generieren",

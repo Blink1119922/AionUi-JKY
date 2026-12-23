@@ -2,7 +2,7 @@ use tracing::debug;
 
 use super::{AgentSlot, TeammateManager};
 use crate::error::TeamError;
-use crate::types::{TeamAgent, TeammateStatus};
+use crate::types::{ContextGovernanceState, MailboxMessageType, TeamAgent, TeammateRole, TeammateStatus};
 
 impl TeammateManager {
     pub async fn add_agent(&self, agent: &TeamAgent) {
@@ -13,6 +13,7 @@ impl TeammateManager {
                 agent: agent.clone(),
                 status: TeammateStatus::Idle,
                 needs_role_prompt: true,
+                role_prompt_anchor_sid: None,
             },
         );
         self.events.broadcast_agent_spawned(agent);
@@ -76,6 +77,15 @@ impl TeammateManager {
         Ok(())
     }
 
+    pub(crate) async fn replace_driver_binding(&self, agent: &TeamAgent) -> Result<(), TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&agent.slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(agent.slot_id.clone()))?;
+        slot.agent = agent.clone();
+        Ok(())
+    }
+
     pub async fn update_agent_model(&self, slot_id: &str, model: &str) -> Result<(), TeamError> {
         let mut slots = self.slots.lock().await;
         let slot = slots
@@ -83,6 +93,69 @@ impl TeammateManager {
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
         slot.agent.model = model.to_owned();
         debug!(team_id = %self.team_id, slot_id, model, "agent model updated");
+        Ok(())
+    }
+
+    pub async fn update_agent_context_governance(
+        &self,
+        slot_id: &str,
+        governance: ContextGovernanceState,
+    ) -> Result<TeamAgent, TeamError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(slot_id)
+            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+        slot.agent.context_governance = governance;
+        Ok(slot.agent.clone())
+    }
+
+    /// In-memory governance mutation fallback used only when a standalone MCP
+    /// server runs without a live `TeamSessionService`.
+    pub(crate) async fn mutate_agent_context_governance_local<F, R>(
+        &self,
+        slot_id: &str,
+        emit_event: bool,
+        mutate: F,
+    ) -> Result<(TeamAgent, R), TeamError>
+    where
+        F: FnOnce(TeammateRole, bool, &mut ContextGovernanceState) -> R,
+    {
+        let (updated_agent, changed, result) = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots
+                .get_mut(slot_id)
+                .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
+            let before = slot.agent.context_governance.clone();
+            let result = mutate(slot.agent.role, slot.agent.deputy, &mut slot.agent.context_governance);
+            let changed = slot.agent.context_governance != before;
+            (slot.agent.clone(), changed, result)
+        };
+        if changed && emit_event {
+            self.events.broadcast_agent_governance_changed(&updated_agent);
+        }
+        Ok((updated_agent, result))
+    }
+
+    /// Standalone fallback for writing a governance notice into the reporting member's
+    /// mailbox when no live `TeamSessionService` is attached.
+    pub(crate) async fn notify_governance_system_message_local(
+        &self,
+        affected_slot: &str,
+        content: &str,
+    ) -> Result<(), TeamError> {
+        let Some(recipient) = self.governance_target(affected_slot).await else {
+            return Ok(());
+        };
+        self.mailbox
+            .write(
+                &self.team_id,
+                &recipient,
+                "team_system",
+                MailboxMessageType::Message,
+                content,
+                None,
+            )
+            .await?;
         Ok(())
     }
 }

@@ -164,5 +164,33 @@
     "conversationNotFound": "未找到對話",
     "scheduledTimePassed": "定時時間已過",
     "conversationBusy": "對話繁忙，在 {{count}} 次嘗試後跳過"
+  },
+  "delivery": {
+    "title": "微信推播",
+    "notSentYet": "尚未推播",
+    "redelivered": "自動補發嘗試",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "錯誤碼 {{code}}",
+    "partialWithParts": "僅部分分段被接受（已接受 {{count}} 段）",
+    "partsCount": "共 {{count}} 段",
+    "waitingRetryUntil": "待補發（下次收到微信訊息時嘗試），截止 {{time}}",
+    "status": {
+      "sending": "正在推播",
+      "accepted": "微信已接受（是否收到以手機為準）",
+      "failed": "推播失敗",
+      "unknown": "結果未知"
+    },
+    "reason": {
+      "rejected": "微信拒收",
+      "http_error": "HTTP 錯誤",
+      "not_running": "微信通道未執行",
+      "unreachable": "無法連線微信服務",
+      "no_context": "缺少可用的微信對話上下文",
+      "unauthorized": "接收人未授權或已撤銷",
+      "bot_changed": "微信機器人帳號已變更",
+      "no_text": "沒有可推播的正文",
+      "unconfirmed": "微信回應未確認",
+      "interrupted": "推播被中斷"
+    }
   }
 }

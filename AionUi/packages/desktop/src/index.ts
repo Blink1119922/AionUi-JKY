@@ -10,7 +10,7 @@ import './process/utils/configureChromium';
 import { installGpuCrashHandler } from './process/utils/gpuRecovery';
 import { describeUncaughtError } from './process/utils/describeUncaughtError';
 import type { UncaughtErrorDiagnostics } from './process/utils/describeUncaughtError';
-import { createRendererRecoveryPolicy } from './process/utils/rendererRecovery';
+import { createRendererRecoveryPolicy, type RendererCrashAction } from './process/utils/rendererRecovery';
 import { captureBackendStartupFailure, initSentry, scheduleStartupLogReport, setSentryDeviceId } from './sentry';
 
 initSentry();
@@ -27,10 +27,15 @@ import { startBackendOrExit } from './process/startup/backendStartup';
 import { assertStartupArchitectureCompatible } from './process/startup/architectureCompatibility';
 import { classifyBackendStartupFailure } from './process/startup/backendStartupFailure';
 import { installQuitCleanup } from './process/startup/quitCleanup';
-import { shouldRegisterBackendStartup } from './process/startup/singleInstanceGating';
+import { acquireStartupInstance, registerBackendStartup } from './process/startup/singleInstanceGating';
+import { probeWindowsDesktop } from './process/startup/windowsDesktopProbe';
 import { ProcessConfig } from './process/utils/initStorage';
 import type { BackendStartupFailureInfo } from './common/types/platform/electron';
-import { registerWindowMaximizeListeners } from '@process/bridge';
+import {
+  registerWindowMaximizeListeners,
+  startCrossTeamInboxPolling,
+  stopCrossTeamInboxPolling,
+} from '@process/bridge';
 import { BackendLifecycleManager } from '@aionui/web-host';
 import { resolveBinaryPath } from '@process/backend';
 import './process/bridge/feedbackBridge';
@@ -65,6 +70,7 @@ import {
   resolveRemoteAccess,
   resolveWebUIPort,
   restoreDesktopWebUIFromPreferences,
+  shouldSkipIsolatedWebUIAutoRestore,
 } from './process/utils/webuiConfig';
 import {
   createOrUpdateTray,
@@ -76,6 +82,7 @@ import {
   setIsQuitting,
 } from './process/utils/tray';
 import { readCloseToTraySetting } from './process/utils/closeToTraySetting';
+import { clampIsolatedAllowRemote, isIsolatedDesktopRuntime } from './process/utils/isolatedRuntime';
 // @ts-expect-error - electron-squirrel-startup doesn't have types
 import electronSquirrelStartup from 'electron-squirrel-startup';
 
@@ -86,8 +93,41 @@ import electronSquirrelStartup from 'electron-squirrel-startup';
 const isE2ETestMode = process.env.AIONUI_E2E_TEST === '1';
 const skipSingleInstanceLock = isE2ETestMode || process.env.AIONUI_MULTI_INSTANCE === '1';
 const deepLinkFromArgv = process.argv.find((arg) => arg.startsWith(`${PROTOCOL_SCHEME}://`));
-const gotTheLock = skipSingleInstanceLock ? true : app.requestSingleInstanceLock({ deepLinkUrl: deepLinkFromArgv });
-if (!gotTheLock) {
+const isVersionMode = process.argv.includes('--version') || process.argv.includes('-v');
+if (process.platform === 'win32' && isVersionMode && !deepLinkFromArgv) {
+  // A version query needs no desktop, lock, Core, or protocol registration.
+  console.log(app.getVersion());
+  process.exit(0);
+}
+
+const startupInstance = acquireStartupInstance({
+  detectDesktop: () =>
+    probeWindowsDesktop({
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+    }),
+  reportDesktop: (result, elapsedMs) => {
+    if (result.status === 'not-applicable') return;
+    const details = `(${elapsedMs} ms): ${JSON.stringify(result.detail)}`;
+    if (result.status === 'blocked') {
+      console.warn(
+        `[AionUi:startup] Exiting before single-instance lock. Open AionUi from the active Windows desktop. ${details}`
+      );
+    } else if (result.status === 'unknown') {
+      console.warn(`[AionUi:startup] Windows desktop probe failed; continuing startup. ${details}`);
+    } else {
+      console.info(`[AionUi:startup] Windows input desktop confirmed ${details}`);
+    }
+  },
+  skipSingleInstanceLock,
+  requestSingleInstanceLock: () => app.requestSingleInstanceLock({ deepLinkUrl: deepLinkFromArgv }),
+});
+if (startupInstance === 'blocked') {
+  // Before Electron is ready, exit synchronously so module initialization also stops.
+  process.exit(0);
+}
+if (startupInstance === 'secondary') {
   console.warn('[AionUi] Another instance is already running; current process will exit.');
   app.quit();
 } else {
@@ -198,7 +238,6 @@ const hasCommand = (cmd: string) => process.argv.includes(cmd);
 const isWebUIMode = hasSwitch('webui');
 const isRemoteMode = hasSwitch('remote');
 const isResetPasswordMode = hasCommand('--resetpass');
-const isVersionMode = hasCommand('--version') || hasCommand('-v');
 
 // Flag to distinguish intentional quit from unexpected exit in WebUI mode
 let isExplicitQuit = false;
@@ -386,6 +425,9 @@ function markBackendReady(backendPort: number, source: string): void {
   console.log(`[AionUi] ${source} ready (port=${backendPort})`);
   exposeBackendPort(backendPort);
   registerCronResumeBridge(backendPort);
+  if (!isWebUIMode && !isResetPasswordMode) {
+    startCrossTeamInboxPolling();
+  }
   backendStartedOk = true;
   backendStartupFailed = false;
   backendStartupFailureInfo = null;
@@ -608,7 +650,13 @@ const createWindow = ({ showOnReady = true }: { showOnReady?: boolean } = {}): v
     console.error('[AionUi] render-process-gone:', details);
     if (mainWindow.isDestroyed()) return;
 
-    const action = rendererRecovery.onCrash(details.reason);
+    let action: RendererCrashAction;
+    try {
+      action = rendererRecovery.onCrash(details.reason);
+    } catch (error) {
+      console.error('[AionUi] Renderer recovery policy failed:', error);
+      action = { kind: 'give-up' };
+    }
 
     if (action.kind === 'relaunch') {
       console.warn(`[AionUi] renderer cannot be recovered in-place (reason=${details.reason}); relaunching app`);
@@ -618,7 +666,7 @@ const createWindow = ({ showOnReady = true }: { showOnReady?: boolean } = {}): v
     }
 
     if (action.kind === 'give-up') {
-      console.error(`[AionUi] renderer recovery exhausted (reason=${details.reason}); not retrying`);
+      console.error(`[AionUi] Stopped renderer recovery (reason=${details.reason})`);
       return;
     }
 
@@ -926,7 +974,7 @@ const handleAppReady = async (): Promise<void> => {
       // Config file loaded from user directory
     }
     const resolvedPort = resolveWebUIPort(userConfigInfo.config, getSwitchValue);
-    const allowRemote = resolveRemoteAccess(userConfigInfo.config, isRemoteMode);
+    const allowRemote = clampIsolatedAllowRemote(resolveRemoteAccess(userConfigInfo.config, isRemoteMode));
     try {
       // Inside Electron (`AionUi --webui` or packaged `aionui-web` mode that
       // launches via the Electron shell), reuse the desktop app's data-dir so
@@ -1048,7 +1096,7 @@ const handleAppReady = async (): Promise<void> => {
       void refreshTrayMenu();
     });
 
-    if (!isE2ETestMode) {
+    if (!isE2ETestMode && !shouldSkipIsolatedWebUIAutoRestore()) {
       // 窗口创建后异步恢复 WebUI，不阻塞 UI / Restore WebUI async after window creation, non-blocking
       restoreDesktopWebUIFromPreferences().catch((error) => {
         console.error('[WebUI] Failed to auto-restore:', error);
@@ -1067,12 +1115,14 @@ const handleAppReady = async (): Promise<void> => {
 };
 
 // ============ Protocol Registration ============
-// Register aionui:// as the default protocol client
-if (process.defaultApp) {
-  // Dev mode: need to pass execPath explicitly
-  app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
-} else {
-  app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
+// Register aionui:// as the default protocol client (skip in E2E / isolated test mode)
+if (!isIsolatedDesktopRuntime(process.env, process.argv)) {
+  if (process.defaultApp) {
+    // Dev mode: need to pass execPath explicitly
+    app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+  } else {
+    app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
+  }
 }
 
 // macOS: handle aionui:// URLs via the open-url event
@@ -1095,7 +1145,7 @@ installGpuCrashHandler();
 // directory and produced the "local data repair failed" false alarm
 // (Sentry 135525166). Gating here (rather than at the top-level second-instance
 // block) keeps it after handleAppReady is declared.
-if (shouldRegisterBackendStartup(gotTheLock)) {
+registerBackendStartup(startupInstance, () => {
   void app
     .whenReady()
     .then(handleAppReady)
@@ -1104,7 +1154,7 @@ if (shouldRegisterBackendStartup(gotTheLock)) {
       console.error('[AionUi] App initialization failed:', error);
       app.quit();
     });
-}
+});
 
 // Quit when all windows are closed, except on macOS. There, it's common
 // for applications and their menu bar to stay active until the user quits
@@ -1149,6 +1199,9 @@ installQuitCleanup({
   disposeCronResumeListener: () => {
     disposeCronResumeListener?.();
     disposeCronResumeListener = null;
+  },
+  stopCrossTeamInboxPolling: () => {
+    stopCrossTeamInboxPolling();
   },
   // Stop aioncore subprocess — backend shutdown kills all agent children
   // transitively (no separate frontend workerTaskManager remains).

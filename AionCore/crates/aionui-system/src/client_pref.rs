@@ -61,6 +61,9 @@ impl ClientPrefService {
         let mut found_keys = BTreeSet::new();
         let mut map = ClientPreferencesResponse::new();
         for row in rows {
+            if aionui_db::is_server_managed_key(&row.key) {
+                continue;
+            }
             let value: serde_json::Value =
                 serde_json::from_str(&row.value).unwrap_or(serde_json::Value::String(row.value));
             found_keys.insert(row.key.clone());
@@ -74,7 +77,10 @@ impl ClientPrefService {
             map.insert(row.key, value);
         }
         if let Some(keys) = keys {
-            for key in keys.iter().filter(|key| !found_keys.contains(**key)) {
+            for key in keys
+                .iter()
+                .filter(|key| !aionui_db::is_server_managed_key(key) && !found_keys.contains(**key))
+            {
                 debug!(
                     target: "aionui_feedback_diagnostics",
                     diagnostic_event = "feedback.runtime.client_preference_read",
@@ -238,6 +244,9 @@ fn json_value_type(value: &serde_json::Value) -> &'static str {
 }
 
 fn validate_key(key: &str) -> Result<(), SystemError> {
+    if aionui_db::is_server_managed_key(key) {
+        return Err(SystemError::BadRequest("Server-managed preference".into()));
+    }
     if key.is_empty() {
         return Err(SystemError::BadRequest("Preference key must not be empty".into()));
     }
@@ -386,6 +395,32 @@ mod tests {
         assert!(validate_key(&long_key).is_err());
     }
 
+    #[tokio::test]
+    async fn server_preferences_are_hidden_and_immutable() {
+        let svc = setup().await;
+        let keys = [
+            "server.cron_delivery.job",
+            "server.weixin_context",
+            "server.leader_idle_reset.global",
+        ];
+        for key in keys {
+            svc.repo.upsert_batch(TEST_USER_ID, &[(key, "secret")]).await.unwrap();
+            for filter in [None, Some(keys.as_slice())] {
+                assert!(svc.get_preferences(TEST_USER_ID, filter).await.unwrap().is_empty());
+            }
+            for value in [json!(true), json!(null)] {
+                let mut req = UpdateClientPreferencesRequest::new();
+                req.insert(key.into(), value);
+                assert!(matches!(
+                    svc.update_preferences(TEST_USER_ID, req).await,
+                    Err(SystemError::BadRequest(_))
+                ));
+            }
+        }
+        for key in ["server.other", "server.weixin_context.extra", "server.cron_delivery"] {
+            validate_key(key).unwrap();
+        }
+    }
     #[tokio::test]
     async fn get_empty_returns_empty_map() {
         let svc = setup().await;

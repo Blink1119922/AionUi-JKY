@@ -4,7 +4,10 @@
 //! counting across a `--conversation` resume, so `step-<index>` is a stable
 //! id for pairing a tool's ACTIVE and DONE frames.
 
+use aionui_api_types::InnerAttemptCount;
+
 use super::CODE_STEPS_FAILED;
+use super::attempt::upstream_unavailable;
 use super::wire::{AgyEvent, AgyState, AgyStepType, AgyStepUpdate, AgySubagent, AgyUsage};
 use crate::event::{
     CancelReason, LocalizedText, NoticeLevel, SessionEvent, ToolResultContent, TurnOutcome, UsageBreakdown,
@@ -35,19 +38,17 @@ pub(crate) struct Translator {
     backend_session_id: Option<String>,
     /// Model agy echoed in `init`.
     current_model: Option<String>,
-    /// `init` arrived without a `model` key, which is how agy reports that it
-    /// rejected `--model` and fell back to its default. There is no error on
-    /// stderr, so this flag is the only signal.
-    model_fallback: bool,
     /// How many steps agy failed during THIS turn.
     ///
     /// agy reports a turn as `SUCCESS` even when every tool in it was refused,
     /// and its closing message claims the work is done. Counting these is the
     /// only way to notice, because the terminal frame carries no trace of them.
-    failed_steps: u32,
+    failed_steps: std::collections::HashSet<u64>,
+    saw_tool_step: bool,
 }
 
 impl Translator {
+    #[cfg(test)]
     pub(crate) fn backend_session_id(&self) -> Option<&str> {
         self.backend_session_id.as_deref()
     }
@@ -56,42 +57,76 @@ impl Translator {
         self.current_model.as_deref()
     }
 
-    pub(crate) fn model_fallback_detected(&self) -> bool {
-        self.model_fallback
-    }
-
     pub(crate) fn translate(&mut self, ev: AgyEvent) -> Vec<SessionEvent> {
         match ev {
             AgyEvent::Init(init) => {
                 if !init.conversation_id.is_empty() {
                     self.backend_session_id = Some(init.conversation_id.clone());
                 }
-                self.model_fallback = init.model.is_none();
-                self.current_model = init.model;
+                self.current_model = init.model.filter(|model| !model.trim().is_empty());
                 vec![SessionEvent::BackendBound {
                     backend_session_id: self.backend_session_id.clone(),
                 }]
             }
             AgyEvent::StepUpdate(su) => self.translate_step(su),
             AgyEvent::Result(r) => {
-                if !r.conversation_id.is_empty() {
+                let mut out = Vec::with_capacity(4);
+                // `J03`: If the conversation id appears for the first time or changes
+                // on the `Result` frame (e.g., `Init` omitted or carried a different id),
+                // emit `BackendBound` BEFORE `TurnResult` so the session layer persists
+                // the authoritative anchor before the turn finishes.
+                if !r.conversation_id.is_empty()
+                    && self.backend_session_id.as_deref() != Some(r.conversation_id.as_str())
+                {
                     self.backend_session_id = Some(r.conversation_id);
+                    out.push(SessionEvent::BackendBound {
+                        backend_session_id: self.backend_session_id.clone(),
+                    });
                 }
+                let failed = std::mem::take(&mut self.failed_steps).len();
+                let saw_tool_step = std::mem::take(&mut self.saw_tool_step);
                 let is_error = !r.status.eq_ignore_ascii_case("SUCCESS");
-                let outcome = match r.status.to_ascii_uppercase().as_str() {
-                    "SUCCESS" => TurnOutcome::EndTurn,
-                    "INTERRUPTED" => TurnOutcome::Cancelled {
-                        reason: CancelReason::UserCancel,
-                    },
-                    _ => TurnOutcome::Failed,
-                };
+                let explicit_attempts = r.attempts.into_iter().chain(r.cli_attempts).max();
                 // On failure agy puts the reason in `error`, not `response`.
                 let result_text = if is_error {
                     explain_turn_error(&r.error.unwrap_or(r.response))
                 } else {
                     r.response
                 };
-                let mut out = Vec::with_capacity(3);
+                let explicit_model_rejection =
+                    r.status.eq_ignore_ascii_case("ERROR") && super::attempt::is_model_rejection(&result_text);
+                let outcome = match r.status.to_ascii_uppercase().as_str() {
+                    "SUCCESS" => TurnOutcome::EndTurn,
+                    "INTERRUPTED" => TurnOutcome::Cancelled {
+                        reason: CancelReason::UserCancel,
+                    },
+                    "ERROR" if explicit_model_rejection => TurnOutcome::ModelRejected,
+                    "ERROR" if !r.attempts_unknown => TurnOutcome::CountedFailure {
+                        inner_attempts: InnerAttemptCount::Known(
+                            explicit_attempts
+                                .unwrap_or_else(|| {
+                                    if saw_tool_step {
+                                        1
+                                    } else {
+                                        u8::try_from(failed).unwrap_or(u8::MAX)
+                                    }
+                                })
+                                .max(1),
+                        ),
+                    },
+                    _ => TurnOutcome::CountedFailure {
+                        inner_attempts: InnerAttemptCount::Unknown,
+                    },
+                };
+                let api_error_status = if explicit_model_rejection {
+                    None
+                } else if r.status.eq_ignore_ascii_case("ERROR")
+                    && upstream_unavailable(r.api_error_status, &result_text)
+                {
+                    Some(503)
+                } else {
+                    r.api_error_status.filter(|status| *status != 503)
+                };
                 if let Some(u) = r.usage {
                     out.push(usage_delta(&u));
                 }
@@ -119,7 +154,6 @@ impl Translator {
                 // real reasoning, and rewriting the agent's words would be its
                 // own kind of lie. This only refuses to let "success" stand
                 // unqualified.
-                let failed = std::mem::take(&mut self.failed_steps);
                 if !is_error && failed > 0 {
                     out.push(SessionEvent::Notice {
                         // Info, not Warning. The common trigger is a refusal the
@@ -140,7 +174,7 @@ impl Translator {
                 }
                 out.push(SessionEvent::TurnResult {
                     is_error,
-                    api_error_status: None,
+                    api_error_status,
                     result_text,
                     // The adapter layer is epoch-agnostic; the ai-agent reader
                     // stamps the live epoch when forwarding.
@@ -196,6 +230,7 @@ impl Translator {
     fn translate_step(&mut self, su: AgyStepUpdate) -> Vec<SessionEvent> {
         let id = self.step_id(su.step_index);
         let mut out = Vec::new();
+        self.saw_tool_step |= matches!(su.step_type, AgyStepType::Tool | AgyStepType::Subagent);
 
         match su.step_type {
             AgyStepType::AgentResponse => {
@@ -288,7 +323,7 @@ impl Translator {
             // closing "success" answerable.
             AgyStepType::ErrorMessage => {
                 if su.state == AgyState::Done {
-                    self.failed_steps = self.failed_steps.saturating_add(1);
+                    self.failed_steps.insert(su.step_index);
                 }
             }
             AgyStepType::UserInput | AgyStepType::Checkpoint | AgyStepType::SystemMessage | AgyStepType::Unknown => {}
@@ -390,10 +425,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_init_model_is_flagged_as_fallback() {
+    fn missing_init_model_is_unverified() {
         // agy silently ignores an unusable `--model` and runs its default.
         let (t, _) = tr(&[r#"{"event":"init","conversation_id":"c1","init":{"cwd":"/w"}}"#]);
-        assert!(t.model_fallback_detected());
+        assert_eq!(t.current_model(), None);
     }
 
     #[test]
@@ -810,5 +845,59 @@ mod tests {
             })
             .expect("notice expected");
         assert!(msg.contains('1') && !msg.contains('2'), "counted twice: {msg}");
+    }
+
+    #[test]
+    fn result_frame_introducing_or_changing_conversation_id_emits_backend_bound_before_turn_result() {
+        // `J03`: 1) Result frame carries first-ever conversation_id (no prior Init).
+        let (_, evs1) = tr(&[
+            r#"{"event":"result","result":{"conversation_id":"conv-from-result","status":"SUCCESS","response":"ok"}}"#,
+        ]);
+        let bound_idx = evs1
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    SessionEvent::BackendBound {
+                        backend_session_id: Some(id)
+                    } if id == "conv-from-result"
+                )
+            })
+            .expect("Result frame introducing conversation_id must emit BackendBound (J03)");
+        let result_idx = evs1
+            .iter()
+            .position(|e| matches!(e, SessionEvent::TurnResult { .. }))
+            .expect("TurnResult expected");
+        assert!(
+            bound_idx < result_idx,
+            "BackendBound must precede TurnResult so anchor persists before stream closes (J03)"
+        );
+
+        // `J03`: 2) Init bound c1, then Result changed conversation_id to c2 -> emits second BackendBound(c2).
+        let (_, evs2) = tr(&[
+            r#"{"event":"init","init":{"conversation_id":"c1","model":"m"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c2","status":"SUCCESS","response":"ok"}}"#,
+        ]);
+        let bound_ids: Vec<&str> = evs2
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::BackendBound {
+                    backend_session_id: Some(id),
+                } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bound_ids, vec!["c1", "c2"]);
+
+        // 3) Same conversation_id on Init and Result -> no duplicate BackendBound.
+        let (_, evs3) = tr(&[
+            r#"{"event":"init","init":{"conversation_id":"c1","model":"m"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok"}}"#,
+        ]);
+        let bound_count = evs3
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::BackendBound { .. }))
+            .count();
+        assert_eq!(bound_count, 1);
     }
 }

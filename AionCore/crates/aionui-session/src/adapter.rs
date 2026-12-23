@@ -7,8 +7,14 @@
 //! Adding a backend = a new impl; reducer/FSM/oracle change 0 lines.
 
 use std::sync::Arc;
+use std::{future::Future, sync::Mutex, time::Duration};
 
-use aionui_process::{BoxedStdin, BoxedStdout, ManagedProcess, ProcessError, Spawner};
+use aionui_process::{
+    BoxedStdin, BoxedStdout, ManagedProcess, ProcessError, SpawnedProcess, Spawner, StartupProcessObserver,
+    with_startup_process_observer,
+};
+use futures_util::future::BoxFuture;
+use tokio::sync::Notify;
 
 use crate::capability::Capabilities;
 use crate::event::{ExitStatusLite, SessionEvent};
@@ -16,6 +22,171 @@ use crate::event::{ExitStatusLite, SessionEvent};
 mod claude;
 pub(crate) use claude::claude_permission_modes;
 pub use claude::{ClaudeAdapter, is_valid_claude_permission_mode};
+
+type ConfirmProcessExit = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+#[derive(Clone)]
+enum StartupProcessOwner {
+    Spawned(SpawnedProcess),
+    Session(ConfirmProcessExit),
+}
+
+struct StartupProcess {
+    owner: StartupProcessOwner,
+    unconfirmed: Option<String>,
+}
+
+/// Carries the startup process across cancellation or failure of a factory.
+/// A factory publishes its one startup process before awaiting its handshake
+/// and can replace the raw process handle with its complete lifecycle owner.
+#[derive(Default)]
+pub struct StartupCleanup {
+    process: Mutex<Option<StartupProcess>>,
+    registered: Notify,
+}
+
+tokio::task_local! {
+    static STARTUP_CLEANUP: Arc<StartupCleanup>;
+}
+
+impl StartupCleanup {
+    pub async fn scope<F: Future>(self: &Arc<Self>, factory: F) -> F::Output {
+        let observer: Arc<dyn StartupProcessObserver> = self.clone();
+        let startup = STARTUP_CLEANUP.scope(Arc::clone(self), factory);
+        with_startup_process_observer(observer, startup).await
+    }
+
+    pub fn register<F, Fut>(confirm_exit: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let _ = STARTUP_CLEANUP.try_with(move |cleanup| {
+            cleanup.replace_process(confirm_exit);
+        });
+    }
+
+    pub fn replace_process<F, Fut>(&self, confirm_exit: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.replace_owner(StartupProcessOwner::Session(Arc::new(move || Box::pin(confirm_exit()))));
+    }
+
+    fn replace_owner(&self, owner: StartupProcessOwner) {
+        *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(StartupProcess {
+            owner,
+            unconfirmed: None,
+        });
+        self.registered.notify_waiters();
+    }
+
+    pub(crate) fn register_io(io: &Arc<dyn AgentIo>) {
+        let io = Arc::clone(io);
+        Self::register(move || {
+            let io = Arc::clone(&io);
+            async move { io.terminate_checked().await }
+        });
+    }
+
+    pub fn record_current_confirmation(outcome: &Result<(), String>) {
+        let _ = STARTUP_CLEANUP.try_with(|cleanup| cleanup.record_confirmation(outcome));
+    }
+
+    fn record_confirmation(&self, outcome: &Result<(), String>) {
+        let mut process = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        match outcome {
+            Ok(()) => *process = None,
+            Err(err) => {
+                if let Some(process) = process.as_mut() {
+                    process.unconfirmed = Some(err.clone());
+                }
+            }
+        }
+    }
+
+    pub fn has_process(&self) -> bool {
+        self.process.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub async fn wait_registered(&self) {
+        loop {
+            let registered = self.registered.notified();
+            if self.has_process() {
+                return;
+            }
+            registered.await;
+        }
+    }
+
+    pub fn release(&self) {
+        self.record_confirmation(&Ok(()));
+    }
+
+    pub(crate) fn take_spawned_io(&self) -> Option<Arc<dyn AgentIo>> {
+        let mut process = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        match process.as_ref()?.owner {
+            StartupProcessOwner::Spawned(_) => {
+                let StartupProcessOwner::Spawned(spawned) = process.take()?.owner else {
+                    unreachable!()
+                };
+                Some(Arc::new(StartupProcessIo(spawned)))
+            }
+            StartupProcessOwner::Session(_) => None,
+        }
+    }
+
+    pub async fn confirm_termination(&self, retry: bool) -> Result<(), String> {
+        let owner = {
+            let process = self.process.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(process) = process.as_ref() else {
+                return Ok(());
+            };
+            if !retry && let Some(error) = &process.unconfirmed {
+                return Err(error.clone());
+            }
+            process.owner.clone()
+        };
+        let result = match owner {
+            StartupProcessOwner::Spawned(process) => StartupProcessIo(process).terminate_checked().await,
+            StartupProcessOwner::Session(confirm_exit) => confirm_exit().await,
+        };
+        self.record_confirmation(&result);
+        result
+    }
+}
+
+impl StartupProcessObserver for StartupCleanup {
+    fn register(&self, process: SpawnedProcess) {
+        self.replace_owner(StartupProcessOwner::Spawned(process));
+    }
+
+    fn record_confirmation(&self, outcome: Result<(), String>) {
+        StartupCleanup::record_confirmation(self, &outcome);
+    }
+}
+
+/// Process kept for early wake cleanup, before any protocol reader owns it.
+struct StartupProcessIo(SpawnedProcess);
+
+#[async_trait::async_trait]
+impl AgentIo for StartupProcessIo {
+    async fn take_stdio(&self) -> Option<(BoxedStdin, BoxedStdout)> {
+        self.0.process().take_stdio().await
+    }
+
+    async fn wait_for_exit(&self) -> Option<ExitStatusLite> {
+        self.0.process().wait_for_exit().await.map(exit_status_to_lite)
+    }
+
+    async fn terminate_checked(&self) -> Result<(), String> {
+        self.0
+            .confirm_exit(Duration::from_secs(2))
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
 
 /// How a persistent session process should be started (feature 004 R16/D12/S17).
 /// Backend-agnostic: the adapter translates it into backend flags (claude:
@@ -73,6 +244,15 @@ pub trait AgentIo: Send + Sync {
     /// in-flight-turn case where an orchestrator retains a handle. Default no-op
     /// so fakes / non-process IO are unchanged; only `ManagedProcessIo` overrides.
     async fn terminate(&self) {}
+
+    /// Force-terminate the underlying process tree and report whether subtree
+    /// teardown succeeded (`B07`). Callers replacing an old runtime generation
+    /// MUST await this and refuse to launch `G2` while `Err` indicates the old
+    /// process / Windows JobObject is not confirmed dead.
+    async fn terminate_checked(&self) -> Result<(), String> {
+        self.terminate().await;
+        Ok(())
+    }
 }
 
 /// How many trailing stderr lines G2 peeks when a backend process exits. The
@@ -96,11 +276,19 @@ pub(crate) async fn redact_exit_stderr(io: &dyn AgentIo) -> Option<String> {
 /// the std `ExitStatus` into the contract's `ExitStatusLite`.
 pub struct ManagedProcessIo {
     proc: Arc<ManagedProcess>,
+    termination_grace: std::time::Duration,
 }
 
 impl ManagedProcessIo {
     pub fn new(proc: Arc<ManagedProcess>) -> Self {
-        Self { proc }
+        Self::with_termination_grace(proc, std::time::Duration::from_millis(500))
+    }
+
+    pub(crate) fn with_termination_grace(proc: Arc<ManagedProcess>, termination_grace: std::time::Duration) -> Self {
+        Self {
+            proc,
+            termination_grace,
+        }
     }
 }
 
@@ -119,13 +307,20 @@ impl AgentIo for ManagedProcessIo {
     }
 
     async fn terminate(&self) {
-        // Delegate to the existing graceful group-kill (close stdin → wait
-        // `grace` → group-SIGKILL the whole subtree). 500ms grace mirrors the
-        // ACP force-kill path (`ACP_KILL_GRACE_MS`). A kill failure is a
-        // diagnosable boundary — log and swallow (never panic / propagate).
-        if let Err(err) = self.proc.kill(std::time::Duration::from_millis(500)).await {
+        if let Err(err) = self.terminate_checked().await {
             tracing::warn!(error = %err, "ManagedProcessIo::terminate: group-kill failed");
         }
+    }
+
+    async fn terminate_checked(&self) -> Result<(), String> {
+        // Delegate to the graceful group-kill (close stdin → wait `grace` →
+        // group-SIGKILL / Windows JobObject terminate + active-process-count
+        // verification). Propagate any teardown error so `B07` callers retain
+        // the terminating barrier instead of spawning `G2` over a live `G1`.
+        self.proc
+            .kill(self.termination_grace)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 

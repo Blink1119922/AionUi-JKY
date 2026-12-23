@@ -1463,3 +1463,258 @@ async fn resolve_backend_turn_anchor_is_user_scoped() {
         .unwrap();
     assert_eq!(anchor, None, "foreign conversations must resolve to nothing");
 }
+
+#[tokio::test]
+async fn rejected_upserts_leave_parent_and_original_untouched() {
+    let (repo, db) = setup().await;
+    create_user_2(&db).await;
+    let c = make_conversation("owned");
+    let other = make_conversation("other");
+    repo.create(&c).await.unwrap();
+    repo.create(&other).await.unwrap();
+    let mut row = make_message(&c.id, "original");
+    row.created_at = c.updated_at;
+    repo.upsert_message(USER_ID, &row).await.unwrap();
+    let mut changed = row.clone();
+    changed.created_at = other.updated_at + 10000;
+    changed.content = "{}".into();
+    let mut foreign = changed.clone();
+    foreign.id = "new".into();
+    assert!(matches!(
+        repo.upsert_message("user_2", &foreign).await,
+        Err(DbError::NotFound(_))
+    ));
+    assert!(repo.get_message(USER_ID, &c.id, "new").await.unwrap().is_none());
+    for conflict in [
+        MessageRow {
+            conversation_id: other.id.clone(),
+            ..changed.clone()
+        },
+        MessageRow {
+            r#type: "tool_call".into(),
+            ..changed.clone()
+        },
+        MessageRow {
+            msg_id: Some("different".into()),
+            ..changed
+        },
+    ] {
+        assert!(matches!(
+            repo.upsert_message(USER_ID, &conflict).await,
+            Err(DbError::Conflict(_))
+        ));
+    }
+    for parent in [&c, &other] {
+        assert_eq!(
+            repo.get(USER_ID, &parent.id).await.unwrap().unwrap().updated_at,
+            parent.updated_at
+        );
+    }
+    assert_eq!(
+        repo.get_message(USER_ID, &c.id, &row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+        row.content
+    );
+}
+
+#[tokio::test]
+async fn typed_lookup_scopes_shared_ids_by_owner_conversation_and_kind() {
+    let (repo, db) = setup().await;
+    create_user_2(&db).await;
+    for (id, user) in [("first", USER_ID), ("second", USER_ID), ("third", "user_2")] {
+        let mut c = make_conversation(id);
+        c.user_id = user.into();
+        c.id = id.into();
+        repo.create(&c).await.unwrap();
+        for kind in ["tool_call", "acp_tool_call"] {
+            let mut row = make_message(id, "data");
+            row.id = format!("{id}-{kind}");
+            row.msg_id = Some("shared".into());
+            row.r#type = kind.into();
+            repo.insert_message(user, &row).await.unwrap();
+        }
+    }
+    for (id, user) in [("first", USER_ID), ("second", USER_ID), ("third", "user_2")] {
+        for kind in ["tool_call", "acp_tool_call"] {
+            let found = repo
+                .get_message_by_msg_id(user, id, "shared", kind)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.id, format!("{id}-{kind}"));
+        }
+    }
+    assert!(
+        repo.get_message_by_msg_id(USER_ID, "third", "shared", "tool_call")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn page_edges_use_one_reverse_probe_except_for_anchors_and_empty_pages() {
+    use MessagePageDirection::*;
+    use sqlx::Connection;
+    let (repo, db) = setup().await;
+    let c = make_conversation("pages");
+    repo.create(&c).await.unwrap();
+    for id in ["a", "b", "c", "d", "e", "f"] {
+        let mut row = make_message(&c.id, id);
+        row.id = id.into();
+        row.created_at = 42;
+        if id == "f" {
+            row.r#type = "cron_trigger".into();
+        }
+        repo.insert_message(USER_ID, &row).await.unwrap();
+    }
+    let cursor = |id: &str| MessagePageCursor {
+        created_at: 42,
+        id: id.into(),
+    };
+    for (direction, expected, before, after, probes) in [
+        (InitialLatest, "de", true, false, 1),
+        (Before { cursor: cursor("e") }, "cd", true, true, 1),
+        (Before { cursor: cursor("c") }, "ab", false, true, 1),
+        (After { cursor: cursor("a") }, "bc", true, true, 1),
+        (After { cursor: cursor("c") }, "de", true, false, 1),
+        (After { cursor: cursor("e") }, "", false, false, 0),
+        (Before { cursor: cursor("a") }, "", false, false, 0),
+        (Anchor { message_id: "c".into() }, "cd", true, true, 2),
+    ] {
+        // A single in-memory connection caches each distinct bound statement.
+        db.pool()
+            .acquire()
+            .await
+            .unwrap()
+            .clear_cached_statements()
+            .await
+            .unwrap();
+        let reads = if matches!(direction, Anchor { .. }) { 3 } else { 1 };
+        let page = repo
+            .list_messages_page(USER_ID, &c.id, &MessagePageParams { limit: 2, direction })
+            .await
+            .unwrap();
+        assert_eq!(page.items.iter().map(|r| r.id.as_str()).collect::<String>(), expected);
+        assert_eq!((page.has_more_before, page.has_more_after), (before, after));
+        assert_eq!(
+            db.pool().acquire().await.unwrap().cached_statements_size(),
+            1 + reads + probes,
+            "owner, page reads and edge probes for {expected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn extra_backfill_does_not_clobber_a_concurrent_edit_or_bump_recency() {
+    let (repo, _db) = setup().await;
+    let c = make_conversation("backfill");
+    repo.create(&c).await.unwrap();
+    let edited = r#"{"model":"edited"}"#;
+    repo.update(
+        USER_ID,
+        &c.id,
+        &ConversationRowUpdate {
+            extra: Some(edited.into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !repo
+            .update_extra_if_unchanged(USER_ID, &c.id, &c.extra, "{}")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .update_extra_if_unchanged("other", &c.id, edited, "{}")
+            .await
+            .unwrap()
+    );
+    assert_eq!(repo.get(USER_ID, &c.id).await.unwrap().unwrap().extra, edited);
+    assert!(
+        repo.update_extra_if_unchanged(USER_ID, &c.id, edited, "{}")
+            .await
+            .unwrap()
+    );
+    let saved = repo.get(USER_ID, &c.id).await.unwrap().unwrap();
+    assert_eq!(saved.extra, "{}");
+    assert_eq!(saved.updated_at, c.updated_at);
+}
+
+#[tokio::test]
+async fn snapshot_batch_matches_scoped_reads_across_chunks() {
+    use aionui_db::models::UpsertConversationAssistantSnapshotParams;
+    use sqlx::Connection;
+    let (repo, db) = setup().await;
+    create_user_2(&db).await;
+    sqlx::query(
+        "INSERT INTO assistant_definitions
+        (id,assistant_id,source,owner_type,name,agent_id,rule_resource_type,default_model_mode,
+         default_permission_mode,default_skills_mode,default_mcps_mode,created_at,updated_at)
+        VALUES ('def','assistant','builtin','system','Assistant','gemini','none','auto','auto','auto','auto',1,1)",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let mut ids = vec!["missing".to_string(), "missing".into()];
+    for n in 0..202 {
+        let mut c = make_conversation("batch");
+        if n == 1 {
+            c.user_id = "user_2".into();
+        }
+        repo.create(&c).await.unwrap();
+        repo.upsert_assistant_snapshot(
+            &c.user_id,
+            &UpsertConversationAssistantSnapshotParams {
+                conversation_id: &c.id,
+                assistant_definition_id: "def",
+                assistant_id: "assistant",
+                assistant_source: "builtin",
+                agent_id: "gemini",
+                rules_content: "",
+                default_model_mode: "auto",
+                resolved_model_id: None,
+                default_permission_mode: "auto",
+                resolved_permission_value: None,
+                default_thought_level_mode: "auto",
+                resolved_thought_level_value: None,
+                default_skills_mode: "auto",
+                resolved_skill_ids: "[]",
+                resolved_disabled_builtin_skill_ids: "[]",
+                default_mcps_mode: "auto",
+                resolved_mcp_ids: "[]",
+            },
+        )
+        .await
+        .unwrap();
+        ids.push(c.id);
+    }
+    assert!(
+        repo.get_assistant_snapshots_batch(USER_ID, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.pool()
+        .acquire()
+        .await
+        .unwrap()
+        .clear_cached_statements()
+        .await
+        .unwrap();
+    let batch = repo.get_assistant_snapshots_batch(USER_ID, &ids).await.unwrap();
+    assert_eq!(db.pool().acquire().await.unwrap().cached_statements_size(), 2);
+    assert_eq!(batch.len(), 201);
+    for id in ids {
+        assert_eq!(
+            serde_json::json!(batch.get(&id)),
+            serde_json::json!(repo.get_assistant_snapshot(USER_ID, &id).await.unwrap())
+        );
+    }
+}

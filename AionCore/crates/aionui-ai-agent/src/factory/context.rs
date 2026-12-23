@@ -4,6 +4,8 @@
 
 use crate::error::AgentError;
 use crate::session_context::AgentSessionContext;
+use crate::team_seat::{TeamSeatIdentity, TeamSeatRegistry};
+use std::sync::Arc;
 
 pub(super) struct FactoryContext {
     pub conversation_id: String,
@@ -11,9 +13,37 @@ pub(super) struct FactoryContext {
     pub workspace: String,
     pub is_custom_workspace: bool,
     pub runtime_env: Vec<(String, String)>,
+    pub(super) seat: Option<TeamSeatIdentity>,
 }
 
 impl FactoryContext {
+    pub(super) fn team_mcp_provider(
+        &self,
+        registry: &Arc<TeamSeatRegistry>,
+        config: Option<&aionui_api_types::TeamMcpStdioConfig>,
+        private_claim: bool,
+    ) -> Option<aionui_session::DynamicMcpServer> {
+        let config = config?.clone();
+        let seat = self.seat.clone()?;
+        let registry = registry.clone();
+        Some(aionui_session::DynamicMcpServer::new(move || {
+            let config = registry.runtime_mcp_config(&seat, &config, private_claim)?;
+            Some(crate::session_agent::team_mcp_server_spec(&config, private_claim))
+        }))
+    }
+
+    pub(super) fn hydrate_team_mcp(
+        &self,
+        registry: &TeamSeatRegistry,
+        config: &mut Option<aionui_api_types::TeamMcpStdioConfig>,
+    ) {
+        *config = self
+            .seat
+            .as_ref()
+            .zip(config.as_ref())
+            .and_then(|(seat, config)| registry.runtime_mcp_config(seat, config, false));
+    }
+
     pub async fn resolve(context: &AgentSessionContext) -> Result<Self, AgentError> {
         Ok(Self {
             conversation_id: context.conversation.conversation_id.clone(),
@@ -21,6 +51,7 @@ impl FactoryContext {
             workspace: context.workspace.path.clone(),
             is_custom_workspace: context.workspace.is_custom,
             runtime_env: context.runtime_env.clone(),
+            seat: None,
         })
     }
 }
@@ -61,6 +92,7 @@ mod tests {
                 belongs_to_team: false,
                 session_id: None,
                 session_snapshot: None,
+                anchor_ticket: None,
             })),
         };
 

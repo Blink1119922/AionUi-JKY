@@ -128,9 +128,7 @@ pub(crate) struct AgyInit {
     pub cwd: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
-    /// Authoritative echo of the model actually in use. ABSENT means agy
-    /// rejected `--model` and silently fell back to its default — a bare or
-    /// bogus id both yield no `model` key and no error on stderr.
+    /// Reported model. Absence is also possible when the turn fails before binding.
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -173,6 +171,14 @@ pub(crate) struct AgyResult {
     /// Present on failures, e.g. `"authentication failed or timed out"`.
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub api_error_status: Option<u16>,
+    #[serde(default)]
+    pub attempts: Option<u8>,
+    #[serde(default)]
+    pub cli_attempts: Option<u8>,
+    #[serde(default)]
+    pub attempts_unknown: bool,
     #[serde(default)]
     pub num_turns: u64,
     #[serde(default)]

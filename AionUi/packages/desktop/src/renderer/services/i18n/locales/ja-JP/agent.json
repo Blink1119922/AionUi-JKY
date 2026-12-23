@@ -55,5 +55,42 @@
     "failed": "エージェントの再接続に失敗しました",
     "initializingTooltip": "エージェントを初期化中です。完了してから再接続してください",
     "processingTooltip": "現在の返信が完了してから再接続してください"
+  },
+  "contextReset": {
+    "button": "新しいコンテキストを開始",
+    "tooltip": "新しいコンテキストを開始（履歴・成果物・ワークスペース設定を保持）",
+    "busyTooltip": "現在の応答が完了してから新しいコンテキストを開始してください",
+    "confirmTitle": "新しいコンテキストを開始しますか？",
+    "confirmContent": "このチャットの新しいコンテキスト接続を開始します。チャット履歴、成果物、添付ファイル、選択モデル、権限モード、思考レベル、ワークスペースは保持されますが、前回セッションの推論コンテキストはクリアされます。",
+    "confirmOk": "新しいコンテキストを開始",
+    "handoffLabel": "引き継ぎファイルパス（任意）",
+    "handoffPlaceholder": "例: .scratch/handoff.md（空欄のままでも開始できます）",
+    "handoffHint": "指定すると、新しいコンテキストは最初にこの引き継ぎ文書を読み取り、確認後に待機メッセージを処理します。",
+    "toastBound": "新しいコンテキストをバインドしました（ID: {{sessionId}}）",
+    "toastAwaitingFirstTurn": "以前のコンテキストをクリアしました。最初のメッセージで新しい ID がバインドされます",
+    "failed": "新しいコンテキストを開始できませんでした。現在のコンテキストは保持されています。",
+    "outcomeUncertain": "新しいコンテキストが適用されたか確認できませんでした。最新の状態を同期しています…",
+    "status": {
+      "boundWithId": "新しいコンテキストをバインド済み（ID: {{sessionId}}）",
+      "awaitingFirstTurn": "以前のコンテキストをクリア済み — 最初のメッセージで新しい ID をバインド待機中",
+      "dormantCleared": "以前のコンテキストを静かにクリアしました — 次回起動までスリープ状態を維持します",
+      "preservedUnread": "未読メッセージ {{count}} 件を保持",
+      "handoffDispatched": "引き継ぎメッセージを送信済み — 文書を読み取り中…",
+      "handoffVersionRead": "指定バージョンの引き継ぎ文書を読み取り済み",
+      "handoffPendingProbe": "引き継ぎターン完了 — 読み取り確認待ち（待機メッセージ保留中）",
+      "handoffFailed": "引き継ぎ未完了: {{reason}}",
+      "handoffFailedNoReason": "引き継ぎが完了しませんでした。現在のコンテキストで再試行するかスキップしてください。",
+      "handoffSkipped": "引き継ぎをスキップしました — 待機メッセージを解放しました",
+      "retryHandoff": "現在の新しいコンテキストで引き継ぎを再試行",
+      "retryPathPlaceholder": "引き継ぎファイルパスを編集して再試行（任意）",
+      "skipHandoff": "引き継ぎをスキップして後続メッセージを解放",
+      "startupFailed": "以前のコンテキストを消去しました。アシスタントを起動できませんでした（{{reason}}）。「{{retryAction}}」をクリックしてください。",
+      "resumeHandoff": "引き継ぎを再開",
+      "resumeHandoffHint": "引き継ぎ文書を変更した場合は、先に元のバージョンに戻してください。",
+      "resumeHandoffFailed": "引き継ぎを再開できませんでした。理由を確認してからもう一度お試しください。",
+      "retryFailed": "引き継ぎの再試行に失敗しました。ファイルパスを確認してください。",
+      "skipSuccess": "引き継ぎをスキップし、後続メッセージを解放しました",
+      "skipFailed": "引き継ぎのスキップに失敗しました。もう一度お試しください。"
+    }
   }
 }

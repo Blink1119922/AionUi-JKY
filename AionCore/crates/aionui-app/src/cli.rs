@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "aioncore", about = "AionUi Backend Server", version)]
@@ -127,7 +127,7 @@ pub(crate) enum Command {
     /// PreToolUse permission gate for the Antigravity CLI (spawned by agy).
     /// Reads the tool request on stdin, asks the running AionUi backend, and
     /// writes agy's decision to stdout.
-    AntigravityHook,
+    AntigravityHook(AntigravityHookArgs),
     /// Stdio ↔ TCP bridge for the team MCP server (spawned by the ACP agent CLI).
     /// MCP stdio server for team tools (spawned by the ACP agent CLI).
     McpTeamStdio,
@@ -165,7 +165,7 @@ impl Command {
             Self::Session(_) => "session",
             Self::Conversation(_) => "conversation",
             Self::Skills(_) => "skills",
-            Self::AntigravityHook => "antigravity-hook",
+            Self::AntigravityHook(_) => "antigravity-hook",
             Self::McpTeamStdio => "mcp-team-stdio",
             Self::Doctor => "doctor",
             Self::PrepareManagedResources(_) => "prepare-managed-resources",
@@ -177,6 +177,18 @@ impl Command {
     pub(crate) fn need_runtime(&self) -> bool {
         matches!(self, Self::Doctor | Self::PrepareManagedResources(_))
     }
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct AntigravityHookArgs {
+    /// Deterministic `(instance_id, conversation_id)` owner tag scoping a shared
+    /// `.agents/hooks.json` entry to its owning legacy session.
+    #[arg(long = "owner-tag")]
+    pub owner_tag: Option<String>,
+    /// Runtime registration generation token used to prevent stale-session teardown
+    /// from removing a newer generation's live hook entry.
+    #[arg(long = "hook-gen")]
+    pub hook_gen: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -213,6 +225,7 @@ pub(crate) enum TeamCommand {
     SpawnAgent,
     RenameAgent,
     ClearAgentContext,
+    RetryAgentHandoff,
     ShutdownAgent,
     #[command(external_subcommand)]
     Unknown(Vec<OsString>),
@@ -242,6 +255,7 @@ pub(crate) struct SessionArgs {
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum SessionCommand {
     Capabilities,
+    Read,
     List,
     SendMessage,
     #[command(external_subcommand)]
@@ -412,6 +426,93 @@ pub(crate) enum ConfigCommand {
     Agents(ConfigAgentsArgs),
     /// Manage scheduled tasks.
     Cron(ConfigCronArgs),
+    /// Inspect and maintain background tasks through the current conversation or local registry.
+    BackgroundTasks(ConfigBackgroundTasksArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub(crate) struct ConfigBackgroundTasksArgs {
+    #[arg(id = "background_registry_data_dir", long = "data-dir", global = true)]
+    pub data_dir: Option<PathBuf>,
+    #[arg(skip)]
+    pub use_desktop_default: bool,
+    #[command(subcommand)]
+    pub command: ConfigBackgroundCommand,
+}
+
+impl Cli {
+    /// Keep the standalone server's default "data" distinct from an explicit
+    /// --data-dir data when selecting the desktop operator registry.
+    pub fn parse_process_args() -> Self {
+        Self::from_process_matches(Self::command().get_matches())
+    }
+    fn from_process_matches(mut matches: clap::ArgMatches) -> Self {
+        let root_default = matches.value_source("data_dir") == Some(clap::parser::ValueSource::DefaultValue);
+        let mut cli = Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        if let Some(Command::Config(ConfigArgs {
+            command: ConfigCommand::BackgroundTasks(ref mut args),
+        })) = cli.command
+        {
+            args.use_desktop_default = root_default;
+        }
+        cli
+    }
+}
+
+impl ConfigBackgroundTasksArgs {
+    pub fn registry_dir(&self, root: &std::path::Path) -> Option<PathBuf> {
+        if let Some(dir) = &self.data_dir {
+            return Some(dir.clone());
+        }
+        if !self.use_desktop_default {
+            return Some(root.to_owned());
+        }
+        if aionui_system::quota::vault::isolated_runtime() {
+            return None;
+        }
+        dirs::config_dir().map(|dir| dir.join("AionUi").join("aionui"))
+    }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ConfigBackgroundCommand {
+    Plan,
+    Retire {
+        id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        reason: String,
+    },
+    Restore {
+        id: String,
+    },
+    PruneArtifacts {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    List,
+    Get {
+        id: String,
+    },
+    Add {
+        #[arg(long)]
+        spec: String,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        spec: String,
+    },
+    Remove {
+        id: String,
+    },
+    Validate {
+        #[arg(long)]
+        spec: String,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -837,10 +938,60 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::{
-        Cli, Command, ConfigArgs, ConfigCommand, ConversationCommand, ManagedResourcesModeArg,
+        AntigravityHookArgs, Cli, Command, ConfigArgs, ConfigCommand, ConversationCommand, ManagedResourcesModeArg,
         PrepareManagedResourcesArgs, SecretArgs, SecretCommand, SessionCommand, TeamCommand, UserArgs, UserCommand,
         UserStatusArgs,
     };
+
+    #[test]
+    fn background_task_data_dir_precedence() {
+        use clap::CommandFactory;
+        for (argv, expected, desktop) in [
+            (
+                vec![
+                    "aioncore",
+                    "--data-dir",
+                    "root",
+                    "config",
+                    "background-tasks",
+                    "list",
+                    "--data-dir",
+                    "tail",
+                ],
+                Some("tail"),
+                false,
+            ),
+            (
+                vec!["aioncore", "--data-dir", "data", "config", "background-tasks", "list"],
+                Some("data"),
+                false,
+            ),
+            (vec!["aioncore", "config", "background-tasks", "list"], None, true),
+        ] {
+            let parsed = Cli::from_process_matches(Cli::command().try_get_matches_from(argv).unwrap());
+            let Some(Command::Config(ConfigArgs {
+                command: ConfigCommand::BackgroundTasks(args),
+            })) = parsed.command
+            else {
+                panic!("expected background registry")
+            };
+            assert_eq!(args.use_desktop_default, desktop);
+            if let Some(dir) = expected {
+                assert_eq!(
+                    args.registry_dir(&parsed.data_dir).unwrap(),
+                    std::path::PathBuf::from(dir)
+                )
+            } else {
+                assert!(args.data_dir.is_none());
+                let dir = args.registry_dir(&parsed.data_dir);
+                if aionui_system::quota::vault::isolated_runtime() {
+                    assert!(dir.is_none());
+                } else {
+                    assert_eq!(dir, dirs::config_dir().map(|base| base.join("AionUi/aionui")));
+                }
+            }
+        }
+    }
 
     #[test]
     fn long_version_flag_uses_workspace_package_version() {
@@ -944,6 +1095,23 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_hook_accepts_optional_owner_tag() {
+        let bare = Cli::parse_from(["aioncore", "antigravity-hook"]);
+        match bare.command {
+            Some(Command::AntigravityHook(args)) => assert_eq!(args.owner_tag, None),
+            other => panic!("unexpected command parsed: {other:?}"),
+        }
+
+        let tagged = Cli::parse_from(["aioncore", "antigravity-hook", "--owner-tag", "deadbeefcafe1234"]);
+        match tagged.command {
+            Some(Command::AntigravityHook(args)) => {
+                assert_eq!(args.owner_tag.as_deref(), Some("deadbeefcafe1234"));
+            }
+            other => panic!("unexpected command parsed: {other:?}"),
+        }
+    }
+
+    #[test]
     fn command_as_str_returns_clap_subcommand_names() {
         let prepare_args = PrepareManagedResourcesArgs {
             bundle_out: PathBuf::from("/tmp/aioncore-bundle"),
@@ -957,7 +1125,10 @@ mod tests {
                 "config",
             ),
             (Command::McpTeamStdio, "mcp-team-stdio"),
-            (Command::AntigravityHook, "antigravity-hook"),
+            (
+                Command::AntigravityHook(AntigravityHookArgs::default()),
+                "antigravity-hook",
+            ),
             (Command::Doctor, "doctor"),
             (
                 Command::PrepareManagedResources(prepare_args),

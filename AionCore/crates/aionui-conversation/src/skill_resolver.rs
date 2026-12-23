@@ -33,6 +33,21 @@ pub trait SkillResolver: Send + Sync {
     /// available on this installation.
     async fn auto_inject_names(&self) -> Vec<String>;
 
+    /// A failed catalog read must not become a durable empty skill snapshot.
+    async fn try_auto_inject_names(&self) -> Result<Vec<String>, aionui_extension::ExtensionError> {
+        Ok(self.auto_inject_names().await)
+    }
+
+    /// Returns auto-inject builtin skills visible to one Core user.
+    async fn auto_inject_names_for_user(&self, _user_id: &str) -> Vec<String> {
+        self.auto_inject_names().await
+    }
+
+    /// Returns the enabled skills the user can explicitly select.
+    async fn selectable_names_for_user(&self, _user_id: &str) -> Result<Vec<String>, aionui_extension::ExtensionError> {
+        Ok(Vec::new())
+    }
+
     /// Resolve each skill name to its on-disk source directory, using the
     /// same search order as `materialize_skills_for_agent`.
     async fn resolve_skills(&self, names: &[String]) -> Vec<ResolvedAgentSkill>;
@@ -84,6 +99,19 @@ pub struct ExtensionSkillResolver {
 }
 
 impl ExtensionSkillResolver {
+    async fn catalog_names(&self, user_id: &str) -> Result<Vec<String>, aionui_extension::ExtensionError> {
+        let items =
+            aionui_extension::list_available_skills_with_repo_for_user(&self.paths, self.skill_repo.as_ref(), user_id)
+                .await?;
+        let mut names: Vec<_> = items
+            .into_iter()
+            .filter(is_auto_injected_builtin)
+            .map(|item| item.name)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
     pub fn new(paths: Arc<aionui_extension::SkillPaths>, skill_repo: Arc<dyn ISkillRepository>) -> Self {
         Self { paths, skill_repo }
     }
@@ -112,33 +140,41 @@ async fn load_resolved_skill_bodies(skills: &[ResolvedAgentSkill]) -> Vec<Loaded
     loaded
 }
 
+fn is_auto_injected_builtin(item: &aionui_extension::SkillListItem) -> bool {
+    item.source == aionui_extension::SkillSource::Builtin
+        && item
+            .relative_location
+            .as_deref()
+            .is_some_and(|location| location.starts_with("auto-inject/"))
+}
+
 #[async_trait]
 impl SkillResolver for ExtensionSkillResolver {
     async fn auto_inject_names(&self) -> Vec<String> {
-        match aionui_extension::list_available_skills_with_repo(&self.paths, self.skill_repo.as_ref()).await {
-            Ok(items) => {
-                let mut names: Vec<String> = items
-                    .into_iter()
-                    .filter(|item| {
-                        item.source == aionui_extension::SkillSource::Builtin
-                            && item
-                                .relative_location
-                                .as_deref()
-                                .is_some_and(|location| location.starts_with("auto-inject/"))
-                    })
-                    .map(|item| item.name)
-                    .collect();
-                names.sort();
-                names
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "auto_inject_names: skill catalog lookup failed, falling back to empty"
-                );
-                Vec::new()
-            }
-        }
+        self.auto_inject_names_for_user("system_default_user").await
+    }
+
+    async fn try_auto_inject_names(&self) -> Result<Vec<String>, aionui_extension::ExtensionError> {
+        self.catalog_names("system_default_user").await
+    }
+
+    async fn auto_inject_names_for_user(&self, user_id: &str) -> Vec<String> {
+        self.catalog_names(user_id).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "auto_inject_names: skill catalog lookup failed, falling back to empty");
+            Vec::new()
+        })
+    }
+
+    async fn selectable_names_for_user(&self, user_id: &str) -> Result<Vec<String>, aionui_extension::ExtensionError> {
+        let mut names =
+            aionui_extension::list_available_skills_with_repo_for_user(&self.paths, self.skill_repo.as_ref(), user_id)
+                .await?
+                .into_iter()
+                .filter(|item| !is_auto_injected_builtin(item))
+                .map(|item| item.name)
+                .collect::<Vec<_>>();
+        names.sort();
+        Ok(names)
     }
 
     async fn resolve_skills(&self, names: &[String]) -> Vec<ResolvedAgentSkill> {

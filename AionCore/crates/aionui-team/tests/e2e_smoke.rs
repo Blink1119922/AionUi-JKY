@@ -57,7 +57,7 @@ struct SmokeEnv {
     team_id: String,
     lead_slot_id: String,
     worker_slot_id: String,
-    auth_token: String,
+    seat_tokens: std::collections::HashMap<String, String>,
 }
 
 /// Build a 2-agent team (lead + worker) wired through a real
@@ -78,6 +78,7 @@ async fn setup_team_with_lead() -> SmokeEnv {
             slot_id: lead_slot_id.clone(),
             name: "Leader".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "conv-lead".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -85,11 +86,14 @@ async fn setup_team_with_lead() -> SmokeEnv {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         },
         TeamAgent {
             slot_id: worker_slot_id.clone(),
             name: "Worker".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "conv-worker".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -97,6 +101,8 @@ async fn setup_team_with_lead() -> SmokeEnv {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         },
     ];
     let scheduler = Arc::new(TeammateManager::new(
@@ -108,9 +114,15 @@ async fn setup_team_with_lead() -> SmokeEnv {
         broadcaster.clone(),
     ));
 
-    let auth_token = "smoke-token".to_string();
+    let registry = Arc::new(aionui_ai_agent::team_seat::TeamSeatRegistry::default());
+    let seats = Arc::new(aionui_ai_agent::team_seat::TeamSeatGeneration::new(
+        registry.clone(),
+        team_id.clone(),
+        "user-1".into(),
+        "smoke-generation".into(),
+    ));
     let server = TeamMcpServer::start(
-        auth_token.clone(),
+        seats.clone(),
         scheduler.clone(),
         team_id.clone(),
         broadcaster,
@@ -119,6 +131,23 @@ async fn setup_team_with_lead() -> SmokeEnv {
     .await
     .unwrap();
 
+    let seat_tokens = agents
+        .iter()
+        .map(|agent| {
+            let seat = seats.rotate(&agent.slot_id, &agent.conversation_id, true).unwrap();
+            let config = aionui_api_types::TeamMcpStdioConfig {
+                team_id: team_id.clone(),
+                port: server.port(),
+                token: String::new(),
+                slot_id: agent.slot_id.clone(),
+                binary_path: "aioncore".into(),
+            };
+            (
+                agent.slot_id.clone(),
+                registry.runtime_mcp_config(&seat, &config, false).unwrap().token,
+            )
+        })
+        .collect();
     SmokeEnv {
         server,
         task_board,
@@ -127,7 +156,7 @@ async fn setup_team_with_lead() -> SmokeEnv {
         team_id,
         lead_slot_id,
         worker_slot_id,
-        auth_token,
+        seat_tokens,
     }
 }
 
@@ -143,7 +172,7 @@ async fn mcp_connect(env: &SmokeEnv, slot_id: &str) -> TcpStream {
         "id": 1,
         "method": "initialize",
         "params": {
-            "auth_token": env.auth_token,
+            "auth_token": env.seat_tokens[slot_id],
             "slot_id": slot_id,
             "protocolVersion": "2024-11-05",
             "capabilities": {},

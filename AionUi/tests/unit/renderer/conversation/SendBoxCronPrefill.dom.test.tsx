@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { ipcBridge } from '@/common';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React, { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -20,6 +21,8 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@/common', () => ({
   ipcBridge: {
+    team: { get: { invoke: vi.fn() } },
+    conversation: { get: { invoke: vi.fn() } },
     fs: {
       listAvailableSkills: { invoke: vi.fn().mockResolvedValue([]) },
       listWorkspaceFiles: { invoke: vi.fn().mockResolvedValue([]) },
@@ -95,7 +98,10 @@ vi.mock('@/renderer/hooks/file/useDragUpload', () => ({
 }));
 
 vi.mock('@/renderer/hooks/file/usePasteService', () => ({
-  usePasteService: () => ({ onPaste: vi.fn(), onFocus: vi.fn() }),
+  usePasteService: ({ onTextPaste }: { onTextPaste: (text: string) => void }) => ({
+    onPaste: (event: React.ClipboardEvent) => onTextPaste(event.clipboardData.getData('text/plain')),
+    onFocus: vi.fn(),
+  }),
 }));
 
 vi.mock('@/renderer/hooks/file/useUploadState', () => ({
@@ -213,5 +219,175 @@ describe('SendBox scheduled-task prefill', () => {
 
     querySelectorSpy.mockRestore();
     outsideTarget.remove();
+  });
+});
+
+const teamUrl = 'aionui://navigate?route=%2Fteam%2Ftwo';
+const chatUrl = 'aionui://navigate?route=%2Fconversation%2Fone';
+const webUrl = location.origin + location.pathname + '#/team/two';
+const send = vi.fn().mockResolvedValue(undefined);
+function LinkedDraft({ initial = '', team = false }: { initial?: string; team?: boolean }) {
+  const [value, setValue] = useState(initial);
+  return (
+    <>
+      <SendBox value={value} onChange={setValue} onSend={send} isTeamConversation={team} />
+      <output data-testid='wire'>{value}</output>
+    </>
+  );
+}
+function paste(textarea: HTMLTextAreaElement, text: string) {
+  textarea.focus();
+  fireEvent.paste(textarea, { clipboardData: { files: [], getData: () => text } });
+}
+describe('linked drafts', () => {
+  it.each([true, false])('pastes both kinds and sends canonical Markdown in team=%s', async (team) => {
+    vi.mocked(ipcBridge.team.get.invoke).mockResolvedValue({ id: 'two', name: 'A[1]*' } as never);
+    vi.mocked(ipcBridge.conversation.get.invoke).mockResolvedValue({ id: 'one', name: 'A[1]*' } as never);
+    render(<LinkedDraft team={team} />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, chatUrl + ' and ' + webUrl);
+    await waitFor(() => expect(box.value).toBe('A[1]* and A[1]*'));
+    fireEvent.click(screen.getByTestId('sendbox-send-btn'));
+    expect(send).toHaveBeenLastCalledWith('[A\\[1\\]\\*](' + chatUrl + ') and [A\\[1\\]\\*](' + teamUrl + ')');
+  });
+  it('rehydrates same-name links, keeps the correct ID after deletion and undo, and drops edited labels', () => {
+    const first = '[same](' + chatUrl + ')';
+    const second = '[same](' + teamUrl + ')';
+    render(<LinkedDraft initial={first + second} />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    const wire = () => screen.getByTestId('wire').textContent;
+    expect(box.value).toBe('samesame');
+    fireEvent.change(box, { target: { value: 'same', selectionStart: 0, selectionEnd: 0 } });
+    expect(wire()).toBe(second);
+    fireEvent.keyDown(box, { key: 'z', ctrlKey: true });
+    expect(wire()).toBe(first + second);
+    fireEvent.change(box, { target: { value: 'same!same', selectionStart: 5, selectionEnd: 5 } });
+    expect(wire()).toBe(first + '!' + second);
+    fireEvent.change(box, { target: { value: 'sXame!same', selectionStart: 2, selectionEnd: 2 } });
+    expect(wire()).toBe('sXame!' + second);
+  });
+  it.each([
+    ['请看 [项目规划](' + teamUrl + ')', '重新整理项目规划'],
+    ['[项目规划](' + teamUrl + ') 详情', '项目规划总结'],
+  ])('removes selected links when pasting over %s', (initial, replacement) => {
+    render(<LinkedDraft initial={initial} />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    box.focus();
+    box.select();
+    paste(box, replacement);
+    const wire = () => screen.getByTestId('wire').textContent;
+    expect(wire()).toBe(replacement);
+    fireEvent.keyDown(box, { key: 'z', ctrlKey: true });
+    expect(wire()).toBe(initial);
+    fireEvent.keyDown(box, { key: 'y', ctrlKey: true });
+    expect(wire()).toBe(replacement);
+  });
+  it('drops a matching suffix on full IME replacement', () => {
+    render(<LinkedDraft initial={'请看 [项目规划](' + teamUrl + ')'} />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    box.focus();
+    box.select();
+    fireEvent.compositionStart(box);
+    const data = '重新整理项目规划';
+    fireEvent.input(box, { target: { value: data }, isComposing: true });
+    fireEvent.compositionEnd(box, { data });
+    expect(screen.getByTestId('wire').textContent).toBe(data);
+  });
+  it.each([
+    [0, 4, '项目规划表'],
+    [0, 6, '新项目规划'],
+  ] as const)('drops a selected title on IME commit at %i:%i', (start, end, data) => {
+    const other = '[项目规划](' + chatUrl + ')';
+    render(<LinkedDraft initial={'[项目规划](' + teamUrl + ')详情' + other} />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    box.focus();
+    box.setSelectionRange(start, end);
+    fireEvent.select(box);
+    fireEvent.compositionStart(box);
+    const suffix = end === 4 ? '详情' : '';
+    fireEvent.input(box, {
+      target: { value: data + suffix + '项目规划', selectionStart: data.length, selectionEnd: data.length },
+      isComposing: true,
+    });
+    fireEvent.compositionEnd(box, { data });
+    expect(screen.getByTestId('wire').textContent).toBe(data + suffix + other);
+  });
+  it('keeps parentheses literal and escapes Markdown punctuation in pasted titles', async () => {
+    vi.mocked(ipcBridge.team.get.invoke).mockResolvedValue({ id: 'two', name: '费用($100)[032]' } as never);
+    render(<LinkedDraft />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, teamUrl);
+    await waitFor(() => expect(box.value).toBe('费用($100)[032]'));
+    expect(screen.getByTestId('wire').textContent).toBe('[费用(\\$100)\\[032\\]](' + teamUrl + ')');
+  });
+  it('never executes a link title as a slash command', () => {
+    const value = '[/btw surprise](' + teamUrl + ')';
+    render(<SendBox enableBtw value={value} onSend={send} />);
+    fireEvent.click(screen.getByTestId('sendbox-send-btn'));
+    expect(send).toHaveBeenLastCalledWith(value);
+  });
+  it('keeps typing after a pending URL while its title resolves', async () => {
+    let release!: () => void;
+    vi.mocked(ipcBridge.team.get.invoke).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ id: 'two', name: 'Late' } as never);
+        })
+    );
+    render(<LinkedDraft />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, teamUrl);
+    fireEvent.change(box, { target: { value: teamUrl + ' next' } });
+    await act(async () => release());
+    expect(box.value).toBe('Late next');
+    expect(screen.getByTestId('wire').textContent).toBe('[Late](' + teamUrl + ') next');
+    fireEvent.keyDown(box, { key: 'z', ctrlKey: true });
+    expect(box.value).toBe('Late');
+  });
+  it('preserves both references when two pastes resolve in order', async () => {
+    let one!: () => void, two!: () => void;
+    vi.mocked(ipcBridge.conversation.get.invoke).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          one = () => resolve({ id: 'one', name: 'First' } as never);
+        })
+    );
+    vi.mocked(ipcBridge.team.get.invoke).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          two = () => resolve({ id: 'two', name: 'Second' } as never);
+        })
+    );
+    render(<LinkedDraft />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, chatUrl + ' ');
+    box.setSelectionRange(box.value.length, box.value.length);
+    paste(box, teamUrl);
+    await act(async () => one());
+    await act(async () => two());
+    expect(box.value).toBe('First Second');
+    expect(screen.getByTestId('wire').textContent).toBe('[First](' + chatUrl + ') [Second](' + teamUrl + ')');
+  });
+  it('does not overwrite edits when a title arrives late', async () => {
+    let release!: () => void;
+    vi.mocked(ipcBridge.team.get.invoke).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ id: 'two', name: 'Late' } as never);
+        })
+    );
+    render(<LinkedDraft />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, teamUrl);
+    fireEvent.change(box, { target: { value: 'replacement' } });
+    await act(async () => release());
+    expect(box.value).toBe('replacement');
+  });
+  it('retains the pasted URL when lookup fails', async () => {
+    vi.mocked(ipcBridge.team.get.invoke).mockRejectedValueOnce(new Error('offline'));
+    render(<LinkedDraft />);
+    const box = screen.getByTestId('sendbox-input') as HTMLTextAreaElement;
+    paste(box, webUrl);
+    await waitFor(() => expect(box.value).toBe(webUrl));
   });
 });

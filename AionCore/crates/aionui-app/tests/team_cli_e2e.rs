@@ -33,15 +33,22 @@ async fn team_capabilities_prints_contract_without_runtime_env() {
     let stdout: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(stdout["success"], true);
     assert_eq!(stdout["data"]["contract"], "agent-facing-team-cli");
-    assert_eq!(stdout["data"]["tools"].as_array().unwrap().len(), 13);
-    let spawn = stdout["data"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "team_spawn_agent")
-        .unwrap();
+    let tools = stdout["data"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 14);
+    let spawn = tools.iter().find(|tool| tool["name"] == "team_spawn_agent").unwrap();
     assert_eq!(spawn["lead_only"], true);
     assert!(spawn["stdin_json_schema"]["properties"]["assistant_id"].is_object());
+    for name in ["team_clear_agent_context", "team_retry_agent_handoff"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert_eq!(tool["lead_only"], false);
+        assert_eq!(tool["permission"], "lead_or_deputy");
+        let schema = &tool["stdin_json_schema"];
+        assert_eq!(schema["required"], serde_json::json!(["slot_id"]));
+        assert_eq!(schema["additionalProperties"], false);
+        for field in ["handoff_path", "idempotency_key"] {
+            assert_eq!(schema["properties"][field]["type"], "string");
+        }
+    }
 }
 
 #[tokio::test]

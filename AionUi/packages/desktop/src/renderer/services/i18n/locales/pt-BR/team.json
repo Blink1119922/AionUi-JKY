@@ -1,4 +1,6 @@
 {
+  "notFound": "Equipe não encontrada ou acesso negado.",
+  "loadError": "Não foi possível carregar a equipe.",
   "sider": {
     "title": "Equipes",
     "createTeam": "Nova Equipe",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Equipe excluída",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Marcar tudo como visualizado",
+    "unreadCompleted": "Concluído, não visualizado",
+    "unreadFailed": "Falhou, não visualizado",
+    "unreadCancelled": "Interrompido, não visualizado"
   },
   "newAgent": "Novo Assistente",
   "noMessages": "Nenhuma mensagem ainda.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "Driver de execução",
+    "modelLabel": "Modelo",
+    "modelAuto": "Automático (padrão)",
+    "driverAssistantDefault": "Padrão do assistente ({{driver}})",
+    "driverAssistantDefaultPlain": "Padrão do assistente"
   },
   "removeAgent": {
     "confirmTitle": "Remover Membro da Equipe",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "Adicionar à equipe"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "O sublíder {{name}} falhou ao iniciar",
+    "deputySuffix": " (Sublíder)"
   },
   "reorderMember": "Arraste para reordenar o membro",
   "interruptAndSend": "Interromper e enviar",
@@ -143,15 +157,23 @@
       "confirmContent": "A sessão atual do agente será encerrada e uma nova sessão de backend será criada com a próxima mensagem. O histórico, as tarefas, os arquivos, o modelo e as configurações do membro serão mantidos, mas o agente perderá o contexto de raciocínio da sessão anterior.",
       "confirm": "Iniciar novo contexto",
       "success": "Um novo contexto foi iniciado para {{memberName}}.",
+      "dormantSuccess": "Contexto anterior limpo para {{memberName}}. Um novo contexto será iniciado no próximo despertar.",
       "partialSuccess": "O contexto de {{memberName}} foi redefinido, mas o agente não reiniciou. Use “Tentar iniciar novamente”.",
       "notApplied": "Não foi possível iniciar um novo contexto. O contexto atual foi mantido.",
-      "failed": "Falha ao iniciar um novo contexto. Tente novamente."
-    }
+      "failed": "Falha ao iniciar um novo contexto. Tente novamente.",
+      "leaderConfirmTitle": "Iniciar um novo contexto para o líder {{memberName}}?",
+      "leaderConfirmContent": "Inicia uma nova conexão de contexto para o líder da equipe. O histórico, as tarefas, as configurações dos membros, o modelo selecionado e o espaço de trabalho serão mantidos, limpando apenas a memória de raciocínio anterior."
+    },
+    "leaderResetTitle": "Iniciar novo contexto do líder",
+    "leaderResetTooltip": "Inicia um novo contexto para o líder da equipe (mantém histórico, tarefas e configurações)",
+    "leaderUnsupportedTooltip": "Este líder de equipe não oferece suporte para iniciar um novo contexto (apenas líderes Antigravity, Codex e Claude)."
   },
   "systemNotice": {
     "sender": "Equipe",
     "contextResetSuccess": "Um novo contexto foi iniciado para {{memberName}}.",
-    "contextResetRuntimeFailed": "O contexto de {{memberName}} foi redefinido, mas o agente não reiniciou."
+    "contextResetDormant": "Contexto anterior de {{memberName}} limpo silenciosamente (adormecido; iniciará novo contexto ao despertar).",
+    "contextResetRuntimeFailed": "O contexto de {{memberName}} foi redefinido, mas o agente não reiniciou.",
+    "contextResetAutoIdle": "Contexto anterior de {{memberName}} limpo automaticamente às {{time}} após {{hours}} h de inatividade (hibernando; iniciará do zero no próximo despertar)."
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "Mensagem",
       "idle_notification": "Aviso de inatividade",
       "shutdown_request": "Pedido de encerramento"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Módulo anterior \"{{subject}}\" concluído. Inicie um novo contexto antes de assumir o próximo módulo.",
+    "awaitingResetGeneric": "A tarefa do módulo anterior foi concluída. Inicie um novo contexto antes de assumir o próximo módulo.",
+    "startNewContext": "Iniciar novo contexto",
+    "tabAwaitingResetTooltip": "Módulo anterior concluído — recomenda-se iniciar um novo contexto",
+    "compactionYellowBanner": "A compactação de contexto foi acionada {{count}} vez(es). Concentre-se em concluir e integrar o módulo atual e depois inicie um novo contexto após encerrá-lo (a colaboração atual não será interrompida).",
+    "tabCompactionYellowTooltip": "Compactado {{count}} vez(es) — concentre-se em concluir o módulo atual e inicie um novo contexto após encerrá-lo",
+    "compactionYellowBannerDeputy": "A compactação de contexto foi acionada {{count}} vez(es) (o sublíder da equipe não redefine o contexto automaticamente a cada módulo). Salve um documento de transferência ao encerrar a onda atual e inicie um novo contexto.",
+    "tabCompactionYellowTooltipDeputy": "Compactado {{count}} vez(es) — salve um documento de transferência ao encerrar a onda atual e inicie um novo contexto",
+    "compactionYellowBannerLeader": "A compactação de contexto foi acionada {{count}} vez(es). Salve um documento de transferência no fechamento de etapa e inicie um novo contexto.",
+    "tabCompactionYellowTooltipLeader": "Compactado {{count}} vez(es) — salve um documento de transferência no fechamento de etapa e inicie um novo contexto",
+    "autoResetBlockedMissingPath": "Marcador de transferência detectado sem um caminho de arquivo .md válido; o contexto atual foi mantido. Informe o caminho para iniciar um novo contexto.",
+    "autoResetBlockedAmbiguousPaths": "Vários caminhos de arquivo de transferência conflitantes foram detectados; o contexto atual foi mantido. Confirme o caminho para iniciar um novo contexto.",
+    "autoResetBlockedUnreadableFile": "O arquivo de transferência especificado não existe ou não pode ser lido; o contexto atual foi mantido. Verifique o caminho para iniciar um novo contexto.",
+    "autoResetBlockedAction": "Definir transferência e iniciar novo contexto",
+    "leaderAutoIdleResetBanner": "Novo contexto iniciado automaticamente às {{time}} após {{hours}} h de inatividade"
+  },
+  "driver": {
+    "customRuleBadge": "Regra"
+  },
+  "switchDriver": {
+    "actionTitle": "Trocar driver…",
+    "actionDescription": "Troque o driver no mesmo lugar mantendo a posição e o histórico.",
+    "unsupportedTooltip": "A troca no lugar é suportada apenas para posições Codex, Antigravity e Claude.",
+    "modalTitle": "Trocar driver de {{memberName}}",
+    "preservedHint": "Preservado: identidade da posição, tarefas atribuídas e todo o histórico de chat visível.",
+    "freshSessionHint": "Novo: o driver de destino inicia uma nova sessão de modelo. Opcionalmente informe um arquivo handoff abaixo.",
+    "targetDriverLabel": "Driver de destino",
+    "currentDriverLabel": "Atual: {{driver}}",
+    "currentBadge": "Atual",
+    "handoffLabel": "Caminho do arquivo handoff (opcional)",
+    "handoffPlaceholder": "ex. .scratch/handoff.md",
+    "handoffHint": "Arquivo Markdown opcional no workspace para a nova sessão ler no primeiro turno.",
+    "confirm": "Trocar driver",
+    "interruptAndSwitch": "Interromper turno e trocar",
+    "busyConfirmMessage": "Esta posição está executando um turno. Interromper o turno atual e trocar agora?",
+    "rolledBackMessage": "Falha ao trocar de driver; a posição voltou automaticamente para {{driver}}. Histórico e tarefas estão intactos.",
+    "unsupportedMessage": "O driver selecionado não suporta troca no lugar.",
+    "failedMessage": "Falha ao trocar de driver. Verifique a configuração e tente novamente.",
+    "unchangedNotice": "{{memberName}} já está executando em {{driver}}.",
+    "switchedNotice": "{{memberName}} trocou no lugar de {{fromDriver}} para {{toDriver}}.",
+    "switchedWithConflictsNotice": "{{memberName}} trocou de {{fromDriver}} para {{toDriver}}. Conflitos de revisão: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "Aplicar regras mais recentes",
+    "applyLatestShort": "Aplicar regras",
+    "applyDescription": "Aplica as regras mais recentes no próximo turno sem reiniciar o contexto.",
+    "staleMenuDescription": "Há atualizações nas regras do assistente. Aplique sem reiniciar o contexto.",
+    "staleTooltip": "Há atualizações nas regras",
+    "pendingDeliveryDescription": "As regras mais recentes estão na fila para o próximo turno.",
+    "syncAll": "Sincronizar regras da equipe",
+    "syncAllTooltip": "Aplica as regras mais recentes a todas as posições sem interromper o contexto.",
+    "slotApplied": "Regras mais recentes aplicadas a {{memberName}} (valem no próximo turno).",
+    "slotUnchanged": "{{memberName}} já está usando as regras mais recentes.",
+    "slotSkippedNoAssistant": "{{memberName}} ignorado: nenhum assistente vinculado.",
+    "slotSkippedAssistantDeleted": "{{memberName}} ignorado: o assistente vinculado foi excluído.",
+    "teamSummary": "Regras sincronizadas: {{applied}} aplicadas (próximo turno), {{unchanged}} sem alterações, {{skipped}} ignoradas.",
+    "applyFailed": "Falha ao aplicar as regras mais recentes do assistente."
+  },
+  "deputy": {
+    "badge": "Sublíder",
+    "badgeShort": "S",
+    "badgeTooltip": "Sublíder da equipe",
+    "setAction": "Definir como sublíder",
+    "setDescription": "Coordena tarefas diárias e reporta marcos importantes ao líder da equipe.",
+    "unsetAction": "Remover sublíder",
+    "unsetDescription": "Retorna a membro comum; os relatos diários voltarão para o líder da equipe.",
+    "replaceConfirmTitle": "Alterar sublíder",
+    "replaceConfirmContent": "{{currentName}} é atualmente o sublíder. Trocar o sublíder para {{nextName}}? {{currentName}} voltará a ser um membro comum.",
+    "replaceConfirmOk": "Trocar sublíder",
+    "setSuccess": "{{memberName}} foi definido como sublíder.",
+    "replaceSuccess": "Sublíder alterado para {{memberName}} ({{previousName}} voltou a ser membro comum).",
+    "unsetSuccess": "Função de sublíder removida de {{memberName}}.",
+    "errorAwaitingReset": "{{memberName}} aguarda um novo contexto após concluir um módulo. Inicie um novo contexto antes de defini-lo como sublíder.",
+    "errorTargetInvalid": "Este membro não pode ser definido como sublíder (pode ser o líder, inexistente ou estar sendo removido).",
+    "errorFailed": "Falha ao atualizar o sublíder. Tente novamente."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Configurações de redefinição automática da equipe",
+    "menuDescription": "Configure a redefinição automática de contexto por inatividade para o líder desta equipe.",
+    "modalTitle": "Configurações de redefinição automática do líder",
+    "modalHint": "Limpa silenciosamente apenas o contexto anterior do líder em hibernação (zero tokens LLM) quando toda a equipe está ociosa e sem mensagens não lidas. O histórico e as tarefas são preservados.",
+    "unsupportedNotice": "Este driver de líder (Aion CLI ou driver não suportado) não suporta redefinição automática por inatividade. Apenas líderes Antigravity, Codex e Claude são suportados.",
+    "modeLabel": "Modo da política",
+    "modeInherit": "Herdar configuração global",
+    "modeInheritDesc": "Segue a política padrão definida nas Configurações do sistema.",
+    "globalEnabledSummary": "Global: Ativado · {{hours}} h",
+    "globalDisabledSummary": "Global: Desativado",
+    "modeDisabled": "Desativar para esta equipe",
+    "modeDisabledDesc": "Nunca limpar automaticamente o contexto deste líder por inatividade.",
+    "modeCustom": "Personalizado para esta equipe",
+    "modeCustomDesc": "Ativar redefinição automática por inatividade com limite de horas e proteção de tarefas personalizados.",
+    "idleHours": "Limite de inatividade",
+    "idleHoursHint": "Número inteiro entre 1 e 720 horas.",
+    "hoursSuffix": "h",
+    "requireNoActiveTasks": "Redefinir apenas sem tarefas ativas",
+    "requireNoActiveTasksDesc": "Ignorar redefinição automática enquanto houver tarefas pendentes ou em andamento.",
+    "save": "Salvar",
+    "saveSuccess": "Configurações de redefinição automática do líder salvas.",
+    "saveFailed": "Falha ao salvar as configurações de redefinição automática do líder.",
+    "loadFailed": "Falha ao carregar as configurações de redefinição automática do líder."
+  },
+  "notification": {
+    "runCompleted": "A equipe concluiu a tarefa",
+    "runCompletedNamed": "\"{{name}}\" concluiu a tarefa",
+    "runFailed": "A execução da equipe falhou",
+    "runFailedNamed": "A execução de \"{{name}}\" falhou",
+    "runCancelled": "A execução da equipe foi interrompida",
+    "runCancelledNamed": "\"{{name}}\" foi interrompida"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Avisos entre equipes",
+    "siderTooltip": "Avisos entre equipes: {{unread}} não lidos · {{pending}} pendentes · {{failed}} com falha",
+    "siderTooltipStale": "Avisos entre equipes (desatualizados): {{unread}} não lidos · {{pending}} pendentes · {{failed}} com falha",
+    "siderStaleTooltip": "Falha ao atualizar avisos entre equipes. Exibindo cache anterior; clique para tentar novamente.",
+    "countUnread": "{{count}} não lidos",
+    "countPending": "{{count}} pendentes",
+    "countFailed": "{{count}} com falha",
+    "persisted": "Persistido",
+    "markRead": "Marcar como lido",
+    "markReadFailed": "Falha ao marcar aviso entre equipes como lido. Tente novamente.",
+    "read": "Lido",
+    "unread": "Não lido",
+    "fromTeam": "De {{source}}",
+    "resource": "Recurso: {{resource}}",
+    "coordRef": "Coord. #{{id}}",
+    "acceptedAt": "Aceito {{time}}",
+    "startedAt": "Acionado {{time}}",
+    "readAt": "Lido {{time}}",
+    "staleBanner": "Falha ao atualizar avisos entre equipes. Exibindo dados em cache (desatualizados).",
+    "staleBannerWithCode": "Falha ao atualizar avisos entre equipes ({{code}}). Exibindo dados em cache (desatualizados).",
+    "staleTag": "Desatualizado",
+    "retry": "Tentar novamente",
+    "expand": "Expandir",
+    "collapse": "Recolher",
+    "executionError": "Erro de execução após acionamento: {{detail}}",
+    "reason": {
+      "exception": "Exceção",
+      "urgent": "Urgente"
+    },
+    "status": {
+      "queued_busy": "Na fila · Equipe ocupada",
+      "queued_dormant": "Na fila · Equipe inativa",
+      "queued_resetting": "Na fila · Redefinindo contexto",
+      "woken": "Acionado",
+      "failed": "Falha na entrega"
+    },
+    "errorCode": {
+      "TARGET_GONE": "A equipe de destino foi removida ou está indisponível",
+      "REVOKED": "A autorização do remetente foi revogada",
+      "LEAD_CHANGED": "O líder da equipe de destino mudou",
+      "REVIEW_BLOCKED": "Bloqueado pelo portão de revisão",
+      "ATTACH_FAILED": "Falha ao conectar ao líder da equipe de destino",
+      "DISPATCH_UNKNOWN": "Resultado do envio incerto; verificação manual necessária",
+      "STORE_UNAVAILABLE": "Caixa de avisos entre equipes temporariamente indisponível",
+      "STORE_CORRUPT": "Dados da caixa de avisos entre equipes corrompidos",
+      "NETWORK_ERROR": "Não foi possível conectar ao serviço de backend",
+      "UNKNOWN": "Código de erro: {{code}}"
+    },
+    "notification": {
+      "pending": "Novo aviso entre equipes aguardando entrega",
+      "failed": "Falha na entrega de um aviso entre equipes"
     }
   }
 }

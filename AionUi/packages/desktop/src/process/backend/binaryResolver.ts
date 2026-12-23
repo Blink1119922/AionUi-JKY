@@ -10,6 +10,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { execSync } from 'node:child_process';
+import { isIsolatedDesktopRuntime } from '../utils/isolatedRuntime';
 
 const BINARY_NAME = 'aioncore';
 const BIN_ENV_VAR = 'AIONUI_BACKEND_BIN';
@@ -77,11 +78,23 @@ export function resolveBinaryPath(): string {
     pathLookupCommand: process.platform === 'win32' ? `where ${BINARY_NAME}` : `which ${BINARY_NAME}`,
   };
 
+  const isolatedMode = isIsolatedDesktopRuntime(process.env, process.argv);
+  if (isolatedMode) {
+    assertNoInterruptedFastSwapJournal(diagnostics);
+  }
+
   const override = envOverridePath(diagnostics);
   if (override) return override;
 
   const bundled = bundledPath(runtimeKey, binaryName, diagnostics);
   if (bundled) return bundled;
+
+  if (isolatedMode) {
+    throw new BackendBinaryResolveError(
+      `[Isolation] Refusing to fall back to system PATH for "${BINARY_NAME}" in isolated desktop runtime.`,
+      diagnostics
+    );
+  }
 
   const fromPath = resolveFromSystemPATH(diagnostics);
   if (fromPath) return fromPath;
@@ -116,6 +129,19 @@ function envOverridePath(diagnostics: BackendBinaryResolveDiagnostics): string |
   );
 }
 
+function assertNoInterruptedFastSwapJournal(diagnostics: BackendBinaryResolveDiagnostics): void {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (!resourcesPath) return;
+  diagnostics.resourcesPath = resourcesPath;
+  const pendingFastSwapJournal = join(resourcesPath, 'bundled-aioncore', '.fastswap-pending.json');
+  if (existsSync(pendingFastSwapJournal)) {
+    throw new BackendBinaryResolveError(
+      `[Isolation] Refusing to launch bundled "${BINARY_NAME}" while interrupted fast-swap journal exists: ${pendingFastSwapJournal}`,
+      diagnostics
+    );
+  }
+}
+
 /**
  * Check bundled binary in resources directory.
  * Layout: bundled-aioncore/{platform}-{arch}/aioncore[.exe]
@@ -129,6 +155,7 @@ function bundledPath(
   if (!resourcesPath) return null;
   diagnostics.resourcesPath = resourcesPath;
 
+  assertNoInterruptedFastSwapJournal(diagnostics);
   const bundledDir = join(resourcesPath, 'bundled-aioncore');
   const runtimeDir = join(bundledDir, runtimeKey);
   const candidate = join(runtimeDir, binaryName);

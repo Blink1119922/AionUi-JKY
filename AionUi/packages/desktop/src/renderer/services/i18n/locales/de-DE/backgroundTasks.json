@@ -1,0 +1,181 @@
+{
+  "title": "Hintergrundaufgaben",
+  "description": "Überwachen und verwalten Sie lokale Wartungs- und Dienstaufgaben unabhängig von KI-Zeitplänen.",
+  "addTask": "Aufgabe hinzufügen",
+  "resetSeed": "Voreinstellungen wiederherstellen",
+  "overallStatus": "Gesamtstatus",
+  "stale": "Veraltet",
+  "lastUpdated": "Aktualisiert {{time}}",
+  "autoRefresh": "Auto-Aktualisierung",
+  "autoRefreshOff": "Aus",
+  "everyMinutes": "Alle {{minutes}} Min.",
+  "refreshing": "Aktualisiere...",
+  "loading": "Lade...",
+  "lastRun": "Letzte Ausführung",
+  "nextRun": "Nächste Planung",
+  "emptyTasks": "Noch keine Hintergrundaufgaben konfiguriert.",
+  "emptyFiltered": "Keine Hintergrundaufgaben für diesen Filter gefunden.",
+  "readOnlyMonitor": "Nur Überwachung (keine Aktionen)",
+  "readOnlyOnDemand": "Nur On-Demand-Überwachung (kein Start/Stopp)",
+  "readOnlyTooltip": "Diese Aufgabe dient nur der schreibgeschützten Überwachung und Fehleranalyse.",
+  "filters": {
+    "all": "Alle"
+  },
+  "levels": {
+    "red": "Kritisch",
+    "yellow": "Warnung",
+    "green": "Gesund",
+    "inactive": "Inaktiv"
+  },
+  "modes": {
+    "scheduled": "Geplant",
+    "resident": "Dauerhaft",
+    "onDemand": "Bei Bedarf"
+  },
+  "sider": {
+    "countRed": "{{count}} kritisch",
+    "countYellow": "{{count}} Warnung(en)",
+    "countGreen": "{{count}} gesund",
+    "countInactive": "{{count}} inaktiv",
+    "allHealthy": "Alle aktiven Hintergrundaufgaben sind gesund.",
+    "allInactive": "Derzeit sind keine Hintergrundaufgaben aktiv.",
+    "loadFailed": "Status der Hintergrundaufgaben konnte nicht geladen werden.",
+    "clickToView": "Klicken, um Hintergrundaufgaben zu öffnen."
+  },
+  "actions": {
+    "runNow": "Jetzt ausführen",
+    "pause": "Pausieren",
+    "resume": "Aktivieren",
+    "edit": "Bearbeiten",
+    "detailAndTroubleshoot": "Details & Diagnose",
+    "actionSuccess": "{{task}}: {{action}} abgeschlossen."
+  },
+  "confirmModal": {
+    "title": "Aktion bestätigen",
+    "subtitle": "Bitte prüfen Sie die Auswirkungen vor „{{action}}“ für „{{task}}“:",
+    "confirmAction": "{{action}} bestätigen",
+    "defaultWarning": "Diese Aktion kann eine laufende Hintergrundaufgabe beeinflussen. Fortfahren?",
+    "currentState": "Aktueller Zustand"
+  },
+  "deleteModal": {
+    "title": "Hintergrundaufgabe löschen",
+    "content": "„{{name}}“ ({{id}}) aus der Registrierung entfernen?",
+    "success": "„{{name}}“ gelöscht.",
+    "failed": "Löschen fehlgeschlagen."
+  },
+  "resetSeedModal": {
+    "title": "Voreinstellungen wiederherstellen",
+    "content": "Fehlende Standardaufgaben werden ergänzt; eigene Aufgaben bleiben erhalten.",
+    "success": "Standardaufgaben wiederhergestellt.",
+    "failed": "Wiederherstellung fehlgeschlagen."
+  },
+  "detail": {
+    "title": "Aufgabendetails",
+    "troubleshoot": "Im Chat analysieren",
+    "copyDiagnostic": "Diagnose kopieren",
+    "copySuccess": "Diagnosezusammenfassung kopiert.",
+    "copyFailed": "Kopieren fehlgeschlagen.",
+    "loadFailed": "Details konnten nicht geladen werden.",
+    "alerts": "Warnmeldungen",
+    "noAlerts": "Keine aktiven Warnmeldungen.",
+    "probes": "Prüfergebnisse",
+    "scheduledTasks": "Geplante Aufgaben",
+    "recentRuns": "Letzte Steueraktionen",
+    "noRuns": "Keine aktuellen Ausführungen aufgezeichnet.",
+    "rawDetails": "Diagnosedetails",
+    "spec": "Aufgabenspezifikation",
+    "emptySection": "Keine Daten vorhanden.",
+    "exitCode": "Letztes Ergebnis",
+    "runSuccess": "Erfolgreich",
+    "runFailed": "Fehlgeschlagen",
+    "runStarted": "Gestartet"
+  },
+  "diagnostic": {
+    "heading": "Hintergrundaufgaben-Diagnose",
+    "taskId": "Aufgaben-ID",
+    "level": "Statusstufe",
+    "status": "Status",
+    "mode": "Modus",
+    "summary": "Zusammenfassung",
+    "troubleshootIntro": "Bitte hilf mir bei der Diagnose dieser Hintergrundaufgabe anhand des bereinigten Snapshots:",
+    "troubleshootFooter": "Bitte analysiere die wahrscheinliche Ursache und schlage sichere Prüf- und Lösungsschritte vor."
+  },
+  "editor": {
+    "createTitle": "Hintergrundaufgabe hinzufügen",
+    "editTitle": "Hintergrundaufgabe bearbeiten",
+    "formMode": "Formular",
+    "jsonMode": "Erweitertes JSON",
+    "formatJson": "JSON formatieren",
+    "jsonHint": "Vollständige BackgroundTaskSpec direkt als JSON bearbeiten (Pflicht: id, name, probes).",
+    "probeSection": "Primäre Gesundheitsprüfung",
+    "extraProbesNotice": "{{count}} weitere Prüfung(en) bleiben erhalten. Zum Bearbeiten zu Erweitertes JSON wechseln.",
+    "actionsSection": "Steueraktionen (Optional)",
+    "createSuccess": "Aufgabe „{{name}}“ hinzugefügt.",
+    "updateSuccess": "Aufgabe „{{name}}“ aktualisiert.",
+    "saveFailed": "Speichern fehlgeschlagen.",
+    "fields": {
+      "id": "Aufgaben-ID",
+      "name": "Name",
+      "description": "Beschreibung",
+      "mode": "Modus",
+      "enabled": "Aktiviert",
+      "program": "Programm",
+      "args": "Argumente (eine pro Zeile)",
+      "cwd": "Arbeitsverzeichnis (optional)",
+      "timeoutMs": "Timeout (ms)",
+      "scheduledTasks": "Aufgabenpfade (einer pro Zeile)",
+      "folder": "Aufgabenordner (optional)",
+      "namePrefix": "Namenspräfix (optional)",
+      "cronJobId": "Cron-Job-ID (optional)",
+      "cronNameContains": "Name enthält",
+      "filePath": "Datei- / Ordnerpfad",
+      "maxAgeMinutes": "Maximales Alter (Min.)",
+      "reportSource": "Gemeinsame Berichtsquelle",
+      "reportSelectId": "Auswahl-ID"
+    },
+    "placeholders": {
+      "name": "z. B. Nächtliche Backup-Prüfung",
+      "description": "Kurz beschreiben, was überwacht wird",
+      "confirmWarning": "Optionaler Warnhinweis vor Ausführung"
+    },
+    "probeKinds": {
+      "command": "Benutzerdefinierter Befehl (JSON)",
+      "scheduledTask": "Windows-Aufgabenplanung",
+      "aionuiCron": "AionUi-Cron-Job",
+      "fileFreshness": "Dateiaktualität",
+      "reportSelect": "Berichtsauswahl"
+    },
+    "actionKinds": {
+      "none": "Nicht gebunden",
+      "scheduledTask": "Windows-Aufgabenplanung",
+      "aionuiCron": "AionUi-Cron-Job",
+      "command": "Benutzerdefinierter Befehl"
+    },
+    "errors": {
+      "invalidJson": "Ungültige JSON-Syntax.",
+      "invalidObject": "Die Spezifikation muss ein JSON-Objekt sein.",
+      "missingId": "Aufgaben-ID ist erforderlich.",
+      "missingName": "Aufgabenname ist erforderlich.",
+      "missingProbes": "Mindestens eine Prüfung ist erforderlich.",
+      "missingProgram": "Programm ist erforderlich.",
+      "missingFilePath": "Dateipfad ist erforderlich.",
+      "missingReportSelect": "Berichtsquelle und Auswahl-ID sind erforderlich.",
+      "missingScheduledTarget": "Mindestens Pfad, Ordner oder Präfix angeben.",
+      "missingCronTarget": "Cron-Job-ID oder Namensbegriff angeben.",
+      "missingActionProgram": "Befehlsaktion benötigt ein Programm."
+    },
+    "commandCliHint": "Für benutzerdefinierte command-Prüfungen oder -Aktionen nutzen Sie bitte die lokale CLI:",
+    "existingCommandReadOnly": "Bestehende command-Konfiguration bleibt unverändert schreibgeschützt; Basisdaten können bearbeitet werden.",
+    "reloadLatest": "Neueste Konfiguration neu laden"
+  },
+  "errors": {
+    "alreadyRunning": "Diese Aufgabe läuft bereits.",
+    "actionNotBound": "Diese Aktion ist für die Aufgabe nicht konfiguriert.",
+    "isolatedForbidden": "Host-Steuerung ist in der isolierten Testumgebung deaktiviert.",
+    "revisionConflict": "Registrierung wurde geändert. Bitte aktualisieren und erneut versuchen.",
+    "actionFailed": "Aktion fehlgeschlagen.",
+    "loadFailed": "Hintergrundaufgaben konnten nicht geladen werden.",
+    "refreshFailedCached": "Aktualisierung fehlgeschlagen; letzter bekannter Status wird angezeigt.",
+    "commandRequiresLocalCli": "Benutzerdefinierte command-Aufgaben müssen über die lokale CLI registriert werden: aioncore config background-tasks add --spec <file.json>"
+  }
+}

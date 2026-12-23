@@ -18,6 +18,7 @@ use std::sync::Arc;
 use aionui_process::Spawner;
 use tokio::sync::{Mutex, broadcast};
 
+use super::private_mcp_config::PrivateMcpConfig;
 use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
 use super::types::{
     Admission, BackendError, CancelTarget, Command, CommandReceipt, PendingPermissionView, SessionEnvelope, SessionSpec,
@@ -25,7 +26,7 @@ use super::types::{
 use super::{BackendConnection, SessionBackend, SessionConfig};
 use crate::adapter::{AgentIo, BackendAdapter, ClaudeAdapter, SessionSpec as LegacySessionSpec};
 use crate::capability::Capabilities;
-use crate::event::SessionEvent;
+use crate::event::{SessionEvent, TurnOutcome};
 use futures_util::stream::{BoxStream, StreamExt};
 
 /// Connection-level factory for claude. Holds the injected `Spawner` (the only
@@ -165,12 +166,6 @@ pub(crate) fn build_claude_init_args(config: &SessionConfig) -> Vec<String> {
         args.push(preset.to_string());
     }
 
-    if let Some(mcp_json) = build_claude_mcp_config(&config.init.mcp_servers) {
-        args.push("--mcp-config".to_string());
-        args.push(mcp_json);
-        args.push("--strict-mcp-config".to_string());
-    }
-
     // SECURITY (fail-CLOSED): ALWAYS pass --permission-mode. Omitting it makes claude
     // headless default to `bypassPermissions` — LIVE-PROBED: `system/init` reports
     // `permissionMode: bypassPermissions` and Write/Bash auto-run with NO `can_use_tool`
@@ -268,7 +263,7 @@ pub(crate) fn build_claude_init_args(config: &SessionConfig) -> Vec<String> {
     args
 }
 
-/// Serialize neutral [`McpServerSpec`]s into claude's `--mcp-config` inline JSON
+/// Serialize neutral MCP server specs for the private claude config file.
 /// (`{"mcpServers":{"<name>":{…}}}`). `None` when empty so the flag is omitted.
 /// Pure `serde_json`, no ACP SDK — `aionui-session` stays SDK-free.
 fn build_claude_mcp_config(servers: &[super::McpServerSpec]) -> Option<String> {
@@ -290,6 +285,7 @@ fn build_claude_mcp_config(servers: &[super::McpServerSpec]) -> Option<String> {
                 "command": command,
                 "args": args,
                 "env": Value::Object(kv(env)),
+
             }),
             McpTransport::Http { url, headers } => json!({
                 "type": "http",
@@ -302,9 +298,36 @@ fn build_claude_mcp_config(servers: &[super::McpServerSpec]) -> Option<String> {
                 "headers": Value::Object(kv(headers)),
             }),
         };
+        let mut entry = entry;
+        if s.name == "aionui-team"
+            && let Some(env) = entry.get_mut("env").and_then(Value::as_object_mut)
+        {
+            env.remove("TEAM_MCP_TOKEN");
+        }
         map.insert(s.name.clone(), entry);
     }
     Some(json!({ "mcpServers": Value::Object(map) }).to_string())
+}
+
+fn claude_mcp_file(config: &SessionConfig) -> Result<Option<PrivateMcpConfig>, BackendError> {
+    build_claude_mcp_config(&config.resolved_mcp_servers())
+        .map(|json| {
+            PrivateMcpConfig::create(&json).map_err(|error| {
+                BackendError::Transport(format!("could not create private Claude MCP configuration: {error}"))
+            })
+        })
+        .transpose()
+}
+
+fn with_mcp_config_args(mut args: Vec<String>, file: Option<&PrivateMcpConfig>) -> Vec<String> {
+    if let Some(file) = file {
+        args.extend([
+            "--mcp-config".to_owned(),
+            file.path().to_string_lossy().into_owned(),
+            "--strict-mcp-config".to_owned(),
+        ]);
+    }
+    args
 }
 
 #[async_trait::async_trait]
@@ -326,7 +349,9 @@ impl BackendConnection for ClaudeConnection {
         // by position. The SAME args are threaded into the wake recipe so a
         // crash/idle-reap respawn re-applies them (R16 continuity).
         let init_args = build_claude_init_args(&config);
-        let spawn_args = prepend_args(&init_args, &config.extra_args);
+        let base_args = prepend_args(&init_args, &config.extra_args);
+        let mcp_file = claude_mcp_file(&config)?;
+        let spawn_args = with_mcp_config_args(base_args.clone(), mcp_file.as_ref());
 
         // Spawn the persistent process via the legacy adapter (reuses the exact
         // flag-building + spawn path, so behavior is verbatim).
@@ -353,12 +378,25 @@ impl BackendConnection for ClaudeConnection {
             spawner: self.spawner.clone(),
             claude_session_id: Arc::new(std::sync::Mutex::new(claude_session_id)),
             cwd: config.cwd.clone(),
-            extra_args: spawn_args,
+            extra_args: base_args,
+            initial_mcp: mcp_file,
+            mcp_config: SessionConfig {
+                init: super::SessionInit {
+                    mcp_servers: config.init.mcp_servers.clone(),
+                    ..Default::default()
+                },
+                dynamic_mcp_server: config.dynamic_mcp_server.clone(),
+                ..Default::default()
+            },
             env: config.spawn_env.clone(),
             cli_program: config.cli_program.clone(),
         };
         let fresh = matches!(&spec, SessionSpec::Fresh { .. });
-        let backend = ClaudeSessionBackend::spawn(logical_id, adapter, io, config, wake, fresh).await;
+        let resuming = matches!(
+            legacy_spec,
+            LegacySessionSpec::Resume(_) | LegacySessionSpec::ForkFrom(_)
+        );
+        let backend = ClaudeSessionBackend::spawn(logical_id, adapter, io, config, wake, fresh, resuming).await;
         // #98/#101: ask claude for its discovery catalog (selectable models + slash
         // commands) up-front via `control_request{initialize}`. The response flows
         // back through the reader → `discovered_caps` → `capabilities()`. Best-effort:
@@ -504,6 +542,8 @@ pub struct ClaudeSessionBackend {
     /// `dispatch(SetModel)` so a wake re-applies the user's CURRENT pick. Shared with
     /// the reader, which checks it against `system/init` (`reconcile_init_model`).
     desired_model: Arc<std::sync::Mutex<Option<String>>>,
+    /// Initial resume failure proof for the owning task's recovery snapshot.
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The `set_model` target for a config selection, or `None` when nothing should be sent.
@@ -730,6 +770,8 @@ struct ClaudeWakeRecipe {
     claude_session_id: Arc<std::sync::Mutex<String>>,
     cwd: Option<String>,
     extra_args: Vec<String>,
+    initial_mcp: Option<PrivateMcpConfig>,
+    mcp_config: SessionConfig,
     /// #103: the spawn env captured at open time (e.g. cc-switch provider env) so
     /// a resume-respawn re-applies the SAME env (R16 continuity — a woken process
     /// must reach the same provider as the original).
@@ -822,6 +864,8 @@ struct ClaudeReaderState {
     /// every wake and rewrites it on a user switch; the reader only reads it, to check
     /// the applied model against `system/init` (`reconcile_init_model`).
     desired_model: Arc<std::sync::Mutex<Option<String>>>,
+    resume_stage_pending: Arc<std::sync::atomic::AtomicBool>,
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Spawn a claude stdout reader over `stdout`/`io` using the shared state. Used
@@ -867,6 +911,8 @@ fn start_claude_reader(
             state.title_gen,
             state.wake_session_slot,
             state.desired_model,
+            state.resume_stage_pending,
+            state.resume_error_flag,
         )
         .await;
     })
@@ -882,8 +928,9 @@ impl ClaudeSessionBackend {
         adapter: ClaudeAdapter,
         io: Box<dyn AgentIo>,
         config: SessionConfig,
-        wake: ClaudeWakeRecipe,
+        mut wake: ClaudeWakeRecipe,
         fresh: bool,
+        resuming: bool,
     ) -> Self {
         let capabilities = {
             let mut caps = adapter.capabilities();
@@ -893,6 +940,7 @@ impl ClaudeSessionBackend {
         };
         let adapter = Arc::new(adapter);
         let io: Arc<dyn AgentIo> = Arc::from(io);
+        crate::StartupCleanup::register_io(&io);
         let turn_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let pending_perms = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let discovered_model = Arc::new(std::sync::Mutex::new(None));
@@ -955,6 +1003,8 @@ impl ClaudeSessionBackend {
         let desired_model = Arc::new(std::sync::Mutex::new(desired_model_from_config(
             config.model.as_deref(),
         )));
+        let resume_stage_pending = Arc::new(std::sync::atomic::AtomicBool::new(resuming));
+        let resume_error_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let reader_state = ClaudeReaderState {
             session_id: session_id.clone(),
@@ -971,6 +1021,8 @@ impl ClaudeSessionBackend {
             title_gen: title_gen.clone(),
             wake_session_slot: wake.claude_session_id.clone(),
             desired_model: desired_model.clone(),
+            resume_stage_pending: resume_stage_pending.clone(),
+            resume_error_flag: resume_error_flag.clone(),
         };
         let reader = start_claude_reader(&reader_state, stdout, io.clone());
 
@@ -979,10 +1031,11 @@ impl ClaudeSessionBackend {
         // parity). idle_ttl=Some → spawn the per-backend idle timer, which never
         // suspends while a turn is in flight (turn_in_flight gate).
         let suspend = Arc::new(SuspendController::active(
-            ProcHandle::new(reader, io),
+            ProcHandle::new(reader, io).with_private_config(wake.initial_mcp.take()),
             config.idle_ttl_ms,
             aionui_common::now_ms(),
         ));
+        suspend.register_startup();
         let idle_timer = {
             let tif = turn_in_flight.clone();
             // 009 R6 cleanup path 3: on an idle-reap suspend, emit BackendSuspended
@@ -1028,6 +1081,7 @@ impl ClaudeSessionBackend {
             pending_set_config,
             title_gen,
             desired_model,
+            resume_error_flag,
         }
     }
 
@@ -1048,20 +1102,26 @@ impl ClaudeSessionBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.resume_error_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         let legacy_spec = LegacySessionSpec::Resume(resume_sid);
+        let mcp_file = claude_mcp_file(&self.wake.mcp_config)?;
+        let args = with_mcp_config_args(self.wake.extra_args.clone(), mcp_file.as_ref());
         let io = self
-            .adapter
-            .start_turn(
+            .suspend
+            .spawn_waking(self.adapter.start_turn(
                 self.wake.spawner.as_ref(),
                 &legacy_spec,
                 self.wake.cwd.as_deref(),
-                &self.wake.extra_args,
+                &args,
                 &self.wake.env,
                 self.wake.cli_program.as_deref(),
-            )
+            ))
             .await
             .map_err(|e| BackendError::from_spawn("claude resume-spawn failed", e))?;
         let io: Arc<dyn AgentIo> = Arc::from(io);
+        // `R06`: register the freshly spawned process BEFORE any stdio/stdin/model
+        // `.await` so cancellation or `terminate_checked()` always reaps it cleanly.
+        self.suspend.register_waking_process(None, io.clone())?;
         let (stdin, stdout) = match io.take_stdio().await {
             Some((stdin, stdout)) => (Some(stdin), Some(stdout)),
             None => (None, None),
@@ -1070,12 +1130,13 @@ impl ClaudeSessionBackend {
         // writes to the woken process (the old stdin dropped with the old io).
         *self.stdin.lock().await = stdin;
         let reader = start_claude_reader(&self.reader_state, stdout, io.clone());
+        self.suspend.attach_waking_reader(reader.abort_handle())?;
         // Re-apply the model selection to the FRESH process: `--resume` does not carry
         // it (LIVE-PROBED 2.1.231 — a resumed session reports the default model), and it
         // is no longer in `wake.extra_args` either. Reads the shared slot, so a
         // mid-session switch is what gets re-applied, not the open-time pick.
         self.apply_desired_model().await;
-        Ok(ProcHandle::new(reader, io))
+        Ok(ProcHandle::new(reader, io).with_private_config(mcp_file))
     }
 
     /// Wire a user permission answer to claude's blocking `can_use_tool` request
@@ -1653,6 +1714,8 @@ async fn reader_task(
     title_gen: Arc<TitleGenState>,
     wake_session_slot: Arc<std::sync::Mutex<String>>,
     desired_model: Arc<std::sync::Mutex<Option<String>>>,
+    resume_stage_pending: Arc<std::sync::atomic::AtomicBool>,
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncReadExt;
@@ -1709,6 +1772,8 @@ async fn reader_task(
                     && v.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
                 {
                     turn_open_epoch = cur_gen;
+                    resume_stage_pending.store(false, Ordering::SeqCst);
+                    resume_error_flag.store(false, Ordering::SeqCst);
                 }
                 register_or_clear_pending(v, &pending_perms);
                 // B-CLAUDE-INIT: sniff the system/init frame for the current
@@ -1827,25 +1892,36 @@ async fn reader_task(
                 // timer may suspend the now-idle process (it was held
                 // resident for the whole turn). Cleared BEFORE the broadcast
                 // so the flag is already false when subscribers react.
-                if matches!(ev, SessionEvent::TurnResult { .. }) {
+                if matches!(
+                    ev,
+                    SessionEvent::MessageDelta { .. }
+                        | SessionEvent::ThoughtDelta { .. }
+                        | SessionEvent::ToolCall { .. }
+                        | SessionEvent::ToolResult { .. }
+                ) {
+                    resume_stage_pending.store(false, Ordering::SeqCst);
+                    resume_error_flag.store(false, Ordering::SeqCst);
+                }
+                if let SessionEvent::TurnResult { is_error, outcome, .. } = &mut ev {
                     turn_in_flight.store(false, Ordering::SeqCst);
-                    // Spec 2026-08-04 (+retry 2026-08-13): every SUCCESSFUL turn
-                    // of a Fresh session fires generate_session_title while the
-                    // latch is armed — only a non-empty title reply completes it
-                    // (error/empty/timeout keep it armed; `fire` dedups in-flight
-                    // requests and caps total attempts). The turn's assistant
-                    // text is passed along — prompt+answer as the description
-                    // keeps the CLI's title generation from returning null on
-                    // short prompts (see TitleGenState::fire).
-                    if let SessionEvent::TurnResult {
-                        is_error: false,
-                        result_text,
-                        ..
-                    } = &ev
-                        && title_gen.pending.load(Ordering::SeqCst)
-                    {
-                        title_gen.fire(&session_id, result_text);
+                    let resume_pending = resume_stage_pending.swap(false, Ordering::SeqCst);
+                    let resume_failed = *is_error
+                        && !matches!(outcome, TurnOutcome::Cancelled { .. })
+                        && turn_open_epoch == 0
+                        && resume_pending;
+                    if resume_failed {
+                        *outcome = TurnOutcome::ResumeFailed;
                     }
+                    resume_error_flag.store(resume_failed, Ordering::SeqCst);
+                }
+                if let SessionEvent::TurnResult {
+                    is_error: false,
+                    result_text,
+                    ..
+                } = &ev
+                    && title_gen.pending.load(Ordering::SeqCst)
+                {
+                    title_gen.fire(&session_id, result_text);
                 }
                 // Bug-A: a TurnResult is stamped with the OPEN turn's locked epoch
                 // (set at this turn's system/init), NOT the read-time turn_gen — so a
@@ -2453,50 +2529,10 @@ fn sniff_mode(
     });
 }
 
-/// #98/#101: sniff a raw `control_response{subtype:"success"}` for the
-/// `initialize` reply's discovery catalog and fill `discovered_caps`. The
-/// `response` object carries `models[{value, displayName, description,
-/// supportsEffort, supportedEffortLevels[]}]` and `commands[{name, description}]`
-/// — the selectable model list + slash commands claude advertises (live-probed
-/// 2.1.181; fixture protocols/samples/claude-cli/2.1.181/control_initialize_response).
-/// This is claude's ONLY catalog channel: the `system/init` DATA frame carries
-/// only the current model, and the SDK/ACP `supportedModels()` just forwards this
-/// same control response.
-///
-/// No request_id correlation: `initialize` is the only control_request we send that
-/// yields a `models`/`commands`-bearing success response, so a success frame with
-/// those keys is unambiguously the initialize reply. No-op for any other frame
-/// (can_use_tool success, set_model ack, etc. carry no `models`). Done on the RAW
-/// frame (parse_chunk drops control frames to opaque) — keeps the parse zero-diff.
-fn sniff_control_initialize(
-    frame: &serde_json::Value,
-    discovered_caps: &Arc<std::sync::Mutex<DiscoveredCaps>>,
-    event_tx: &broadcast::Sender<SessionEnvelope>,
-    session_id: &str,
-    turn_gen: u64,
-) {
-    use crate::capability::{ModelInfo, SlashCommandInfo};
+pub(super) fn catalog_models(models: Option<&Vec<serde_json::Value>>) -> Vec<crate::capability::ModelInfo> {
+    use crate::capability::ModelInfo;
     use serde_json::Value;
-    if frame.get("type").and_then(Value::as_str) != Some("control_response") {
-        return;
-    }
-    let Some(response) = frame.get("response") else {
-        return;
-    };
-    if response.get("subtype").and_then(Value::as_str) != Some("success") {
-        return;
-    }
-    // The success payload nests the actual init response under `response`.
-    let Some(inner) = response.get("response") else {
-        return;
-    };
-    // Only the initialize reply carries `models`; skip any other success response.
-    let models = inner.get("models").and_then(Value::as_array);
-    let commands = inner.get("commands").and_then(Value::as_array);
-    if models.is_none() && commands.is_none() {
-        return;
-    }
-    let parsed_models: Vec<ModelInfo> = models
+    models
         .map(|models| {
             models
                 .iter()
@@ -2526,7 +2562,53 @@ fn sniff_control_initialize(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// #98/#101: sniff a raw `control_response{subtype:"success"}` for the
+/// `initialize` reply's discovery catalog and fill `discovered_caps`. The
+/// `response` object carries `models[{value, displayName, description,
+/// supportsEffort, supportedEffortLevels[]}]` and `commands[{name, description}]`
+/// — the selectable model list + slash commands claude advertises (live-probed
+/// 2.1.181; fixture protocols/samples/claude-cli/2.1.181/control_initialize_response).
+/// This is claude's ONLY catalog channel: the `system/init` DATA frame carries
+/// only the current model, and the SDK/ACP `supportedModels()` just forwards this
+/// same control response.
+///
+/// No request_id correlation: `initialize` is the only control_request we send that
+/// yields a `models`/`commands`-bearing success response, so a success frame with
+/// those keys is unambiguously the initialize reply. No-op for any other frame
+/// (can_use_tool success, set_model ack, etc. carry no `models`). Done on the RAW
+/// frame (parse_chunk drops control frames to opaque) — keeps the parse zero-diff.
+fn sniff_control_initialize(
+    frame: &serde_json::Value,
+    discovered_caps: &Arc<std::sync::Mutex<DiscoveredCaps>>,
+    event_tx: &broadcast::Sender<SessionEnvelope>,
+    session_id: &str,
+    turn_gen: u64,
+) {
+    use crate::capability::SlashCommandInfo;
+    use serde_json::Value;
+    if frame.get("type").and_then(Value::as_str) != Some("control_response") {
+        return;
+    }
+    let Some(response) = frame.get("response") else {
+        return;
+    };
+    if response.get("subtype").and_then(Value::as_str) != Some("success") {
+        return;
+    }
+    // The success payload nests the actual init response under `response`.
+    let Some(inner) = response.get("response") else {
+        return;
+    };
+    // Only the initialize reply carries `models`; skip any other success response.
+    let models = inner.get("models").and_then(Value::as_array);
+    let commands = inner.get("commands").and_then(Value::as_array);
+    if models.is_none() && commands.is_none() {
+        return;
+    }
+    let parsed_models = catalog_models(models);
     // Row id → concrete model, for the `set_model` landed-check (see
     // `DiscoveredCaps::resolved_models`). Rows without the field are simply absent,
     // which makes the check skip them rather than report a false mismatch.
@@ -3059,6 +3141,14 @@ impl SessionBackend for ClaudeSessionBackend {
         self.suspend.terminate().await;
     }
 
+    async fn terminate_checked(&self) -> Result<(), BackendError> {
+        self.suspend.terminate_checked().await
+    }
+
+    fn has_positive_resume_failure_proof(&self) -> bool {
+        self.resume_error_flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
         use std::sync::atomic::Ordering;
         match command {
@@ -3587,6 +3677,8 @@ impl ClaudeSessionBackend {
             cwd: None,
             extra_args: Vec::new(),
             env: Vec::new(),
+            initial_mcp: None,
+            mcp_config: SessionConfig::default(),
             cli_program: None,
         };
         Self::spawn(
@@ -3596,6 +3688,7 @@ impl ClaudeSessionBackend {
             SessionConfig::default(),
             wake,
             false,
+            true,
         )
         .await
     }
@@ -3612,6 +3705,8 @@ impl ClaudeSessionBackend {
             cwd: None,
             extra_args: Vec::new(),
             env: Vec::new(),
+            initial_mcp: None,
+            mcp_config: SessionConfig::default(),
             cli_program: None,
         };
         Self::spawn(
@@ -3621,6 +3716,7 @@ impl ClaudeSessionBackend {
             SessionConfig::default(),
             wake,
             true,
+            false,
         )
         .await
     }
@@ -3640,9 +3736,11 @@ impl ClaudeSessionBackend {
             cwd: None,
             extra_args: Vec::new(),
             env: Vec::new(),
+            initial_mcp: None,
+            mcp_config: SessionConfig::default(),
             cli_program: None,
         };
-        Self::spawn(session_id, ClaudeAdapter::new(), io, config, wake, false).await
+        Self::spawn(session_id, ClaudeAdapter::new(), io, config, wake, false, true).await
     }
 
     /// Test-support seam: build a SUSPENDABLE backend over an injected `AgentIo`,
@@ -3667,13 +3765,15 @@ impl ClaudeSessionBackend {
             cwd: None,
             extra_args: Vec::new(),
             env: Vec::new(),
+            initial_mcp: None,
+            mcp_config: SessionConfig::default(),
             cli_program: None,
         };
         let config = SessionConfig {
             idle_ttl_ms: Some(idle_ttl_ms),
             ..Default::default()
         };
-        Self::spawn(session_id, ClaudeAdapter::new(), io, config, wake, false).await
+        Self::spawn(session_id, ClaudeAdapter::new(), io, config, wake, false, true).await
     }
 }
 
@@ -3742,7 +3842,7 @@ mod tests {
     /// alongside --mcp-config). The JSON is claude's MAP shape keyed by server name,
     /// stdio carrying command/args/env.
     #[test]
-    fn build_claude_init_args_mcp_emits_strict_and_map_json() {
+    fn claude_mcp_argv_uses_a_private_file_and_cleans_it_up() {
         assert!(
             crate::backend::backend_capability_descriptor("claude")
                 .unwrap()
@@ -3763,8 +3863,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let args = build_claude_init_args(&config);
-        // --mcp-config <json> --strict-mcp-config, in that order, adjacent.
+        let file = claude_mcp_file(&config).unwrap().unwrap();
+        let args = with_mcp_config_args(build_claude_init_args(&config), Some(&file));
+        assert!(args.iter().all(|argument| !argument.contains("\"env\"")));
         let i = args
             .iter()
             .position(|a| a == "--mcp-config")
@@ -3774,10 +3875,14 @@ mod tests {
             Some("--strict-mcp-config"),
             "--strict-mcp-config must immediately follow the --mcp-config value"
         );
-        let json: serde_json::Value = serde_json::from_str(&args[i + 1]).expect("valid mcp-config json");
+        let path = std::path::Path::new(&args[i + 1]);
+        assert_eq!(path, file.path());
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(json["mcpServers"]["fs"]["command"], "/usr/bin/mcp-fs");
         assert_eq!(json["mcpServers"]["fs"]["args"][0], "--root");
         assert_eq!(json["mcpServers"]["fs"]["env"]["TOKEN"], "abc");
+        drop(file);
+        assert!(!path.exists());
     }
 
     /// `--strict-mcp-config` must NEVER appear without `--mcp-config` (stripping the

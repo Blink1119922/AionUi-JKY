@@ -29,6 +29,7 @@ import BrowserNotificationGrant from './BrowserNotificationGrant';
 import DevSettings from './DevSettings';
 import BrowserDataSection from './BrowserDataSection';
 import DirInputItem from './DirInputItem';
+import LeaderIdleResetSection from './LeaderIdleResetSection';
 import PreferenceRow from './PreferenceRow';
 import VoiceInputSection from './VoiceInputSection';
 
@@ -568,6 +569,9 @@ const SystemModalContent: React.FC = () => {
               )}
             </Form>
           </div>
+
+          {/* Team leader idle auto-reset global policy (shared across Desktop + WebUI) */}
+          <LeaderIdleResetSection />
 
           {/* Voice input (speech-to-text) settings */}
           <VoiceInputSection />

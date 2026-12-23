@@ -7,18 +7,48 @@
 import type { InstallerLastFailureMarker } from '@/common/update/updateTypes';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  isIsolatedDesktopRuntime,
+  readVerifiedIsolatedFile,
+  resolveVerifiedIsolatedSubpath,
+  resolveVerifiedIsolatedUserDataDir,
+  tryResolveVerifiedIsolatedUserDataDir,
+  unlinkVerifiedIsolatedFile,
+} from '../utils/isolatedRuntime';
 
 export const INSTALLER_LAST_FAILURE_FILE_NAME = 'installer-last-failure.json';
 
 type ConsumeOptions = {
   appDataDir?: string;
   markerPath?: string;
+  env?: NodeJS.ProcessEnv;
+  argv?: readonly string[];
 };
 
 const isString = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
 export function getInstallerLastFailureMarkerPath(appDataDir: string): string {
   return path.join(appDataDir, 'AionUi', INSTALLER_LAST_FAILURE_FILE_NAME);
+}
+
+export function resolveInstallerLastFailureMarkerPath(options: ConsumeOptions): string {
+  const env = options.env ?? process.env;
+  const argv = options.argv ?? process.argv;
+  if (isIsolatedDesktopRuntime(env, argv)) {
+    const verifiedIsolatedDir = resolveVerifiedIsolatedUserDataDir({
+      env,
+      argv,
+      realAppDataDir: options.appDataDir,
+    });
+    return resolveVerifiedIsolatedSubpath(
+      verifiedIsolatedDir,
+      path.join(verifiedIsolatedDir, INSTALLER_LAST_FAILURE_FILE_NAME),
+      { label: 'installerLastFailureMarker' }
+    );
+  }
+
+  if (options.markerPath) return options.markerPath;
+  return options.appDataDir ? getInstallerLastFailureMarkerPath(options.appDataDir) : '';
 }
 
 export function parseInstallerLastFailureMarker(raw: unknown): InstallerLastFailureMarker | null {
@@ -52,10 +82,36 @@ export function parseInstallerLastFailureMarker(raw: unknown): InstallerLastFail
 
 const stripUtf8Bom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
+function parseMarkerText(text: string): InstallerLastFailureMarker | null {
+  try {
+    return parseInstallerLastFailureMarker(JSON.parse(stripUtf8Bom(text)));
+  } catch {
+    return null;
+  }
+}
+
 export async function consumeInstallerLastFailure(options: ConsumeOptions): Promise<InstallerLastFailureMarker | null> {
-  const markerPath =
-    options.markerPath ?? (options.appDataDir ? getInstallerLastFailureMarkerPath(options.appDataDir) : '');
+  const markerPath = resolveInstallerLastFailureMarkerPath(options);
   if (!markerPath) return null;
+  const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir({
+    env: options.env,
+    argv: options.argv,
+    realAppDataDir: options.appDataDir,
+  });
+  if (verifiedRoot) {
+    const label = 'installerLastFailureMarker';
+    const file = await readVerifiedIsolatedFile(verifiedRoot, markerPath, { label });
+    if (!file) return null;
+    const marker = parseMarkerText(file.data.toString('utf8'));
+    if (!marker) return null;
+    const removed = await unlinkVerifiedIsolatedFile(verifiedRoot, file.path, {
+      label,
+      expectedDev: file.dev,
+      expectedIno: file.ino,
+      allowMissing: true,
+    });
+    return removed ? marker : null;
+  }
 
   let text: string;
   try {
@@ -65,14 +121,7 @@ export async function consumeInstallerLastFailure(options: ConsumeOptions): Prom
     throw error;
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripUtf8Bom(text));
-  } catch {
-    return null;
-  }
-
-  const marker = parseInstallerLastFailureMarker(parsed);
+  const marker = parseMarkerText(text);
   if (!marker) return null;
 
   await fs.rm(markerPath, { force: true });

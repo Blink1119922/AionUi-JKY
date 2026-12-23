@@ -365,13 +365,15 @@ export function httpPatch<Data, Params = undefined>(
 }
 
 export function httpDelete<Data, Params = undefined>(
-  path: string | ((params: Params) => string)
+  path: string | ((params: Params) => string),
+  mapBody?: (params: Params) => unknown
 ): ProviderLike<Data, Params> {
   return {
     provider: () => {},
     invoke: (async (params?: Params) => {
       const resolvedPath = typeof path === 'function' ? path(params!) : path;
-      return httpRequest<Data>('DELETE', resolvedPath);
+      const body = mapBody ? mapBody(params!) : undefined;
+      return httpRequest<Data>('DELETE', resolvedPath, body);
     }) as ProviderLike<Data, Params>['invoke'],
   };
 }

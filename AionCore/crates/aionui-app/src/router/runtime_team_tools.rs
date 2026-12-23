@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
+use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService};
 use aionui_api_types::{
-    TeamToolCliEnvelope, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolRuntimeCallRequest,
+    ContextResetDiagnostic, TeamToolCliEnvelope, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload,
+    TeamToolRuntimeCallRequest,
 };
 use aionui_team::TeamSessionService;
 use axum::extract::State;
@@ -23,6 +24,7 @@ pub struct RuntimeTeamToolsState {
 
 pub fn runtime_team_tools_routes(state: RuntimeTeamToolsState) -> Router {
     Router::new()
+        .route("/api/runtime/cross-team-notices", post(super::cross_team::post_notice))
         .route("/api/runtime/team-tools/context", get(context))
         .route("/api/runtime/team-tools/call", post(call))
         .with_state(state)
@@ -43,7 +45,7 @@ async fn context(
     };
     match state
         .team_service
-        .resolve_team_tool_context(&runtime.user_id, &runtime.conversation_id)
+        .resolve_team_tool_context(&runtime.user_id, &runtime.conversation_id, runtime.team_seat)
         .await
     {
         Ok(resolved) => (
@@ -54,7 +56,7 @@ async fn context(
             )),
         ),
         Err(error) => (
-            status_for_error(error.code),
+            status_for_error(&error),
             Json(TeamToolCliEnvelope::failure(error, Some("team context".to_owned()))),
         ),
     }
@@ -76,13 +78,13 @@ async fn call(
     };
     let resolved = match state
         .team_service
-        .resolve_team_tool_context(&runtime.user_id, &runtime.conversation_id)
+        .resolve_team_tool_context(&runtime.user_id, &runtime.conversation_id, runtime.team_seat)
         .await
     {
         Ok(resolved) => resolved,
         Err(error) => {
             return (
-                status_for_error(error.code),
+                status_for_error(&error),
                 Json(TeamToolCliEnvelope::failure(error, Some("team call".to_owned()))),
             );
         }
@@ -112,7 +114,7 @@ async fn call(
             Json(TeamToolCliEnvelope::success(data, Some("team call".to_owned()))),
         ),
         Err(error) => (
-            status_for_error(error.code),
+            status_for_error(&error),
             Json(TeamToolCliEnvelope::failure(error, Some("team call".to_owned()))),
         ),
     }
@@ -121,6 +123,7 @@ async fn call(
 struct RuntimeHeaders {
     user_id: String,
     conversation_id: String,
+    team_seat: Option<aionui_ai_agent::team_seat::TeamSeatIdentity>,
 }
 
 fn runtime_headers(
@@ -131,18 +134,13 @@ fn runtime_headers(
     let user_id = required_header(headers, HEADER_USER_ID)?;
     let conversation_id = required_header(headers, HEADER_CONVERSATION_ID)?;
     let token = required_header(headers, HEADER_RUNTIME_TOKEN)?;
-    token_service
-        .validate(
-            Some(&token),
-            &user_id,
-            &conversation_id,
-            scope,
-            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
-        )
+    let claims = token_service
+        .validate_for_runtime(Some(&token), &user_id, &conversation_id, scope)
         .map_err(|_| ())?;
     Ok(RuntimeHeaders {
         user_id,
         conversation_id,
+        team_seat: claims.team_seat,
     })
 }
 
@@ -156,10 +154,26 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, ()
         .ok_or(())
 }
 
-fn status_for_error(code: TeamToolErrorCode) -> StatusCode {
-    match code {
+fn status_for_error(error: &TeamToolErrorPayload) -> StatusCode {
+    let domain_code = error.details.as_ref().and_then(|details| details["code"].as_str());
+    match domain_code {
+        Some("TEAM_CONTEXT_RESET_INTERRUPTED") => return StatusCode::INTERNAL_SERVER_ERROR,
+        Some("TEAM_CONTEXT_RESET_LEADER_NOT_TARGETABLE" | "TEAM_MEMBER_UNSUPPORTED") => {
+            return StatusCode::UNPROCESSABLE_ENTITY;
+        }
+        Some(code)
+            if ContextResetDiagnostic::parse(code)
+                .is_some_and(|diagnostic| diagnostic != ContextResetDiagnostic::AnchorCasConflict) =>
+        {
+            return StatusCode::UNPROCESSABLE_ENTITY;
+        }
+        _ => {}
+    }
+    match error.code {
         TeamToolErrorCode::RuntimeAuthFailed => StatusCode::UNAUTHORIZED,
-        TeamToolErrorCode::PermissionDenied | TeamToolErrorCode::NotInTeam => StatusCode::FORBIDDEN,
+        TeamToolErrorCode::PermissionDenied | TeamToolErrorCode::SelfTargetForbidden | TeamToolErrorCode::NotInTeam => {
+            StatusCode::FORBIDDEN
+        }
         TeamToolErrorCode::ConversationNotFound
         | TeamToolErrorCode::TeamNotFound
         | TeamToolErrorCode::AgentNotFound => StatusCode::NOT_FOUND,

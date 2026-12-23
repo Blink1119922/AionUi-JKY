@@ -1,5 +1,27 @@
 use serde::{Deserialize, Serialize};
 
+// Never expose credentials through nested derived Debug implementations.
+macro_rules! redact_debug {
+    ($($name:ty),+ $(,)?) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("<redacted>")
+            }
+        }
+    )+};
+}
+
+redact_debug!(
+    QrCodeData,
+    QrCodeStatusData,
+    WeixinRawMessage,
+    MediaItemData,
+    MediaEncryptInfo,
+    SendMessageMsg,
+    SseQrEvent,
+    SseDoneEvent,
+);
+
 // ---------------------------------------------------------------------------
 // Item type constants
 // ---------------------------------------------------------------------------
@@ -30,7 +52,7 @@ pub(crate) struct ILinkResponse<T> {
 // QR code login
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct QrCodeData {
     #[serde(default)]
@@ -43,7 +65,7 @@ pub(crate) struct QrCodeData {
 ///
 /// The actual API returns snake_case with non-standard field names:
 /// `{ status, bot_token, ilink_bot_id, baseurl }`
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct QrCodeStatusData {
     #[serde(default)]
     pub status: Option<String>,
@@ -81,7 +103,7 @@ pub(crate) struct GetUpdatesResponse {
     pub get_updates_buf: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct WeixinRawMessage {
     #[serde(default)]
     pub from_user_id: Option<String>,
@@ -120,7 +142,7 @@ pub(crate) struct VoiceItem {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct MediaItemData {
     #[serde(default)]
@@ -131,7 +153,7 @@ pub(crate) struct MediaItemData {
     pub file_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct MediaEncryptInfo {
     #[serde(default)]
@@ -150,7 +172,7 @@ pub(crate) struct SendMessageRequest {
     pub base_info: serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct SendMessageMsg {
     pub to_user_id: String,
     pub client_id: String,
@@ -178,13 +200,13 @@ pub(crate) struct SendTextItem {
 // SSE event payloads (frontend-facing — DO NOT CHANGE field names)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SseQrEvent {
     pub qrcode_data: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SseDoneEvent {
     pub account_id: String,

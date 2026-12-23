@@ -1,6 +1,13 @@
 /// The fixed filename agents write skill suggestions to in the workspace root.
 pub const SKILL_SUGGEST_FILENAME: &str = "SKILL_SUGGEST.md";
 
+pub fn build_delivery_prompt(name: &str, schedule: &str, message: &str) -> String {
+    let base = build_new_conversation_prompt(name, schedule, message);
+    format!(
+        "{base}\n\nPut the entire finished article in the final visible text segment after all tools. Do not append a progress report or postscript."
+    )
+}
+
 /// New-conversation mode, first run (no saved skill yet).
 pub fn build_new_conversation_prompt(task_name: &str, schedule_desc: &str, user_prompt: &str) -> String {
     format!(
@@ -42,4 +49,10 @@ pub fn build_skill_suggest_prompt(task_name: &str) -> String {
     format!(
         "The task \"{task_name}\" is a recurring scheduled task. Based on what you just did, please create a file named \"{SKILL_SUGGEST_FILENAME}\" in the current working directory to help future runs stay consistent.\n\nThe file should follow this format:\n\n```markdown\n---\nname: <short kebab-case name, e.g. daily-greeting>\ndescription: <one-line description of what this task does>\n---\n\n<Instructions capturing the pattern you used: output format, tone, sources checked, steps taken, quality criteria. Use concrete details from this execution, not placeholders.>\n```\n\nIf you think the task is too simple or one-off to benefit from a skill file, you can skip this."
     )
+}
+
+#[test]
+fn delivery_instructions_exclude_suggestions() {
+    let p = build_delivery_prompt("task", "daily", "report");
+    assert!(p.contains("report") && p.contains("final") && !p.contains(SKILL_SUGGEST_FILENAME));
 }

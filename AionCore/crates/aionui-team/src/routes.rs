@@ -3,21 +3,24 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Json, Path, Query, State};
+use axum::extract::{Extension, Json, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 
 use aionui_ai_agent::ActiveLeaseRegistry;
 use aionui_api_types::{
-    AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
-    GetConfigOptionsResponse, InterruptTeamAgentRequest, PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest,
-    SendAgentMessageRequest, SendTeamMessageRequest, SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest,
-    SetModelRequest, TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
-    TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+    AddAgentRequest, ApiResponse, CancelTeamChildTurnRequest, CancelTeamRunRequest, ContextHandoffRetryRequest,
+    ContextHandoffSkipRequest, CreateTeamRequest, GetConfigOptionsResponse, InterruptTeamAgentRequest,
+    PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest, SendTeamMessageRequest,
+    SetConfigOptionRequest, SetConfigOptionResponse, SetModeRequest, SetModelRequest, SetTeamDeputyRequest,
+    TeamActivityPageResponse, TeamAgentResponse, TeamContextResetAvailability, TeamContextResetResponse,
+    TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse,
+    TeamRunStateResponse, TeamTaskResponse,
 };
-use aionui_auth::CurrentUser;
+use aionui_api_types::{LeaderIdleResetGlobalPolicy, TeamLeaderIdleResetPolicy};
+use aionui_auth::{CurrentUser, check_context_owner};
 use aionui_common::ApiError;
 use aionui_db::{ActivityCursor, DbError, PageDirection};
 
@@ -28,6 +31,7 @@ use crate::service::{ActivityKind, DEFAULT_ACTIVITY_LIMIT, TeamSessionService};
 pub struct TeamRouterState {
     pub service: Arc<TeamSessionService>,
     pub active_leases: Arc<ActiveLeaseRegistry>,
+    pub local_context_routes: bool,
 }
 
 fn db_error_to_api_error(err: DbError) -> ApiError {
@@ -43,6 +47,37 @@ fn db_error_to_api_error(err: DbError) -> ApiError {
 impl From<TeamError> for ApiError {
     fn from(err: TeamError) -> Self {
         match err {
+            TeamError::DriverUnsupported => ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TEAM_DRIVER_UNSUPPORTED",
+                err.to_string(),
+                None,
+            ),
+            TeamError::DriverSwitchBusy => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_DRIVER_SWITCH_SLOT_BUSY",
+                err.to_string(),
+                Some(serde_json::json!({"requiresInterrupt":true})),
+            ),
+            TeamError::DriverSwitchRolledBack => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_DRIVER_SWITCH_FAILED_ROLLED_BACK",
+                err.to_string(),
+                None,
+            ),
+            TeamError::DeputyTargetInvalid => ApiError::coded(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "TEAM_DEPUTY_TARGET_INVALID",
+                err.to_string(),
+                None,
+            ),
+            TeamError::DeputyTargetAwaitingReset => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_DEPUTY_TARGET_AWAITING_RESET",
+                err.to_string(),
+                None,
+            ),
+            TeamError::ToolSelfTargetForbidden => ApiError::Forbidden(err.to_string()),
             TeamError::TeamNotFound(msg) => ApiError::NotFound(msg),
             TeamError::AgentNotFound(msg) => ApiError::NotFound(msg),
             TeamError::TaskNotFound(msg) => ApiError::NotFound(msg),
@@ -53,10 +88,18 @@ impl From<TeamError> for ApiError {
                     ApiError::BadRequest(msg)
                 }
             }
+            TeamError::ModelNotFound(msg) => {
+                ApiError::coded(StatusCode::BAD_REQUEST, "USER_LLM_PROVIDER_MODEL_NOT_FOUND", msg, None)
+            }
             TeamError::LeaderOnly(msg) => ApiError::Forbidden(msg),
+            TeamError::SeatCredentialRevoked => ApiError::Unauthorized("Team seat credential revoked".into()),
+            TeamError::ContextOwnerRequired(error) => error.into(),
             TeamError::Forbidden(msg) => ApiError::Forbidden(msg),
             TeamError::SessionNotFound(msg) => ApiError::NotFound(msg),
             TeamError::BlockedTaskNotFound(msg) => ApiError::BadRequest(msg),
+            TeamError::ReviewGuardRejected { code, message, details } => {
+                ApiError::coded(StatusCode::CONFLICT, code, message, details)
+            }
             TeamError::BackendNotAllowed(msg) => ApiError::BadRequest(msg),
             TeamError::DuplicateAgentName(msg) => ApiError::BadRequest(format!("Agent name already taken: {msg}")),
             TeamError::RuntimeNotReady { conversation_id } => ApiError::coded(
@@ -125,6 +168,34 @@ impl From<TeamError> for ApiError {
                     "backend": backend,
                 })),
             ),
+            TeamError::ContextResetRejected(code) => ApiError::coded(
+                if code == aionui_api_types::ContextResetDiagnostic::AnchorCasConflict {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                },
+                code.as_str(),
+                "The team member context could not be reset",
+                None,
+            ),
+            TeamError::ContextResetInFlight => ApiError::coded(
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_IN_FLIGHT_BUSY",
+                "A context reset or handoff operation is in progress",
+                None,
+            ),
+            TeamError::ContextResetInterrupted => ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "TEAM_CONTEXT_RESET_INTERRUPTED",
+                "Team context reset could not finish",
+                None,
+            ),
+            TeamError::ContextHandoffUnavailable => ApiError::coded(
+                StatusCode::CONFLICT,
+                "TEAM_CONTEXT_HANDOFF_NOT_PENDING",
+                "No matching handoff is awaiting recovery",
+                None,
+            ),
             TeamError::ContextResetLeaderNotTargetable {
                 team_id,
                 slot_id,
@@ -177,7 +248,45 @@ impl From<TeamError> for ApiError {
 }
 
 pub fn team_routes(state: TeamRouterState) -> Router {
+    let context_routes = Router::new()
+        .route(
+            "/api/settings/leader-idle-reset-policy",
+            get(global_idle_policy).put(set_global_idle_policy),
+        )
+        .route(
+            "/api/teams/{id}/leader-idle-reset-policy",
+            get(team_idle_policy).put(set_team_idle_policy),
+        )
+        .route("/api/teams/{id}/agents/{slot_id}/driver", post(switch_driver))
+        .route("/api/teams/driver-options", get(team_driver_options))
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/assistant-rules/apply",
+            post(apply_slot_rules),
+        )
+        .route("/api/teams/{id}/assistant-rules/apply", post(apply_team_rules))
+        .route("/api/teams/{id}/assistant-rules/status", get(team_rules_status))
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/context/reset",
+            post(reset_agent_context),
+        )
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/context/self-reset",
+            post(reset_leader_context),
+        )
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/context/handoff/retry",
+            post(retry_agent_handoff),
+        )
+        .route(
+            "/api/teams/{id}/agents/{slot_id}/context/handoff/skip",
+            post(skip_agent_handoff),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.local_context_routes,
+            aionui_auth::require_context_owner,
+        ));
     Router::new()
+        .merge(context_routes)
         .route("/api/teams", post(create_team).get(list_teams))
         .route("/api/teams/{id}", get(get_team).delete(remove_team))
         .route("/api/teams/{id}/run-state", get(get_run_state))
@@ -204,10 +313,6 @@ pub fn team_routes(state: TeamRouterState) -> Router {
             post(restart_agent_runtime),
         )
         .route(
-            "/api/teams/{id}/agents/{slot_id}/context/reset",
-            post(reset_agent_context),
-        )
-        .route(
             "/api/teams/{id}/conversations/{conversation_id}/config-options",
             get(get_conversation_config_options),
         )
@@ -227,7 +332,67 @@ pub fn team_routes(state: TeamRouterState) -> Router {
         .route("/api/teams/{id}/session", post(ensure_session).delete(stop_session))
         .route("/api/teams/{id}/active-lease", post(active_lease))
         .route("/api/teams/{id}/session-mode", post(set_session_mode))
+        .route("/api/teams/{id}/deputy", put(set_deputy))
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct DriverOptionsQuery {
+    assistant_id: Option<String>,
+}
+
+async fn switch_driver(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, slot)): Path<(String, String)>,
+    Json(req): Json<aionui_api_types::SwitchTeamDriverRequest>,
+) -> Result<Json<ApiResponse<aionui_api_types::SwitchTeamDriverResult>>, ApiError> {
+    let result = tokio::spawn(async move { state.service.switch_driver(&user.id, &id, &slot, req).await })
+        .await
+        .map_err(|_| ApiError::Internal("Team driver switch interrupted".into()))??;
+    Ok(Json(ApiResponse::ok(result)))
+}
+
+async fn team_driver_options(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Query(query): Query<DriverOptionsQuery>,
+) -> Result<Json<ApiResponse<aionui_api_types::TeamDriverOptions>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state
+            .service
+            .driver_options(&user.id, query.assistant_id.as_deref())
+            .await?,
+    )))
+}
+
+async fn apply_slot_rules(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path((id, slot)): Path<(String, String)>,
+) -> Result<Json<ApiResponse<aionui_api_types::ApplyRulesSlotResult>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.apply_slot_rules(&user.id, &id, &slot).await?,
+    )))
+}
+async fn apply_team_rules(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Json(req): Json<aionui_api_types::ApplyTeamRulesRequest>,
+) -> Result<Json<ApiResponse<aionui_api_types::ApplyTeamRulesResult>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.apply_team_rules(&user.id, &id, req).await?,
+    )))
+}
+async fn team_rules_status(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<aionui_api_types::TeamRulesStatus>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.team_rules_status(&user.id, &id).await?,
+    )))
 }
 
 async fn create_team(
@@ -435,6 +600,60 @@ async fn remove_agent(
     Ok(Json(ApiResponse::success()))
 }
 
+async fn global_idle_policy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+) -> Result<Json<ApiResponse<LeaderIdleResetGlobalPolicy>>, ApiError> {
+    Ok(Json(ApiResponse::ok(state.service.global_idle_policy(&user.id).await?)))
+}
+
+async fn set_global_idle_policy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    body: Result<Json<LeaderIdleResetGlobalPolicy>, JsonRejection>,
+) -> Result<Json<ApiResponse<LeaderIdleResetGlobalPolicy>>, ApiError> {
+    let Json(policy) = body.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(
+        state.service.set_global_idle_policy(&user.id, policy).await?,
+    )))
+}
+
+async fn team_idle_policy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<TeamLeaderIdleResetPolicy>>, ApiError> {
+    Ok(Json(ApiResponse::ok(
+        state.service.team_idle_policy(&user.id, &id).await?,
+    )))
+}
+
+async fn set_team_idle_policy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<TeamLeaderIdleResetPolicy>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamLeaderIdleResetPolicy>>, ApiError> {
+    let Json(policy) = body.map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(
+        state.service.set_team_idle_policy(&user.id, &id, policy).await?,
+    )))
+}
+
+async fn set_deputy(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Result<Json<SetTeamDeputyRequest>, JsonRejection>,
+) -> Result<Json<ApiResponse<TeamResponse>>, ApiError> {
+    let Json(request) = body.map_err(ApiError::from)?;
+    let team = state
+        .service
+        .set_deputy(&user.id, &id, request.slot_id.as_deref())
+        .await?;
+    Ok(Json(ApiResponse::ok(team)))
+}
+
 async fn rename_agent(
     State(state): State<TeamRouterState>,
     Extension(user): Extension<CurrentUser>,
@@ -470,10 +689,12 @@ async fn attach_agent(
     State(state): State<TeamRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(params): Path<AgentPathParams>,
+    request: Request,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
+    let recovery = check_context_owner(state.local_context_routes, &request);
     state
         .service
-        .attach_agent_runtime(&user.id, &params.id, &params.slot_id)
+        .attach_agent_runtime_with_context_recovery(&user.id, &params.id, &params.slot_id, recovery)
         .await?;
     Ok(Json(ApiResponse::success()))
 }
@@ -494,12 +715,64 @@ async fn reset_agent_context(
     State(state): State<TeamRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(params): Path<AgentPathParams>,
+    body: Bytes,
 ) -> Result<Json<ApiResponse<TeamContextResetResponse>>, ApiError> {
     let outcome = state
         .service
-        .clear_agent_context(&user.id, &params.id, &params.slot_id)
+        .reset_agent_context(&user.id, &params.id, &params.slot_id, optional_context_json(&body)?)
         .await?;
     Ok(Json(ApiResponse::ok(outcome)))
+}
+
+async fn reset_leader_context(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<TeamContextResetResponse>>, ApiError> {
+    let outcome = state
+        .service
+        .reset_leader_context(&user.id, &params.id, &params.slot_id, optional_context_json(&body)?)
+        .await?;
+    Ok(Json(ApiResponse::ok(outcome)))
+}
+
+async fn retry_agent_handoff(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<TeamContextResetResponse>>, ApiError> {
+    let request: ContextHandoffRetryRequest = optional_context_json(&body)?;
+    let outcome = state
+        .service
+        .retry_agent_handoff(&user.id, &params.id, &params.slot_id, request)
+        .await?;
+    Ok(Json(ApiResponse::ok(outcome)))
+}
+
+async fn skip_agent_handoff(
+    State(state): State<TeamRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(params): Path<AgentPathParams>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<TeamContextResetResponse>>, ApiError> {
+    let request: ContextHandoffSkipRequest = optional_context_json(&body)?;
+    let outcome = state
+        .service
+        .skip_agent_handoff(&user.id, &params.id, &params.slot_id, request)
+        .await?;
+    Ok(Json(ApiResponse::ok(outcome)))
+}
+
+fn optional_context_json<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiError> {
+    match body.iter().find(|byte| !byte.is_ascii_whitespace()) {
+        None => Ok(T::default()),
+        Some(b'{') => {
+            serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("Invalid context request fields.".into()))
+        }
+        _ => Err(ApiError::BadRequest("Expected a valid JSON object.".into())),
+    }
 }
 
 async fn send_message(
@@ -619,8 +892,13 @@ async fn ensure_session(
     State(state): State<TeamRouterState>,
     Extension(user): Extension<CurrentUser>,
     Path(id): Path<String>,
+    request: Request,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    state.service.ensure_session(&user.id, &id).await?;
+    let recovery = check_context_owner(state.local_context_routes, &request);
+    state
+        .service
+        .ensure_session_with_context_recovery(&user.id, &id, recovery)
+        .await?;
     Ok(Json(ApiResponse::success()))
 }
 
@@ -665,6 +943,33 @@ async fn stop_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_reset_body_accepts_empty_input_and_requires_a_strict_json_object() {
+        use aionui_api_types::ContextResetRequest;
+
+        assert_eq!(
+            optional_context_json::<ContextResetRequest>(&Bytes::new()).unwrap(),
+            ContextResetRequest::default()
+        );
+        let expected = ContextResetRequest {
+            handoff_path: Some("handoff.md".to_owned()),
+            idempotency_key: Some("reset-request".to_owned()),
+        };
+        assert_eq!(
+            optional_context_json::<ContextResetRequest>(&serde_json::to_vec(&expected).unwrap().into()).unwrap(),
+            expected
+        );
+        for invalid in [
+            r#"["handoff.md","reset-request"]"#,
+            r#"{"slot_id":"unexpected-body-field"}"#,
+        ] {
+            let error =
+                optional_context_json::<ContextResetRequest>(&Bytes::from_static(invalid.as_bytes())).unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+            assert_eq!(error.error_code(), "BAD_REQUEST");
+        }
+    }
 
     #[test]
     fn team_router_state_is_clone() {

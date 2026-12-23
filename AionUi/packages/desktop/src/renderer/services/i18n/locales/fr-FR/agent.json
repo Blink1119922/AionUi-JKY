@@ -55,5 +55,42 @@
     "failed": "Échec de la reconnexion de l'agent",
     "initializingTooltip": "L'agent est en cours d'initialisation. Reconnectez-le lorsqu'il sera prêt",
     "processingTooltip": "Attendez la fin de la réponse en cours avant de reconnecter"
+  },
+  "contextReset": {
+    "button": "Démarrer un nouveau contexte",
+    "tooltip": "Démarrer un nouveau contexte (conserve l’historique, les artefacts et l’espace de travail)",
+    "busyTooltip": "Attendez la fin de la réponse en cours avant de démarrer un nouveau contexte",
+    "confirmTitle": "Démarrer un nouveau contexte ?",
+    "confirmContent": "Ouvre une nouvelle connexion de contexte pour cette conversation. L’historique, les artefacts, les pièces jointes, le modèle, le mode de permission, le niveau de réflexion et l’espace de travail sont conservés, tandis que le contexte précédent est effacé.",
+    "confirmOk": "Démarrer un nouveau contexte",
+    "handoffLabel": "Chemin du document de passation (facultatif)",
+    "handoffPlaceholder": "ex. .scratch/handoff.md (laisser vide pour démarrer sans passation)",
+    "handoffHint": "Si renseigné, le nouveau contexte lit d’abord ce fichier de passation avant de libérer les messages en attente.",
+    "toastBound": "Nouveau contexte lié (ID : {{sessionId}})",
+    "toastAwaitingFirstTurn": "Ancien contexte effacé — en attente du premier message pour lier un nouvel ID",
+    "failed": "Impossible de démarrer un nouveau contexte. Le contexte actuel a été conservé.",
+    "outcomeUncertain": "Impossible de confirmer si le nouveau contexte a pris effet. Synchronisation de l’état en cours…",
+    "status": {
+      "boundWithId": "Nouveau contexte lié (ID : {{sessionId}})",
+      "awaitingFirstTurn": "Ancien contexte effacé — liaison du nouvel ID au prochain message",
+      "dormantCleared": "Contexte précédent effacé silencieusement — le membre reste en veille jusqu’au prochain réveil",
+      "preservedUnread": "{{count}} message(s) non lu(s) conservé(s)",
+      "handoffDispatched": "Message de passation envoyé — lecture du document en cours…",
+      "handoffVersionRead": "Version spécifiée du document de passation lue",
+      "handoffPendingProbe": "Tour de passation terminé — confirmation de lecture en attente (messages retenus)",
+      "handoffFailed": "Passation incomplète : {{reason}}",
+      "handoffFailedNoReason": "Passation incomplète. Réessayez dans le contexte actuel ou ignorez la passation.",
+      "handoffSkipped": "Passation ignorée — messages en attente libérés",
+      "retryHandoff": "Réessayer la passation dans ce nouveau contexte",
+      "retryPathPlaceholder": "Modifier le chemin du fichier avant de réessayer (facultatif)",
+      "skipHandoff": "Ignorer la passation et libérer les messages",
+      "startupFailed": "L’ancien contexte a été effacé. L’assistant n’a pas pu démarrer ({{reason}}). Cliquez sur « {{retryAction}} ».",
+      "resumeHandoff": "Reprendre la passation",
+      "resumeHandoffHint": "Si le document de passation a été modifié, restaurez d’abord sa version d’origine.",
+      "resumeHandoffFailed": "Impossible de reprendre la passation. Consultez le motif, puis réessayez.",
+      "retryFailed": "Échec de la relance de passation. Vérifiez le chemin et réessayez.",
+      "skipSuccess": "Passation ignorée et messages libérés",
+      "skipFailed": "Impossible d’ignorer la passation. Veuillez réessayer."
+    }
   }
 }

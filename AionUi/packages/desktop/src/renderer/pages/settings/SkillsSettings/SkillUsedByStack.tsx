@@ -19,13 +19,23 @@ import { useTranslation } from 'react-i18next';
 import { formatNameList } from '@/renderer/services/i18n/list';
 
 /**
- * Assistants that have this skill attached (enabled or custom list).
- * The live API may omit the skill arrays on some assistants, so guard both.
+ * Assistants that have this skill attached.
+ * When authoritative IDs from skill governance overview are supplied, they take
+ * precedence so `auto`-mode assistants and auto-injected skills are never missed.
  */
-export const getAssistantsUsingSkill = (skillName: string, assistants: Assistant[]): Assistant[] =>
-  assistants.filter(
+export const getAssistantsUsingSkill = (
+  skillName: string,
+  assistants: Assistant[],
+  authoritativeIds?: readonly string[]
+): Assistant[] => {
+  if (authoritativeIds) {
+    const idSet = new Set(authoritativeIds);
+    return assistants.filter((a) => idSet.has(a.id));
+  }
+  return assistants.filter(
     (a) => (a.enabled_skills ?? []).includes(skillName) || (a.custom_skill_names ?? []).includes(skillName)
   );
+};
 
 const SkillUsedByStack: React.FC<{ assistants: Assistant[]; max?: number }> = ({ assistants, max = 4 }) => {
   const { t, i18n } = useTranslation();

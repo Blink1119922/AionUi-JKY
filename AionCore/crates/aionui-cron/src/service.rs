@@ -47,6 +47,9 @@ const PLACEHOLDER_PATTERNS: &[&str] = &[
     "write your",
     "put your",
 ];
+#[path = "delivery.rs"]
+pub mod delivery;
+
 const RUN_LEASE_MS: i64 = 60_000;
 const RUN_LEASE_HEARTBEAT_MS: u64 = 20_000;
 const RUN_HISTORY_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -61,6 +64,7 @@ pub struct CronService {
     executor: Arc<JobExecutor>,
     emitter: CronEventEmitter,
     data_dir: PathBuf,
+    delivery: Arc<delivery::Delivery>,
     instance_id: String,
 }
 
@@ -88,6 +92,7 @@ impl CronService {
             executor: deps.executor,
             emitter: deps.emitter,
             data_dir: deps.data_dir,
+            delivery: Default::default(),
             instance_id: generate_prefixed_id("cron-owner"),
         }
     }
@@ -116,6 +121,7 @@ impl CronService {
         let (agent_type, agent_config, assistant_backend_override) =
             self.build_agent_config_from_conversation(&row).await;
         let create_req = CreateCronJobRequest {
+            delivery: None,
             name: req.name,
             description: None,
             schedule: schedule_dto,
@@ -200,6 +206,7 @@ impl CronService {
                 user_id,
                 job_id,
                 UpdateCronJobRequest {
+                    delivery: Default::default(),
                     name: Some(req.name),
                     description: None,
                     enabled: None,
@@ -323,10 +330,19 @@ impl CronService {
         self.validate_job_workspace(&job).await?;
 
         let row = cron_job_to_row(&job)?;
+        let target = self.resolve_delivery(user_id, req.delivery.as_ref()).await?;
         self.repo.insert(&row).await?;
+        if let Some(target) = target
+            && let Err(e) = self.configure(&job, Some(target)).await
+        {
+            if self.repo.delete_for_user(user_id, &job.id).await.is_err() {
+                warn!("Failed to roll back cron creation");
+            }
+            return Err(e);
+        }
         self.bind_existing_conversation_if_needed(&job).await;
         self.scheduler.schedule_job(&job);
-        self.emitter.emit_job_created(user_id, &cron_job_to_response(&job));
+        self.emitter.emit_job_created(user_id, &self.response(&job).await?);
 
         info!(job_id = %job.id, name = %job.name, "Cron job created");
         Ok(job)
@@ -429,7 +445,16 @@ impl CronService {
         if agent_config_changed {
             params.agent_config = Some(job.agent_config.as_ref().map(serde_json::to_string).transpose()?);
         }
+        use aionui_api_types::PatchField;
+        let change = match &req.delivery {
+            PatchField::Keep => None,
+            PatchField::Clear => Some(None),
+            PatchField::Set(dto) => Some(self.resolve_delivery(user_id, Some(dto)).await?),
+        };
         self.repo.update_for_user(user_id, job_id, &params).await?;
+        if let Some(target) = change {
+            self.configure(&job, target).await?;
+        }
 
         if clear_conversation_binding
             && let Err(err) = self
@@ -447,13 +472,18 @@ impl CronService {
 
         self.bind_existing_conversation_if_needed(&job).await;
         self.scheduler.reschedule_job(&job);
-        self.emitter.emit_job_updated(user_id, &cron_job_to_response(&job));
+        self.emitter.emit_job_updated(user_id, &self.response(&job).await?);
 
         info!(job_id = %job.id, "Cron job updated");
         Ok(job)
     }
 
     pub async fn remove_job(&self, user_id: &str, job_id: &str) -> Result<(), CronError> {
+        self.repo
+            .get_by_id_for_user(user_id, job_id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(job_id.into()))?;
+        self.forget(user_id, job_id).await?;
         self.scheduler.cancel_job(job_id);
         if let Err(err) = delete_skill_file(&self.data_dir, job_id).await {
             warn!(job_id, error = %err, "Failed to delete cron skill file during job removal");
@@ -497,6 +527,7 @@ impl CronService {
     // -----------------------------------------------------------------------
 
     pub async fn init(&self) {
+        self.recover_interrupted().await;
         let now = now_ms();
         if let Err(error) = self.repo.cleanup_runs_before(now - RUN_HISTORY_RETENTION_MS).await {
             warn!(error = %error, "Failed to clean up old cron run records");
@@ -693,7 +724,7 @@ impl CronService {
 
         let heartbeat = self.spawn_run_lease_heartbeat(job_id.to_owned(), scheduled_at);
 
-        let prepared = match self.executor.prepare_scheduled(&job).await {
+        let mut prepared = match self.executor.prepare_scheduled(&job).await {
             Ok(prepared) => prepared,
             Err(result) => {
                 heartbeat.abort();
@@ -724,6 +755,7 @@ impl CronService {
             return;
         }
 
+        prepared.delivery = self.prepare_delivery(&execution_job).await;
         let result = self.executor.execute_prepared_scheduled(&execution_job, prepared).await;
         heartbeat.abort();
         self.handle_execution_result(execution_job, scheduled_at, result).await;
@@ -788,6 +820,13 @@ impl CronService {
     }
 
     pub async fn run_now(&self, user_id: &str, job_id: &str) -> Result<RunNowResponse, CronError> {
+        self.run_now_with_outcome(user_id, job_id)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Returns false when an already-running turn handled the request.
+    pub async fn run_now_with_outcome(&self, user_id: &str, job_id: &str) -> Result<(RunNowResponse, bool), CronError> {
         let row = self
             .repo
             .get_by_id_for_user(user_id, job_id)
@@ -795,14 +834,27 @@ impl CronService {
             .ok_or_else(|| CronError::JobNotFound(job_id.to_owned()))?;
         let mut job = cron_job_from_row(row)?;
         job.agent_type = self.resolve_job_agent_type(&job).await?;
-        let prepared = match self.executor.prepare_run_now(&job).await? {
-            PreparedRunNow::Ready(prepared) => prepared,
-            PreparedRunNow::AlreadyRunning { conversation_id } => {
-                return Ok(RunNowResponse { conversation_id });
+        let mut prepared = match self.executor.prepare_run_now(&job).await {
+            Err(err @ CronError::InvalidAgentConfig(_)) => {
+                self.handle_run_now_result(
+                    user_id,
+                    job_id,
+                    ExecutionResult::Error {
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+            Ok(PreparedRunNow::Ready(prepared)) => prepared,
+            Ok(PreparedRunNow::AlreadyRunning { conversation_id }) => {
+                return Ok((RunNowResponse { conversation_id }, false));
             }
         };
         self.bind_materialized_existing_conversation_if_needed(&mut job, &prepared.conversation_id)
             .await?;
+        prepared.delivery = self.prepare_delivery(&job).await;
         let conversation_id = prepared.conversation_id.clone();
         let service = self.clone();
         let job_id = job.id.clone();
@@ -813,7 +865,7 @@ impl CronService {
             service.handle_run_now_result(&user_id, &job_id, result).await;
         });
 
-        Ok(RunNowResponse { conversation_id })
+        Ok((RunNowResponse { conversation_id }, true))
     }
 
     // -----------------------------------------------------------------------
@@ -1179,7 +1231,10 @@ impl CronService {
         let owner_user_id = self.owner_user_id_for_job(&job).await;
 
         match result {
-            ExecutionResult::Success { conversation_id } => {
+            ExecutionResult::Success {
+                conversation_id,
+                delivery,
+            } => {
                 if !self
                     .finish_scheduled_run(job_id, scheduled_at, "ok", Some(&conversation_id), None)
                     .await
@@ -1191,6 +1246,7 @@ impl CronService {
                 self.reschedule_after_execution(&job, scheduled_at).await;
                 if let Some(user_id) = owner_user_id.as_deref() {
                     self.emitter.emit_job_executed(user_id, job_id, "ok", None);
+                    self.deliver(user_id, job_id, delivery).await;
                 }
             }
             ExecutionResult::Retrying { attempt } => {
@@ -1243,9 +1299,13 @@ impl CronService {
 
     async fn handle_run_now_result(&self, user_id: &str, job_id: &str, result: ExecutionResult) {
         match result {
-            ExecutionResult::Success { conversation_id } => {
+            ExecutionResult::Success {
+                conversation_id,
+                delivery,
+            } => {
                 self.update_job_after_success(user_id, job_id, &conversation_id).await;
                 self.emitter.emit_job_executed(user_id, job_id, "ok", None);
+                self.deliver(user_id, job_id, delivery).await;
             }
             ExecutionResult::Error { message } => {
                 self.update_job_after_error(user_id, job_id, &message).await;
@@ -1381,9 +1441,10 @@ impl CronService {
                 next_run_at: None,
                 ..job.clone()
             };
-            if let Some(user_id) = self.owner_user_id_for_job(job).await {
-                self.emitter
-                    .emit_job_updated(&user_id, &cron_job_to_response(&disabled));
+            if let Some(user_id) = self.owner_user_id_for_job(job).await
+                && let Ok(response) = self.response(&disabled).await
+            {
+                self.emitter.emit_job_updated(&user_id, &response);
             }
 
             info!(job_id = %job.id, "At-type job executed, auto-disabled");
@@ -1585,6 +1646,7 @@ impl CronService {
     }
 
     pub async fn delete_jobs_by_conversation(&self, user_id: &str, conversation_id: &str) {
+        self.forget_conversation(user_id, conversation_id).await;
         let workspace_to_clear = match self
             .executor
             .auto_workspace_to_delete_for_conversation(user_id, conversation_id)
@@ -1840,6 +1902,30 @@ impl CronService {
                 fallback_full_auto_mode(&row.r#type, Some(backend.as_str()))
             }
         };
+        let config_options = if row.r#type == "aionrs" {
+            None
+        } else {
+            self.executor
+                .confirmed_thought_level(row)
+                .await
+                .or_else(|| {
+                    assistant_snapshot
+                        .as_ref()?
+                        .resolved_thought_level_value
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    extra["thought_level"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .map(|level| [(aionui_common::thought_level::EFFORT_CONFIG_KEY.to_owned(), level)].into())
+        };
         let agent_config = aionui_api_types::CronAgentConfigWriteDto {
             name: assistant_name
                 .or_else(|| get_string(&extra, &["agent_name", "agentName"]))
@@ -1868,7 +1954,7 @@ impl CronService {
                         .and_then(|snapshot| snapshot.resolved_model_id.clone())
                 }),
             model: (row.r#type == "aionrs").then(|| model.cloned()).flatten(),
-            config_options: None,
+            config_options,
             workspace: get_string(&extra, &["workspace"]),
         };
 
@@ -2628,6 +2714,7 @@ mod tests {
     fn build_update_params_name_only() {
         let job = sample_job();
         let req = UpdateCronJobRequest {
+            delivery: Default::default(),
             name: Some("New Name".into()),
             description: None,
             enabled: None,
@@ -2658,6 +2745,7 @@ mod tests {
             ..sample_job()
         };
         let req = UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: None,
             enabled: None,
@@ -2695,6 +2783,7 @@ mod tests {
             workspace: None,
         });
         let req = UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: None,
             enabled: None,
@@ -2767,6 +2856,7 @@ mod tests {
     fn build_update_params_enabled_change_triggers_next_run() {
         let job = sample_job();
         let req = UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: None,
             enabled: Some(false),
@@ -2787,6 +2877,7 @@ mod tests {
     fn build_update_params_description_only() {
         let job = sample_job();
         let req = UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: Some("Updated description".into()),
             enabled: None,

@@ -14,6 +14,7 @@ mod channel;
 mod chat_file;
 mod confirmation;
 mod connection_test;
+pub mod context_reset;
 mod conversation;
 mod conversation_tools;
 mod cron;
@@ -58,21 +59,24 @@ pub use agent_discovery::{
 };
 pub use agent_error::{
     AgentErrorCode, AgentErrorOwnership, AgentErrorResolution, AgentErrorResolutionKind, AgentErrorResolutionTarget,
-    AgentStreamErrorData,
+    AgentStreamErrorData, AntigravityAttemptFailure, InnerAttemptCount,
 };
 pub use antigravity_hook::{
-    AntigravityHookConfig, AntigravityHookDecision, AntigravityHookInput, AntigravityHookOutput,
-    AntigravityHookToolCall,
+    ANTIGRAVITY_HOOK_GEN_FLAG, ANTIGRAVITY_HOOK_OWNER_TAG_FLAG, ANTIGRAVITY_HOOK_SUBCOMMAND, AntigravityHookConfig,
+    AntigravityHookDecision, AntigravityHookInput, AntigravityHookOutput, AntigravityHookOwner,
+    AntigravityHookRegistration, AntigravityHookToolCall, remove_legacy_hook_body, remove_owned_hook_entry,
+    upsert_legacy_hook_body, upsert_owned_hook_entry,
 };
 pub use ask::{AskAnswerRequest, AskQuestionAnswer};
 pub use assistant::{
     ASSISTANT_MCP_BINDING_CHANGED_EVENT, AssistantAgentResponse, AssistantCapabilitiesResponse,
     AssistantDefaultListRequest, AssistantDefaultListResponse, AssistantDefaultScalarRequest,
     AssistantDefaultScalarResponse, AssistantDefaultsRequest, AssistantDefaultsResponse, AssistantDetailResponse,
-    AssistantEngineResponse, AssistantMcpBindingChanged, AssistantPreferencesResponse, AssistantProfileResponse,
-    AssistantPromptsResponse, AssistantResponse, AssistantRulesResponse, AssistantSource, AssistantStateResponse,
-    CreateAssistantRequest, ImportAssistantsRequest, ImportAssistantsResult, ImportError, SetAssistantStateRequest,
-    UpdateAssistantRequest, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
+    AssistantDriverProfiles, AssistantEngineResponse, AssistantMcpBindingChanged, AssistantPreferencesResponse,
+    AssistantProfileResponse, AssistantPromptsResponse, AssistantResponse, AssistantRulesResponse, AssistantSource,
+    AssistantStateResponse, CreateAssistantRequest, DeleteDriverProfileResponse, DriverModelMode, DriverProfileDto,
+    ImportAssistantsRequest, ImportAssistantsResult, ImportError, SetAssistantStateRequest, UpdateAssistantRequest,
+    UpdateDriverProfileRequest, assistant_avatar_response_value, assistant_avatar_response_value_with_version,
     is_local_avatar_value,
 };
 pub use auth::{
@@ -92,6 +96,10 @@ pub use channel::{
 pub use chat_file::ChatFileRef;
 pub use confirmation::{ApprovalCheckQuery, ApprovalCheckResponse, ConfirmRequest, ConfirmationListResponse};
 pub use connection_test::TestBedrockConnectionRequest;
+pub use context_reset::{
+    ContextBindingState, ContextHandoffRetryRequest, ContextHandoffSkipRequest, ContextHandoffState,
+    ContextResetDiagnostic, ContextResetReceipt, ContextResetRequest, ContextResetStatus,
+};
 pub use conversation::{
     ActiveCountResponse, AssistantConversationOverridesRequest, AssistantConversationRequest,
     CancelConversationRequest, CancelConversationResponse, CloneConversationRequest, ConversationArtifactKind,
@@ -111,9 +119,10 @@ pub use conversation_tools::{
 };
 pub use cron::{
     CreateConversationCronRequest, CreateConversationCronResponse, CreateCronJobRequest, CronAgentConfigReadDto,
-    CronAgentConfigWriteDto, CronJobExecutedEvent, CronJobMetadataDto, CronJobPayloadDto, CronJobRemovedPayload,
-    CronJobResponse, CronJobStateDto, CronJobTargetDto, CronScheduleDto, HasSkillResponse, ListCronJobsQuery,
-    RunNowResponse, SaveCronSkillRequest, UpdateConversationCronRequest, UpdateCronJobRequest,
+    CronAgentConfigWriteDto, CronDeliveryDto, CronDeliveryLastDto, CronDeliveryWriteDto, CronJobExecutedEvent,
+    CronJobMetadataDto, CronJobPayloadDto, CronJobRemovedPayload, CronJobResponse, CronJobStateDto, CronJobTargetDto,
+    CronScheduleDto, DeliveryChannel, DeliveryFailureReason, DeliveryStatus, HasSkillResponse, ListCronJobsQuery,
+    PatchField, RunNowResponse, SaveCronSkillRequest, UpdateConversationCronRequest, UpdateCronJobRequest,
 };
 pub use custom_agent::{
     AgentOverridesResponse, CustomAgentAdvancedOverrides, CustomAgentUpsertRequest, DeleteCustomAgentResponse,
@@ -166,9 +175,9 @@ pub use runtime::{
 pub use session_tools::{
     SESSION_TOOLS_SCHEMA_VERSION, SessionCliEnvelope, SessionCliMeta, SessionDeliveryStatus, SessionMentionTarget,
     SessionMentionableQuery, SessionMentionableResponse, SessionMessageRateLimitedPayload, SessionRateGate,
-    SessionSendMessageRequest, SessionSendMessageResponse, SessionToolDescriptor, SessionToolErrorCode,
-    SessionToolErrorPayload, SessionToolName, session_tool_descriptor, session_tool_descriptors,
-    tool_name_for_session_cli_path,
+    SessionReadMember, SessionReadMessage, SessionReadQuery, SessionReadResponse, SessionSendMessageRequest,
+    SessionSendMessageResponse, SessionToolDescriptor, SessionToolErrorCode, SessionToolErrorPayload, SessionToolName,
+    session_tool_descriptor, session_tool_descriptors, tool_name_for_session_cli_path,
 };
 pub use shell::{
     CheckToolInstalledRequest, CheckToolInstalledResponse, DeepgramSpeechToTextConfig, OpenAISpeechToTextConfig,
@@ -201,27 +210,34 @@ pub use system::{
     FeedbackDiagnosticsResponse, SystemSettingsResponse, UpdateClientPreferencesRequest, UpdateSettingsRequest,
 };
 pub use team::{
-    AddAgentRequest, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest, InterruptTeamAgentRequest,
-    PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest, SendAgentMessageRequest, SendTeamMessageRequest,
-    TeamActivityCursor, TeamActivityItemResponse, TeamActivityKind, TeamActivityPageResponse, TeamAgentInput,
-    TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentResponse, TeamAgentRuntimeStatus,
-    TeamAgentRuntimeStatusPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload,
-    TeamContextResetAvailability, TeamContextResetCapability, TeamContextResetNotice, TeamContextResetResponse,
-    TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse, TeamInterruptOutcome,
-    TeamListResponse, TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamMcpRuntimeConfig,
-    TeamMcpSelection, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamResponse, TeamRunAckResponse, TeamRunPayload,
-    TeamRunSource, TeamRunStateResponse, TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed,
+    AddAgentRequest, ApplyRulesSlotResult, ApplyRulesSummary, ApplyTeamRulesRequest, ApplyTeamRulesResult,
+    AutoResetBlockReason, CancelTeamChildTurnRequest, CancelTeamRunRequest, CreateTeamRequest,
+    InterruptTeamAgentRequest, LeaderAutoIdleResetReceipt, LeaderIdleResetGlobalPolicy, LeaderIdleResetReason,
+    PauseTeamSlotRequest, RenameAgentRequest, RenameTeamRequest, RulesApplyOutcome, SendAgentMessageRequest,
+    SendTeamMessageRequest, SetTeamDeputyRequest, SwitchTeamDriverRequest, SwitchTeamDriverResult, TeamActivityCursor,
+    TeamActivityItemResponse, TeamActivityKind, TeamActivityPageResponse, TeamAgentContextResetState,
+    TeamAgentGovernanceChangedEvent, TeamAgentInput, TeamAgentRemovedPayload, TeamAgentRenamedPayload,
+    TeamAgentResponse, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload, TeamAgentSpawnedPayload,
+    TeamAgentStatusPayload, TeamChildTurnPayload, TeamContextResetAvailability, TeamContextResetCapability,
+    TeamContextResetNotice, TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus,
+    TeamContextWarningLevel, TeamDeputyChangedEvent, TeamDriverOption, TeamDriverOptions, TeamDriverSelection,
+    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamLeaderIdleResetPolicy, TeamListResponse, TeamMailboxChange,
+    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamMcpRuntimeConfig, TeamMcpSelection,
+    TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamResponse, TeamRuleRead, TeamRulesStatus, TeamRunAckResponse,
+    TeamRunPayload, TeamRunSource, TeamRunStateResponse, TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed,
     TeamSendMessageQueuedResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload,
-    TeamSlotBlockedReason, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange,
-    TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload, assistant_mcp_binding_fingerprint,
+    TeamSlotBlockedReason, TeamSlotRulesStatus, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState,
+    TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload,
+    assistant_mcp_binding_fingerprint,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{
     TEAM_DESCRIBE_ASSISTANT_DESCRIPTION, TEAM_LIST_ASSISTANTS_DESCRIPTION, TEAM_SPAWN_AGENT_DESCRIPTION,
-    TEAM_TOOLS_SCHEMA_VERSION, TeamToolCall, TeamToolCliEnvelope, TeamToolCliMeta, TeamToolContextResponse,
-    TeamToolDescriptor, TeamToolErrorCode, TeamToolErrorPayload, TeamToolName, TeamToolPermission, TeamToolRole,
-    TeamToolRuntimeCallRequest, TeamToolRuntimeCallResponse, TeamToolTransport, cli_command_for_tool,
-    team_tool_descriptor, team_tool_descriptors, team_tool_descriptors_for_role, tool_name_for_cli_path,
+    TEAM_TOOLS_SCHEMA_VERSION, TaskReviewSpec, TeamToolCall, TeamToolCliEnvelope, TeamToolCliMeta,
+    TeamToolContextResponse, TeamToolDescriptor, TeamToolErrorCode, TeamToolErrorPayload, TeamToolName,
+    TeamToolPermission, TeamToolRole, TeamToolRuntimeCallRequest, TeamToolRuntimeCallResponse, TeamToolTransport,
+    authorize_team_tool_for_role, cli_command_for_tool, team_tool_descriptor, team_tool_descriptors,
+    team_tool_descriptors_for_role, tool_name_for_cli_path,
 };
 pub use websocket::WebSocketMessage;
 

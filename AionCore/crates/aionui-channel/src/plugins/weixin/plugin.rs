@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_POLL_TIMEOUT};
+use crate::contexts::{ChatContextPort, Envelope};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
@@ -31,7 +32,8 @@ pub struct WeixinPlugin {
     bot_info: Option<BotInfo>,
     last_error: Option<String>,
     api: Option<Arc<WeixinApi>>,
-    poll_handle: Option<JoinHandle<()>>,
+    poll_handle: OnceLock<JoinHandle<()>>,
+    message_tx: Option<tokio::sync::mpsc::Sender<UnifiedIncomingMessage>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     context_tokens: Arc<DashMap<String, String>>,
 }
@@ -43,7 +45,8 @@ impl Default for WeixinPlugin {
             bot_info: None,
             last_error: None,
             api: None,
-            poll_handle: None,
+            poll_handle: OnceLock::new(),
+            message_tx: None,
             shutdown_tx: None,
             context_tokens: Arc::new(DashMap::new()),
         }
@@ -51,6 +54,31 @@ impl Default for WeixinPlugin {
 }
 
 impl WeixinPlugin {
+    pub(crate) fn api(&self) -> Option<Arc<WeixinApi>> {
+        self.api.clone()
+    }
+
+    pub(crate) fn forget_chat(&self, wx: &str) {
+        self.context_tokens.remove(wx);
+    }
+
+    /// Only the registered instance may consume getupdates. Credential tests
+    /// stop at initialize and therefore never poll or write contexts.
+    pub(crate) fn registered(&self, contexts: Option<ChatContextPort>, restored: Envelope) {
+        for (wx, credential) in restored.users {
+            self.context_tokens.insert(wx, credential.token);
+        }
+        self.poll_handle.get_or_init(|| {
+            tokio::spawn(poll_loop(
+                self.api().expect("initialized plugin"),
+                self.message_tx.clone().expect("initialized plugin"),
+                self.shutdown_tx.as_ref().expect("initialized plugin").subscribe(),
+                self.context_tokens.clone(),
+                contexts,
+            ))
+        });
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -91,6 +119,8 @@ impl ChannelPlugin for WeixinPlugin {
             .unwrap_or(DEFAULT_BASE_URL);
 
         let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(WEIXIN_POLL_TIMEOUT.as_secs() + 10))
             .build()
             .map_err(|e| {
@@ -111,20 +141,14 @@ impl ChannelPlugin for WeixinPlugin {
 
         self.api = Some(api);
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        self.shutdown_tx = Some(shutdown_tx);
-
-        let api_clone = Arc::clone(self.api.as_ref().expect("api just set"));
-        let context_tokens = Arc::clone(&self.context_tokens);
-        self.poll_handle = Some(tokio::spawn(poll_loop(
-            api_clone,
-            callbacks.message_tx,
-            shutdown_rx,
-            context_tokens,
-        )));
-
+        self.message_tx = Some(callbacks.message_tx);
+        self.shutdown_tx = Some(watch::channel(false).0);
         self.status = PluginStatus::Ready;
         Ok(())
+    }
+
+    fn weixin(&self) -> Option<&Self> {
+        Some(self)
     }
 
     async fn start(&mut self) -> Result<(), ChannelError> {
@@ -141,9 +165,13 @@ impl ChannelPlugin for WeixinPlugin {
             let _ = tx.send(true);
         }
 
-        if let Some(handle) = self.poll_handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        if let Some(mut handle) = self.poll_handle.take()
+            && tokio::time::timeout(Duration::from_secs(5), &mut handle).await.is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
         }
+        self.message_tx = None;
 
         self.api = None;
         self.context_tokens.clear();
@@ -206,6 +234,7 @@ async fn poll_loop(
     message_tx: tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     context_tokens: Arc<DashMap<String, String>>,
+    contexts: Option<ChatContextPort>,
 ) {
     let mut buf = String::new();
     let mut consecutive_failures: u32 = 0;
@@ -219,7 +248,10 @@ async fn poll_loop(
         // Reduce each round to success or a failure reason. On success we also
         // advance the buffer and dispatch messages; on API error / transport
         // error we only record the reason.
-        let outcome: Result<(), String> = match api.get_updates(&buf).await {
+        let outcome: Result<(), String> = match tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            result = api.get_updates(&buf) => result,
+        } {
             Ok(resp) => {
                 let is_api_error = resp.ret.unwrap_or(0) != 0 || resp.errcode.unwrap_or(0) != 0;
                 if is_api_error {
@@ -232,7 +264,7 @@ async fn poll_loop(
                         buf = new_buf;
                     }
                     for msg in resp.msgs.unwrap_or_default() {
-                        handle_message(&msg, &message_tx, &context_tokens).await;
+                        handle_message(&msg, &message_tx, &context_tokens, contexts.as_ref()).await;
                     }
                     Ok(())
                 }
@@ -322,6 +354,7 @@ async fn handle_message(
     msg: &WeixinRawMessage,
     message_tx: &tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
     context_tokens: &DashMap<String, String>,
+    contexts: Option<&ChatContextPort>,
 ) {
     let from_user_id = match &msg.from_user_id {
         Some(id) if !id.is_empty() => id.clone(),
@@ -333,6 +366,11 @@ async fn handle_message(
         && !ctx.is_empty()
     {
         context_tokens.insert(from_user_id.clone(), ctx.clone());
+        if let Some(port) = contexts
+            && port.record(&from_user_id, ctx).await.is_err()
+        {
+            warn!("could not persist WeChat context");
+        }
     }
 
     let items = msg.item_list.as_deref().unwrap_or_default();

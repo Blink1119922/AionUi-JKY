@@ -6,10 +6,12 @@ pub(crate) mod aionrs;
 mod antigravity;
 mod context;
 
+pub use aionrs::archive_aionrs_session_for_reset;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aionui_db::{IMcpServerRepository, IProviderRepository};
+use aionui_db::{IConversationRepository, IMcpServerRepository, IProviderRepository};
 use aionui_realtime::EventBroadcaster;
 use futures_util::FutureExt;
 
@@ -25,6 +27,7 @@ use crate::types::BuildTaskOptions;
 
 /// Dependencies needed by the agent factory to construct agents.
 pub struct AgentFactoryDeps {
+    pub team_seats: Arc<crate::team_seat::TeamSeatRegistry>,
     pub skill_manager: Arc<AcpSkillManager>,
     pub provider_repo: Arc<dyn IProviderRepository>,
     pub encryption_key: [u8; 32],
@@ -41,6 +44,9 @@ pub struct AgentFactoryDeps {
     /// inject enabled servers into `session/new` (ELECTRON-1JG fix).
     /// `None` for tests/composition paths that do not need MCP injection.
     pub mcp_server_repo: Option<Arc<dyn IMcpServerRepository>>,
+    /// Conversation repository used by AionRS to persist `conversations.extra.aionrs_context_usage`
+    /// without creating `acp_session` rows. `None` for unit tests that do not exercise persistence.
+    pub conversation_repo: Option<Arc<dyn IConversationRepository>>,
     /// Subprocess spawner for the clean-slate session model. claude/codex always
     /// run through `SessionAgentTask` (direct-CLI) instead of the ACP manager, so
     /// the spawner is unconditionally wired — there is no fallback to the ACP path.
@@ -182,7 +188,14 @@ pub(crate) async fn compose_injected_prefix_for(
 
 async fn build_agent(deps: Arc<AgentFactoryDeps>, options: BuildTaskOptions) -> Result<AgentInstance, AgentError> {
     let context = options.context;
-    let ctx = FactoryContext::resolve(&context).await?;
+    let mut ctx = FactoryContext::resolve(&context).await?;
+    ctx.seat = context.team.as_ref().and_then(|team| {
+        deps.team_seats
+            .current(&ctx.user_id, &ctx.conversation_id)
+            .filter(|seat| {
+                seat.team_id == team.team_id && team.slot_id.as_deref().is_none_or(|slot| slot == seat.slot_id)
+            })
+    });
     let model = context.model.clone();
     match context.kind {
         AgentSessionKind::Acp(acp_context) => acp::build(deps, *acp_context, ctx).await,

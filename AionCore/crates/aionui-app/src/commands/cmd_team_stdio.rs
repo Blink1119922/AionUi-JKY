@@ -22,9 +22,14 @@ use crate::commands::error::{CliBoundaryCode, CliBoundaryError, missing_env, par
 use aionui_api_types::TeamMcpStdioConfig;
 use aionui_team::mcp::protocol::{read_frame, write_frame};
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ListToolsResult, Tool};
-use rmcp::{schemars, service::ServiceExt, tool, tool_router, transport};
-use serde::Deserialize;
+use rmcp::model::{
+    CallToolResult, ClientJsonRpcMessage, ClientRequest, Content, EmptyResult, ErrorCode, ErrorData, ListToolsResult,
+    ServerJsonRpcMessage, ServerResult, Tool,
+};
+use rmcp::service::{ServerInitializeError, ServiceExt};
+use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
+use rmcp::{RoleServer, schemars, tool, tool_router, transport};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 const SUBCOMMAND: &str = "mcp-team-stdio";
@@ -36,8 +41,11 @@ const ERR_TCP_READ: &str = "failed to read MCP frame from TCP listener";
 const ERR_TOOL_REMOTE: &str = "local team tool returned an error";
 const ERR_TOOL_RESPONSE_UNEXPECTED: &str = "unexpected local team tool response";
 
-pub async fn run_team_stdio() -> ExitCode {
-    let env = match TeamStdioEnv::from_env() {
+/// # Safety
+/// Must run on the CLI main thread before any other threads are started.
+pub unsafe fn run_team_stdio() -> ExitCode {
+    // SAFETY: this is the pre-runtime subcommand branch of run_main.
+    let env = match unsafe { TeamStdioEnv::from_env() } {
         Ok(env) => env,
         Err(err) => {
             eprintln!("{}", err.stderr_line());
@@ -45,14 +53,35 @@ pub async fn run_team_stdio() -> ExitCode {
         }
     };
 
-    let server = TeamStdioServer {
-        port: env.port,
-        token: env.token,
-        slot_id: env.slot_id,
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            let err = CliBoundaryError::new(
+                CliBoundaryCode::CliRuntimeInitFailed,
+                SUBCOMMAND,
+                "failed to initialize async runtime",
+            );
+            eprintln!("{}", err.stderr_line());
+            return err.exit_code();
+        }
+    };
+    runtime.block_on(serve(env))
+}
+
+async fn serve(env: TeamStdioEnv) -> ExitCode {
+    let server = match env.claim().await {
+        Ok(server) => server,
+        Err(err) => {
+            eprintln!("{}", err.stderr_line());
+            return err.exit_code();
+        }
     };
 
-    let transport = transport::io::stdio();
-    match server.serve(transport).await {
+    let initialized = match TeamStdioTransport::prepare().await {
+        Ok(transport) => server.serve(transport).await,
+        Err(error) => Err(error),
+    };
+    match initialized {
         Ok(peer) => {
             if let Err(_e) = peer.waiting().await {
                 let err = CliBoundaryError::new(
@@ -66,36 +95,137 @@ pub async fn run_team_stdio() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Err(_e) => {
+        Err(error) => {
             let err = CliBoundaryError::new(
                 CliBoundaryCode::McpStdioServeFailed,
                 SUBCOMMAND,
                 "failed to start MCP stdio server",
             );
+            // Match only variants because the error can contain the peer's request.
+            let category = match error {
+                ServerInitializeError::ExpectedInitializeRequest(_) => "expected_initialize_request",
+                ServerInitializeError::ConnectionClosed(_) => "initialize_read_closed",
+                ServerInitializeError::TransportError { .. } => "initialize_response_write_failed",
+                _ => "initialize_other",
+            };
             eprintln!("{}", err.stderr_line());
+            eprintln!("MCP_STDIO_DIAGNOSTIC stage=initialize category={category}");
             err.exit_code()
         }
     }
 }
 
-#[derive(Clone, Debug)]
+type StdioTransport = AsyncRwTransport<RoleServer, tokio::io::Stdin, tokio::io::Stdout>;
+
+struct TeamStdioTransport {
+    inner: StdioTransport,
+    first_message: Option<ClientJsonRpcMessage>,
+}
+
+impl TeamStdioTransport {
+    async fn prepare() -> Result<Self, ServerInitializeError> {
+        let (input, output) = transport::io::stdio();
+        let mut inner = AsyncRwTransport::new_server(input, output);
+        loop {
+            let message = inner
+                .receive()
+                .await
+                .ok_or_else(|| ServerInitializeError::ConnectionClosed("initialize request".into()))?;
+            let response = match &message {
+                ClientJsonRpcMessage::Request(frame) if frame.request.method() == "server/discover" => {
+                    ServerJsonRpcMessage::error(
+                        ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None),
+                        Some(frame.id.clone()),
+                    )
+                }
+                ClientJsonRpcMessage::Request(frame) if matches!(frame.request, ClientRequest::PingRequest(_)) => {
+                    ServerJsonRpcMessage::response(ServerResult::EmptyResult(EmptyResult {}), frame.id.clone())
+                }
+                _ => {
+                    // Hand off the same decoder and its unread bytes to rmcp.
+                    return Ok(Self {
+                        inner,
+                        first_message: Some(message),
+                    });
+                }
+            };
+            inner.send(response).await.map_err(|error| {
+                ServerInitializeError::transport::<StdioTransport>(error, "sending pre-init response")
+            })?;
+        }
+    }
+}
+
+impl Transport<RoleServer> for TeamStdioTransport {
+    type Error = std::io::Error;
+
+    fn send(&mut self, item: ServerJsonRpcMessage) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
+        if let Some(message) = self.first_message.take() {
+            return Some(message);
+        }
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
+}
+
 struct TeamStdioEnv {
     port: u16,
-    token: String,
+    credential: StartupCredential,
     slot_id: String,
 }
 
+enum StartupCredential {
+    Bearer(String),
+    Claim(String),
+}
+
+impl std::fmt::Debug for TeamStdioEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamStdioEnv")
+            .field("port", &self.port)
+            .field("credential", &"<redacted>")
+            .field("slot_id", &self.slot_id)
+            .finish()
+    }
+}
+
 impl TeamStdioEnv {
-    fn from_env() -> Result<Self, CliBoundaryError> {
+    /// Only called at process startup, before the Tokio runtime or any other thread.
+    unsafe fn from_env() -> Result<Self, CliBoundaryError> {
+        let token = std::env::var(TeamMcpStdioConfig::ENV_TOKEN)
+            .ok()
+            .filter(|value| !value.is_empty());
+        let ticket = std::env::var(TeamMcpStdioConfig::ENV_CLAIM_TICKET)
+            .ok()
+            .filter(|value| !value.is_empty());
+        // SAFETY: the launcher calls this before constructing a runtime.
+        unsafe {
+            std::env::remove_var(TeamMcpStdioConfig::ENV_TOKEN);
+            std::env::remove_var(TeamMcpStdioConfig::ENV_CLAIM_TICKET);
+        }
+        let credential = ticket
+            .map(StartupCredential::Claim)
+            .or_else(|| token.map(StartupCredential::Bearer))
+            .ok_or_else(|| missing_env(SUBCOMMAND, TeamMcpStdioConfig::ENV_TOKEN))?;
         let port_raw = std::env::var(TeamMcpStdioConfig::ENV_PORT)
             .map_err(|_| missing_env(SUBCOMMAND, TeamMcpStdioConfig::ENV_PORT))?;
-        let token = std::env::var(TeamMcpStdioConfig::ENV_TOKEN)
-            .map_err(|_| missing_env(SUBCOMMAND, TeamMcpStdioConfig::ENV_TOKEN))?;
         let slot_id = std::env::var(TeamMcpStdioConfig::ENV_SLOT_ID)
             .map_err(|_| missing_env(SUBCOMMAND, TeamMcpStdioConfig::ENV_SLOT_ID))?;
-        Self::from_values(&port_raw, token, slot_id)
+        Ok(Self {
+            port: parse_required_port(SUBCOMMAND, TeamMcpStdioConfig::ENV_PORT, &port_raw)?,
+            credential,
+            slot_id,
+        })
     }
 
+    #[cfg(test)]
     fn from_values(
         port_raw: &str,
         token: impl Into<String>,
@@ -103,10 +233,48 @@ impl TeamStdioEnv {
     ) -> Result<Self, CliBoundaryError> {
         Ok(Self {
             port: parse_required_port(SUBCOMMAND, TeamMcpStdioConfig::ENV_PORT, port_raw)?,
-            token: token.into(),
+            credential: StartupCredential::Bearer(token.into()),
             slot_id: slot_id.into(),
         })
     }
+
+    async fn claim(self) -> Result<TeamStdioServer, CliBoundaryError> {
+        let token = match self.credential {
+            StartupCredential::Bearer(token) => token,
+            StartupCredential::Claim(ticket) => tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                claim_seat(self.port, &self.slot_id, &ticket),
+            )
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                CliBoundaryError::new(
+                    CliBoundaryCode::McpStdioServeFailed,
+                    SUBCOMMAND,
+                    "Team MCP credential claim rejected",
+                )
+            })?,
+        };
+        Ok(TeamStdioServer {
+            port: self.port,
+            token,
+            slot_id: self.slot_id,
+        })
+    }
+}
+
+async fn claim_seat(port: u16, slot_id: &str, ticket: &str) -> Option<String> {
+    let mut stream = TcpStream::connect((CONNECT_HOST, port)).await.ok()?;
+    let request = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "mcp/claim_stdio_credential",
+        "params": { "slot_id": slot_id, "claim_ticket": ticket },
+    }))
+    .ok()?;
+    write_frame(&mut stream, &request).await.ok()?;
+    let frame = read_frame(&mut stream).await.ok()?;
+    let response: serde_json::Value = serde_json::from_slice(&frame).ok()?;
+    response["result"]["token"].as_str().map(ToOwned::to_owned)
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +336,17 @@ struct SpawnAgentParams {
     assistant_id: Option<String>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TaskReviewParams {
+    #[serde(default, alias = "ofTasks")]
+    of_tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "externalRunIds")]
+    external_run_ids: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct TaskCreateParams {
     /// Task subject.
     subject: String,
@@ -181,9 +359,19 @@ struct TaskCreateParams {
     /// Task IDs this task depends on.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Implementation sources for an independent code review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<TaskReviewParams>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+impl TaskCreateParams {
+    fn into_json(self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
+}
+
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct TaskUpdateParams {
     /// Task ID to update.
     task_id: String,
@@ -199,6 +387,15 @@ struct TaskUpdateParams {
     /// New dependency list.
     #[serde(default)]
     blocked_by: Option<Vec<String>>,
+    /// Implementation sources for an independent code review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<TaskReviewParams>,
+}
+
+impl TaskUpdateParams {
+    fn into_json(self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -223,6 +420,9 @@ struct TaskListParams {
     /// Maximum number of returned tasks. The TCP server validates and clamps.
     #[serde(default)]
     limit: Option<i64>,
+    /// When true, omit task description to keep output compact.
+    #[serde(default)]
+    brief: Option<bool>,
 }
 
 impl TaskListParams {
@@ -237,6 +437,7 @@ impl TaskListParams {
             "status": status,
             "include_deleted": self.include_deleted,
             "limit": self.limit,
+            "brief": self.brief,
         });
         args.as_object_mut()
             .expect("task list params must serialize to object")
@@ -258,6 +459,10 @@ struct RenameAgentParams {
 struct ClearAgentContextParams {
     /// Agent slot_id whose context should be cleared.
     slot_id: String,
+    /// Optional handoff file within the team's authorized workspaces.
+    handoff_path: Option<String>,
+    /// Optional key to retry the same reset.
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -348,16 +553,7 @@ impl TeamStdioServer {
 
     #[tool(name = "team_task_create", description = "Create a new task on the team task board.")]
     async fn task_create(&self, Parameters(params): Parameters<TaskCreateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_create",
-            &serde_json::json!({
-                "subject": params.subject,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        self.forward_to_tcp("team_task_create", &params.into_json()).await
     }
 
     #[tool(
@@ -365,22 +561,12 @@ impl TeamStdioServer {
         description = "Update an existing task on the team task board."
     )]
     async fn task_update(&self, Parameters(params): Parameters<TaskUpdateParams>) -> CallToolResult {
-        self.forward_to_tcp(
-            "team_task_update",
-            &serde_json::json!({
-                "task_id": params.task_id,
-                "status": params.status,
-                "description": params.description,
-                "owner": params.owner,
-                "blocked_by": params.blocked_by,
-            }),
-        )
-        .await
+        self.forward_to_tcp("team_task_update", &params.into_json()).await
     }
 
     #[tool(
         name = "team_task_list",
-        description = "List tasks on the team task board. Pass {} for the full board, or use owner/status/include_deleted/limit for filtered views."
+        description = "List tasks on the team task board with creation and update timestamps in Unix milliseconds. Pass {} for the full board, use owner/status/include_deleted/limit for filtered views, or set brief to true to omit descriptions."
     )]
     async fn task_list(&self, Parameters(params): Parameters<TaskListParams>) -> CallToolResult {
         self.forward_to_tcp("team_task_list", &params.into_json()).await
@@ -394,7 +580,7 @@ impl TeamStdioServer {
         self.forward_to_tcp("team_members", &serde_json::json!({})).await
     }
 
-    #[tool(name = "team_rename_agent", description = "Rename a team member. Lead only.")]
+    #[tool(name = "team_rename_agent", description = "Rename a team member. Lead or Deputy.")]
     async fn rename_agent(&self, Parameters(params): Parameters<RenameAgentParams>) -> CallToolResult {
         self.forward_to_tcp(
             "team_rename_agent",
@@ -405,12 +591,32 @@ impl TeamStdioServer {
 
     #[tool(
         name = "team_clear_agent_context",
-        description = "Start a fresh backend context for a teammate while preserving team membership, settings, visible chat history, tasks, files, and unread mailbox messages. Lead only."
+        description = "Start a fresh backend context for a teammate while preserving team membership, settings, visible chat history, tasks, files, and unread mailbox messages. Lead or Deputy."
     )]
     async fn clear_agent_context(&self, Parameters(params): Parameters<ClearAgentContextParams>) -> CallToolResult {
         self.forward_to_tcp(
             "team_clear_agent_context",
-            &serde_json::json!({ "slot_id": params.slot_id }),
+            &serde_json::json!({
+                "slot_id": params.slot_id,
+                "handoff_path": params.handoff_path,
+                "idempotency_key": params.idempotency_key,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        name = "team_retry_agent_handoff",
+        description = "Retry a pending teammate handoff on the same new backend session. Lead or Deputy."
+    )]
+    async fn retry_agent_handoff(&self, Parameters(params): Parameters<ClearAgentContextParams>) -> CallToolResult {
+        self.forward_to_tcp(
+            "team_retry_agent_handoff",
+            &serde_json::json!({
+                "slot_id": params.slot_id,
+                "handoff_path": params.handoff_path,
+                "idempotency_key": params.idempotency_key,
+            }),
         )
         .await
     }
@@ -507,7 +713,7 @@ impl TeamStdioServer {
             .await
             .map_err(|_| tcp_write_error())?;
         let init_resp = read_frame(&mut stream).await.map_err(|_| tcp_read_error())?;
-        drop(init_resp);
+        parse_json_rpc_success(&String::from_utf8_lossy(&init_resp))?;
 
         // tools/call
         let call_frame = serde_json::json!({
@@ -608,6 +814,7 @@ fn parse_tool_response(text: &str) -> Result<String, ToolForwardError> {
             extract_nested_code(result, &["structuredContent", "upstreamCode"])
                 .or_else(|| extract_nested_code(result, &["upstreamCode"])),
             extract_nested_code(result, &["structuredContent", "domainCode"])
+                .or_else(|| extract_nested_code(result, &["structuredContent", "details", "code"]))
                 .or_else(|| extract_nested_code(result, &["structuredContent", "code"]))
                 .or_else(|| extract_nested_code(result, &["structuredContent", "errorCode"]))
                 .or_else(|| extract_nested_code(result, &["domainCode"]))
@@ -782,7 +989,7 @@ mod tests {
     fn team_stdio_env_accepts_valid_values() {
         let env = TeamStdioEnv::from_values("12345", "tok", "slot-a").unwrap();
         assert_eq!(env.port, 12345);
-        assert_eq!(env.token, "tok");
+        assert!(matches!(env.credential, StartupCredential::Bearer(ref value) if value == "tok"));
         assert_eq!(env.slot_id, "slot-a");
     }
 
@@ -817,7 +1024,8 @@ mod tests {
             "owner": "worker-1",
             "status": ["pending", "in_progress"],
             "include_deleted": false,
-            "limit": 50
+            "limit": 50,
+            "brief": true
         }))
         .expect("task_list filters should parse");
 
@@ -826,6 +1034,7 @@ mod tests {
         assert_eq!(forwarded["status"], json!(["pending", "in_progress"]));
         assert_eq!(forwarded["include_deleted"], false);
         assert_eq!(forwarded["limit"], 50);
+        assert_eq!(forwarded["brief"], true);
     }
 
     #[test]
@@ -850,6 +1059,7 @@ mod tests {
         assert!(properties.contains_key("status"));
         assert!(properties.contains_key("include_deleted"));
         assert!(properties.contains_key("limit"));
+        assert!(properties.contains_key("brief"));
     }
 
     #[test]
@@ -871,7 +1081,7 @@ mod tests {
     fn team_stdio_descriptions_match_prompt_registry() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 13, "stdio must expose the complete shared registry");
+        assert_eq!(tools.len(), 14, "stdio must expose the complete shared registry");
         let mut actual_names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         actual_names.sort_unstable();
         let mut expected_names: Vec<_> = aionui_team_prompts::tools::team_tool_specs()
@@ -900,6 +1110,82 @@ mod tests {
     }
 
     #[test]
+    fn team_stdio_input_properties_match_shared_registry() {
+        use std::collections::BTreeSet;
+
+        let tools = TeamStdioServer::tool_router().list_all();
+        let specs = aionui_api_types::team_tool_descriptors();
+        assert_eq!(specs.len(), 14);
+        assert_eq!(tools.len(), specs.len());
+        for spec in specs {
+            let tool = tools.iter().find(|t| t.name == spec.name).unwrap();
+            let schema = json!(tool.input_schema);
+            let properties = schema["properties"].as_object().unwrap();
+            let expected = spec.input_schema["properties"].as_object().unwrap();
+            assert_eq!(
+                properties.keys().collect::<BTreeSet<_>>(),
+                expected.keys().collect::<BTreeSet<_>>(),
+                "input property drift for {}",
+                spec.name
+            );
+            if matches!(spec.name.as_str(), "team_task_create" | "team_task_update") {
+                let review = &properties["review"];
+                let review = review.pointer("/anyOf/0").unwrap_or(review);
+                let review = match review["$ref"].as_str() {
+                    Some(path) => schema.pointer(path.strip_prefix('#').unwrap()).unwrap(),
+                    None => review,
+                };
+                for key in ["of_tasks", "external_run_ids"] {
+                    assert!(review["properties"].get(key).is_some(), "{}: {schema}", spec.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_writes_forward_canonical_review_only_when_supplied() {
+        let canonical = json!({"of_tasks":["t1"], "external_run_ids":["run-1"]});
+        for (review, expected) in [
+            (canonical.clone(), canonical.clone()),
+            (json!({"ofTasks":["t1"], "externalRunIds":["run-1"]}), canonical),
+            (
+                json!({"ofTasks":["t1"], "external_run_ids":[]}),
+                json!({"of_tasks":["t1"]}),
+            ),
+            (
+                json!({"externalRunIds":["run-1"]}),
+                json!({"of_tasks":[], "external_run_ids":["run-1"]}),
+            ),
+        ] {
+            let create: TaskCreateParams = serde_json::from_value(json!({"subject":"check","review":review})).unwrap();
+            let update: TaskUpdateParams = serde_json::from_value(json!({"task_id":"r1","review":review})).unwrap();
+            assert_eq!(create.into_json()["review"], expected);
+            assert_eq!(update.into_json()["review"], expected);
+        }
+
+        let create: TaskCreateParams = serde_json::from_value(json!({"subject":"ordinary"})).unwrap();
+        let update: TaskUpdateParams = serde_json::from_value(json!({"task_id":"t1"})).unwrap();
+        assert!(create.into_json().get("review").is_none());
+        assert!(update.into_json().get("review").is_none());
+    }
+
+    #[test]
+    fn task_writes_reject_unknown_fields_including_review_typos() {
+        for extra in [json!({"reveiw": {}}), json!({"review":{"of_task": ["task"]}})] {
+            let mut create = extra.clone();
+            create["subject"] = json!("Check implementation");
+            let mut update = extra;
+            update["task_id"] = json!("review");
+            for result in [
+                serde_json::from_value::<TaskCreateParams>(create).map(|_| ()),
+                serde_json::from_value::<TaskUpdateParams>(update).map(|_| ()),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("unknown field"));
+            }
+        }
+    }
+
+    #[test]
     fn team_stdio_interrupt_and_clear_context_schemas_match_registry_shape() {
         let router = TeamStdioServer::tool_router();
         let tools = router.list_all();
@@ -919,7 +1205,9 @@ mod tests {
             .find(|tool| tool.name == "team_clear_agent_context")
             .expect("team_clear_agent_context tool missing");
         let clear_properties = clear.input_schema["properties"].as_object().unwrap();
-        assert_eq!(clear_properties.len(), 1);
+        assert_eq!(clear_properties.len(), 3);
+        assert!(clear_properties.contains_key("handoff_path"));
+        assert!(clear_properties.contains_key("idempotency_key"));
         assert!(clear_properties.contains_key("slot_id"));
     }
 
@@ -1149,6 +1437,7 @@ mod tests {
             );
             assert_eq!(call_value["params"]["arguments"]["include_deleted"], json!(false));
             assert_eq!(call_value["params"]["arguments"]["limit"], json!(50));
+            assert_eq!(call_value["params"]["arguments"]["brief"], json!(true));
 
             let tool_response = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -1175,9 +1464,10 @@ mod tests {
             status: Some(TaskListStatusParam::Many(vec!["pending".into(), "in_progress".into()])),
             include_deleted: Some(false),
             limit: Some(50),
+            brief: Some(true),
         };
 
-        let result = server.forward_to_tcp("team_task_list", &args.into_json()).await;
+        let result = server.task_list(Parameters(args)).await;
 
         accept_task.await.unwrap();
         assert_ne!(result.is_error, Some(true));

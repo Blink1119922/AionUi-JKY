@@ -51,6 +51,11 @@ pub struct McpRuntimeSnapshot {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct AssistantConversationOverridesRequest {
+    #[serde(skip)]
+    pub backend_override: Option<String>,
+    /// Internal, creation-only control for background runs.
+    #[serde(skip)]
+    pub skip_preference_persistence: bool,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -475,6 +480,7 @@ mod tests {
                 "id": "assistant-1",
                 "locale": "zh-CN",
                 "conversation_overrides": {
+                    "skip_preference_persistence": true,
                     "model": "opus-4.1",
                     "permission": "yolo",
                     "thought_level": "high",
@@ -497,6 +503,8 @@ mod tests {
                 id: "assistant-1".into(),
                 locale: Some("zh-CN".into()),
                 conversation_overrides: Some(AssistantConversationOverridesRequest {
+                    backend_override: None,
+                    skip_preference_persistence: false,
                     model: Some("opus-4.1".into()),
                     permission: Some("yolo".into()),
                     thought_level: Some("high".into()),

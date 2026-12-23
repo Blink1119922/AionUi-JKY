@@ -80,6 +80,7 @@ const GuidPage: React.FC = () => {
   const [guidDisabledBuiltinSkills, setGuidDisabledBuiltinSkills] = useState<string[] | undefined>(undefined);
   const [guidEnabledSkills, setGuidEnabledSkills] = useState<string[] | undefined>(undefined);
   const [availableMcpServers, setAvailableMcpServers] = useState<IMcpServer[]>([]);
+  const [mcpCatalogReady, setMcpCatalogReady] = useState(false);
   const [guidSelectedMcpServerIds, setGuidSelectedMcpServerIds] = useState<string[] | undefined>(undefined);
 
   useEffect(() => {
@@ -98,35 +99,22 @@ const GuidPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void ensureBackendMcpCatalog()
+    let cancelled = false;
+    void ensureBackendMcpCatalog({ strict: true })
       .then(({ allServers }) => {
+        if (cancelled) return;
         setAvailableMcpServers(allServers);
+        setMcpCatalogReady(true);
       })
       .catch((error) => {
+        if (cancelled) return;
         console.error('[GuidPage] Failed to load MCP catalog:', error);
         setAvailableMcpServers([]);
+        setMcpCatalogReady(false);
       });
-  }, []);
-
-  const handleToggleSkill = useCallback((skillName: string, isAuto: boolean) => {
-    if (isAuto) {
-      setGuidDisabledBuiltinSkills((prev) => {
-        const list = prev ?? [];
-        return list.includes(skillName) ? list.filter((s) => s !== skillName) : [...list, skillName];
-      });
-    } else {
-      setGuidEnabledSkills((prev) => {
-        const list = prev ?? [];
-        return list.includes(skillName) ? list.filter((s) => s !== skillName) : [...list, skillName];
-      });
-    }
-  }, []);
-
-  const handleToggleMcpServer = useCallback((serverId: string) => {
-    setGuidSelectedMcpServerIds((prev) => {
-      const current = prev ?? [];
-      return current.includes(serverId) ? current.filter((id) => id !== serverId) : [...current, serverId];
-    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // --- Hooks ---
@@ -169,8 +157,44 @@ const GuidPage: React.FC = () => {
         .catch((_error: unknown): AssistantDetail | null => null)
   );
   const resolvedAssistantDefaults = useMemo(
-    () => resolveGuidAssistantDefaults(selectedAssistantDetail),
-    [selectedAssistantDetail]
+    () =>
+      resolveGuidAssistantDefaults(selectedAssistantDetail, {
+        availableSkills: allSkills,
+        availableMcpServers,
+      }),
+    [allSkills, availableMcpServers, selectedAssistantDetail]
+  );
+  const assistantDefaultSkillsMode: 'auto' | 'fixed' =
+    resolvedAssistantDefaults.skillsMode ??
+    (selectedAssistantDetail?.defaults.skills.mode === 'fixed' ? 'fixed' : 'auto');
+  const assistantDefaultMcpMode: 'auto' | 'fixed' =
+    resolvedAssistantDefaults.mcpsMode ?? (selectedAssistantDetail?.defaults.mcps.mode === 'fixed' ? 'fixed' : 'auto');
+
+  const handleToggleSkill = useCallback(
+    (skillName: string, isAuto: boolean) => {
+      if (isAuto) {
+        setGuidDisabledBuiltinSkills((prev) => {
+          const list = prev ?? resolvedAssistantDefaults.disabledBuiltinSkillIds;
+          return list.includes(skillName) ? list.filter((s) => s !== skillName) : [...list, skillName];
+        });
+      } else {
+        setGuidEnabledSkills((prev) => {
+          const list = prev ?? resolvedAssistantDefaults.skillIds;
+          return list.includes(skillName) ? list.filter((s) => s !== skillName) : [...list, skillName];
+        });
+      }
+    },
+    [resolvedAssistantDefaults.disabledBuiltinSkillIds, resolvedAssistantDefaults.skillIds]
+  );
+
+  const handleToggleMcpServer = useCallback(
+    (serverId: string) => {
+      setGuidSelectedMcpServerIds((prev) => {
+        const current = prev ?? resolvedAssistantDefaults.mcpIds;
+        return current.includes(serverId) ? current.filter((id) => id !== serverId) : [...current, serverId];
+      });
+    },
+    [resolvedAssistantDefaults.mcpIds]
   );
   const selectedSkillNames = useMemo(() => {
     const disabledBuiltinSkillSet = new Set(
@@ -266,10 +290,13 @@ const GuidPage: React.FC = () => {
 
     guidDisabledBuiltinSkills,
     guidEnabledSkills,
+    assistantDefaultSkillsMode,
     assistantDefaultSkillIds: resolvedAssistantDefaults.skillIds,
     assistantDefaultDisabledBuiltinSkillIds: resolvedAssistantDefaults.disabledBuiltinSkillIds,
     availableMcpServers,
+    mcpCatalogReady,
     selectedMcpServerIds: guidSelectedMcpServerIds,
+    assistantDefaultMcpMode,
     assistantDefaultMcpIds: resolvedAssistantDefaults.mcpIds,
     isGoogleAuth: modelSelection.isGoogleAuth,
 
@@ -345,18 +372,12 @@ const GuidPage: React.FC = () => {
     return [t('guid.defaultPrompts.understand'), t('guid.defaultPrompts.cleanup'), t('guid.defaultPrompts.create')];
   }, [localeKey, selectedAssistantDetail, selectedAssistantRecord, selectedAssistantId, t]);
 
-  // Sync disabledBuiltinSkills + enabledSkills from assistant detail defaults.
+  // Clear per-conversation skill and MCP overrides whenever the selected assistant changes.
   useEffect(() => {
-    if (!selectedAssistantId || !selectedAssistantDetail) {
-      setGuidDisabledBuiltinSkills(undefined);
-      setGuidEnabledSkills(undefined);
-      return;
-    }
-
-    const resolvedDefaults = resolveGuidAssistantDefaults(selectedAssistantDetail);
-    setGuidDisabledBuiltinSkills(resolvedDefaults.disabledBuiltinSkillIds);
-    setGuidEnabledSkills(resolvedDefaults.skillIds);
-  }, [selectedAssistantDetail, selectedAssistantId]);
+    setGuidDisabledBuiltinSkills(undefined);
+    setGuidEnabledSkills(undefined);
+    setGuidSelectedMcpServerIds(undefined);
+  }, [selectedAssistantId]);
 
   const appliedAssistantDefaultsKeyRef = useRef<string | null>(null);
   const manualModelSelectionAssistantRef = useRef<string | null>(null);
@@ -454,7 +475,6 @@ const GuidPage: React.FC = () => {
           agentSelection.setSelectedThoughtLevelValue(fallbackThoughtLevel, { persistPreference: false });
         }
       }
-      setGuidSelectedMcpServerIds(resolvedDefaults.mcpIds);
     };
 
     void applyAssistantDefaults().catch((error) => {
@@ -632,11 +652,11 @@ const GuidPage: React.FC = () => {
       dynamicModes={agentSelection.currentAgentModeOptions}
       onModeSelect={setGuidSelectedMode}
       allSkills={allSkills}
-      disabledBuiltinSkills={guidDisabledBuiltinSkills ?? []}
-      enabledSkills={guidEnabledSkills ?? []}
+      disabledBuiltinSkills={guidDisabledBuiltinSkills ?? resolvedAssistantDefaults.disabledBuiltinSkillIds}
+      enabledSkills={guidEnabledSkills ?? resolvedAssistantDefaults.skillIds}
       onToggleSkill={handleToggleSkill}
       mcpServers={availableMcpServers}
-      selectedMcpServerIds={guidSelectedMcpServerIds ?? []}
+      selectedMcpServerIds={guidSelectedMcpServerIds ?? resolvedAssistantDefaults.mcpIds}
       onToggleMcpServer={handleToggleMcpServer}
       speechInputNode={
         <SpeechInputButton onLiveTranscript={handleLiveTranscript} onTranscript={handleSpeechTranscript} />

@@ -11,6 +11,15 @@ use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
 use crate::types::{MailboxMessage, MailboxMessageType};
 
+pub(crate) const DEPUTY_ASSIGNMENT_SENDER: &str = "team_deputy_assignment";
+
+/// Whether an unread row can start a turn on its own.
+pub(crate) fn is_wakeable_message(message: &MailboxMessage, slot_id: &str, has_deputy: bool) -> bool {
+    message.from_agent_id != slot_id
+        && message.from_agent_id != DEPUTY_ASSIGNMENT_SENDER
+        && (!has_deputy || message.msg_type != MailboxMessageType::IdleNotification)
+}
+
 pub struct Mailbox {
     repo: Arc<dyn ITeamRepository>,
     /// Optional real-time emitter. When present, mailbox writes and read-marks

@@ -9,6 +9,7 @@ import { getAcpImageFileName, getAcpImagePath } from '@/common/chat/acpToolCallO
 import FileChangesPanel from '@/renderer/components/base/FileChangesPanel';
 import LocalImageView from '@/renderer/components/media/LocalImageView';
 import { useDiffPreviewHandlers } from '@/renderer/hooks/file/useDiffPreviewHandlers';
+import { getAcpToolCallMessageTiming } from '@/renderer/utils/chat/messageTime';
 import { parseDiff } from '@/renderer/utils/file/diffUtils';
 import { downloadFileFromPath } from '@/renderer/utils/file/download';
 import { Button, Card, Message, Tag, Tooltip } from '@arco-design/web-react';
@@ -17,16 +18,17 @@ import { createTwoFilesPatch } from 'diff';
 import React, { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import MarkdownView from '@renderer/components/Markdown';
+import StepTimingBadge from '../components/StepTimingBadge';
 
-const StatusTag: React.FC<{ status: string }> = ({ status }) => {
+const StatusTag: React.FC<{ status?: string }> = ({ status }) => {
   const getTagProps = () => {
-    switch (status) {
+    switch (status ?? 'pending') {
       case 'pending':
         return { color: 'blue', text: 'Pending' };
       case 'in_progress':
         return { color: 'orange', text: 'In Progress' };
       default:
-        return { color: 'gray', text: status };
+        return { color: 'gray', text: status ?? 'pending' };
     }
   };
 
@@ -35,11 +37,12 @@ const StatusTag: React.FC<{ status: string }> = ({ status }) => {
 };
 
 // Diff content display as a separate component to ensure hooks are called unconditionally
-const DiffContentView: React.FC<{ old_text: string; new_text: string; path: string }> = ({
-  old_text,
-  new_text,
-  path,
-}) => {
+const DiffContentView: React.FC<{
+  old_text: string;
+  new_text: string;
+  path: string;
+  headerExtra?: React.ReactNode;
+}> = ({ old_text, new_text, path, headerExtra }) => {
   const display_name = path.split(/[/\\]/).pop() || path || 'Unknown file';
   const formattedDiff = useMemo(
     () => createTwoFilesPatch(display_name, display_name, old_text, new_text, '', '', { context: 3 }),
@@ -58,15 +61,24 @@ const DiffContentView: React.FC<{ old_text: string; new_text: string; path: stri
       files={[fileInfo]}
       onFileClick={handleFileClick}
       onDiffClick={handleDiffClick}
+      headerExtra={headerExtra}
       defaultExpanded={true}
     />
   );
 };
 
-const ContentView: React.FC<{ content: IMessageAcpToolCall['content']['update']['content'][0] }> = ({ content }) => {
+const ContentView: React.FC<{
+  content: IMessageAcpToolCall['content']['update']['content'][0];
+  headerExtra?: React.ReactNode;
+}> = ({ content, headerExtra }) => {
   if (content.type === 'diff') {
     return (
-      <DiffContentView old_text={content.old_text || ''} new_text={content.new_text || ''} path={content.path || ''} />
+      <DiffContentView
+        old_text={content.old_text || ''}
+        new_text={content.new_text || ''}
+        path={content.path || ''}
+        headerExtra={headerExtra}
+      />
     );
   }
 
@@ -86,7 +98,7 @@ const ContentView: React.FC<{ content: IMessageAcpToolCall['content']['update'][
   return null;
 };
 
-const getKindDisplayName = (toolKind: string) => {
+const getKindDisplayName = (toolKind?: string) => {
   switch (toolKind) {
     case 'edit':
       return 'File Edit';
@@ -95,7 +107,7 @@ const getKindDisplayName = (toolKind: string) => {
     case 'execute':
       return 'Shell Command';
     default:
-      return toolKind;
+      return toolKind ?? '';
   }
 };
 
@@ -127,11 +139,27 @@ const MessageAcpToolCall: React.FC<{ message: IMessageAcpToolCall }> = ({ messag
     [messageApi, t]
   );
 
+  const timing = getAcpToolCallMessageTiming(message);
+  const timingBadge = (
+    <StepTimingBadge
+      startedAt={timing.startedAt}
+      completedAt={timing.completedAt}
+      durationMs={timing.durationMs}
+      isRunning={timing.isRunning}
+      mode='point'
+      testId='acp-tool-call-timing'
+    />
+  );
+
   if (hasOnlyDiffs) {
     return (
       <div className='w-full mb-2 flex flex-col gap-8px'>
         {diffContent.map((contentItem, index) => (
-          <ContentView key={`${contentItem.path || 'diff'}-${index}`} content={contentItem} />
+          <ContentView
+            key={`${contentItem.path || 'diff'}-${index}`}
+            content={contentItem}
+            headerExtra={index === 0 ? timingBadge : undefined}
+          />
         ))}
       </div>
     );
@@ -142,9 +170,12 @@ const MessageAcpToolCall: React.FC<{ message: IMessageAcpToolCall }> = ({ messag
       {messageContext}
       <div className='flex items-start gap-3'>
         <div className='flex-1 min-w-0'>
-          <div className='flex items-center gap-2 mb-2'>
-            <span className='font-medium text-t-primary'>{title || getKindDisplayName(kind)}</span>
-            <StatusTag status={status} />
+          <div className='flex items-center justify-between gap-2 mb-2 flex-wrap'>
+            <div className='flex items-center gap-2 min-w-0'>
+              <span className='font-medium text-t-primary'>{title || getKindDisplayName(kind)}</span>
+              <StatusTag status={status} />
+            </div>
+            {timingBadge}
           </div>
           {rawInput && (
             <div className='text-sm'>

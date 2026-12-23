@@ -37,10 +37,13 @@ impl TurnRecoveryPolicy {
         let session_recovery_signal = classify_session_recovery_signal(outcome);
 
         let decision = if lifecycle == RuntimeLifecycleState::Active
-            && agent_type == AgentType::Acp
+            && matches!(agent_type, AgentType::Acp | AgentType::Antigravity)
             && outcome.terminal.is_error()
             && retryable == Some(true)
-            && error_code != Some(AgentErrorCode::UserLlmProviderModelNotFound)
+            && !matches!(
+                error_code,
+                Some(AgentErrorCode::UserLlmProviderModelNotFound | AgentErrorCode::UserAgentHandshakeTimeout)
+            )
             && (session_recovery_signal.is_some() || !is_provider_turn_error(error_code, outcome))
             && safe_to_auto_replay
             && !already_replayed
@@ -144,6 +147,25 @@ mod tests {
 
     #[test]
     fn retryable_clean_acp_error_auto_replays_once() {
+        let outcome = retryable_clean_error();
+
+        for agent_type in [AgentType::Acp, AgentType::Antigravity] {
+            let decision = TurnRecoveryPolicy::decide(
+                agent_type,
+                Some("antigravity"),
+                &outcome,
+                RuntimeLifecycleState::Active,
+                false,
+            );
+            assert_eq!(
+                decision,
+                TurnRecoveryDecision::AutoReplayOnce {
+                    reason: AgentKillReason::AgentErrorRecovery,
+                    safe_to_auto_replay: true,
+                    session_recovery_signal: None,
+                }
+            );
+        }
         let outcome = retryable_clean_error();
 
         let decision = TurnRecoveryPolicy::decide(
@@ -371,5 +393,38 @@ mod tests {
             TurnRecoveryPolicy::decide(AgentType::Aionrs, None, &outcome, RuntimeLifecycleState::Active, false);
 
         assert_eq!(decision, TurnRecoveryDecision::None);
+    }
+
+    #[test]
+    fn agent_handshake_timeout_does_not_auto_replay_even_if_retryable() {
+        let mut outcome = retryable_clean_error();
+        outcome.terminal = RelayTerminal::Error {
+            code: Some(AgentErrorCode::UserAgentHandshakeTimeout),
+            retryable: Some(true),
+        };
+        outcome.attempt.terminal_error = Some(AgentStreamErrorData::classified(
+            "The selected Agent did not finish starting in time",
+            AgentErrorCode::UserAgentHandshakeTimeout,
+            AgentErrorOwnership::UserAgent,
+            Some("session/load response not received within handshake budget".into()),
+            true,
+            false,
+            None,
+        ));
+        assert!(outcome.attempt.safe_to_auto_replay());
+
+        for (agent_type, backend) in [(AgentType::Acp, "codex"), (AgentType::Antigravity, "antigravity")] {
+            assert_eq!(
+                TurnRecoveryPolicy::decide(
+                    agent_type,
+                    Some(backend),
+                    &outcome,
+                    RuntimeLifecycleState::Active,
+                    false,
+                ),
+                TurnRecoveryDecision::None,
+                "{backend}",
+            );
+        }
     }
 }

@@ -71,6 +71,7 @@ fn make_agent(slot_id: &str, name: &str, role: TeammateRole) -> TeamAgent {
         slot_id: slot_id.into(),
         name: name.into(),
         role,
+        deputy: false,
         conversation_id: format!("conv-{slot_id}"),
         backend: "acp".into(),
         model: "claude".into(),
@@ -78,6 +79,8 @@ fn make_agent(slot_id: &str, name: &str, role: TeammateRole) -> TeamAgent {
         status: None,
         conversation_type: None,
         cli_path: None,
+        driver_override: None,
+        context_governance: Default::default(),
     }
 }
 
@@ -106,6 +109,62 @@ fn make_manager(agents: &[TeamAgent]) -> (TeammateManager, Arc<RecordingBroadcas
 }
 
 // -- Status management ---------------------------------------------------
+
+#[tokio::test]
+async fn idle_receipts_and_governance_follow_the_current_deputy() {
+    let lead = make_agent("lead-1", "Lead", TeammateRole::Lead);
+    let mut deputy = make_agent("deputy", "Deputy", TeammateRole::Teammate);
+    deputy.deputy = true;
+    let worker = make_agent("worker-1", "Worker", TeammateRole::Teammate);
+    let (manager, _) = make_manager(&[lead, deputy, worker]);
+
+    assert_eq!(
+        manager.mark_idle("worker-1", Some("done")).await.unwrap().as_deref(),
+        Some("deputy")
+    );
+    let deputy_mail = manager.mailbox.peek_unread(&manager.team_id, "deputy").await.unwrap();
+    assert_eq!(deputy_mail[0].from_agent_id, "worker-1");
+    assert_eq!(deputy_mail[0].msg_type, MailboxMessageType::IdleNotification);
+    assert!(
+        manager
+            .mailbox
+            .peek_unread(&manager.team_id, "lead-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for notice in ["task wake deferred", "handoff failed", "review needs a new owner"] {
+        manager
+            .notify_governance_system_message_local("worker-1", notice)
+            .await
+            .unwrap();
+        manager
+            .notify_governance_system_message_local("deputy", notice)
+            .await
+            .unwrap();
+    }
+    for recipient in ["deputy", "lead-1"] {
+        let messages = manager.mailbox.peek_unread(&manager.team_id, recipient).await.unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|row| row.msg_type == MailboxMessageType::Message)
+                .count(),
+            3
+        );
+    }
+
+    assert_eq!(
+        manager.mark_idle("deputy", None).await.unwrap().as_deref(),
+        Some("lead-1")
+    );
+    manager.apply_deputy_assignment(None, |_| {}).await;
+    assert_eq!(
+        manager.mark_idle("worker-1", None).await.unwrap().as_deref(),
+        Some("lead-1")
+    );
+}
 
 #[tokio::test]
 async fn initial_status_is_idle() {

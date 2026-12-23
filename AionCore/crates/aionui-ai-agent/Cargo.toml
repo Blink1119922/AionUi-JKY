@@ -49,6 +49,9 @@ rusqlite.workspace = true
 libc.workspace = true
 fs2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 # Enables the `AgentInstance::Mock` variant used by downstream test harnesses
 # (conversation/cron/team/app) to inject trait-object stubs without having to
@@ -58,6 +61,7 @@ fs2.workspace = true
 test-support = []
 
 [dev-dependencies]
+aionui-session = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["full"] }
 tracing-subscriber.workspace = true

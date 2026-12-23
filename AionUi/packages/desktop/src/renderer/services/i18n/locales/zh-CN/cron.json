@@ -164,5 +164,33 @@
     "conversationNotFound": "未找到会话",
     "scheduledTimePassed": "定时时间已过",
     "conversationBusy": "会话繁忙，在 {{count}} 次尝试后跳过"
+  },
+  "delivery": {
+    "title": "微信推送",
+    "notSentYet": "尚未推送",
+    "redelivered": "自动补发尝试",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "错误码 {{code}}",
+    "partialWithParts": "仅部分分段被接受（已接受 {{count}} 段）",
+    "partsCount": "共 {{count}} 段",
+    "waitingRetryUntil": "待补发（下次收到微信消息时尝试），截止 {{time}}",
+    "status": {
+      "sending": "正在推送",
+      "accepted": "微信已接受（是否收到以手机为准）",
+      "failed": "推送失败",
+      "unknown": "结果未知"
+    },
+    "reason": {
+      "rejected": "微信拒收",
+      "http_error": "HTTP 错误",
+      "not_running": "微信通道未运行",
+      "unreachable": "无法连接微信服务",
+      "no_context": "缺少可用的微信会话上下文",
+      "unauthorized": "接收人未授权或已撤销",
+      "bot_changed": "微信机器人账号已变更",
+      "no_text": "没有可推送的正文",
+      "unconfirmed": "微信响应未确认",
+      "interrupted": "推送被中断"
+    }
   }
 }

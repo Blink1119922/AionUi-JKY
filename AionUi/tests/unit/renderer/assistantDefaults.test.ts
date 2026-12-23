@@ -10,7 +10,8 @@ import type { AssistantDetail } from '@/common/types/agent/assistantTypes';
 
 const buildDetail = (
   overrides: Partial<AssistantDetail['defaults']> = {},
-  preferences?: Partial<AssistantDetail['preferences']>
+  preferences?: Partial<AssistantDetail['preferences']>,
+  capabilities?: Partial<AssistantDetail['capabilities']>
 ): AssistantDetail =>
   ({
     id: 'assistant-1',
@@ -49,6 +50,7 @@ const buildDetail = (
       default_skill_ids: [],
       custom_skill_names: [],
       default_disabled_builtin_skill_ids: [],
+      ...capabilities,
     },
     preferences: {
       last_model_id: undefined,
@@ -68,21 +70,34 @@ describe('resolveGuidAssistantDefaults', () => {
         model: { mode: 'fixed', value: 'gemini-2.5-pro' },
         permission: { mode: 'fixed', value: 'yolo' },
         thought_level: { mode: 'fixed', value: 'medium' },
+        skills: { mode: 'fixed', value: ['skill-fixed'] },
         mcps: { mode: 'fixed', value: ['mcp-a', 'mcp-b'] },
-      })
+      }),
+      {
+        availableSkills: [
+          { name: 'skill-fixed', isAuto: false },
+          { name: 'other-skill', isAuto: false },
+        ],
+        availableMcpServers: [
+          { id: 'mcp-a', name: 'A', enabled: true },
+          { id: 'mcp-c', name: 'C', enabled: true },
+        ],
+      }
     );
 
     expect(resolved).toEqual({
       modelId: 'gemini-2.5-pro',
       permissionMode: 'yolo',
       thoughtLevel: 'medium',
-      skillIds: [],
+      skillsMode: 'fixed',
+      mcpsMode: 'fixed',
+      skillIds: ['skill-fixed'],
       disabledBuiltinSkillIds: [],
       mcpIds: ['mcp-a', 'mcp-b'],
     });
   });
 
-  it('falls back to remembered values for auto defaults', () => {
+  it('resolves auto skills and MCP to all available selectable skills and enabled non-team MCPs while keeping remembered scalar defaults', () => {
     const resolved = resolveGuidAssistantDefaults(
       buildDetail(
         {
@@ -95,20 +110,35 @@ describe('resolveGuidAssistantDefaults', () => {
           last_model_id: 'claude-sonnet-4',
           last_permission_value: 'plan',
           last_thought_level_value: 'high',
-          last_skill_ids: ['skill-a'],
-          last_disabled_builtin_skill_ids: ['skill-b'],
-          last_mcp_ids: ['mcp-1'],
+          last_skill_ids: ['stale-remembered-skill'],
+          last_disabled_builtin_skill_ids: ['auto-builtin'],
+          last_mcp_ids: ['stale-remembered-mcp'],
         }
-      )
+      ),
+      {
+        availableSkills: [
+          { name: 'auto-builtin', isAuto: true },
+          { name: 'opt-builtin', isAuto: false },
+          { name: 'custom-skill', isAuto: false },
+        ],
+        availableMcpServers: [
+          { id: 'mcp-1', name: 'Server 1', enabled: true },
+          { id: 'mcp-2', name: 'Server 2', enabled: true },
+          { id: 'mcp-disabled', name: 'Disabled', enabled: false },
+          { id: 'aionui-team', name: 'aionui-team', enabled: true },
+        ],
+      }
     );
 
     expect(resolved).toEqual({
       modelId: 'claude-sonnet-4',
       permissionMode: 'plan',
       thoughtLevel: 'high',
-      skillIds: ['skill-a'],
-      disabledBuiltinSkillIds: ['skill-b'],
-      mcpIds: ['mcp-1'],
+      skillsMode: 'auto',
+      mcpsMode: 'auto',
+      skillIds: ['opt-builtin', 'custom-skill'],
+      disabledBuiltinSkillIds: [],
+      mcpIds: ['mcp-1', 'mcp-2'],
     });
   });
 
@@ -117,6 +147,7 @@ describe('resolveGuidAssistantDefaults', () => {
       ...buildDetail(
         {
           skills: { mode: 'fixed', value: [] },
+          mcps: { mode: 'fixed', value: [] },
         },
         {
           last_skill_ids: ['custom-skill'],
@@ -126,44 +157,59 @@ describe('resolveGuidAssistantDefaults', () => {
       source: 'generated',
     } satisfies AssistantDetail;
 
-    const resolved = resolveGuidAssistantDefaults(detail);
+    const resolved = resolveGuidAssistantDefaults(detail, {
+      availableSkills: [{ name: 'custom-skill', isAuto: false }],
+      availableMcpServers: [{ id: 'mcp-1', name: 'Server 1', enabled: true }],
+    });
 
     expect(resolved).toEqual({
       modelId: undefined,
       permissionMode: undefined,
       thoughtLevel: undefined,
+      skillsMode: 'fixed',
+      mcpsMode: 'fixed',
       skillIds: [],
       disabledBuiltinSkillIds: [],
       mcpIds: [],
     });
   });
 
-  it('returns empty values when auto defaults have no remembered values yet', () => {
+  it('returns empty values when auto defaults have no catalog or remembered scalar values yet', () => {
     const resolved = resolveGuidAssistantDefaults(buildDetail());
 
     expect(resolved).toEqual({
       modelId: undefined,
       permissionMode: undefined,
       thoughtLevel: undefined,
+      skillsMode: 'fixed',
+      mcpsMode: 'auto',
       skillIds: [],
       disabledBuiltinSkillIds: [],
       mcpIds: [],
     });
   });
 
-  it('returns fixed skill defaults from assistant detail instead of list payload fields', () => {
+  it('returns fixed skill defaults from assistant detail including disabled builtin skills', () => {
     const resolved = resolveGuidAssistantDefaults(
-      buildDetail({
-        skills: { mode: 'fixed', value: ['skill-fixed'] },
-      })
+      buildDetail(
+        {
+          skills: { mode: 'fixed', value: ['skill-fixed'] },
+        },
+        undefined,
+        {
+          default_disabled_builtin_skill_ids: ['auto-1'],
+        }
+      )
     );
 
     expect(resolved).toEqual({
       modelId: undefined,
       permissionMode: undefined,
       thoughtLevel: undefined,
+      skillsMode: 'fixed',
+      mcpsMode: 'auto',
       skillIds: ['skill-fixed'],
-      disabledBuiltinSkillIds: [],
+      disabledBuiltinSkillIds: ['auto-1'],
       mcpIds: [],
     });
   });

@@ -376,6 +376,36 @@ describe('CreateTaskDialog', () => {
     });
     await waitFor(() => expect(ipcBridge.cron.addJob.invoke).toHaveBeenCalledTimes(1));
   });
+
+  it('does not include delivery when saving edits to a job with weixin delivery configured', async () => {
+    const user = userEvent.setup();
+    const jobWithDelivery: ICronJob = {
+      ...job(),
+      delivery: {
+        channel: 'weixin',
+        user_id: 'auth-row-1',
+        last: {
+          at_ms: 1766448000000,
+          status: 'accepted',
+          partial: false,
+          accepted_parts: 1,
+          redelivered: false,
+        },
+      },
+    };
+
+    render(<CreateTaskDialog visible onClose={() => {}} editJob={jobWithDelivery} />);
+
+    const nameInput = await screen.findByDisplayValue('问好');
+    await user.clear(nameInput);
+    await user.type(nameInput, '问好（已改名）');
+    await user.click(screen.getByTestId('modal-ok'));
+
+    await waitFor(() => expect(ipcBridge.cron.updateJob.invoke).toHaveBeenCalledTimes(1));
+    const [{ updates }] = vi.mocked(ipcBridge.cron.updateJob.invoke).mock.calls[0];
+    expect(updates).not.toHaveProperty('delivery');
+    expect(updates.name).toBe('问好（已改名）');
+  });
 });
 
 function job(): ICronJob {

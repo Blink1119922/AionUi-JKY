@@ -270,6 +270,10 @@ pub enum AgentKillReason {
     /// A Team member is being rebuilt after its persisted backend session
     /// anchor was cleared. The conversation row and visible history remain.
     TeamContextReset,
+    /// A solo conversation is being rebuilt in place after its persisted
+    /// backend session anchor was cleared. The conversation row and visible
+    /// history remain.
+    ConversationContextReset,
     /// Team is being deleted; every agent process under it must be torn
     /// down before the team's conversations / rows are removed.
     TeamDeleted,

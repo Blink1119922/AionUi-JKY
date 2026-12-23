@@ -1,21 +1,29 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
-use aionui_common::{AgentType, ConversationStatus, ErrorChain, now_ms};
+use aionui_common::{
+    AgentType, ConversationStatus, DeliveryAttemptBudget, DeliveryAttemptOutcome, ErrorChain, MAX_DELIVERY_ATTEMPTS,
+    now_ms,
+};
 use aionui_db::models::ConversationRow;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
+use crate::acp_error_recovery::AcpDisownStage;
 use crate::agent_health_policy::{AgentHealthAction, AgentHealthPolicy};
+use crate::antigravity_retry::{Retry503Policy, RetryWait, consumed_attempts, known_clean_503};
 use crate::runtime_state::RuntimeLifecycleState;
 use crate::runtime_state::TurnClaim;
 use crate::service::{
     ConversationService, MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN, agent_error_top_level_code, persist_session_key,
 };
-use crate::stream_relay::{RelayOutcome, StreamRelay, SupersedingTipTotals, TurnAttemptSummary};
+use crate::stream_relay::{
+    FinalArticleRef, RelayOutcome, RelayTerminal, StreamRelay, SupersedingTipTotals, TurnAttemptSummary,
+};
 use crate::turn_continuation_policy::{ContinuationDecision, TurnContinuationPolicy};
 use crate::turn_recovery_policy::{TurnRecoveryDecision, TurnRecoveryPolicy};
 use aionui_api_types::AgentErrorCode;
@@ -24,6 +32,14 @@ fn acp_backend_from_build_options(options: &BuildTaskOptions) -> Option<&str> {
     match &options.context.kind {
         AgentSessionKind::Acp(ctx) => ctx.config.backend.as_deref(),
         AgentSessionKind::Antigravity(ctx) => ctx.config.backend.as_deref(),
+        AgentSessionKind::Aionrs(_) => None,
+    }
+}
+
+fn expected_resume_session_id_from_build_options(options: &BuildTaskOptions) -> Option<String> {
+    match &options.context.kind {
+        AgentSessionKind::Acp(ctx) => ctx.session_id.clone().filter(|sid| !sid.is_empty()),
+        AgentSessionKind::Antigravity(ctx) => ctx.session_id.clone().filter(|sid| !sid.is_empty()),
         AgentSessionKind::Aionrs(_) => None,
     }
 }
@@ -39,10 +55,13 @@ pub(crate) struct TurnStartInput {
     pub files: Vec<String>,
     pub inject_skills: Vec<String>,
     pub required_runtime_mode: Option<String>,
+    pub required_runtime_model: Option<String>,
+    pub required_runtime_thought_level: Option<String>,
     pub build_options: BuildTaskOptions,
     pub stored_workspace: String,
     pub turn_id: String,
     pub turn_claim: TurnClaim,
+    pub delivery_budget: DeliveryAttemptBudget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +71,17 @@ pub(crate) enum ConversationTurnStatus {
 }
 
 pub(crate) struct ConversationTurnResult {
+    pub final_article_ref: Option<FinalArticleRef>,
     pub status: ConversationTurnStatus,
     pub error_message: Option<String>,
+    pub delivery_attempts: DeliveryAttemptOutcome,
+    pub compaction_delta: u64,
 }
 
 pub(crate) struct ConversationTurnOrchestrator {
     service: ConversationService,
     task_manager: Arc<dyn IWorkerTaskManager>,
+    retry_503: Retry503Policy,
 }
 
 struct TurnAttemptInput {
@@ -71,8 +94,11 @@ struct TurnAttemptInput {
     msg_id: String,
     allowed_skill_names: Vec<String>,
     required_runtime_mode: Option<String>,
+    required_runtime_model: Option<String>,
+    required_runtime_thought_level: Option<String>,
     continuation_count: usize,
     defer_clean_terminal_errors: bool,
+    turn_model: Option<Arc<OnceLock<Option<String>>>>,
     /// Shared by every attempt of this turn — see the field's use in run_attempt.
     superseding_tips: SupersedingTipTotals,
 }
@@ -82,16 +108,29 @@ struct TurnAttemptResult {
     summary: TurnAttemptSummary,
     agent_type: AgentType,
     backend: Option<String>,
+    failed_resume_anchor: Option<String>,
+    anchor_ticket: Option<aionui_db::AcpAnchorTicket>,
+    task: Option<AgentInstance>,
 }
 
 impl ConversationTurnOrchestrator {
     pub fn new(service: ConversationService, task_manager: Arc<dyn IWorkerTaskManager>) -> Self {
-        Self { service, task_manager }
+        Self {
+            service,
+            task_manager,
+            retry_503: Retry503Policy::from_env(),
+        }
     }
 
     pub fn spawn_user_turn(self, input: TurnStartInput) {
+        let service = self.service.clone();
+        let user_id = input.user_id.clone();
+        let conv_id = input.conversation.id.clone();
         tokio::spawn(async move {
-            let _ = self.run_user_turn(input).await;
+            let result = self.run_user_turn(input).await;
+            service
+                .notify_compaction_observed(&user_id, &conv_id, result.compaction_delta)
+                .await;
         });
     }
 
@@ -99,6 +138,13 @@ impl ConversationTurnOrchestrator {
         let build_started_at = now_ms();
         let availability_agent_id = availability_agent_id(&input.build_options);
         let backend = acp_backend_from_build_options(&input.build_options).map(str::to_owned);
+        let expected_resume_sid = expected_resume_session_id_from_build_options(&input.build_options);
+        let anchor_ticket = input.build_options.context.anchor_ticket().cloned();
+        let resume_agent_type = match &input.build_options.context.kind {
+            AgentSessionKind::Acp(_) => Some(AgentType::Acp),
+            AgentSessionKind::Antigravity(_) => Some(AgentType::Antigravity),
+            AgentSessionKind::Aionrs(_) => None,
+        };
         info!(
             conversation_id = %input.conv_id,
             turn_id = %input.turn_id,
@@ -149,9 +195,81 @@ impl ConversationTurnOrchestrator {
                 // This is the build path — the terminal-error eviction in
                 // `evict_acp_task_after_terminal_error` never runs here, which is
                 // why clearing there alone did not fix it.
-                self.service
-                    .clear_persisted_acp_session_after_disown(&input.user_id, &input.conv_id, send_error.code())
-                    .await;
+                let build_disown_stage = match &err {
+                    AgentError::Acp(aionui_ai_agent::AcpError::SessionNotFound { session_id })
+                        if expected_resume_sid.as_ref() == Some(session_id) =>
+                    {
+                        Some(AcpDisownStage::BuildResumeHandshake)
+                    }
+                    _ => None,
+                };
+                if let (Some(agent_type), Some(stage)) = (resume_agent_type, build_disown_stage) {
+                    self.service
+                        .clear_persisted_acp_session_after_disown(
+                            &input.user_id,
+                            &input.conv_id,
+                            send_error.code(),
+                            expected_resume_sid.as_deref(),
+                            Some(stage),
+                            anchor_ticket.as_ref(),
+                        )
+                        .await;
+                    // No prompt was admitted. Let the turn's replay policy use
+                    // its existing one-attempt budget after refreshing the anchor.
+                    let stream_error = send_error.into_stream_error();
+                    let terminal = RelayTerminal::Error {
+                        code: stream_error.code,
+                        retryable: stream_error.retryable,
+                    };
+                    let summary = TurnAttemptSummary {
+                        terminal_error: Some(stream_error),
+                        terminal_error_deferred: true,
+                        ..Default::default()
+                    };
+                    return Ok(TurnAttemptResult {
+                        outcome: RelayOutcome {
+                            terminal,
+                            attempt: summary.clone(),
+                            ..Default::default()
+                        },
+                        summary,
+                        agent_type,
+                        backend,
+                        failed_resume_anchor: None,
+                        anchor_ticket,
+                        task: None,
+                    });
+                }
+                if input.turn_model.is_some()
+                    && send_error
+                        .stream_error()
+                        .antigravity_attempt
+                        .is_some_and(|attempt| attempt.transient_503)
+                {
+                    let stream_error = send_error.into_stream_error();
+                    let terminal = RelayTerminal::Error {
+                        code: stream_error.code,
+                        retryable: stream_error.retryable,
+                    };
+                    let summary = TurnAttemptSummary {
+                        terminal_error: Some(stream_error),
+                        terminal_error_deferred: true,
+                        ..Default::default()
+                    };
+                    return Ok(TurnAttemptResult {
+                        outcome: RelayOutcome {
+                            terminal,
+                            attempt: summary.clone(),
+                            ..Default::default()
+                        },
+                        summary,
+                        agent_type: AgentType::Antigravity,
+                        backend,
+                        failed_resume_anchor: None,
+                        anchor_ticket,
+                        task: None,
+                    });
+                }
                 record_agent_session_failure(
                     &self.service,
                     &input.user_id,
@@ -172,6 +290,9 @@ impl ConversationTurnOrchestrator {
                 return Err(ConversationTurnResult {
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
+                    delivery_attempts: DeliveryAttemptOutcome::default(),
+                    compaction_delta: 0,
+                    final_article_ref: None,
                 });
             }
         };
@@ -208,6 +329,9 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Failed,
                 error_message: Some(failure_message),
+                delivery_attempts: DeliveryAttemptOutcome::default(),
+                compaction_delta: 0,
+                final_article_ref: None,
             });
         }
 
@@ -238,7 +362,9 @@ impl ConversationTurnOrchestrator {
         // Ends as Completed, not Failed — a turn the user cancelled is not an
         // error, and reporting one would surface a red bubble for something
         // they asked for.
-        if runtime_state.take_deferred_cancel(&input.conv_id, &input.turn_id) {
+        if runtime_state.take_deferred_cancel(&input.conv_id, &input.turn_id)
+            || (input.turn_model.is_some() && runtime_state.turn_retry_interrupted(&input.conv_id, &input.turn_id))
+        {
             info!(
                 conversation_id = %input.conv_id,
                 turn_id = %input.turn_id,
@@ -265,6 +391,9 @@ impl ConversationTurnOrchestrator {
             return Err(ConversationTurnResult {
                 status: ConversationTurnStatus::Completed,
                 error_message: None,
+                delivery_attempts: DeliveryAttemptOutcome::default(),
+                compaction_delta: 0,
+                final_article_ref: None,
             });
         }
 
@@ -277,10 +406,11 @@ impl ConversationTurnOrchestrator {
         while let Some((current_send, msg_id)) = pending_send.take() {
             let lifecycle = runtime_state.lifecycle_for(&input.conv_id);
             let defer_clean_terminal_errors = input.defer_clean_terminal_errors
-                && agent.agent_type() == AgentType::Acp
+                && matches!(agent.agent_type(), AgentType::Acp | AgentType::Antigravity)
                 && lifecycle == RuntimeLifecycleState::Active
                 && aggregate_summary.safe_to_auto_replay();
-            let relay = StreamRelay::new(
+            let (rx, min_runtime_stream_gen, lag_probe) = agent.subscribe_for_turn_relay();
+            let mut relay = StreamRelay::new(
                 input.conv_id.clone(),
                 msg_id,
                 input.turn_id.clone(),
@@ -294,12 +424,14 @@ impl ConversationTurnOrchestrator {
             .with_persistence(persistence.clone())
             .with_turn_completion(false)
             .with_defer_clean_terminal_errors(defer_clean_terminal_errors)
+            .with_min_runtime_stream_gen(min_runtime_stream_gen)
             // A replay spawns a fresh CLI whose own retry counter starts at one,
             // but from the user's side it is still the same stalled prompt and
             // the same card counting up — so these totals span the attempts.
             .with_superseding_tip_totals(input.superseding_tips.clone());
-
-            let rx = agent.subscribe();
+            if let Some(probe) = lag_probe {
+                relay = relay.with_lag_terminal_probe(probe);
+            }
             if let Some(mode) = input
                 .required_runtime_mode
                 .as_deref()
@@ -361,9 +493,41 @@ impl ConversationTurnOrchestrator {
                         return Err(ConversationTurnResult {
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
+                            delivery_attempts: DeliveryAttemptOutcome::default(),
+                            compaction_delta: 0,
+                            final_article_ref: None,
                         });
                     }
                 }
+            }
+            if last_outcome.is_none()
+                && (input.required_runtime_model.is_some() || input.required_runtime_thought_level.is_some())
+                && let Err(err) = agent
+                    .require_runtime_selection(
+                        input.required_runtime_model.as_deref(),
+                        input.required_runtime_thought_level.as_deref(),
+                    )
+                    .await
+            {
+                let failure_message = err.to_string();
+                let code = agent_error_top_level_code(&err);
+                let send_error = AgentSendError::from_agent_error(err);
+                self.service
+                    .persist_and_broadcast_send_failure_tip(
+                        &input.user_id,
+                        &input.conv_id,
+                        &input.turn_id,
+                        &send_error,
+                        Some(code),
+                    )
+                    .await;
+                return Err(ConversationTurnResult {
+                    status: ConversationTurnStatus::Failed,
+                    error_message: Some(failure_message),
+                    delivery_attempts: DeliveryAttemptOutcome::default(),
+                    compaction_delta: 0,
+                    final_article_ref: None,
+                });
             }
             let send_agent = agent.clone();
             let conv_id_send = input.conv_id.clone();
@@ -371,10 +535,16 @@ impl ConversationTurnOrchestrator {
             let feedback_user_id = input.user_id.clone();
             let feedback_service = self.service.clone();
             let feedback_agent_id = availability_agent_id.clone();
+            let turn_model = input.turn_model.clone();
             let (send_error_tx, send_error_rx) = oneshot::channel();
 
             tokio::spawn(async move {
-                if let Err(e) = send_agent.send_message(current_send).await {
+                let result = if let Some(turn_model) = turn_model {
+                    send_agent.send_with_stable_model(current_send, &turn_model).await
+                } else {
+                    send_agent.send_message(current_send).await
+                };
+                if let Err(e) = result {
                     let failure_message = send_error_display_message(&e);
                     record_agent_session_failure(
                         &feedback_service,
@@ -450,11 +620,28 @@ impl ConversationTurnOrchestrator {
             }
         }
 
+        let anchor_ticket = agent
+            .as_task()
+            .acp_anchor_ticket()
+            .await
+            .or(anchor_ticket)
+            .map(|mut ticket| {
+                if let Some(bound) = agent.bound_session_watch().borrow().as_ref()
+                    && bound.persisted
+                    && bound.matches_attempt(&ticket)
+                {
+                    ticket.expected_prev_session_id = Some(bound.backend_session_id.clone());
+                }
+                ticket
+            });
         Ok(TurnAttemptResult {
             outcome: last_outcome.unwrap_or_default(),
             summary: aggregate_summary,
             agent_type: agent.agent_type(),
             backend,
+            anchor_ticket,
+            failed_resume_anchor: expected_resume_sid.filter(|sid| agent.has_positive_resume_failure_proof(sid)),
+            task: Some(agent),
         })
     }
 
@@ -477,11 +664,59 @@ impl ConversationTurnOrchestrator {
         let mut replay_started_at = None;
         let mut final_error_message;
         let mut auth_failure = false;
+        let mut total_compaction_delta: u64 = 0;
+        let mut final_article_ref = None;
+        let antigravity = matches!(&input.build_options.context.kind, AgentSessionKind::Antigravity(_))
+            || acp_backend_from_build_options(&input.build_options) == Some("antigravity");
+        let turn_model = antigravity.then(|| {
+            let model = OnceLock::new();
+            if let Some(required) = &input.required_runtime_model {
+                let _ = model.set(Some(required.clone()));
+            }
+            Arc::new(model)
+        });
+        let track_mailbox = !input.delivery_budget.delivery_keys.is_empty();
+        let single_delivery = [turn_id.clone()];
+        let keys = if track_mailbox {
+            input.delivery_budget.delivery_keys.as_slice()
+        } else {
+            &single_delivery
+        };
+        let mut prior = input.delivery_budget.prior_attempts;
+        let mut spent: u8 = 0;
+        let mut retry_deadline = None;
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
         let final_failed = loop {
-            let attempt_number = if replayed { 2 } else { 1 };
+            if antigravity && spent == 0 {
+                let Some(reserved_prior) =
+                    runtime_state.reserve_delivery_attempt(&conv_id, keys, prior, self.retry_503.limit)
+                else {
+                    let message = "Antigravity could not start this delivery because its retry budget is unavailable.";
+                    let send_error = AgentSendError::from_agent_error(AgentError::bad_request(message));
+                    self.service
+                        .persist_and_broadcast_send_failure_tip(&input.user_id, &conv_id, &turn_id, &send_error, None)
+                        .await;
+                    final_error_message = Some(message.into());
+                    break true;
+                };
+                prior = reserved_prior;
+            } else if antigravity {
+                runtime_state.record_delivery_attempts(&conv_id, keys, MAX_DELIVERY_ATTEMPTS);
+            }
+            let attempt_number = if antigravity {
+                prior.saturating_add(spent).saturating_add(1)
+            } else if replayed {
+                2
+            } else {
+                1
+            };
+            let defer_clean_terminal_errors = if antigravity {
+                attempt_number < self.retry_503.limit && retry_deadline.is_none_or(|deadline| Instant::now() < deadline)
+            } else {
+                !replayed
+            };
             let attempt_result = match self
                 .run_attempt(TurnAttemptInput {
                     conv_id: conv_id.clone(),
@@ -493,14 +728,18 @@ impl ConversationTurnOrchestrator {
                     msg_id: first_turn_msg_id.clone(),
                     allowed_skill_names: allowed_skill_names.clone(),
                     required_runtime_mode: input.required_runtime_mode.clone(),
+                    required_runtime_model: input.required_runtime_model.clone(),
+                    required_runtime_thought_level: input.required_runtime_thought_level.clone(),
                     continuation_count: 0,
-                    defer_clean_terminal_errors: !replayed,
+                    defer_clean_terminal_errors,
+                    turn_model: turn_model.clone(),
                     superseding_tips: superseding_tips.clone(),
                 })
                 .await
             {
                 Ok(result) => result,
                 Err(result) => {
+                    spent = spent.saturating_add(1);
                     final_error_message = result.error_message;
                     break result.status == ConversationTurnStatus::Failed;
                 }
@@ -509,9 +748,33 @@ impl ConversationTurnOrchestrator {
             // Track the final attempt's auth signal so the post-loop availability
             // write-back can reflect "needs sign-in" (last iteration wins).
             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
+            total_compaction_delta = total_compaction_delta.saturating_add(attempt_result.summary.compaction_count);
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
+            spent = spent.saturating_add(consumed_attempts(&attempt_result.summary));
+            if antigravity && runtime_state.turn_retry_interrupted(&conv_id, &turn_id) {
+                if attempt_result.outcome.attempt.terminal_error_deferred {
+                    self.service.broadcast_turn_settled_without_relay(
+                        &input.user_id,
+                        &conv_id,
+                        &turn_id,
+                        &first_turn_msg_id,
+                    );
+                }
+                final_error_message = None;
+                break false;
+            }
+            if antigravity && attempt_result.outcome.terminal == RelayTerminal::ChannelClosed {
+                let message = "Antigravity disconnected before returning a result.";
+                let send_error = AgentSendError::from_agent_error(AgentError::bad_gateway(message));
+                self.service
+                    .persist_and_broadcast_send_failure_tip(&input.user_id, &conv_id, &turn_id, &send_error, None)
+                    .await;
+                final_error_message = Some(message.into());
+                break true;
+            }
             if !attempt_result.outcome.terminal.is_error() {
+                final_article_ref = attempt_result.summary.final_article_ref;
                 final_error_message = None;
                 if replayed {
                     info!(
@@ -540,13 +803,52 @@ impl ConversationTurnOrchestrator {
 
             let mut recovery_outcome = attempt_result.outcome.clone();
             recovery_outcome.attempt = attempt_result.summary.clone();
-            let decision = TurnRecoveryPolicy::decide(
-                attempt_result.agent_type,
-                attempt_result.backend.as_deref(),
-                &recovery_outcome,
-                lifecycle,
-                replayed,
-            );
+            let total = prior.saturating_add(spent);
+            if antigravity && total < self.retry_503.limit && known_clean_503(&attempt_result.summary) {
+                let deadline = *retry_deadline.get_or_insert_with(|| Instant::now() + self.retry_503.window);
+                runtime_state.record_delivery_attempts(&conv_id, keys, total);
+                info!(conversation_id = %conv_id, turn_id = %turn_id, attempts_consumed = total,
+                    delay_ms = self.retry_503.delay(total).as_millis() as u64,
+                    "Antigravity 503: waiting to retry the same model");
+                match self
+                    .retry_503
+                    .wait(deadline, total, &runtime_state, &conv_id, &turn_id)
+                    .await
+                {
+                    RetryWait::Ready => {
+                        replayed = true;
+                        replay_started_at = Some(now_ms());
+                        continue;
+                    }
+                    RetryWait::Interrupted => {
+                        self.service.broadcast_turn_settled_without_relay(
+                            &input.user_id,
+                            &conv_id,
+                            &turn_id,
+                            &first_turn_msg_id,
+                        );
+                        final_error_message = None;
+                        break false;
+                    }
+                    RetryWait::Expired => {
+                        info!(conversation_id = %conv_id, turn_id = %turn_id, "Antigravity 503 retry window expired");
+                    }
+                }
+            }
+            let decision = if antigravity
+                || (input.required_runtime_model.is_some()
+                    && crate::acp_error_recovery::should_clear_persisted_model(recovery_outcome.terminal.code()))
+            {
+                TurnRecoveryDecision::None
+            } else {
+                TurnRecoveryPolicy::decide(
+                    attempt_result.agent_type,
+                    attempt_result.backend.as_deref(),
+                    &recovery_outcome,
+                    lifecycle,
+                    replayed,
+                )
+            };
 
             match decision {
                 TurnRecoveryDecision::AutoReplayOnce { reason, .. } => {
@@ -567,8 +869,12 @@ impl ConversationTurnOrchestrator {
                             &input.user_id,
                             &conv_id,
                             attempt_result.agent_type,
-                            &attempt_result.outcome,
+                            &recovery_outcome,
                             &self.task_manager,
+                            attempt_result.failed_resume_anchor.as_deref(),
+                            attempt_result.anchor_ticket.as_ref(),
+                            attempt_result.task.as_ref(),
+                            input.required_runtime_model.as_deref(),
                         )
                         .await;
                     // ELECTRON-3Q0: attempt 1's dead-anchor self-heal cleared
@@ -607,8 +913,12 @@ impl ConversationTurnOrchestrator {
                                     &input.user_id,
                                     &conv_id,
                                     attempt_result.agent_type,
-                                    &attempt_result.outcome,
+                                    &recovery_outcome,
                                     &self.task_manager,
+                                    attempt_result.failed_resume_anchor.as_deref(),
+                                    attempt_result.anchor_ticket.as_ref(),
+                                    attempt_result.task.as_ref(),
+                                    input.required_runtime_model.as_deref(),
                                 )
                                 .await;
                         }
@@ -617,6 +927,13 @@ impl ConversationTurnOrchestrator {
                 }
             }
         };
+
+        if antigravity {
+            runtime_state.record_delivery_attempts(&conv_id, keys, MAX_DELIVERY_ATTEMPTS);
+            if !track_mailbox {
+                runtime_state.acknowledge_delivery(&conv_id, keys);
+            }
+        }
 
         if auth_failure {
             // The agent connected (detection saw it online) but a real turn hit
@@ -641,11 +958,24 @@ impl ConversationTurnOrchestrator {
             .await;
         }
 
-        let was_deleting = turn_claim.release_for_turn(&turn_id);
+        let release = turn_claim.finish_turn(&turn_id);
+        let was_deleting = release.as_ref().is_some_and(|r| r.was_deleting);
+        if release.is_none_or(|r| r.was_cancelled || r.was_deleting) {
+            final_article_ref = None;
+        }
         self.service
             .complete_released_turn(&input.user_id, &conv_id, &turn_id, was_deleting)
             .await;
 
+        if final_failed && (input.required_runtime_model.is_some() || input.required_runtime_thought_level.is_some()) {
+            let backend = acp_backend_from_build_options(&input.build_options).unwrap_or(&input.conversation.r#type);
+            let model = input.required_runtime_model.as_deref().unwrap_or("default");
+            let effort = input.required_runtime_thought_level.as_deref().unwrap_or("default");
+            let cause = final_error_message
+                .as_deref()
+                .unwrap_or("driver returned no error details");
+            final_error_message = Some(format!("{backend} (model={model}, effort={effort}): {cause}"));
+        }
         ConversationTurnResult {
             status: if final_failed {
                 ConversationTurnStatus::Failed
@@ -653,6 +983,16 @@ impl ConversationTurnOrchestrator {
                 ConversationTurnStatus::Completed
             },
             error_message: if final_failed { final_error_message } else { None },
+            delivery_attempts: if antigravity {
+                DeliveryAttemptOutcome {
+                    attempts_consumed: spent.max(1),
+                    stop_delivery_replay: true,
+                }
+            } else {
+                DeliveryAttemptOutcome::default()
+            },
+            compaction_delta: total_compaction_delta,
+            final_article_ref,
         }
     }
 }

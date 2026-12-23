@@ -176,5 +176,33 @@
     "conversationNotFound": "会話が見つかりません",
     "scheduledTimePassed": "予定時刻が過ぎました",
     "conversationBusy": "会話がビジーです。{{count}} 回の試行後にスキップしました"
+  },
+  "delivery": {
+    "title": "WeChat 配信",
+    "notSentYet": "未送信",
+    "redelivered": "自動再送の試行",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "コード {{code}}",
+    "partialWithParts": "一部のみ受け付け済み（{{count}} 件）",
+    "partsCount": "全 {{count}} 件",
+    "waitingRetryUntil": "再送待ち（次回の WeChat メッセージ受信時に試行）、期限 {{time}}",
+    "status": {
+      "sending": "送信中",
+      "accepted": "WeChat が受け付けました（受信はスマートフォンで確認してください）",
+      "failed": "送信失敗",
+      "unknown": "結果不明"
+    },
+    "reason": {
+      "rejected": "WeChat に拒否されました",
+      "http_error": "HTTP エラー",
+      "not_running": "WeChat チャネルが稼働していません",
+      "unreachable": "WeChat サービスに接続できません",
+      "no_context": "利用可能な WeChat 会話コンテキストがありません",
+      "unauthorized": "受信者が未承認または取り消し済みです",
+      "bot_changed": "WeChat ボットアカウントが変更されました",
+      "no_text": "送信する本文がありません",
+      "unconfirmed": "WeChat 応答が未確認です",
+      "interrupted": "送信が中断されました"
+    }
   }
 }

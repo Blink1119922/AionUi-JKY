@@ -163,5 +163,33 @@
     "conversationNotFound": "Діалог не знайдено",
     "scheduledTimePassed": "Запланований час минув",
     "conversationBusy": "Діалог зайнятий після {{count}} спроб"
+  },
+  "delivery": {
+    "title": "Надсилання в WeChat",
+    "notSentYet": "Ще не надіслано",
+    "redelivered": "Спроба повторного надсилання",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "Код {{code}}",
+    "partialWithParts": "Часткове надсилання (прийнято частин: {{count}})",
+    "partsCount": "Частин: {{count}}",
+    "waitingRetryUntil": "Очікує повторної спроби (під час наступного повідомлення WeChat), до {{time}}",
+    "status": {
+      "sending": "Надсилання",
+      "accepted": "Прийнято WeChat (перевірте отримання на телефоні)",
+      "failed": "Помилка надсилання",
+      "unknown": "Результат невідомий"
+    },
+    "reason": {
+      "rejected": "Відхилено WeChat",
+      "http_error": "Помилка HTTP",
+      "not_running": "Канал WeChat не запущено",
+      "unreachable": "Не вдалося підключитися до сервісу WeChat",
+      "no_context": "Немає доступного контексту розмови WeChat",
+      "unauthorized": "Отримувача не авторизовано або відкликано",
+      "bot_changed": "Обліковий запис бота WeChat змінився",
+      "no_text": "Немає тексту повідомлення для надсилання",
+      "unconfirmed": "Відповідь WeChat не підтверджено",
+      "interrupted": "Надсилання перервано"
+    }
   }
 }

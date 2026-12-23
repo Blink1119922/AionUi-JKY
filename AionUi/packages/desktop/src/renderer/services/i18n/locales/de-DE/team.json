@@ -1,4 +1,6 @@
 {
+  "notFound": "Team nicht gefunden oder kein Zugriff.",
+  "loadError": "Team konnte nicht geladen werden.",
   "sider": {
     "title": "Teams",
     "createTeam": "Neues Team",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Team gelöscht",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Alle als angesehen markieren",
+    "unreadCompleted": "Abgeschlossen, ungesehen",
+    "unreadFailed": "Fehlgeschlagen, ungesehen",
+    "unreadCancelled": "Unterbrochen, ungesehen"
   },
   "newAgent": "Neuer Agent",
   "noMessages": "Noch keine Nachrichten.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "Laufzeittreiber",
+    "modelLabel": "Modell",
+    "modelAuto": "Automatisch (Standard)",
+    "driverAssistantDefault": "Assistent-Standard ({{driver}})",
+    "driverAssistantDefaultPlain": "Assistent-Standard"
   },
   "removeAgent": {
     "confirmTitle": "Teammitglied entfernen",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "Zum Team hinzufügen"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "Stellvertreter {{name}} konnte nicht gestartet werden",
+    "deputySuffix": " (Stellv.)"
   },
   "reorderMember": "Ziehen, um Mitglied neu anzuordnen",
   "interruptAndSend": "Unterbrechen & senden",
@@ -143,15 +157,23 @@
       "confirmContent": "Die aktuelle Agent-Sitzung wird beendet und mit der nächsten Nachricht eine neue Backend-Sitzung erstellt. Chatverlauf, Aufgaben, Dateien, Modell und Mitgliedseinstellungen bleiben erhalten, aber der Agent verliert den Schlussfolgerungskontext der vorherigen Sitzung.",
       "confirm": "Neuen Kontext starten",
       "success": "Neuer Kontext für {{memberName}} wurde gestartet.",
+      "dormantSuccess": "Vorheriger Kontext für {{memberName}} wurde gelöscht. Beim nächsten Aufwecken startet ein neuer Kontext.",
       "partialSuccess": "Der Kontext für {{memberName}} wurde zurückgesetzt, aber der Agent konnte nicht neu gestartet werden. Verwenden Sie „Start wiederholen“.",
       "notApplied": "Der neue Kontext konnte nicht gestartet werden. Der aktuelle Kontext wurde beibehalten.",
-      "failed": "Der neue Kontext konnte nicht gestartet werden. Bitte erneut versuchen."
-    }
+      "failed": "Der neue Kontext konnte nicht gestartet werden. Bitte erneut versuchen.",
+      "leaderConfirmTitle": "Neuen Kontext für Teamleiter {{memberName}} starten?",
+      "leaderConfirmContent": "Startet eine frische Kontextverbindung für den Teamleiter. Chatverlauf, Aufgaben, Mitgliedseinstellungen, gewähltes Modell und Arbeitsbereich bleiben erhalten, während der Schlussfolgerungskontext der vorherigen Sitzung geleert wird."
+    },
+    "leaderResetTitle": "Neuen Kontext für Teamleiter starten",
+    "leaderResetTooltip": "Neuen Kontext für den Teamleiter starten (Verlauf, Aufgaben und Einstellungen bleiben erhalten)",
+    "leaderUnsupportedTooltip": "Für diesen Teamleiter wird das Starten eines neuen Kontexts nicht unterstützt (nur Antigravity-, Codex- und Claude-Teamleiter)."
   },
   "systemNotice": {
     "sender": "Team",
     "contextResetSuccess": "Neuer Kontext für {{memberName}} wurde gestartet.",
-    "contextResetRuntimeFailed": "Der Kontext für {{memberName}} wurde zurückgesetzt, aber der Agent konnte nicht neu gestartet werden."
+    "contextResetDormant": "Vorheriger Kontext für {{memberName}} still gelöscht (Ruhezustand; startet beim nächsten Aufwecken neu).",
+    "contextResetRuntimeFailed": "Der Kontext für {{memberName}} wurde zurückgesetzt, aber der Agent konnte nicht neu gestartet werden.",
+    "contextResetAutoIdle": "Vorheriger Kontext für {{memberName}} um {{time}} nach {{hours}} Std. Inaktivität automatisch geleert (Ruhezustand; startet beim nächsten Aufwachen neu)."
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "Nachricht",
       "idle_notification": "Leerlaufhinweis",
       "shutdown_request": "Stopp-Anfrage"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Vorheriges Modul „{{subject}}“ abgeschlossen. Starten Sie einen neuen Kontext, bevor Sie das nächste Modul übernehmen.",
+    "awaitingResetGeneric": "Die vorherige Modulaufgabe ist abgeschlossen. Starten Sie einen neuen Kontext, bevor Sie das nächste Modul übernehmen.",
+    "startNewContext": "Neuen Kontext starten",
+    "tabAwaitingResetTooltip": "Vorheriges Modul abgeschlossen – neuer Kontext empfohlen",
+    "compactionYellowBanner": "Die Kontextkomprimierung wurde insgesamt {{count}}-mal ausgelöst. Konzentrieren Sie sich auf Abschluss und Zusammenführung des aktuellen Moduls und starten Sie nach Abschluss einen neuen Kontext (die laufende Zusammenarbeit wird nicht unterbrochen).",
+    "tabCompactionYellowTooltip": "Insgesamt {{count}}-mal komprimiert – aktuelles Modul sauber abschließen und danach einen neuen Kontext starten",
+    "compactionYellowBannerDeputy": "Die Kontextkomprimierung wurde insgesamt {{count}}-mal ausgelöst (die stellvertretende Leitung setzt den Kontext nicht automatisch pro einzelnem Modul zurück). Speichern Sie am Ende der aktuellen Welle ein Übergabedokument und starten Sie dann einen neuen Kontext.",
+    "tabCompactionYellowTooltipDeputy": "Insgesamt {{count}}-mal komprimiert – am Ende der aktuellen Welle ein Übergabedokument speichern und dann einen neuen Kontext starten",
+    "compactionYellowBannerLeader": "Die Kontextkomprimierung wurde insgesamt {{count}}-mal ausgelöst. Speichern Sie an einer Phasen- oder Meilensteingrenze ein Übergabedokument und starten Sie dann einen neuen Kontext.",
+    "tabCompactionYellowTooltipLeader": "Insgesamt {{count}}-mal komprimiert – an einer Phasen- oder Meilensteingrenze ein Übergabedokument speichern und dann einen neuen Kontext starten",
+    "autoResetBlockedMissingPath": "Übergabemarkierung ohne gültigen .md-Dateipfad erkannt; der aktuelle Kontext wurde beibehalten. Bitte Pfad angeben und neuen Kontext starten.",
+    "autoResetBlockedAmbiguousPaths": "Mehrere widersprüchliche Übergabepfade erkannt; der aktuelle Kontext wurde beibehalten. Bitte Pfad bestätigen und neuen Kontext starten.",
+    "autoResetBlockedUnreadableFile": "Die angegebene Übergabedatei fehlt oder ist nicht lesbar; der aktuelle Kontext wurde beibehalten. Bitte Pfad prüfen und neuen Kontext starten.",
+    "autoResetBlockedAction": "Übergabe angeben & neuen Kontext starten",
+    "leaderAutoIdleResetBanner": "Um {{time}} nach {{hours}} Std. Inaktivität automatisch einen neuen Kontext gestartet"
+  },
+  "driver": {
+    "customRuleBadge": "Regel"
+  },
+  "switchDriver": {
+    "actionTitle": "Treiber wechseln…",
+    "actionDescription": "Laufzeittreiber direkt im Slot wechseln und Verlauf behalten.",
+    "unsupportedTooltip": "Direkter Treiberwechsel wird nur für Codex, Antigravity und Claude unterstützt.",
+    "modalTitle": "Treiber für {{memberName}} wechseln",
+    "preservedHint": "Bleibt erhalten: Slot-Identität, Aufgabenzuordnung und der gesamte sichtbare Chatverlauf.",
+    "freshSessionHint": "Neu: Der Zieltreiber startet eine neue Modellsitzung (vorheriger Denkverlauf wird nicht übernommen). Optional unten eine Handoff-Datei angeben.",
+    "targetDriverLabel": "Zieltreiber",
+    "currentDriverLabel": "Aktuell: {{driver}}",
+    "currentBadge": "Aktuell",
+    "handoffLabel": "Handoff-Dateipfad (optional)",
+    "handoffPlaceholder": "z. B. .scratch/handoff.md",
+    "handoffHint": "Optionale Markdown-Übergabedatei im Workspace für den ersten Zug der neuen Sitzung.",
+    "confirm": "Treiber wechseln",
+    "interruptAndSwitch": "Aktuellen Zug abbrechen & wechseln",
+    "busyConfirmMessage": "Dieser Slot führt gerade einen Zug aus. Aktuellen Zug abbrechen und jetzt wechseln?",
+    "rolledBackMessage": "Treiberwechsel fehlgeschlagen; der Slot wurde automatisch auf {{driver}} zurückgesetzt. Verlauf und Aufgaben bleiben erhalten.",
+    "unsupportedMessage": "Direkter Treiberwechsel wird für den gewählten Treiber nicht unterstützt.",
+    "failedMessage": "Treiberwechsel fehlgeschlagen. Bitte Konfiguration prüfen und erneut versuchen.",
+    "unchangedNotice": "{{memberName}} läuft bereits auf {{driver}}.",
+    "switchedNotice": "{{memberName}} wurde direkt von {{fromDriver}} zu {{toDriver}} gewechselt.",
+    "switchedWithConflictsNotice": "{{memberName}} von {{fromDriver}} zu {{toDriver}} gewechselt. Review-Konflikte: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "Neueste Regeln anwenden",
+    "applyLatestShort": "Regeln anwenden",
+    "applyDescription": "Neueste Assistentenregeln ohne Kontextverlust für den nächsten Zug anwenden.",
+    "staleMenuDescription": "Assistentenregeln wurden aktualisiert. Jetzt ohne Kontextverlust anwenden.",
+    "staleTooltip": "Assistentenregeln wurden aktualisiert",
+    "pendingDeliveryDescription": "Neueste Regeln sind vorgemerkt und greifen im nächsten Zug.",
+    "syncAll": "Team-Regeln synchronisieren",
+    "syncAllTooltip": "Neueste Assistentenregeln auf alle Team-Slots ohne Kontextunterbrechung anwenden.",
+    "slotApplied": "Neueste Regeln für {{memberName}} angewendet (ab nächstem Zug aktiv).",
+    "slotUnchanged": "{{memberName}} nutzt bereits die neuesten Regeln.",
+    "slotSkippedNoAssistant": "{{memberName}} übersprungen: kein Assistent verknüpft.",
+    "slotSkippedAssistantDeleted": "{{memberName}} übersprungen: verknüpfter Assistent wurde gelöscht.",
+    "teamSummary": "Team-Regeln synchronisiert: {{applied}} angewendet (nächster Zug), {{unchanged}} unverändert, {{skipped}} übersprungen.",
+    "applyFailed": "Neueste Assistentenregeln konnten nicht angewendet werden."
+  },
+  "deputy": {
+    "badge": "Stellv.",
+    "badgeShort": "S",
+    "badgeTooltip": "Stellvertretende Leitung",
+    "setAction": "Als Stellvertretung festlegen",
+    "setDescription": "Koordiniert tägliche Aufgaben und meldet wichtige Meilensteine an die Teamleitung.",
+    "unsetAction": "Stellvertretung aufheben",
+    "unsetDescription": "Kehrt zur regulären Teamrolle zurück; tägliche Meldungen gehen wieder an die Teamleitung.",
+    "replaceConfirmTitle": "Stellvertretung wechseln",
+    "replaceConfirmContent": "{{currentName}} ist derzeit Stellvertretung. Zu {{nextName}} wechseln? {{currentName}} wird wieder reguläres Teammitglied.",
+    "replaceConfirmOk": "Wechseln",
+    "setSuccess": "{{memberName}} wurde als Stellvertretung festgelegt.",
+    "replaceSuccess": "Stellvertretung zu {{memberName}} gewechselt ({{previousName}} ist wieder reguläres Mitglied).",
+    "unsetSuccess": "Stellvertretungsrolle von {{memberName}} entfernt.",
+    "errorAwaitingReset": "{{memberName}} wartet nach Modulabschluss auf einen neuen Kontext. Bitte zuerst einen neuen Kontext starten.",
+    "errorTargetInvalid": "Dieses Mitglied kann nicht als Stellvertretung festgelegt werden (Teamleitung, nicht vorhanden oder wird entfernt).",
+    "errorFailed": "Stellvertretung konnte nicht aktualisiert werden. Bitte erneut versuchen."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Team-Auto-Reset-Einstellungen",
+    "menuDescription": "Automatisches Zurücksetzen des Kontexts bei Inaktivität für diesen Team-Leader konfigurieren.",
+    "modalTitle": "Auto-Reset-Einstellungen für den Team-Leader",
+    "modalHint": "Löscht nur den bisherigen Kontext des Team-Leaders still im Ruhezustand (ohne LLM-Tokens), wenn das gesamte Team inaktiv ist und keine ungelesenen weckfähigen Nachrichten vorliegen. Chatverlauf und Aufgaben bleiben erhalten.",
+    "unsupportedNotice": "Dieser Team-Leader-Treiber (Aion CLI oder nicht unterstützter Treiber) unterstützt kein automatisches Zurücksetzen bei Inaktivität. Nur Antigravity-, Codex- und Claude-Leader werden unterstützt.",
+    "modeLabel": "Richtlinienmodus",
+    "modeInherit": "Globale Einstellung übernehmen",
+    "modeInheritDesc": "Folgt der in den Systemeinstellungen festgelegten Standardrichtlinie.",
+    "globalEnabledSummary": "Global: Aktiv · {{hours}} Std.",
+    "globalDisabledSummary": "Global: Aus",
+    "modeDisabled": "Für dieses Team deaktivieren",
+    "modeDisabledDesc": "Kontext dieses Team-Leaders bei Inaktivität nie automatisch löschen.",
+    "modeCustom": "Benutzerdefiniert für dieses Team",
+    "modeCustomDesc": "Automatisches Zurücksetzen für dieses Team mit eigenem Schwellenwert und Aufgabenschutz aktivieren.",
+    "idleHours": "Inaktivitätsschwelle",
+    "idleHoursHint": "Ganze Zahl zwischen 1 und 720 Stunden.",
+    "hoursSuffix": "Std.",
+    "requireNoActiveTasks": "Nur ohne aktive Aufgaben zurücksetzen",
+    "requireNoActiveTasksDesc": "Überspringt das automatische Zurücksetzen, solange ausstehende oder laufende Aufgaben vorhanden sind.",
+    "save": "Speichern",
+    "saveSuccess": "Einstellungen für das automatische Zurücksetzen des Team-Leaders gespeichert.",
+    "saveFailed": "Einstellungen für das automatische Zurücksetzen konnten nicht gespeichert werden.",
+    "loadFailed": "Einstellungen für das automatische Zurücksetzen konnten nicht geladen werden."
+  },
+  "notification": {
+    "runCompleted": "Team hat die Aufgabe abgeschlossen",
+    "runCompletedNamed": "„{{name}}“ hat die Aufgabe abgeschlossen",
+    "runFailed": "Teamausführung fehlgeschlagen",
+    "runFailedNamed": "Ausführung von „{{name}}“ fehlgeschlagen",
+    "runCancelled": "Teamausführung wurde unterbrochen",
+    "runCancelledNamed": "„{{name}}“ wurde unterbrochen"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Teamübergreifende Hinweise",
+    "siderTooltip": "Teamübergreifende Hinweise: {{unread}} ungelesen · {{pending}} ausstehend · {{failed}} fehlgeschlagen",
+    "siderTooltipStale": "Teamübergreifende Hinweise (veraltet): {{unread}} ungelesen · {{pending}} ausstehend · {{failed}} fehlgeschlagen",
+    "siderStaleTooltip": "Aktualisierung der teamübergreifenden Hinweise fehlgeschlagen. Zwischenspeicher wird angezeigt; zum Wiederholen klicken.",
+    "countUnread": "{{count}} ungelesen",
+    "countPending": "{{count}} ausstehend",
+    "countFailed": "{{count}} fehlgeschlagen",
+    "persisted": "Gespeichert",
+    "markRead": "Als gelesen markieren",
+    "markReadFailed": "Teamübergreifender Hinweis konnte nicht als gelesen markiert werden. Bitte erneut versuchen.",
+    "read": "Gelesen",
+    "unread": "Ungelesen",
+    "fromTeam": "Von {{source}}",
+    "resource": "Ressource: {{resource}}",
+    "coordRef": "Koord. #{{id}}",
+    "acceptedAt": "Angenommen {{time}}",
+    "startedAt": "Gestartet {{time}}",
+    "readAt": "Gelesen {{time}}",
+    "staleBanner": "Teamübergreifende Hinweise konnten nicht aktualisiert werden. Zwischengespeicherte Daten werden angezeigt (veraltet).",
+    "staleBannerWithCode": "Teamübergreifende Hinweise konnten nicht aktualisiert werden ({{code}}). Zwischengespeicherte Daten werden angezeigt (veraltet).",
+    "staleTag": "Veraltet",
+    "retry": "Wiederholen",
+    "expand": "Aufklappen",
+    "collapse": "Einklappen",
+    "executionError": "Ausführungsfehler nach dem Aufwecken: {{detail}}",
+    "reason": {
+      "exception": "Ausnahme",
+      "urgent": "Dringend"
+    },
+    "status": {
+      "queued_busy": "Wartend · Zielteam beschäftigt",
+      "queued_dormant": "Wartend · Team inaktiv",
+      "queued_resetting": "Wartend · Kontext wird zurückgesetzt",
+      "woken": "Aufgeweckt",
+      "failed": "Zustellung fehlgeschlagen"
+    },
+    "errorCode": {
+      "TARGET_GONE": "Zielteam wurde gelöscht oder ist nicht verfügbar",
+      "REVOKED": "Absenderberechtigung wurde widerrufen",
+      "LEAD_CHANGED": "Leitung des Zielteams wurde geändert",
+      "REVIEW_BLOCKED": "Durch Review-Sperre blockiert",
+      "ATTACH_FAILED": "Anbindung an die Zielteam-Leitung fehlgeschlagen",
+      "DISPATCH_UNKNOWN": "Zustellergebnis unklar; manuelle Prüfung erforderlich",
+      "STORE_UNAVAILABLE": "Teamübergreifender Posteingang vorübergehend nicht verfügbar",
+      "STORE_CORRUPT": "Daten des teamübergreifenden Posteingangs beschädigt",
+      "NETWORK_ERROR": "Backend-Dienst nicht erreichbar",
+      "UNKNOWN": "Fehlercode: {{code}}"
+    },
+    "notification": {
+      "pending": "Neuer teamübergreifender Hinweis wartet auf Zustellung",
+      "failed": "Ein teamübergreifender Hinweis konnte nicht zugestellt werden"
     }
   }
 }

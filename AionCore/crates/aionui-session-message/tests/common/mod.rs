@@ -234,6 +234,7 @@ impl IWorkerTaskManager for StubTaskManager {
 // ── Harness ─────────────────────────────────────────────────────────
 
 pub struct Ctx {
+    pub reader: Arc<aionui_session_message::read::SessionReader>,
     pub service: Arc<SessionMessageService>,
     pub targets: Arc<MentionableTargets>,
     pub conversation_service: ConversationService,
@@ -309,6 +310,12 @@ pub async fn setup_with_clock(clock: Arc<TestClock>) -> Ctx {
     ));
 
     Ctx {
+        reader: Arc::new(aionui_session_message::read::SessionReader {
+            runtime: task_manager.clone(),
+            live: None,
+            conversations: conversation_repo.clone(),
+            teams: Arc::new(aionui_db::SqliteTeamRepository::new(pool)),
+        }),
         service,
         targets: Arc::new(MentionableTargets::new(conversation_repo.clone(), project_service)),
         conversation_service,
@@ -335,6 +342,7 @@ impl Ctx {
     /// The state the routers are built from, sharing this harness's service.
     pub fn router_state(&self) -> SessionMessageRouterState {
         SessionMessageRouterState {
+            reader: self.reader.clone(),
             service: self.service.clone(),
             targets: self.targets.clone(),
             runtime_token_service: self.runtime_token_service.clone(),

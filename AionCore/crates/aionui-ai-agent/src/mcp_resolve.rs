@@ -24,8 +24,7 @@ use tracing::{info, warn};
 /// Resolve a conversation's user-configured MCP servers into neutral
 /// [`SessionMcpServer`]s. `selected_ids = Some` → that frozen snapshot defines the
 /// session (injected regardless of the row's global `enabled` flag); `None` → all
-/// enabled rows. Builtin rows are excluded (guide/team MCP are folded separately
-/// by the caller). Stdio launch commands are RESOLVED here (e.g. `npx` → the
+/// enabled non-builtin rows. Stdio launch commands are RESOLVED here (e.g. `npx` → the
 /// bundled-node absolute path) so the spec that reaches `open_session` is final —
 /// the Wave 0c contract that `McpTransport::Stdio.command` is pre-resolved.
 ///
@@ -54,13 +53,7 @@ pub async fn resolve_session_mcp_servers(
 
     let mut servers = Vec::with_capacity(rows.len());
     for row in rows {
-        let selected = selected_ids
-            .map(|ids| ids.iter().any(|id| id == &row.id))
-            .unwrap_or(row.enabled);
-        // `aionui-team` is a reserved wire-level name: the team coordination MCP
-        // must win, so a user row that collides with it is skipped (never
-        // injected), regardless of selection state.
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        if !is_selected_for_runtime(&row, selected_ids) {
             continue;
         }
         match row_to_session_mcp_server(&row).await {
@@ -85,6 +78,15 @@ pub async fn resolve_session_mcp_servers(
         );
     }
     servers
+}
+
+pub(crate) fn is_selected_for_runtime(row: &McpServerRow, selected_ids: Option<&[String]>) -> bool {
+    // The team coordination MCP is supplied by the team runtime.
+    row.name != TEAM_MCP_SERVER_NAME
+        && match selected_ids {
+            Some(ids) => ids.contains(&row.id) && (!row.builtin || row.deleted_at.is_none()),
+            None => row.enabled && !row.builtin,
+        }
 }
 
 /// Parse one `McpServerRow` into a neutral `SessionMcpServer`, resolving the stdio
@@ -293,6 +295,35 @@ mod tests {
         let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster()).await;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "docs");
+    }
+
+    #[tokio::test]
+    async fn resolve_explicit_snapshot_includes_non_team_builtin_mcp() {
+        let builtin = McpServerRow {
+            builtin: true,
+            ..make_row("builtin-tools", false)
+        };
+        let team = McpServerRow {
+            builtin: true,
+            ..make_row(TEAM_MCP_SERVER_NAME, true)
+        };
+        let removed = McpServerRow {
+            builtin: true,
+            deleted_at: Some(1),
+            ..make_row("removed", true)
+        };
+        let selection = [builtin.id.clone(), team.id.clone(), removed.id.clone()];
+        let repo = MockRepo {
+            rows: vec![builtin, team, removed, make_row("other", true)],
+            fail: false,
+        };
+
+        let servers =
+            resolve_session_mcp_servers(&repo, TEST_USER_ID, Some(&selection), "conv-1", test_broadcaster()).await;
+        assert_eq!(
+            servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(),
+            ["builtin-tools"]
+        );
     }
 
     #[tokio::test]

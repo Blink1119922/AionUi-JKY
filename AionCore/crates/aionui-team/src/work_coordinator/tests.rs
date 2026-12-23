@@ -395,16 +395,130 @@ fn mcp_refresh_defers_active_work_and_deduplicates_applied_fingerprint() {
         McpRefreshDisposition::Deferred
     );
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::Committed);
-    assert_eq!(
-        coordinator.claim_pending_mcp_refresh("lead-1").as_deref(),
-        Some("revision-2")
-    );
+    let claim = coordinator.claim_pending_mcp_refresh("lead-1", true).unwrap();
+    assert_eq!(claim.fingerprint.as_deref(), Some("revision-2"));
     coordinator.complete_mcp_refresh("lead-1", "revision-2");
+    coordinator.finish_mcp_refresh_claim("lead-1", claim, true);
     assert_eq!(
         coordinator.request_mcp_refresh("lead-1", "revision-2"),
         McpRefreshDisposition::Unchanged
     );
-    assert!(coordinator.claim_pending_mcp_refresh("lead-1").is_none());
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", true).is_none());
+}
+
+#[test]
+fn deputy_settle_signal_waits_for_cold_start_work_and_owns_a_single_wake() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let assign = EnqueueRequest {
+        slot_id: "worker-1".into(),
+        role: TeamRunTargetRole::Teammate,
+        source: WorkSource::McpSendMessage,
+        binding: CausalBinding::Background,
+    };
+    let settle = EnqueueRequest {
+        slot_id: "lead-1".into(),
+        role: TeamRunTargetRole::Lead,
+        source: WorkSource::IdleNotification,
+        binding: CausalBinding::Background,
+    };
+    let participants = ["lead-1", "deputy", "worker-1"];
+
+    let try_settle = || {
+        let lease = coordinator.acquire_enqueue(settle.clone()).unwrap();
+        coordinator
+            .confirm_settle_signal(&lease, &participants)
+            .then_some(lease)
+    };
+    let cold = coordinator.acquire_enqueue(assign).unwrap();
+    assert!(try_settle().is_none());
+    coordinator.commit_enqueue(&cold, Some("assigned".into())).unwrap();
+    assert!(try_settle().is_none());
+    coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+    let ReconcileDecision::Claim(batch) = coordinator.next("worker-1") else {
+        panic!("cold-start work must become claimable when the worker is ready");
+    };
+    let (completion, settlement) = coordinator.complete_batch_for_settlement(&batch);
+    assert_eq!(completion.ack_message_ids, vec!["assigned"]);
+    assert!(try_settle().is_none());
+    coordinator.clear_settling_batch(&batch.slot_id, &batch.batch_id);
+    drop(settlement);
+
+    let lease = try_settle().unwrap();
+    assert!(try_settle().is_none());
+    coordinator.commit_enqueue(&lease, Some("idle-receipt".into())).unwrap();
+}
+
+#[test]
+fn deputy_refresh_is_one_shot_and_shares_an_assistant_restart() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    coordinator.require_team_tools_refresh("lead-1");
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", false).is_none());
+    coordinator.defer_mcp_refresh("lead-1", "replacement");
+    let claim = coordinator.claim_pending_mcp_refresh("lead-1", true).unwrap();
+    assert_eq!(claim.fingerprint.as_deref(), Some("replacement"));
+    assert!(claim.includes_team_tools);
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", true).is_none());
+    coordinator.finish_mcp_refresh_claim("lead-1", claim, true);
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", true).is_none());
+
+    coordinator.require_team_tools_refresh("lead-1");
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", true).is_none());
+    enqueue(&coordinator, WorkSource::UserMessage, "run-with-new-tools");
+    let claim = coordinator.claim_pending_mcp_refresh("lead-1", true).unwrap();
+    assert!(claim.fingerprint.is_none());
+    assert!(claim.includes_team_tools);
+    coordinator.finish_mcp_refresh_claim("lead-1", claim, false);
+    assert!(coordinator.claim_pending_mcp_refresh("lead-1", true).is_none());
+}
+
+#[test]
+fn team_tools_refresh_is_retained_before_runtime_slot_registration() {
+    let coordinator = coordinator();
+    let slot = "attaching-worker";
+    assert!(coordinator.slot_snapshot(slot).is_none());
+
+    coordinator.require_team_tools_refresh(slot);
+    coordinator.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: slot.into(),
+            role: TeamRunTargetRole::Teammate,
+            source: WorkSource::UserMessage,
+            binding: CausalBinding::Background,
+        })
+        .unwrap();
+    coordinator
+        .commit_enqueue(&lease, Some("first-message".into()))
+        .unwrap();
+
+    let claim = coordinator.claim_pending_mcp_refresh(slot, true).unwrap();
+    assert!(claim.fingerprint.is_none());
+    assert!(claim.includes_team_tools);
+}
+
+#[test]
+fn failed_fingerprint_refresh_keeps_team_tools_work_pending() {
+    let coordinator = coordinator();
+    let slot = "worker";
+    coordinator.require_team_tools_refresh(slot);
+    coordinator.defer_mcp_refresh(slot, "revision-2");
+
+    let claim = coordinator.claim_pending_mcp_refresh(slot, true).unwrap();
+    assert!(claim.includes_team_tools);
+    coordinator.finish_mcp_refresh_claim(slot, claim, false);
+
+    let retry = coordinator.claim_pending_mcp_refresh(slot, true).unwrap();
+    assert_eq!(retry.fingerprint.as_deref(), Some("revision-2"));
+    assert!(retry.includes_team_tools);
+
+    coordinator.require_team_tools_refresh(slot);
+    coordinator.finish_mcp_refresh_claim(slot, retry, true);
+    coordinator.defer_mcp_refresh(slot, "revision-3");
+    let newer_claim = coordinator.claim_pending_mcp_refresh(slot, true).unwrap();
+    assert_eq!(newer_claim.fingerprint.as_deref(), Some("revision-3"));
+    assert!(newer_claim.includes_team_tools);
 }
 
 #[test]
@@ -421,6 +535,76 @@ fn mcp_restart_gate_runs_before_queued_work() {
         coordinator.next("lead-1"),
         ReconcileDecision::Blocked(RuntimeConstraint::Starting { operation_id: 1 })
     );
+}
+
+#[test]
+fn context_reset_gate_blocks_an_uncommitted_enqueue_and_survives_ready_projection() {
+    let coordinator = coordinator();
+    let (slot, role) = ("lead-1", TeamRunTargetRole::Lead);
+    coordinator.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: slot.into(),
+            role: role.clone(),
+            source: WorkSource::RecoveryDrain,
+            binding: CausalBinding::Background,
+        })
+        .unwrap();
+    let gate = ContextResetGate {
+        request_id: "reset".into(),
+        handoff: None,
+        _anchor_pin: None,
+    };
+    assert_eq!(
+        coordinator.begin_context_reset(slot, role.clone(), &gate, false),
+        Err(RuntimeRestartRejection::Busy),
+    );
+    assert_eq!(coordinator.abort_enqueue(&lease, "test"), CommitResult::Committed);
+    coordinator
+        .begin_context_reset(slot, role.clone(), &gate, false)
+        .unwrap();
+    enqueue(&coordinator, WorkSource::RecoveryDrain, "new-mail");
+    coordinator.seed_context_reset_mailbox(slot, "reset", role, &["old-mail".into()]);
+    coordinator.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    assert_eq!(
+        coordinator.next(slot),
+        ReconcileDecision::Blocked(RuntimeConstraint::Ready)
+    );
+    coordinator.release_context_reset(slot, "wrong-request");
+    assert!(coordinator.context_reset_gate(slot).is_some());
+    coordinator.release_context_reset(slot, "reset");
+    let ReconcileDecision::Claim(batch) = coordinator.next(slot) else {
+        panic!("release must wake the preserved background queue");
+    };
+    assert_eq!(batch.mailbox_message_ids, ["old-mail", "new-mail"]);
+}
+
+#[test]
+fn runtime_restart_blocks_context_reset_and_delivery_across_a_stale_ready_projection() {
+    let coordinator = coordinator();
+    let slot = "lead-1";
+    coordinator.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    let restart = coordinator.begin_runtime_restart(slot).unwrap();
+    // The drain can have read Ready before the registry reserves the attach.
+    coordinator.set_runtime_constraint_for_settlement(slot, RuntimeConstraint::Ready);
+    let reset = ContextResetGate {
+        request_id: "competing-reset".into(),
+        handoff: None,
+        _anchor_pin: None,
+    };
+    assert_eq!(
+        coordinator.begin_context_reset(slot, TeamRunTargetRole::Lead, &reset, false),
+        Err(RuntimeRestartRejection::Busy),
+    );
+    enqueue(&coordinator, WorkSource::UserMessage, "new-mail");
+    assert_eq!(
+        coordinator.next(slot),
+        ReconcileDecision::Blocked(RuntimeConstraint::Starting {
+            operation_id: restart.operation_id,
+        })
+    );
+    coordinator.finish_runtime_restart(slot, &restart);
+    assert!(matches!(coordinator.next(slot), ReconcileDecision::Claim(_)));
 }
 
 #[test]
@@ -587,6 +771,43 @@ fn delivery_failures_pause_after_three_attempts() {
     assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
     coordinator.reconcile_mailbox("lead-1", &[], TeamRunTargetRole::Lead);
     assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+}
+
+#[test]
+fn antigravity_mailbox_recovery_carries_consumed_attempts_and_honors_stop() {
+    for first_spent in [1, 2] {
+        let coordinator = coordinator();
+        coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+        enqueue(&coordinator, WorkSource::UserMessage, "m1");
+        let ReconcileDecision::Claim(first) = coordinator.next("lead-1") else {
+            panic!("first delivery must be claimable");
+        };
+        let (first_failure, guard) = coordinator.fail_batch_for_settlement(
+            &first,
+            "turn_failed",
+            aionui_common::DeliveryAttemptOutcome {
+                attempts_consumed: first_spent,
+                stop_delivery_replay: false,
+            },
+        );
+        assert!(first_failure.exhausted_message_ids.is_empty());
+        drop(guard);
+        coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
+        let ReconcileDecision::Claim(recovery) = coordinator.next("lead-1") else {
+            panic!("unread delivery must be claimable on recovery");
+        };
+        assert_eq!(coordinator.prior_delivery_attempts(&recovery), first_spent);
+        let (last_failure, _guard) = coordinator.fail_batch_for_settlement(
+            &recovery,
+            "turn_failed",
+            aionui_common::DeliveryAttemptOutcome {
+                attempts_consumed: 1,
+                stop_delivery_replay: true,
+            },
+        );
+        assert_eq!(last_failure.exhausted_message_ids, ["m1"]);
+        assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
+    }
 }
 
 #[test]
@@ -1238,4 +1459,339 @@ fn command_during_running_batch_queues_without_preemption() {
     };
     assert!(second.is_command);
     assert_eq!(second.mailbox_message_ids, vec!["c2"]);
+}
+
+#[test]
+fn stopped_coordinator_clamps_stale_ready_writeback_and_blocks_uninitialized_slots() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+
+    // 1) `🔴 #9`: if the locked member/lease callback reports active work, `try_stop_if_idle_with`
+    //    must veto with `MemberRuntimeActive` and leave the coordinator usable.
+    assert_eq!(
+        coordinator.try_stop_if_idle_with("generation-1", || false),
+        Err(IdleStopBusyReason::MemberRuntimeActive)
+    );
+    assert!(
+        coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: "lead-1".into(),
+                role: TeamRunTargetRole::Lead,
+                source: WorkSource::UserMessage,
+                binding: CausalBinding::UserVisible,
+            })
+            .is_ok()
+    );
+    // Clear the test lease via abort before idle stop:
+    let lease_tmp = coordinator
+        .state
+        .lock()
+        .unwrap()
+        .enqueue_leases
+        .values()
+        .next()
+        .unwrap()
+        .lease
+        .clone();
+    coordinator.abort_enqueue(&lease_tmp, "test_abort");
+
+    // 2) `🔴 #10`: once `try_stop_if_idle_with` succeeds, `state.stopped` is irreversible!
+    assert!(coordinator.try_stop_if_idle_with("generation-1", || true).is_ok());
+
+    // Simulate a concurrent `enqueue_user_message` thread that had already read
+    // `MemberRuntimeSnapshot::Ready` on `G1` BEFORE `try_stop_if_idle` and now writes
+    // `set_runtime_constraint("lead-1", RuntimeConstraint::Ready)`:
+    let update = coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    assert_eq!(
+        update.slot.runtime_constraint,
+        RuntimeConstraint::SessionStopped,
+        "stale Ready writeback must be clamped to SessionStopped on a retired generation"
+    );
+
+    // Both `lead-1` AND a previously uninitialized dormant teammate slot (`mate-dormant`)
+    // MUST reject `acquire_enqueue` with `Team session stopped for slot:` so
+    // `TeamSessionService::send_message` retries onto generation `G2`!
+    for (slot_id, role) in [
+        ("lead-1", TeamRunTargetRole::Lead),
+        ("mate-dormant", TeamRunTargetRole::Teammate),
+    ] {
+        let err = coordinator
+            .acquire_enqueue(EnqueueRequest {
+                slot_id: slot_id.into(),
+                role,
+                source: WorkSource::UserMessage,
+                binding: CausalBinding::UserVisible,
+            })
+            .expect_err("retired generation must reject acquire_enqueue");
+        assert!(
+            err.to_string().contains("Team session stopped for slot:"),
+            "expected 'Team session stopped for slot:', got: {err}"
+        );
+    }
+}
+
+#[test]
+fn exhausted_delivery_failure_holds_settling_batch_against_idle_stop_until_settled() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+
+    // Exhaust `MAX_MESSAGE_DELIVERY_FAILURES` (3) attempts on the same unread message id:
+    let mut last_batch_id = String::new();
+    for attempt in 1..=3 {
+        enqueue(&coordinator, WorkSource::UserMessage, "exhaust-msg");
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("attempt {attempt} must claim exhaust-msg");
+        };
+        last_batch_id = batch.batch_id.clone();
+        coordinator.mark_started(&batch, &format!("turn-{attempt}"));
+        let failure = coordinator.fail_batch(&batch, "turn_failed");
+        assert_eq!(failure.commit_result, CommitResult::Committed);
+        if attempt < 3 {
+            assert!(failure.exhausted_message_ids.is_empty());
+        } else {
+            assert_eq!(failure.exhausted_message_ids, vec!["exhaust-msg"]);
+        }
+    }
+
+    // `B12`: BEFORE `clear_settling_batch("lead-1", &last_batch_id)` runs (while
+    // `mark_read_batch` and `notify_leader_delivery_exhausted` are still in flight),
+    // `try_stop_if_idle` MUST veto with `SettlingBatch`!
+    assert_eq!(
+        coordinator.try_stop_if_idle("generation-1"),
+        Err(IdleStopBusyReason::SettlingBatch {
+            slot_id: "lead-1".into(),
+            batch_id: last_batch_id.clone(),
+        }),
+        "exhausted delivery awaiting mark_read_batch/leader notice must block idle stop with SettlingBatch (B12)"
+    );
+
+    // Once `finalize_failed_delivery` finishes and calls `clear_settling_batch`, idle stop succeeds!
+    coordinator.clear_settling_batch("lead-1", &last_batch_id);
+
+    // Also verify other terminalizing paths (e.g. `set_runtime_constraint_for_settlement(..., Failed)`
+    // draining a run-bound queued message) hold a coordinator-locked settlement guard until dropped (`B12`):
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::UserMessage,
+            binding: CausalBinding::UserVisible,
+        })
+        .expect("acquire run-bound enqueue");
+    coordinator
+        .commit_enqueue(&lease, Some("msg-fail-settle".into()))
+        .expect("commit");
+    let (update, settle_guard) = coordinator.set_runtime_constraint_for_settlement(
+        "lead-1",
+        RuntimeConstraint::Failed {
+            operation_id: 99,
+            classification: "attach_failed",
+        },
+    );
+    assert_eq!(update.terminal_message_ids, vec!["msg-fail-settle"]);
+    assert!(settle_guard.is_some());
+    assert_eq!(
+        coordinator.try_stop_if_idle("generation-1"),
+        Err(IdleStopBusyReason::SettlingBatch {
+            slot_id: "lead-1".into(),
+            batch_id: "runtime_constraint:lead-1".into(),
+        }),
+        "terminalizing runtime constraint awaiting mark_read_batch must also block idle stop (B12)"
+    );
+    drop(settle_guard);
+    assert!(coordinator.try_stop_if_idle("generation-1").is_ok());
+}
+
+#[test]
+fn per_settlement_tokens_and_remove_slot_preserve_concurrent_settlement_barriers() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    coordinator.set_runtime_constraint("worker-1", RuntimeConstraint::Ready);
+
+    // 1. Seed a settling batch on `worker-1` plus a concurrent `interrupt_batch_for_settlement`
+    //    token on `lead-1`, then call `remove_slot_for_settlement("worker-1")` and drop ONLY
+    //    `remove_slot`'s own guard (`R10`): neither `worker-1`'s `settling_batches` entry nor
+    //    `lead-1`'s interrupt settlement token may be cleared!
+    coordinator.set_settling_batch_id("worker-1", Some("batch-worker-inflight".into()));
+
+    let lead_lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::UserMessage,
+            binding: CausalBinding::UserVisible,
+        })
+        .expect("acquire lead");
+    coordinator
+        .commit_enqueue(&lead_lease, Some("msg-lead-1".into()))
+        .expect("commit lead");
+    let ReconcileDecision::Claim(lead_batch) = coordinator.next("lead-1") else {
+        panic!("expected lead claim");
+    };
+    let (interrupt_res, interrupt_guard) = coordinator.interrupt_batch_for_settlement(
+        &lead_batch,
+        Some("supersede".into()),
+        "msg-lead-replacement".into(),
+    );
+    assert_eq!(interrupt_res.commit_result, CommitResult::Committed);
+    assert!(interrupt_guard.is_some());
+
+    let (_remove_res, remove_guard) = coordinator.remove_slot_for_settlement("worker-1");
+    assert!(remove_guard.is_some());
+    drop(remove_guard);
+
+    assert_eq!(
+        coordinator.try_stop_if_idle("generation-1"),
+        Err(IdleStopBusyReason::SettlingBatch {
+            slot_id: "lead-1".into(),
+            batch_id: lead_batch.batch_id.clone(),
+        }),
+        "dropping remove_slot guard must not release sibling interrupt settlement token (R10)"
+    );
+
+    // 2. Overlap `cancel_run_for_settlement` while `worker-1`'s `settling_batches` is still active:
+    let cancel_lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::UserMessage,
+            binding: CausalBinding::UserVisible,
+        })
+        .expect("acquire second lead run");
+    let run_id = cancel_lease.team_run_id.clone().expect("run bound");
+    coordinator
+        .commit_enqueue(&cancel_lease, Some("msg-lead-2".into()))
+        .expect("commit second lead");
+    let (cancel_res, cancel_guard) = coordinator.cancel_run_for_settlement(&run_id);
+    assert_eq!(cancel_res.terminal_message_ids, vec!["msg-lead-2"]);
+    assert!(cancel_guard.is_some());
+
+    drop(interrupt_guard);
+    assert_eq!(
+        coordinator.try_stop_if_idle("generation-1"),
+        Err(IdleStopBusyReason::SettlingBatch {
+            slot_id: "*".into(),
+            batch_id: format!("cancel_run:{run_id}"),
+        }),
+        "cancel_run token must remain active until its notifications finish (R10)"
+    );
+
+    drop(cancel_guard);
+    assert_eq!(
+        coordinator.try_stop_if_idle("generation-1"),
+        Err(IdleStopBusyReason::SettlingBatch {
+            slot_id: "worker-1".into(),
+            batch_id: "batch-worker-inflight".into(),
+        }),
+        "remove_slot must never wipe an already-in-flight settling_batches entry on that slot (R10)"
+    );
+
+    coordinator.clear_settling_batch("worker-1", "batch-worker-inflight");
+    let _ = coordinator.take_interrupt_metadata(&lead_batch.batch_id);
+    assert!(
+        coordinator.try_stop_if_idle("generation-1").is_ok(),
+        "idle stop succeeds once every independent settlement token and settling batch has drained"
+    );
+}
+
+#[test]
+fn leader_idle_reset_blocked_by_teammate_queue_and_active_turn() {
+    let coordinator = coordinator();
+    let agents = serde_json::from_value::<Vec<crate::types::TeamAgent>>(serde_json::json!([
+        {"slot_id":"lead","name":"Lead","role":"lead","conversation_id":"a","backend":"claude"},
+        {"slot_id":"worker","name":"Worker","role":"teammate","conversation_id":"b","backend":"codex"}
+    ]))
+    .unwrap();
+    coordinator.set_runtime_constraint("worker", RuntimeConstraint::Ready);
+    assert!(!coordinator.busy_for_idle_reset(&agents, None));
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "worker".into(),
+            role: TeamRunTargetRole::Teammate,
+            source: WorkSource::McpSendMessage,
+            binding: CausalBinding::Background,
+        })
+        .unwrap();
+    assert!(coordinator.busy_for_idle_reset(&agents, None));
+    coordinator.commit_enqueue(&lease, Some("queued".into())).unwrap();
+    assert!(coordinator.busy_for_idle_reset(&agents, None));
+    let ReconcileDecision::Claim(batch) = coordinator.next("worker") else {
+        panic!("missing worker batch")
+    };
+    coordinator.mark_started(&batch, "turn");
+    assert!(coordinator.busy_for_idle_reset(&agents, None));
+}
+
+#[test]
+fn cross_team_notice_is_claimed_without_mailbox_not_settled_as_signal() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::CrossTeam,
+            binding: CausalBinding::SystemInitiated { inherit_from: None },
+        })
+        .unwrap();
+    coordinator.commit_cross_team(&lease, "notice-1".into()).unwrap();
+    let decision = coordinator.next("lead-1");
+    let ReconcileDecision::Claim(batch) = decision else {
+        panic!("cross-team notice incorrectly settled: {decision:?}")
+    };
+    assert!(batch.mailbox_message_ids.is_empty());
+    assert_eq!(batch.cross_team_notice_id.as_deref(), Some("notice-1"));
+}
+
+#[test]
+fn cross_team_neither_resumes_paused_slot_nor_merges_with_directed_work() {
+    let c = coordinator();
+    c.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&c, WorkSource::McpSendMessage, "first");
+    let ReconcileDecision::Claim(first) = c.next("lead-1") else {
+        panic!()
+    };
+    c.mark_started(&first, "busy");
+    let request = EnqueueRequest {
+        slot_id: "lead-1".into(),
+        role: TeamRunTargetRole::Lead,
+        source: WorkSource::CrossTeam,
+        binding: CausalBinding::SystemInitiated { inherit_from: None },
+    };
+    assert!(c.acquire_enqueue(request.clone()).is_err());
+    assert_eq!(c.next("lead-1"), ReconcileDecision::WaitingForCompletion);
+    let c = coordinator();
+    c.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let lease = c.acquire_enqueue(request.clone()).unwrap();
+    enqueue(&c, WorkSource::McpSendMessage, "racing");
+    let ReconcileDecision::Claim(first) = c.next("lead-1") else {
+        panic!()
+    };
+    c.mark_started(&first, "busy");
+    let commit = c.commit_cross_team(&lease, "notice-2".into()).unwrap();
+    assert_eq!(commit.disposition, EnqueueDisposition::Queued);
+    assert_eq!(c.next("lead-1"), ReconcileDecision::WaitingForCompletion);
+    assert_eq!(
+        c.complete_signals("lead-1", &[commit.intent_id]),
+        CommitResult::Rejected
+    );
+
+    let c = coordinator();
+    c.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    let lease = c.acquire_enqueue(request).unwrap();
+    let commit = c.commit_cross_team(&lease, "notice-2".into()).unwrap();
+    assert_eq!(commit.disposition, EnqueueDisposition::Accepted);
+    enqueue(&c, WorkSource::McpSendMessage, "after");
+    assert_eq!(
+        c.complete_signals("lead-1", &[commit.intent_id]),
+        CommitResult::Rejected
+    );
+    let ReconcileDecision::Claim(b) = c.next("lead-1") else {
+        panic!()
+    };
+    assert_eq!(b.cross_team_notice_id.as_deref(), Some("notice-2"));
+    assert!(b.mailbox_message_ids.is_empty());
+    assert!(!WorkSource::CrossTeam.resumes_paused_slot());
+    assert!(!WorkSource::CrossTeam.requires_mailbox_message());
+    assert_eq!(WorkSource::CrossTeam.priority(), WorkPriority::Directed);
 }

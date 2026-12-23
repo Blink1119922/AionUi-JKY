@@ -1,7 +1,9 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use fs2::FileExt;
 use sqlx::migrate::Migrator;
@@ -48,6 +50,7 @@ pub fn latest_known_migration_version() -> Option<i64> {
 #[derive(Clone, Debug)]
 pub struct Database {
     pool: SqlitePool,
+    write_gate: Arc<Semaphore>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +95,18 @@ impl std::error::Error for DatabaseInitError {
 }
 
 impl Database {
+    fn new(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            write_gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Shared by all stream writers on this pool. Queue before checking out a connection.
+    pub fn write_gate(&self) -> Arc<Semaphore> {
+        self.write_gate.clone()
+    }
+
     /// Returns a reference to the underlying connection pool.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -191,7 +206,7 @@ pub async fn init_database_memory() -> Result<Database, DbError> {
     ensure_system_user(&pool).await?;
 
     info!("In-memory database initialized");
-    Ok(Database { pool })
+    Ok(Database::new(pool))
 }
 
 /// Copy the legacy `aionui.db` to the new target path if the target does not exist.
@@ -307,7 +322,7 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
         .map_err(|e| DatabaseInitError::new("database.seed", e))?;
 
     info!("Database initialized at {}", path.display());
-    Ok(Database { pool })
+    Ok(Database::new(pool))
 }
 
 /// Path of the cross-process advisory lock file used to serialize concurrent
@@ -426,7 +441,28 @@ async fn run_migrations_staged(pool: &SqlitePool) -> Result<(), DatabaseInitErro
         .execute(&mut *conn)
         .await
         .map_err(|e| DatabaseInitError::new("database.migration", DbError::Query(e)))?;
-    result
+    result?;
+
+    // This data-only cleanup must not advance the schema version: v0.2.2
+    // must still be able to open the database if the application is rolled back.
+    sqlx::query(
+        "UPDATE conversations
+         SET extra = json_remove(extra, '$.team_mcp_stdio_config.token',
+                                 '$.team_mcp_stdio_config.auth_token',
+                                 '$.team_mcp_stdio_config.authToken',
+                                 '$.legacy_team_mcp_stdio_config', '$.teamMcpStdioConfig')
+         WHERE CASE WHEN json_valid(extra) THEN
+             json_type(extra, '$.team_mcp_stdio_config.token') IS NOT NULL
+             OR json_type(extra, '$.team_mcp_stdio_config.auth_token') IS NOT NULL
+             OR json_type(extra, '$.team_mcp_stdio_config.authToken') IS NOT NULL
+             OR json_type(extra, '$.legacy_team_mcp_stdio_config') IS NOT NULL
+             OR json_type(extra, '$.teamMcpStdioConfig') IS NOT NULL
+         ELSE 0 END",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| DatabaseInitError::new("database.team_mcp_cleanup", DbError::Query(e)))?;
+    Ok(())
 }
 
 /// Run sqlx migrations with one retry on `_sqlx_migrations` UNIQUE conflict.
@@ -818,6 +854,63 @@ mod tests {
         .unwrap();
 
         assert_eq!(fk_table, "conversations");
+    }
+
+    #[tokio::test]
+    async fn startup_removes_legacy_team_credentials_without_advancing_migration_version() {
+        assert_eq!(latest_known_migration_version(), Some(43));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("team-cleanup.db");
+        let initial = init_database(&path).await.unwrap();
+        let dirty = serde_json::json!({
+            "teamId": "team-fixture",
+            "team_mcp_stdio_config": {
+                "team_id": "team-fixture",
+                "slot_id": "lead",
+                "port": 9000,
+                "binary_path": "aioncore",
+                "token": "SYNTHETIC_OLD_SEAT_CREDENTIAL",
+                "auth_token": "SYNTHETIC_OLD_AUTH_TOKEN",
+                "authToken": "SYNTHETIC_OLD_CAMEL_AUTH_TOKEN",
+            },
+            "teamMcpStdioConfig": {"token": "SYNTHETIC_COMPAT_SEAT_CREDENTIAL"},
+            "legacy_team_mcp_stdio_config": {"token": "SYNTHETIC_LEGACY_SEAT_CREDENTIAL"},
+            "unrelated": "keep",
+        });
+        sqlx::query(
+            "INSERT INTO conversations (id, user_id, name, type, extra, created_at, updated_at)
+             VALUES ('team-fixture-lead', 'system_default_user', 'Lead', 'acp', ?, 1, 1)",
+        )
+        .bind(dirty.to_string())
+        .execute(initial.pool())
+        .await
+        .unwrap();
+        initial.close().await;
+
+        let expected = serde_json::json!({
+            "teamId": "team-fixture",
+            "team_mcp_stdio_config": {
+                "team_id": "team-fixture",
+                "slot_id": "lead",
+                "port": 9000,
+                "binary_path": "aioncore",
+            },
+            "unrelated": "keep",
+        });
+        for _ in 0..2 {
+            let reopened = init_database(&path).await.unwrap();
+            let extra: String = sqlx::query_scalar("SELECT extra FROM conversations WHERE id = 'team-fixture-lead'")
+                .fetch_one(reopened.pool())
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&extra).unwrap(), expected);
+            let latest: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+                .fetch_one(reopened.pool())
+                .await
+                .unwrap();
+            assert_eq!(latest, Some(43));
+            reopened.close().await;
+        }
     }
 
     #[test]

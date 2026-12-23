@@ -4,6 +4,35 @@ use aionui_api_types::TeamContextResetAvailability;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TeamError {
+    #[error("This driver does not support in-place team switching")]
+    DriverUnsupported,
+    #[error("The slot needs to be interrupted before switching drivers")]
+    DriverSwitchBusy,
+    #[error("Driver switch failed; original binding restored")]
+    DriverSwitchRolledBack,
+    #[error("Context reset rejected ({0})")]
+    ContextResetRejected(aionui_api_types::ContextResetDiagnostic),
+
+    #[error("A context reset or handoff operation is in progress")]
+    ContextResetInFlight,
+
+    #[error("Team context reset could not finish")]
+    ContextResetInterrupted,
+    #[error(transparent)]
+    ContextOwnerRequired(#[from] aionui_auth::ContextOwnerRequired),
+
+    #[error("No matching handoff is awaiting recovery")]
+    ContextHandoffUnavailable,
+
+    #[error("Select an existing teammate who is not being removed")]
+    DeputyTargetInvalid,
+
+    #[error("The teammate must finish resetting context before becoming deputy")]
+    DeputyTargetAwaitingReset,
+
+    #[error("A team management tool cannot target its caller")]
+    ToolSelfTargetForbidden,
+
     #[error("Team not found: {0}")]
     TeamNotFound(String),
 
@@ -16,8 +45,14 @@ pub enum TeamError {
     #[error("Invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("{0}")]
+    ModelNotFound(String),
+
     #[error("Leader-only action: {0}")]
     LeaderOnly(String),
+
+    #[error("Team seat credential revoked")]
+    SeatCredentialRevoked,
 
     #[error("Forbidden: {0}")]
     Forbidden(String),
@@ -27,6 +62,13 @@ pub enum TeamError {
 
     #[error("Blocked task not found: {0}")]
     BlockedTaskNotFound(String),
+
+    #[error("{message}")]
+    ReviewGuardRejected {
+        code: &'static str,
+        message: String,
+        details: Option<Value>,
+    },
 
     #[error("Backend not allowed: {0}")]
     BackendNotAllowed(String),

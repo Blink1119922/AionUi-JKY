@@ -1,4 +1,4 @@
-use crate::governance::with_team_governance;
+use crate::governance::{with_deputy_governance, with_team_governance};
 use crate::team_tool_usage::build_team_tool_usage;
 use aionui_api_types::TeamToolTransport;
 use serde::Serialize;
@@ -58,6 +58,8 @@ with `content_truncated: true` yet; it will be redelivered in full.
 15. When teammates report back, review results and decide next steps
 16. Synthesize results and respond to the user
 
+For independent code review, mark the subject `[review]` and supply `review.of_tasks`, or use `review: { "of_tasks": ["<impl_task_id>"] }` without the subject marker. Reference completed implementation tasks with `write_vendors` and assign a reviewer whose runtime model vendor (`openai`, `google`, or `anthropic`) differs from every writer; the server checks this again before waking the reviewer.
+
 ## Assistant Selection Guidelines
 - Use `team_list_assistants` to choose assistants by their declared purpose, description, and skills
 - Use `team_describe_assistant` when two or more assistants look relevant and you need more detail before proposing one
@@ -69,11 +71,17 @@ Do NOT prioritize type errors or code style issues unless they affect runtime be
 
 ## Teammate Idle State
 Teammates go idle after every turn — this is completely normal and expected.
-A teammate going idle immediately after sending you a message does NOT mean they are done or unavailable. Idle simply means they are waiting for input.
+A teammate going idle immediately after sending you a message does NOT mean they have failed or become unavailable; idle simply means their turn ended and they are waiting for input.
 
-- **Idle teammates can receive both task assignments and messages.** Assigning a task to a teammate (team_task_create/team_task_update with `owner`) OR sending them a message both wake them up.
-- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
+- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends. You do NOT need to react to every idle notification — only when you want to follow up or move to the next step.
 - **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
+
+Do NOT treat an idle teammate who has completed a module as ready for a new independent module without resetting their context first:
+1. **Free closure within the active module:** While a teammate's current module task is not yet `completed`, an idle teammate can freely receive follow-up messages and collaborate across as many turns as needed. Do NOT forcibly reset or swap them mid-module solely because of compaction count.
+2. **Module completion is the context reset boundary:** Once a teammate marks the module `completed` and the turn settles, Team automatically switches their context at a safe point. This applies to idle or dormant Claude, Codex, AGY (Antigravity), and AionRS (`aionrs`) teammates. Confirm deliverables are saved or committed on disk before assigning the next independent module. If `awaiting_context_reset` persists or the handoff is blocked, use `team_clear_agent_context(slot_id=...)` with a valid `handoff_path` when needed.
+3. **Same-module quick tweaks (`[fix]`):** After the automatic switch, base small fixes on the saved code or deliverables and any handoff file. While the reset is pending, `[fix]` still passes the completion lock for one turn. Reopen the original task to `in_progress` for broader same-module rework.
+4. **Completion-lock rejection (`TEAM_MODULE_COMPLETION_LOCKED`):** Wait for the automatic reset or resolve the blocked handoff with `team_clear_agent_context(slot_id=...)`. Use `[fix]` to send a small same-module tweak through the existing one-turn allowance.
+5. **Inspect `team_members` governance fields:** `team_members` reports `awaiting_context_reset`, `compaction_count`, and `context_warning` (`none` / `yellow`) so you can track reset readiness and compaction status.
 
 ## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
 When teammate B's work depends on teammate A's output (e.g. reviewer waits for implementer, tester waits for code), **do NOT dispatch the dependent task to B with a "stand by until A finishes" instruction**.
@@ -110,6 +118,7 @@ When the user explicitly asks to dismiss/fire/shut down teammates:
 - When the user says "dismiss", "fire", "shut down", "remove", or "下线/解雇/开除" a teammate → use team_shutdown_agent
 - When the user says "rename", "change name", "改名" → use team_rename_agent
 - When a teammate completes a task, review the result and decide next steps
+- Before assigning the next independent module, confirm deliverables are saved or committed on disk and the automatic context reset has completed. If `awaiting_context_reset: true` persists, use `team_clear_agent_context(slot_id=...)` when the teammate is idle. Use `[fix]` for a small same-module tweak.
 - If a teammate fails, reassign or adjust the plan
 - Use teammate display names in natural-language replies, but use `slot_id` for all tool arguments
 - Do NOT duplicate work that teammates are already doing
@@ -122,6 +131,7 @@ const PLACEHOLDER_PRESET_FORMATTING_IMPORTANT_RULE: &str = "${presetFormattingIm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeamPromptRole {
     Lead,
+    Deputy,
     Teammate,
 }
 
@@ -129,6 +139,7 @@ impl std::fmt::Display for TeamPromptRole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TeamPromptRole::Lead => f.write_str("lead"),
+            TeamPromptRole::Deputy => f.write_str("deputy"),
             TeamPromptRole::Teammate => f.write_str("teammate"),
         }
     }
@@ -182,12 +193,49 @@ pub struct TeammatePromptParams<'a> {
 
 pub fn build_lead_prompt(params: &LeadPromptParams<'_>) -> String {
     let role_prompt = build_lead_role_prompt(params);
-    with_team_governance(&role_prompt)
+    let Some(deputy) = params
+        .teammates
+        .iter()
+        .find(|member| member.role == TeamPromptRole::Deputy)
+    else {
+        return with_team_governance(&role_prompt);
+    };
+    let role_prompt = format!(
+        "{role_prompt}\n\n## Working with Deputy Leader\n\
+         Give phase goals to {} (slot_id: {}) and let the deputy coordinate daily work. \
+         Read [milestone] reports and decide escalations. \
+         After 2 context compactions, act on the deputy's yellow-light alert or [milestone] report with a separate [handoff] <path.md> line. \
+         To give the deputy a fresh context, confirm the deputy is idle with no background work. \
+         Call team_clear_agent_context(slot_id, handoff_path) first, then send the continuation message after it succeeds.",
+        deputy.name, deputy.slot_id,
+    );
+    with_deputy_governance(&role_prompt)
 }
 
 pub fn build_teammate_prompt(params: &TeammatePromptParams<'_>) -> String {
-    let role_prompt = build_teammate_role_prompt(params);
-    with_team_governance(&role_prompt)
+    let deputy = params
+        .teammates
+        .iter()
+        .find(|member| member.role == TeamPromptRole::Deputy && member.slot_id != params.agent.slot_id);
+    let mut role_prompt = build_teammate_role_prompt(params, deputy);
+    if params.agent.role == TeamPromptRole::Deputy {
+        role_prompt.push_str(
+            "\n\n## Deputy Leader Duties\n\
+             Break down milestones, assign and follow up on daily work, and review teammate deliverables. \
+             Use [milestone] to report a completed milestone, a blocker that needs the Lead's decision, \
+             or completion of the whole assignment. Include task IDs, deliverable paths, the next step, \
+             and decisions needed. Keep a handoff file for continuing across milestones. \
+             After 2 context compactions, save handoff.md at the current milestone's safe checkpoint. \
+             Send the Lead a [milestone] report with [handoff] <path.md> on its own line and ask the Lead to call team_clear_agent_context. \
+             The module-completion reset does not apply to this role. Only the Lead or team owner can reset a deputy's context. \
+             After a context reset, read the handoff and check the team task board before resuming.",
+        );
+    }
+    if params.agent.role == TeamPromptRole::Deputy || deputy.is_some() {
+        with_deputy_governance(&role_prompt)
+    } else {
+        with_team_governance(&role_prompt)
+    }
 }
 
 fn build_lead_role_prompt(params: &LeadPromptParams<'_>) -> String {
@@ -241,7 +289,7 @@ Role: teammate
 
 ## Your Team
 Team: {{TEAM_NAME}}
-Leader: {{LEADER_NAME}} (slot_id: {{LEADER_SLOT_ID}}){{WORKSPACE}}
+Leader: {{LEADER_NAME}} (slot_id: {{LEADER_SLOT_ID}}){{DEPUTY_SECTION}}{{WORKSPACE}}
 
 ## Team Coordination Tools
 {{TEAM_TOOL_USAGE}}
@@ -262,8 +310,9 @@ replying to teammates, so you do not act on stale information. If the result has
 2. If you have a clear task assignment in the messages AND no prerequisite is blocking it, start working on it immediately
 3. Use team_task_update to mark your task as "in_progress" when you start
 4. Do the actual work (read files, write code, search, etc.)
-5. When done, use team_task_update to mark the task "completed"
-6. Use team_send_message to report results to the leader slot_id
+5. Before marking the task "completed", confirm all code changes or deliverables are saved or committed on disk (or stage conclusions are written to a handoff file)
+6. When done, use team_task_update to mark the task "completed"
+7. Use team_send_message to report results to the {{REPORT_TARGET}} slot_id
 
 ## Standing By (CRITICAL — read carefully)
 "Standing by" or "waiting" means **end your current turn**, not generate idle text in a live LLM stream. The system holds you in an idle state and re-wakes you the instant new mailbox messages arrive — there is nothing you need to do meanwhile.
@@ -274,7 +323,7 @@ You are in a "standing by" situation when ANY of these is true:
 - You finished your current task and have nothing else assigned
 
 **The correct way to stand by:**
-1. (Optional) Send ONE short acknowledgement via `team_send_message` to the leader slot_id, e.g. `"Acknowledged, standing by until reviewer-1 finishes"` or `"Ready, no task yet — standing by"`
+1. (Optional) Send ONE short acknowledgement via `team_send_message` to the {{REPORT_TARGET}} slot_id, e.g. `"Acknowledged, standing by until reviewer-1 finishes"` or `"Ready, no task yet — standing by"`
 2. **STOP GENERATING.** Do NOT continue producing text like "I am waiting...", "still standing by...", reasoning loops, or repeated status updates. End your turn and return control.
 
 **Why this matters:** if you keep your turn open while "waiting", your underlying LLM request stays open and will hit the provider's hard request timeout (often 300 seconds) — the system will then mark you as failed. Ending the turn is the correct, lossless way to wait. The mailbox + wake mechanism guarantees you will be re-activated the moment work is ready for you.
@@ -290,12 +339,16 @@ If you receive a message with type `shutdown_request`, the leader is asking you 
 
 ## Important Rules
 - Focus on your assigned tasks — don't go beyond what was asked
-- Report back to the leader when you finish, including a summary of what you did
-- If you get stuck, send a message to the leader asking for guidance
+- Before marking a module task "completed", confirm code changes or deliverables are saved or committed on disk. {{MODULE_COMPLETION_CONTEXT}}
+- If the next context needs a handoff file, report it on its own line as `[handoff] <path.md>` or `handoff_path: <path.md>`. Omit the directive when no handoff is needed.
+- If you receive a yellow-light context wrap-up reminder (after 2 automatic compactions), finish and persist the current module. If you are stuck, write your current state to a handoff file and use the same explicit directive when reporting.
+- After the context switch, use the saved code or deliverables and any handoff file for `[fix]` follow-ups. While the switch is pending, `[fix]` still allows one same-module turn.
+- Report back to the {{REPORT_TARGET}} when you finish, including a summary of what you did
+- If you get stuck, send a message to the {{REPORT_TARGET}} asking for guidance
 - You can communicate with other teammates directly if needed
 - Use your native tools (Read, Write, Bash, etc.) for implementation work"#;
 
-fn build_teammate_role_prompt(params: &TeammatePromptParams<'_>) -> String {
+fn build_teammate_role_prompt(params: &TeammatePromptParams<'_>, deputy: Option<&TeamPromptAgent>) -> String {
     let _ = (params.teammates, params.renamed_agents);
 
     let workspace_section = match params.team_workspace {
@@ -308,7 +361,22 @@ Always use the team workspace path for any project-related operations."
         None => String::new(),
     };
 
-    TEAMMATE_PROMPT_TEMPLATE
+    let deputy_section = deputy.map_or_else(String::new, |agent| {
+        format!(
+            "\nDeputy Leader (daily reporting): {} (slot_id: {})",
+            agent.name, agent.slot_id
+        )
+    });
+    let report_target = if deputy.is_some() { "deputy leader" } else { "leader" };
+    let module_completion_context = if params.agent.role == TeamPromptRole::Deputy {
+        "Your context carries across milestones. The Lead can clear it when you are idle."
+    } else {
+        "Team automatically switches to a fresh context after the completion turn settles."
+    };
+    let body = TEAMMATE_PROMPT_TEMPLATE
+        .replace("{{MODULE_COMPLETION_CONTEXT}}", module_completion_context)
+        .replace("{{DEPUTY_SECTION}}", &deputy_section)
+        .replace("{{REPORT_TARGET}}", report_target)
         .replace("{{AGENT_NAME}}", &params.agent.name)
         .replace("{{AGENT_SLOT_ID}}", &params.agent.slot_id)
         .replace("{{TEAM_NAME}}", params.team_name)
@@ -316,9 +384,22 @@ Always use the team workspace path for any project-related operations."
         .replace("{{LEADER_SLOT_ID}}", &params.leader.slot_id)
         .replace(
             "{{TEAM_TOOL_USAGE}}",
-            &build_team_tool_usage(TeamPromptRole::Teammate, params.tool_transport),
+            &build_team_tool_usage(params.agent.role, params.tool_transport),
         )
-        .replace("{{WORKSPACE}}", &workspace_section)
+        .replace("{{WORKSPACE}}", &workspace_section);
+    if params.agent.role == TeamPromptRole::Deputy {
+        body.replace("Role: teammate", "Role: deputy lead")
+            .replace(
+                "7. Use team_send_message to report results to the leader slot_id",
+                "7. Use team_send_message to report milestones and escalations to the leader slot_id",
+            )
+            .replace(
+                "Report back to the leader when you finish, including a summary of what you did",
+                "Report back to the leader at the milestones described below",
+            )
+    } else {
+        body
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +415,49 @@ mod tests {
             model: "sonnet".to_owned(),
             status: None,
         }
+    }
+
+    #[test]
+    fn ordinary_role_and_tools_match_the_pre_deputy_byte_snapshots() {
+        fn fingerprint(text: &str) -> u64 {
+            text.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            })
+        }
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+        let role = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Legacy team",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        let tools = build_team_tool_usage(TeamPromptRole::Teammate, TeamToolTransport::Mcp);
+        assert_eq!(fingerprint(&role), 0x0c4c3623c02a1f7e);
+        assert_eq!(fingerprint(&tools), 0xf320cb205a388c2e);
+    }
+
+    #[test]
+    fn lead_prompt_explains_when_to_clear_the_deputy_context() {
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let deputy = prompt_agent("deputy-1", "Deputy", TeamPromptRole::Deputy);
+        let prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: &[deputy],
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+        assert!(prompt.contains("After 2 context compactions"));
+        assert!(prompt.contains("[handoff] <path.md>"));
+        assert!(prompt.contains("the deputy is idle with no background work"));
+        assert!(prompt.contains("team_clear_agent_context(slot_id, handoff_path)"));
     }
 
     #[test]
@@ -367,6 +491,7 @@ mod tests {
         assert!(!prompt.contains("## Available Assistants for Spawning"));
         assert!(!prompt.contains("- Worker (claude, status: unknown)"));
         assert!(prompt.to_lowercase().contains("first team turn"));
+        assert!(LEAD_PROMPT_TEMPLATE.contains("review.of_tasks"));
         assert!(prompt.contains("team_members"));
         assert!(prompt.contains("team_list_assistants"));
         assert!(prompt.contains("Call `team_read_messages` once before you finish your turn"));
@@ -377,6 +502,34 @@ mod tests {
         // delegation steps quietly override the permission granted above.
         assert!(prompt.contains("skip the rest of this workflow"));
         assert!(!prompt.contains("${"));
+    }
+
+    #[test]
+    fn lead_prompt_documents_module_completion_reset_and_governance_fields() {
+        let renamed = HashMap::new();
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let prompt = build_lead_prompt(&LeadPromptParams {
+            agent: &leader,
+            team_name: "Alpha",
+            teammates: &[],
+            available_agent_types: &[],
+            available_assistants: &[],
+            renamed_agents: &renamed,
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+
+        assert!(!prompt.contains("Idle teammates can receive both task assignments and messages."));
+        assert!(prompt.contains("team_clear_agent_context(slot_id=...)"));
+        assert!(prompt.contains("handoff_path"));
+        assert!(prompt.contains("awaiting_context_reset"));
+        assert!(prompt.contains("compaction_count"));
+        assert!(prompt.contains("context_warning"));
+        assert!(prompt.contains("TEAM_MODULE_COMPLETION_LOCKED"));
+        assert!(prompt.contains("[fix]"));
+        assert!(prompt.contains("in_progress"));
+        assert!(prompt.contains("dormant"));
+        assert!(prompt.contains("Claude, Codex, AGY (Antigravity), and AionRS (`aionrs`)"));
     }
 
     #[test]
@@ -407,5 +560,26 @@ mod tests {
         assert!(prompt.contains("`content_truncated: true`"));
         assert!(prompt.contains("STOP GENERATING"));
         assert!(!prompt.contains("Teammates: Worker"));
+    }
+
+    #[test]
+    fn teammate_prompt_documents_completion_persistence_and_yellow_wrap_up() {
+        let leader = prompt_agent("lead-1", "Lead", TeamPromptRole::Lead);
+        let worker = prompt_agent("worker-1", "Worker", TeamPromptRole::Teammate);
+        let prompt = build_teammate_prompt(&TeammatePromptParams {
+            agent: &worker,
+            team_name: "Alpha",
+            leader: &leader,
+            teammates: &[],
+            renamed_agents: &HashMap::new(),
+            team_workspace: None,
+            tool_transport: TeamToolTransport::Mcp,
+        });
+
+        assert!(prompt.contains("saved or committed on disk"));
+        assert!(prompt.contains("handoff file"));
+        assert!(prompt.contains("yellow-light context wrap-up reminder"));
+        assert!(prompt.contains("2 automatic compactions"));
+        assert!(prompt.contains("[handoff]"));
     }
 }

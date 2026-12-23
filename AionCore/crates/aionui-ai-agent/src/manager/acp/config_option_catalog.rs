@@ -59,7 +59,9 @@ pub(crate) fn merge_config_options(
             .iter_mut()
             .find(|existing| existing.id.to_string() == incoming_id)
         {
-            *existing = option;
+            if !is_empty_catalog_selector(&option) || is_empty_catalog_selector(existing) {
+                *existing = option;
+            }
         } else {
             merged.push(option);
         }
@@ -67,11 +69,47 @@ pub(crate) fn merge_config_options(
     merged
 }
 
+fn is_empty_catalog_selector(option: &SessionConfigOption) -> bool {
+    let id = option.id.to_string();
+    let catalog_axis = matches!(
+        option.category.as_ref(),
+        Some(SessionConfigOptionCategory::Mode | SessionConfigOptionCategory::Model)
+    ) || matches!(id.as_str(), "mode" | "modes" | "model" | "models");
+    catalog_axis
+        && matches!(&option.kind, SessionConfigKind::Select(select) if flatten_select_options(&select.options).is_empty())
+}
+
 pub(crate) fn merge_config_option_values(existing: Option<&Value>, incoming: &Value) -> Option<Value> {
     let incoming_options = extract_config_options_from_value(incoming)?;
     let existing_options = existing.and_then(extract_config_options_from_value);
     let merged_options = merge_config_options(existing_options.as_deref(), incoming_options);
     Some(config_options_value_like(incoming, merged_options))
+}
+
+/// Filter individual `SessionConfigOption` entries inside an incoming `config_options` payload (`R13`).
+/// Returns `None` if a decodable non-empty option list becomes empty after filtering so the caller
+/// leaves `config_options` untouched rather than wiping unrelated options.
+pub(crate) fn filter_config_option_entries(
+    value: &Value,
+    mut allow: impl FnMut(&SessionConfigOption, bool, bool) -> bool,
+) -> Option<Value> {
+    let options = extract_config_options_from_value(value)?;
+    let was_non_empty = !options.is_empty();
+    let retained: Vec<SessionConfigOption> = options
+        .into_iter()
+        .filter(|opt| {
+            let id = opt.id.to_string();
+            let is_mode = opt.category.as_ref() == Some(&SessionConfigOptionCategory::Mode)
+                || matches!(id.as_str(), "mode" | "modes");
+            let is_model = opt.category.as_ref() == Some(&SessionConfigOptionCategory::Model)
+                || matches!(id.as_str(), "model" | "models");
+            allow(opt, is_mode, is_model)
+        })
+        .collect();
+    if was_non_empty && retained.is_empty() {
+        return None;
+    }
+    Some(config_options_value_like(value, retained))
 }
 
 fn config_options_value_like(template: &Value, options: Vec<SessionConfigOption>) -> Value {

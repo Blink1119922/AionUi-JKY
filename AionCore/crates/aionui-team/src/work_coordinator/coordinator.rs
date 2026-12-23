@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use aionui_ai_agent::handoff_guard::VerifiedHandoffFile;
 use aionui_api_types::TeamRunTargetRole;
-use aionui_common::{generate_id, now_ms};
+use aionui_common::{DeliveryAttemptOutcome, generate_id, now_ms};
 use tracing::{debug, info, warn};
 
 use super::model::*;
@@ -22,6 +23,12 @@ pub(super) struct ActiveBatch {
     pub(super) started_at_ms: Option<aionui_common::TimestampMs>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ActiveSettlement {
+    pub(super) slot_id: Option<String>,
+    pub(super) label: String,
+}
+
 #[derive(Debug)]
 pub(super) struct SlotState {
     pub(super) role: TeamRunTargetRole,
@@ -31,12 +38,20 @@ pub(super) struct SlotState {
     pub(super) directed: VecDeque<String>,
     pub(super) background: VecDeque<String>,
     pub(super) active: Option<ActiveBatch>,
+    /// Per-batch reference-counted settling set (`R1` / `R6` / `B12` / `R10`).
+    /// Never wiped by `remove_slot` so an in-flight batch settlement on a removed
+    /// or overlapping slot stays visible to `try_stop_if_idle` until its own owner clears it.
+    pub(super) settling_batches: BTreeMap<String, usize>,
+    /// Independent of the runtime projection, which may be Ready before handoff.
+    context_reset: Option<ContextResetGate>,
+    runtime_restart: Option<u64>,
     pub(super) paused: bool,
     pub(super) runtime_constraint: RuntimeConstraint,
     known_unread_message_ids: HashSet<String>,
     delivery_failure_counts: HashMap<String, u8>,
     applied_mcp_fingerprint: Option<String>,
     pending_mcp_fingerprint: Option<String>,
+    pending_team_tools_refresh: bool,
     mcp_refresh_in_progress: bool,
     removed: bool,
 }
@@ -50,12 +65,16 @@ impl SlotState {
             directed: VecDeque::new(),
             background: VecDeque::new(),
             active: None,
+            settling_batches: BTreeMap::new(),
+            context_reset: None,
+            runtime_restart: None,
             paused: false,
             runtime_constraint: RuntimeConstraint::Starting { operation_id: 0 },
             known_unread_message_ids: HashSet::new(),
             delivery_failure_counts: HashMap::new(),
             applied_mcp_fingerprint: None,
             pending_mcp_fingerprint: None,
+            pending_team_tools_refresh: false,
             mcp_refresh_in_progress: false,
             removed: false,
         }
@@ -99,6 +118,13 @@ impl SlotState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ContextResetGate {
+    pub(crate) request_id: String,
+    pub(crate) handoff: Option<Arc<VerifiedHandoffFile>>,
+    pub(crate) _anchor_pin: Option<aionui_db::AcpHandoffAnchorPin>,
+}
+
 #[derive(Default)]
 pub(super) struct CoordinatorState {
     pub(super) slots: BTreeMap<String, SlotState>,
@@ -106,13 +132,56 @@ pub(super) struct CoordinatorState {
     pub(super) enqueue_leases: HashMap<String, EnqueueLeaseRecord>,
     interrupted_batches: HashMap<String, BatchInterruptMetadata>,
     next_operation_id: u64,
+    /// Irreversible session-stopped latch (`🔴 #10`): set under the coordinator lock
+    /// by `stop()` and `try_stop_if_idle_with(...)` so no concurrent caller (even one
+    /// writing back a stale `RuntimeConstraint::Ready` or touching a previously
+    /// uninitialized dormant slot) can ever reopen or enqueue onto a retired generation.
+    pub(super) stopped: bool,
+    /// Monotonic token allocator for independent per-operation settlement guards (`R10`).
+    pub(super) next_settlement_token: u64,
+    /// Active settlement tokens (`B12` + `R10`), keyed by unique `u64` token so each
+    /// in-flight mark-read / cancellation / terminal broadcast / leader notice holds
+    /// its own independent token and `remove_slot` releases ONLY its own token.
+    pub(super) active_settlements: BTreeMap<u64, ActiveSettlement>,
+}
+
+/// RAII per-settlement token guard (`B12` + `R10`): keeps an independent token
+/// registered inside `CoordinatorState::active_settlements` across async mailbox
+/// mark-read, active-turn cancellation, child-turn terminal broadcasts, and
+/// required leader notices, removing ONLY its own token on `Drop`.
+pub(crate) struct TerminalSettlementGuard {
+    state: Arc<Mutex<CoordinatorState>>,
+    token: u64,
+    release_on_drop: bool,
+}
+
+impl TerminalSettlementGuard {
+    /// A committed operation holds its token until every required side effect
+    /// succeeds, even if its detached driver is interrupted.
+    pub(crate) fn defer_release(mut self) -> Self {
+        self.release_on_drop = false;
+        self
+    }
+
+    pub(crate) fn complete(mut self) {
+        self.release_on_drop = true;
+    }
+}
+
+impl Drop for TerminalSettlementGuard {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active_settlements.remove(&self.token);
+        }
+    }
 }
 
 pub(crate) struct SlotWorkCoordinator {
     team_id: String,
     pub(super) session_generation: String,
     pub(super) run_causality: Arc<dyn RunCausalityPort>,
-    pub(super) state: Mutex<CoordinatorState>,
+    pub(super) state: Arc<Mutex<CoordinatorState>>,
 }
 
 impl SlotWorkCoordinator {
@@ -121,12 +190,93 @@ impl SlotWorkCoordinator {
             team_id,
             session_generation,
             run_causality,
-            state: Mutex::new(CoordinatorState::default()),
+            state: Arc::new(Mutex::new(CoordinatorState::default())),
+        }
+    }
+
+    fn mint_settlement_guard(
+        &self,
+        state: &mut CoordinatorState,
+        slot_id: Option<String>,
+        label: impl Into<String>,
+    ) -> TerminalSettlementGuard {
+        state.next_settlement_token = state.next_settlement_token.saturating_add(1).max(1);
+        let token = state.next_settlement_token;
+        state.active_settlements.insert(
+            token,
+            ActiveSettlement {
+                slot_id,
+                label: label.into(),
+            },
+        );
+        TerminalSettlementGuard {
+            state: Arc::clone(&self.state),
+            token,
+            release_on_drop: true,
         }
     }
 
     pub(crate) fn acquire_enqueue(&self, request: EnqueueRequest) -> Result<EnqueueLease, TeamError> {
         let mut state = self.lock_state();
+        self.acquire_enqueue_locked(&mut state, request)
+    }
+
+    pub(crate) fn reserve_settle_signal(
+        &self,
+        batch: &WorkBatch,
+        target: &crate::types::TeamAgent,
+    ) -> Result<Option<EnqueueLease>, TeamError> {
+        let mut state = self.lock_state();
+        // Keep ownership and inheritance under one lock. A cancelled batch must
+        // never fall through to creating a fresh system run.
+        if !self.is_current_batch(&state, batch) {
+            return Ok(None);
+        }
+        self.acquire_enqueue_locked(
+            &mut state,
+            EnqueueRequest {
+                slot_id: target.slot_id.clone(),
+                role: crate::team_run::target_role_for(target.role),
+                source: WorkSource::IdleNotification,
+                binding: CausalBinding::InheritRunningBatch {
+                    caller_slot_id: batch.slot_id.clone(),
+                },
+            },
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn confirm_settle_signal(&self, lease: &EnqueueLease, participants: &[&str]) -> bool {
+        let mut state = self.lock_state();
+        // Exclude only this reservation from the normal idle barrier. Release
+        // losing reservations atomically so concurrent finishers cannot both
+        // see the other's lease and both skip the wake.
+        let Some(record) = state.enqueue_leases.remove(&lease.lease_id) else {
+            return false;
+        };
+        let owned = record.lease == *lease && lease.session_generation == self.session_generation;
+        let busy = participants
+            .iter()
+            .any(|id| Self::context_reset_busy_locked(&state, id));
+        if owned && busy {
+            self.finish_enqueue_abort(state, record, "settle_participants_busy");
+            return false;
+        }
+        state.enqueue_leases.insert(lease.lease_id.clone(), record);
+        owned
+    }
+
+    fn acquire_enqueue_locked(
+        &self,
+        state: &mut CoordinatorState,
+        request: EnqueueRequest,
+    ) -> Result<EnqueueLease, TeamError> {
+        if state.stopped {
+            return Err(TeamError::InvalidRequest(format!(
+                "Team session stopped for slot: {}",
+                request.slot_id
+            )));
+        }
         let slot = state
             .slots
             .entry(request.slot_id.clone())
@@ -134,6 +284,11 @@ impl SlotWorkCoordinator {
         slot.role = request.role.clone();
         Self::validate_enqueue_constraint(&request.slot_id, slot)?;
 
+        if request.source == WorkSource::CrossTeam
+            && (slot.paused || Self::busy_except_gate(state, &request.slot_id, None))
+        {
+            return Err(TeamError::InvalidRequest("cross-team target busy".into()));
+        }
         let binding = match &request.binding {
             CausalBinding::Background => RunBinding {
                 team_run_id: None,
@@ -205,7 +360,26 @@ impl SlotWorkCoordinator {
         lease: &EnqueueLease,
         mailbox_message_id: Option<String>,
     ) -> Result<EnqueueCommit, TeamError> {
+        self.commit_work(lease, mailbox_message_id, None)
+    }
+
+    pub(crate) fn commit_cross_team(&self, lease: &EnqueueLease, id: String) -> Result<EnqueueCommit, TeamError> {
+        self.commit_work(lease, None, Some(id))
+    }
+
+    fn commit_work(
+        &self,
+        lease: &EnqueueLease,
+        mailbox_message_id: Option<String>,
+        cross_team_notice_id: Option<String>,
+    ) -> Result<EnqueueCommit, TeamError> {
         let mut state = self.lock_state();
+        if state.stopped {
+            return Err(TeamError::InvalidRequest(format!(
+                "Team session stopped for slot: {}",
+                lease.slot_id
+            )));
+        }
         let record = state
             .enqueue_leases
             .get(&lease.lease_id)
@@ -227,7 +401,14 @@ impl SlotWorkCoordinator {
                 .get(&lease.slot_id)
                 .ok_or_else(|| TeamError::AgentNotFound(lease.slot_id.clone()))?;
             Self::validate_enqueue_constraint(&lease.slot_id, slot)?;
+            if slot.paused && lease.source == WorkSource::IdleNotification {
+                return Err(TeamError::InvalidRequest(format!(
+                    "Settlement target paused: {}",
+                    lease.slot_id
+                )));
+            }
             match slot.runtime_constraint {
+                _ if slot.context_reset.is_some() => EnqueueDisposition::Queued,
                 RuntimeConstraint::Starting { .. } => EnqueueDisposition::BlockedRuntimeStarting,
                 RuntimeConstraint::Ready if slot.active.is_none() && slot.queued_ids().next().is_none() => {
                     EnqueueDisposition::Accepted
@@ -240,6 +421,25 @@ impl SlotWorkCoordinator {
         };
 
         state.enqueue_leases.remove(&lease.lease_id);
+        if let Some(message_id) = mailbox_message_id.as_ref()
+            && let Some(recovery) = state
+                .intents
+                .values()
+                .find(|intent| {
+                    intent.slot_id == lease.slot_id
+                        && intent.source == WorkSource::RecoveryDrain
+                        && intent.mailbox_message_id.as_ref() == Some(message_id)
+                        && intent.state == WorkIntentState::Queued
+                })
+                .map(|intent| intent.intent_id.clone())
+        {
+            // A scan can see the durable row before its original enqueue
+            // commits. Keep the original run binding and priority exactly once.
+            state.intents.remove(&recovery);
+            if let Some(slot) = state.slots.get_mut(&lease.slot_id) {
+                slot.remove_queued(&recovery);
+            }
+        }
         let intent_id = generate_id();
         let intent = WorkIntent {
             intent_id: intent_id.clone(),
@@ -248,6 +448,7 @@ impl SlotWorkCoordinator {
             role: lease.role.clone(),
             source: lease.source,
             priority: lease.source.priority(),
+            cross_team_notice_id,
             mailbox_message_id: mailbox_message_id.clone(),
             team_run_id: lease.team_run_id.clone(),
             created_at_ms: now_ms(),
@@ -299,6 +500,17 @@ impl SlotWorkCoordinator {
             state.enqueue_leases.insert(record.lease.lease_id.clone(), record);
             return CommitResult::StaleOwner;
         }
+        self.finish_enqueue_abort(state, record, classification);
+        CommitResult::Committed
+    }
+
+    fn finish_enqueue_abort(
+        &self,
+        state: std::sync::MutexGuard<'_, CoordinatorState>,
+        record: EnqueueLeaseRecord,
+        classification: &'static str,
+    ) {
+        let lease = &record.lease;
         let remove_empty_run = lease.team_run_id.as_ref().is_some_and(|team_run_id| {
             !state
                 .intents
@@ -325,7 +537,6 @@ impl SlotWorkCoordinator {
             classification,
             "team work enqueue aborted"
         );
-        CommitResult::Committed
     }
 
     #[cfg(test)]
@@ -336,7 +547,7 @@ impl SlotWorkCoordinator {
         role: TeamRunTargetRole,
     ) -> ReconcileProjection {
         let stale_candidates = self.mailbox_reconcile_candidates(slot_id);
-        self.reconcile_mailbox_snapshot(slot_id, unread_message_ids, role, &stale_candidates)
+        self.reconcile_mailbox_snapshot(slot_id, unread_message_ids, role, &stale_candidates, &HashSet::new())
     }
 
     pub(crate) fn reconcile_mailbox_snapshot(
@@ -345,6 +556,7 @@ impl SlotWorkCoordinator {
         unread_message_ids: &[String],
         role: TeamRunTargetRole,
         stale_candidates: &HashSet<String>,
+        passive_ids: &HashSet<&str>,
     ) -> ReconcileProjection {
         let mut state = self.lock_state();
         let unread = unread_message_ids.iter().cloned().collect::<HashSet<_>>();
@@ -352,6 +564,13 @@ impl SlotWorkCoordinator {
             .slots
             .entry(slot_id.to_owned())
             .or_insert_with(|| SlotState::new(role.clone()));
+        if slot.context_reset.is_some() || slot.runtime_restart.is_some() || slot.removed {
+            return ReconcileProjection {
+                created_recovery_intent_ids: Vec::new(),
+                retained_intent_ids: Vec::new(),
+                cleared_stale_intent_ids: Vec::new(),
+            };
+        }
         slot.role = role.clone();
         slot.known_unread_message_ids = unread.clone();
         slot.delivery_failure_counts
@@ -383,6 +602,9 @@ impl SlotWorkCoordinator {
 
         let mut created_recovery_intent_ids = Vec::new();
         for message_id in unread_message_ids {
+            if passive_ids.contains(message_id.as_str()) {
+                continue;
+            }
             let already_owned = state.intents.values().any(|intent| {
                 intent.slot_id == slot_id
                     && intent.mailbox_message_id.as_deref() == Some(message_id.as_str())
@@ -401,6 +623,7 @@ impl SlotWorkCoordinator {
                     role: role.clone(),
                     source: WorkSource::RecoveryDrain,
                     priority: WorkPriority::Background,
+                    cross_team_notice_id: None,
                     mailbox_message_id: Some(message_id.clone()),
                     team_run_id: None,
                     created_at_ms: now_ms(),
@@ -456,11 +679,20 @@ impl SlotWorkCoordinator {
         if slot.active.is_some() {
             return ReconcileDecision::WaitingForCompletion;
         }
+        if slot.context_reset.is_some() {
+            return ReconcileDecision::Blocked(slot.runtime_constraint.clone());
+        }
+        if let Some(operation_id) = slot.runtime_restart {
+            return ReconcileDecision::Blocked(RuntimeConstraint::Starting { operation_id });
+        }
         if !matches!(slot.runtime_constraint, RuntimeConstraint::Ready) {
             return ReconcileDecision::Blocked(slot.runtime_constraint.clone());
         }
         if slot.paused {
             return ReconcileDecision::Quiescent;
+        }
+        if !slot.settling_batches.is_empty() {
+            return ReconcileDecision::Blocked(slot.runtime_constraint.clone());
         }
 
         // Control outranks Directed. Control carries only shutdown request /
@@ -489,14 +721,14 @@ impl SlotWorkCoordinator {
         };
 
         let queued_ids = slot.queue(priority).iter().cloned().collect::<Vec<_>>();
-        // Message intents (those carrying a mailbox row), in FIFO order.
+        // Turn-bearing intents in FIFO order. Cross-team work has its own durable inbox.
         let fifo_message_intent_ids = queued_ids
             .iter()
             .filter(|intent_id| {
                 state
                     .intents
                     .get(*intent_id)
-                    .is_some_and(|intent| intent.mailbox_message_id.is_some())
+                    .is_some_and(|intent| intent.mailbox_message_id.is_some() || intent.cross_team_notice_id.is_some())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -518,7 +750,7 @@ impl SlotWorkCoordinator {
             .map(|intent| intent.source);
         let head_is_isolated = matches!(
             head_source,
-            Some(WorkSource::UserCommand | WorkSource::LeadIntervention)
+            Some(WorkSource::UserCommand | WorkSource::LeadIntervention | WorkSource::CrossTeam)
         );
         let (message_intent_ids, is_command) = if head_is_isolated {
             (
@@ -529,7 +761,10 @@ impl SlotWorkCoordinator {
             let mut selected = Vec::new();
             for intent_id in &fifo_message_intent_ids {
                 let is_batch_barrier = state.intents.get(intent_id).is_some_and(|intent| {
-                    matches!(intent.source, WorkSource::UserCommand | WorkSource::LeadIntervention)
+                    matches!(
+                        intent.source,
+                        WorkSource::UserCommand | WorkSource::LeadIntervention | WorkSource::CrossTeam
+                    )
                 });
                 if is_batch_barrier {
                     break;
@@ -563,6 +798,8 @@ impl SlotWorkCoordinator {
             batch_id,
             session_generation: self.session_generation.clone(),
             slot_id: slot_id.to_owned(),
+            sources: message_intent_ids.iter().map(|id| state.intents[id].source).collect(),
+            cross_team_notice_id: state.intents[&message_intent_ids[0]].cross_team_notice_id.clone(),
             intent_ids: message_intent_ids.clone(),
             mailbox_message_ids,
             observed_message_ids: Vec::new(),
@@ -764,18 +1001,41 @@ impl SlotWorkCoordinator {
 
     #[cfg(test)]
     pub(crate) fn complete_batch(&self, batch: &WorkBatch) -> CommitResult {
-        self.complete_batch_with_ack(batch).commit_result
+        let res = self.complete_batch_with_ack(batch);
+        if res.commit_result == CommitResult::Committed {
+            self.clear_settling_batch(&batch.slot_id, &batch.batch_id);
+        }
+        res.commit_result
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_batch_with_ack(&self, batch: &WorkBatch) -> BatchCompletionResult {
+        self.complete_batch_inner(batch, false).0
+    }
+
+    pub(crate) fn complete_batch_for_settlement(
+        &self,
+        batch: &WorkBatch,
+    ) -> (BatchCompletionResult, Option<TerminalSettlementGuard>) {
+        self.complete_batch_inner(batch, true)
+    }
+
+    fn complete_batch_inner(
+        &self,
+        batch: &WorkBatch,
+        track_settlement: bool,
+    ) -> (BatchCompletionResult, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "complete_batch_with_ack");
-            return BatchCompletionResult {
-                commit_result: CommitResult::StaleOwner,
-                ack_message_ids: Vec::new(),
-                team_run_ids: Vec::new(),
-            };
+            return (
+                BatchCompletionResult {
+                    commit_result: CommitResult::StaleOwner,
+                    ack_message_ids: Vec::new(),
+                    team_run_ids: Vec::new(),
+                },
+                None,
+            );
         }
 
         let active_batch = state
@@ -823,9 +1083,14 @@ impl SlotWorkCoordinator {
             slot.remove_queued(intent_id);
         }
         slot.active = None;
+        if track_settlement && !ack_message_ids.is_empty() {
+            *slot.settling_batches.entry(batch.batch_id.clone()).or_insert(0) += 1;
+        }
         for message_id in &ack_message_ids {
             slot.delivery_failure_counts.remove(message_id);
         }
+        let settlement_guard = track_settlement
+            .then(|| self.mint_settlement_guard(&mut state, Some(batch.slot_id.clone()), batch.batch_id.clone()));
         let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
         let summaries = Self::run_summaries_locked(&state, team_run_ids.iter().cloned());
         drop(state);
@@ -841,47 +1106,117 @@ impl SlotWorkCoordinator {
             observed_count = active_batch.observed_message_ids.len(),
             "team work batch terminal"
         );
-        BatchCompletionResult {
-            commit_result: CommitResult::Committed,
-            ack_message_ids,
-            team_run_ids,
-        }
+        (
+            BatchCompletionResult {
+                commit_result: CommitResult::Committed,
+                ack_message_ids,
+                team_run_ids,
+            },
+            settlement_guard,
+        )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn fail_batch(&self, batch: &WorkBatch, classification: &'static str) -> BatchFailureResult {
         self.terminalize_batch(
             batch,
             WorkIntentState::Failed { classification },
             classification,
-            DeliveryOutcome::Failed,
+            DeliveryOutcome::Failed(DeliveryAttemptOutcome::default()),
+            false,
+        )
+        .0
+    }
+
+    pub(crate) fn fail_batch_for_settlement(
+        &self,
+        batch: &WorkBatch,
+        classification: &'static str,
+        attempts: DeliveryAttemptOutcome,
+    ) -> (BatchFailureResult, Option<TerminalSettlementGuard>) {
+        self.terminalize_batch(
+            batch,
+            WorkIntentState::Failed { classification },
+            classification,
+            DeliveryOutcome::Failed(attempts),
+            true,
         )
     }
 
+    pub(crate) fn prior_delivery_attempts(&self, batch: &WorkBatch) -> u8 {
+        self.lock_state()
+            .slots
+            .get(&batch.slot_id)
+            .and_then(|slot| {
+                batch
+                    .delivery_keys()
+                    .iter()
+                    .filter_map(|key| slot.delivery_failure_counts.get(key))
+                    .copied()
+                    .max()
+            })
+            .unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn cancel_batch(&self, batch: &WorkBatch, classification: &'static str) -> CommitResult {
+        self.cancel_batch_for_settlement(batch, classification).0
+    }
+
+    pub(crate) fn cancel_batch_for_settlement(
+        &self,
+        batch: &WorkBatch,
+        classification: &'static str,
+    ) -> (CommitResult, Option<TerminalSettlementGuard>) {
         // A cancelled batch never reached the agent, so it is not a failed delivery
         // attempt and must not consume the message's retry budget.
-        self.terminalize_batch(
+        let (res, guard) = self.terminalize_batch(
             batch,
             WorkIntentState::Cancelled { classification },
             classification,
             DeliveryOutcome::NotFailed,
-        )
-        .commit_result
+            true,
+        );
+        (res.commit_result, guard)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn interrupt_batch(
         &self,
         batch: &WorkBatch,
         reason: Option<String>,
         replacement_message_id: String,
     ) -> InterruptBatchResult {
+        self.interrupt_batch_inner(batch, reason, replacement_message_id, false)
+            .0
+    }
+
+    pub(crate) fn interrupt_batch_for_settlement(
+        &self,
+        batch: &WorkBatch,
+        reason: Option<String>,
+        replacement_message_id: String,
+    ) -> (InterruptBatchResult, Option<TerminalSettlementGuard>) {
+        self.interrupt_batch_inner(batch, reason, replacement_message_id, true)
+    }
+
+    fn interrupt_batch_inner(
+        &self,
+        batch: &WorkBatch,
+        reason: Option<String>,
+        replacement_message_id: String,
+        track_settlement: bool,
+    ) -> (InterruptBatchResult, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "interrupt_batch");
-            return InterruptBatchResult {
-                commit_result: CommitResult::StaleOwner,
-                terminal_message_ids: Vec::new(),
-            };
+            return (
+                InterruptBatchResult {
+                    commit_result: CommitResult::StaleOwner,
+                    terminal_message_ids: Vec::new(),
+                },
+                None,
+            );
         }
         for intent_id in &batch.intent_ids {
             if let Some(intent) = state.intents.get_mut(intent_id) {
@@ -895,6 +1230,8 @@ impl SlotWorkCoordinator {
         for message_id in &batch.mailbox_message_ids {
             slot.delivery_failure_counts.remove(message_id);
         }
+        let settlement_guard = track_settlement
+            .then(|| self.mint_settlement_guard(&mut state, Some(batch.slot_id.clone()), batch.batch_id.clone()));
         state.interrupted_batches.insert(
             batch.batch_id.clone(),
             BatchInterruptMetadata {
@@ -907,10 +1244,13 @@ impl SlotWorkCoordinator {
         drop(state);
         self.publish_run_summaries(summaries);
         self.publish_slot_work_snapshot(slot_snapshot);
-        InterruptBatchResult {
-            commit_result: CommitResult::Committed,
-            terminal_message_ids: batch.mailbox_message_ids.clone(),
-        }
+        (
+            InterruptBatchResult {
+                commit_result: CommitResult::Committed,
+                terminal_message_ids: batch.mailbox_message_ids.clone(),
+            },
+            settlement_guard,
+        )
     }
 
     pub(crate) fn take_interrupt_metadata(&self, batch_id: &str) -> Option<BatchInterruptMetadata> {
@@ -954,7 +1294,25 @@ impl SlotWorkCoordinator {
     /// (`team_shutdown_agent` handshakes) rather than instructions, and dropping
     /// a queued shutdown request would strand that handshake forever with no
     /// retry path.
+    #[allow(dead_code)]
     pub(crate) fn discard_queued_except(&self, slot_id: &str, retained_message_id: &str) -> Vec<String> {
+        self.discard_queued_except_inner(slot_id, retained_message_id, false).0
+    }
+
+    pub(crate) fn discard_queued_except_for_settlement(
+        &self,
+        slot_id: &str,
+        retained_message_id: &str,
+    ) -> (Vec<String>, Option<TerminalSettlementGuard>) {
+        self.discard_queued_except_inner(slot_id, retained_message_id, true)
+    }
+
+    fn discard_queued_except_inner(
+        &self,
+        slot_id: &str,
+        retained_message_id: &str,
+        track_settlement: bool,
+    ) -> (Vec<String>, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         let queued_ids = state
             .slots
@@ -981,18 +1339,42 @@ impl SlotWorkCoordinator {
             };
             discard_ids.push(intent_id);
         }
+        let mut settlement_guard = None;
         if let Some(slot) = state.slots.get_mut(slot_id) {
             for intent_id in discard_ids {
                 slot.remove_queued(&intent_id);
+            }
+            if track_settlement && !terminal_message_ids.is_empty() {
+                settlement_guard = Some(self.mint_settlement_guard(
+                    &mut state,
+                    Some(slot_id.to_owned()),
+                    format!("discard_queued:{slot_id}"),
+                ));
             }
         }
         let slot_snapshot = Self::slot_snapshot_locked(&state, slot_id);
         drop(state);
         self.publish_slot_work_snapshot(slot_snapshot);
-        terminal_message_ids
+        (terminal_message_ids, settlement_guard)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn cancel_run(&self, team_run_id: &str) -> CancelRunWorkResult {
+        self.cancel_run_inner(team_run_id, false).0
+    }
+
+    pub(crate) fn cancel_run_for_settlement(
+        &self,
+        team_run_id: &str,
+    ) -> (CancelRunWorkResult, Option<TerminalSettlementGuard>) {
+        self.cancel_run_inner(team_run_id, true)
+    }
+
+    fn cancel_run_inner(
+        &self,
+        team_run_id: &str,
+        track_settlement: bool,
+    ) -> (CancelRunWorkResult, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         let mut cancel_targets = Vec::new();
         let mut terminal_message_ids = Vec::new();
@@ -1073,14 +1455,22 @@ impl SlotWorkCoordinator {
         for lease_id in lease_ids {
             state.enqueue_leases.remove(&lease_id);
         }
+        let settlement_guard = if track_settlement && (!terminal_message_ids.is_empty() || !cancel_targets.is_empty()) {
+            Some(self.mint_settlement_guard(&mut state, None, format!("cancel_run:{team_run_id}")))
+        } else {
+            None
+        };
         let summary = Self::run_summary_locked(&state, team_run_id);
         drop(state);
         self.run_causality.apply_work_summary(summary.clone());
-        CancelRunWorkResult {
-            cancel_targets,
-            terminal_message_ids,
-            summary,
-        }
+        (
+            CancelRunWorkResult {
+                cancel_targets,
+                terminal_message_ids,
+                summary,
+            },
+            settlement_guard,
+        )
     }
 
     pub(crate) fn complete_signals(&self, slot_id: &str, intent_ids: &[String]) -> CommitResult {
@@ -1089,6 +1479,7 @@ impl SlotWorkCoordinator {
             state.intents.get(intent_id).is_some_and(|intent| {
                 intent.slot_id == slot_id
                     && intent.mailbox_message_id.is_none()
+                    && intent.cross_team_notice_id.is_none()
                     && intent.state == WorkIntentState::Queued
             })
         });
@@ -1138,7 +1529,31 @@ impl SlotWorkCoordinator {
         slot_id: &str,
         constraint: RuntimeConstraint,
     ) -> RuntimeConstraintUpdate {
+        self.set_runtime_constraint_inner(slot_id, constraint, false).0
+    }
+
+    pub(crate) fn set_runtime_constraint_for_settlement(
+        &self,
+        slot_id: &str,
+        constraint: RuntimeConstraint,
+    ) -> (RuntimeConstraintUpdate, Option<TerminalSettlementGuard>) {
+        self.set_runtime_constraint_inner(slot_id, constraint, true)
+    }
+
+    fn set_runtime_constraint_inner(
+        &self,
+        slot_id: &str,
+        constraint: RuntimeConstraint,
+        track_settlement: bool,
+    ) -> (RuntimeConstraintUpdate, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
+        // `🔴 #10`: once this generation is stopped, clamp any stale write-back (such
+        // as `publish_runtime_constraint` racing `try_stop_if_idle`) to `SessionStopped`!
+        let constraint = if state.stopped {
+            RuntimeConstraint::SessionStopped
+        } else {
+            constraint
+        };
         let slot = state
             .slots
             .entry(slot_id.to_owned())
@@ -1147,10 +1562,10 @@ impl SlotWorkCoordinator {
 
         let mut terminal_message_ids = Vec::new();
         let mut affected_run_ids = BTreeSet::new();
-        if matches!(
-            constraint,
-            RuntimeConstraint::Failed { .. } | RuntimeConstraint::SessionStopped
-        ) {
+        let mut settlement_guard = None;
+        if matches!(constraint, RuntimeConstraint::SessionStopped)
+            || (slot.context_reset.is_none() && matches!(constraint, RuntimeConstraint::Failed { .. }))
+        {
             let intent_ids = state
                 .intents
                 .values()
@@ -1188,8 +1603,22 @@ impl SlotWorkCoordinator {
             slot.control.clear();
             slot.background.clear();
             slot.active = None;
+            if matches!(constraint, RuntimeConstraint::SessionStopped) {
+                slot.settling_batches.clear();
+                slot.context_reset = None;
+            }
             for (priority, intent_id) in requeue_background {
                 slot.queue_mut(priority).push_back(intent_id);
+            }
+            if !matches!(constraint, RuntimeConstraint::SessionStopped)
+                && track_settlement
+                && !terminal_message_ids.is_empty()
+            {
+                settlement_guard = Some(self.mint_settlement_guard(
+                    &mut state,
+                    Some(slot_id.to_owned()),
+                    format!("runtime_constraint:{slot_id}"),
+                ));
             }
         }
         let affected_run_summaries = affected_run_ids
@@ -1200,11 +1629,14 @@ impl SlotWorkCoordinator {
         drop(state);
         self.publish_run_summaries(affected_run_summaries.clone());
         self.publish_slot_work_snapshot(Some(slot.clone()));
-        RuntimeConstraintUpdate {
-            slot,
-            terminal_message_ids,
-            affected_run_summaries,
-        }
+        (
+            RuntimeConstraintUpdate {
+                slot,
+                terminal_message_ids,
+                affected_run_summaries,
+            },
+            settlement_guard,
+        )
     }
 
     /// Atomically blocks new work for a runtime restart.
@@ -1214,27 +1646,57 @@ impl SlotWorkCoordinator {
     /// and the restart is rejected, or the restart gate wins and no new batch
     /// can be claimed until the runtime becomes ready again.
     pub(crate) fn begin_runtime_restart(&self, slot_id: &str) -> Result<RuntimeRestartGate, RuntimeRestartRejection> {
-        self.begin_runtime_restart_inner(slot_id, false)
+        self.begin_runtime_restart_inner(slot_id, false, false)
     }
 
     pub(crate) fn begin_mcp_runtime_restart(
         &self,
         slot_id: &str,
     ) -> Result<RuntimeRestartGate, RuntimeRestartRejection> {
-        self.begin_runtime_restart_inner(slot_id, true)
+        self.begin_runtime_restart_inner(slot_id, true, false)
+    }
+
+    pub(crate) fn begin_driver_switch(
+        &self,
+        slot_id: &str,
+        interrupt: bool,
+    ) -> Result<RuntimeRestartGate, RuntimeRestartRejection> {
+        self.begin_runtime_restart_inner(slot_id, true, interrupt)
+    }
+
+    pub(crate) fn driver_switch_settled(&self, slot_id: &str) -> bool {
+        let state = self.lock_state();
+        !Self::has_active_settlement(&state, slot_id)
+            && state
+                .slots
+                .get(slot_id)
+                .is_none_or(|s| s.active.is_none() && s.settling_batches.is_empty())
     }
 
     fn begin_runtime_restart_inner(
         &self,
         slot_id: &str,
         allow_queued: bool,
+        interrupt: bool,
     ) -> Result<RuntimeRestartGate, RuntimeRestartRejection> {
         let mut state = self.lock_state();
+        if state.stopped {
+            return Err(RuntimeRestartRejection::SessionStopped);
+        }
+        let enqueuing = state
+            .enqueue_leases
+            .values()
+            .any(|entry| entry.lease.slot_id == slot_id);
+        let settling = Self::has_active_settlement(&state, slot_id);
         let slot = state
             .slots
             .entry(slot_id.to_owned())
             .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
-        if slot.active.is_some() || (!allow_queued && slot.queued_ids().next().is_some()) {
+        if slot.context_reset.is_some()
+            || slot.runtime_restart.is_some()
+            || (!interrupt && (slot.active.is_some() || settling || !slot.settling_batches.is_empty()))
+            || (!allow_queued && (enqueuing || slot.queued_ids().next().is_some()))
+        {
             return Err(RuntimeRestartRejection::Busy);
         }
         match slot.runtime_constraint {
@@ -1245,11 +1707,9 @@ impl SlotWorkCoordinator {
         let previous_constraint = slot.runtime_constraint.clone();
         state.next_operation_id = state.next_operation_id.saturating_add(1);
         let operation_id = state.next_operation_id;
-        state
-            .slots
-            .get_mut(slot_id)
-            .expect("restart-gated slot exists")
-            .runtime_constraint = RuntimeConstraint::Starting { operation_id };
+        let slot = state.slots.get_mut(slot_id).expect("restart-gated slot exists");
+        slot.runtime_restart = Some(operation_id);
+        slot.runtime_constraint = RuntimeConstraint::Starting { operation_id };
         let snapshot = Self::slot_snapshot_locked(&state, slot_id);
         drop(state);
         self.publish_slot_work_snapshot(snapshot);
@@ -1270,12 +1730,13 @@ impl SlotWorkCoordinator {
         {
             return McpRefreshDisposition::Unchanged;
         }
-        if slot.active.is_some()
+        if slot.context_reset.is_some()
+            || slot.mcp_refresh_in_progress
+            || slot.active.is_some()
             || slot.queued_ids().next().is_some()
             || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready)
         {
             slot.pending_mcp_fingerprint = Some(fingerprint.to_owned());
-            slot.mcp_refresh_in_progress = false;
             return McpRefreshDisposition::Deferred;
         }
         McpRefreshDisposition::RestartNow
@@ -1289,19 +1750,46 @@ impl SlotWorkCoordinator {
             .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
         if slot.applied_mcp_fingerprint.as_deref() != Some(fingerprint) {
             slot.pending_mcp_fingerprint = Some(fingerprint.to_owned());
-            slot.mcp_refresh_in_progress = false;
         }
     }
 
-    pub(crate) fn claim_pending_mcp_refresh(&self, slot_id: &str) -> Option<String> {
+    pub(crate) fn mcp_refresh_in_progress(&self, slot_id: &str) -> bool {
+        self.lock_state()
+            .slots
+            .get(slot_id)
+            .is_some_and(|slot| slot.mcp_refresh_in_progress)
+    }
+
+    pub(crate) fn require_team_tools_refresh(&self, slot_id: &str) {
+        let mut state = self.lock_state();
+        let slot = state
+            .slots
+            .entry(slot_id.to_owned())
+            .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
+        slot.pending_team_tools_refresh = true;
+    }
+
+    pub(crate) fn claim_pending_mcp_refresh(&self, slot_id: &str, ready: bool) -> Option<McpRefreshClaim> {
         let mut state = self.lock_state();
         let slot = state.slots.get_mut(slot_id)?;
-        if slot.active.is_some() || slot.mcp_refresh_in_progress {
+        if slot.context_reset.is_some()
+            || slot.runtime_restart.is_some()
+            || slot.active.is_some()
+            || slot.mcp_refresh_in_progress
+        {
             return None;
         }
-        let fingerprint = slot.pending_mcp_fingerprint.clone()?;
+        let fingerprint = slot.pending_mcp_fingerprint.clone();
+        let refresh_team_tools = ready && slot.pending_team_tools_refresh && slot.queued_ids().next().is_some();
+        if fingerprint.is_none() && !refresh_team_tools {
+            return None;
+        }
+        let includes_team_tools = std::mem::take(&mut slot.pending_team_tools_refresh);
         slot.mcp_refresh_in_progress = true;
-        Some(fingerprint)
+        Some(McpRefreshClaim {
+            fingerprint,
+            includes_team_tools,
+        })
     }
 
     pub(crate) fn complete_mcp_refresh(&self, slot_id: &str, fingerprint: &str) {
@@ -1313,28 +1801,20 @@ impl SlotWorkCoordinator {
         if slot.pending_mcp_fingerprint.as_deref() == Some(fingerprint) {
             slot.pending_mcp_fingerprint = None;
         }
-        slot.mcp_refresh_in_progress = false;
     }
 
-    pub(crate) fn release_mcp_refresh(&self, slot_id: &str, fingerprint: &str) {
+    pub(crate) fn finish_mcp_refresh_claim(&self, slot_id: &str, claim: McpRefreshClaim, succeeded: bool) {
         let mut state = self.lock_state();
         let Some(slot) = state.slots.get_mut(slot_id) else {
             return;
         };
-        if slot.pending_mcp_fingerprint.as_deref() == Some(fingerprint) {
-            slot.mcp_refresh_in_progress = false;
-        }
-    }
-
-    pub(crate) fn settle_mcp_refresh_claim(&self, slot_id: &str, fingerprint: &str) {
-        let mut state = self.lock_state();
-        let Some(slot) = state.slots.get_mut(slot_id) else {
-            return;
-        };
-        if slot.pending_mcp_fingerprint.as_deref() == Some(fingerprint) {
+        if succeeded && slot.pending_mcp_fingerprint == claim.fingerprint {
             slot.pending_mcp_fingerprint = None;
-            slot.mcp_refresh_in_progress = false;
         }
+        if !succeeded && claim.fingerprint.is_some() && claim.includes_team_tools {
+            slot.pending_team_tools_refresh = true;
+        }
+        slot.mcp_refresh_in_progress = false;
     }
 
     /// Roll back an unused restart gate without overwriting a newer runtime
@@ -1344,6 +1824,10 @@ impl SlotWorkCoordinator {
         let Some(slot) = state.slots.get_mut(slot_id) else {
             return;
         };
+        if slot.runtime_restart != Some(gate.operation_id) {
+            return;
+        }
+        slot.runtime_restart = None;
         if slot.runtime_constraint
             != (RuntimeConstraint::Starting {
                 operation_id: gate.operation_id,
@@ -1357,7 +1841,32 @@ impl SlotWorkCoordinator {
         self.publish_slot_work_snapshot(snapshot);
     }
 
+    pub(crate) fn finish_runtime_restart(&self, slot_id: &str, gate: &RuntimeRestartGate) {
+        let mut state = self.lock_state();
+        if let Some(slot) = state.slots.get_mut(slot_id)
+            && slot.runtime_restart == Some(gate.operation_id)
+        {
+            slot.runtime_restart = None;
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn remove_slot(&self, slot_id: &str) -> RemoveWorkResult {
+        self.remove_slot_inner(slot_id, false).0
+    }
+
+    pub(crate) fn remove_slot_for_settlement(
+        &self,
+        slot_id: &str,
+    ) -> (RemoveWorkResult, Option<TerminalSettlementGuard>) {
+        self.remove_slot_inner(slot_id, true)
+    }
+
+    fn remove_slot_inner(
+        &self,
+        slot_id: &str,
+        track_settlement: bool,
+    ) -> (RemoveWorkResult, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         let cancel_target = state
             .slots
@@ -1409,23 +1918,38 @@ impl SlotWorkCoordinator {
             slot.control.clear();
             slot.background.clear();
             slot.active = None;
+            // `R10`: DO NOT clear `slot.settling_batches` or other active settlement
+            // tokens here! Any concurrently settling batch on this slot retains its
+            // own token/entry until its owner completes mark-read & notifications.
+            slot.context_reset = None;
+            slot.runtime_restart = None;
             slot.removed = true;
         }
+        let settlement_guard = if track_settlement && !state.stopped {
+            Some(self.mint_settlement_guard(&mut state, Some(slot_id.to_owned()), format!("remove_slot:{slot_id}")))
+        } else {
+            None
+        };
         let affected_run_summaries = affected_run_ids
             .iter()
             .map(|run_id| Self::run_summary_locked(&state, run_id))
             .collect::<Vec<_>>();
         drop(state);
         self.publish_run_summaries(affected_run_summaries.clone());
-        RemoveWorkResult {
-            cancel_target,
-            terminal_message_ids,
-            affected_run_summaries,
-        }
+        (
+            RemoveWorkResult {
+                cancel_target,
+                terminal_message_ids,
+                affected_run_summaries,
+            },
+            settlement_guard,
+        )
     }
 
     pub(crate) fn stop(&self) -> Vec<RunWorkSummary> {
         let mut state = self.lock_state();
+        state.stopped = true;
+        state.active_settlements.clear();
         let run_ids = Self::all_run_ids(&state);
         for intent in state.intents.values_mut().filter(|intent| !intent.state.is_terminal()) {
             intent.state = WorkIntentState::Cancelled {
@@ -1438,6 +1962,9 @@ impl SlotWorkCoordinator {
             slot.control.clear();
             slot.background.clear();
             slot.active = None;
+            slot.settling_batches.clear();
+            slot.context_reset = None;
+            slot.runtime_restart = None;
             slot.runtime_constraint = RuntimeConstraint::SessionStopped;
         }
         state.enqueue_leases.clear();
@@ -1448,6 +1975,318 @@ impl SlotWorkCoordinator {
         drop(state);
         self.publish_run_summaries(summaries.clone());
         summaries
+    }
+
+    /// Decrement/remove a batch's entry from `settling_batches` once durable mailbox mark-read completes (`R1`/`R6`/`R10`).
+    pub(crate) fn clear_settling_batch(&self, slot_id: &str, batch_id: &str) {
+        let mut state = self.lock_state();
+        if let Some(slot) = state.slots.get_mut(slot_id)
+            && let Some(count) = slot.settling_batches.get_mut(batch_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                slot.settling_batches.remove(batch_id);
+            }
+        }
+    }
+
+    /// Set or clear a settling batch id explicitly (used by settlement/reset gates and tests).
+    #[allow(dead_code)]
+    pub(crate) fn set_settling_batch_id(&self, slot_id: &str, batch_id: Option<String>) {
+        let mut state = self.lock_state();
+        let slot = state
+            .slots
+            .entry(slot_id.to_owned())
+            .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
+        match batch_id {
+            Some(id) => {
+                slot.settling_batches.insert(id, 1);
+            }
+            None => {
+                slot.settling_batches.clear();
+            }
+        }
+    }
+
+    pub(crate) fn begin_context_reset(
+        &self,
+        slot_id: &str,
+        role: TeamRunTargetRole,
+        gate: &ContextResetGate,
+        resume: bool,
+    ) -> Result<(), RuntimeRestartRejection> {
+        let mut state = self.lock_state();
+        if state.stopped {
+            return Err(RuntimeRestartRejection::SessionStopped);
+        }
+        let busy = Self::context_reset_busy_locked(&state, slot_id);
+        let slot = state
+            .slots
+            .entry(slot_id.to_owned())
+            .or_insert_with(|| SlotState::new(role));
+        if slot.removed || matches!(slot.runtime_constraint, RuntimeConstraint::Removing { .. }) {
+            return Err(RuntimeRestartRejection::Removing);
+        }
+        if resume
+            && slot
+                .context_reset
+                .as_ref()
+                .is_some_and(|current| current.request_id == gate.request_id)
+        {
+            return Ok(());
+        }
+        if busy {
+            return Err(RuntimeRestartRejection::Busy);
+        }
+        slot.context_reset = Some(gate.clone());
+        Ok(())
+    }
+
+    pub(crate) fn cross_team_paused(&self, id: &str) -> bool {
+        self.lock_state().slots.get(id).is_some_and(|slot| slot.paused)
+    }
+
+    pub(crate) fn context_reset_busy(&self, slot_id: &str) -> bool {
+        Self::context_reset_busy_locked(&self.lock_state(), slot_id)
+    }
+
+    fn context_reset_busy_locked(state: &CoordinatorState, slot_id: &str) -> bool {
+        Self::busy_except_gate(state, slot_id, None)
+    }
+
+    pub(crate) fn busy_for_idle_reset(&self, agents: &[crate::types::TeamAgent], gate: Option<&str>) -> bool {
+        let state = self.lock_state();
+        state.stopped
+            || agents.iter().any(|agent| {
+                Self::busy_except_gate(
+                    &state,
+                    &agent.slot_id,
+                    if agent.role == crate::types::TeammateRole::Lead {
+                        gate
+                    } else {
+                        None
+                    },
+                )
+            })
+    }
+
+    fn busy_except_gate(state: &CoordinatorState, slot_id: &str, gate: Option<&str>) -> bool {
+        state.slots.get(slot_id).is_some_and(|slot| {
+            slot.context_reset
+                .as_ref()
+                .is_some_and(|g| Some(g.request_id.as_str()) != gate)
+                || slot.runtime_restart.is_some()
+                || slot.active.is_some()
+                || !slot.settling_batches.is_empty()
+                || slot.mcp_refresh_in_progress
+                || slot.queued_ids().next().is_some()
+        }) || Self::has_active_settlement(state, slot_id)
+            || state
+                .enqueue_leases
+                .values()
+                .any(|entry| entry.lease.slot_id == slot_id)
+    }
+
+    fn has_active_settlement(state: &CoordinatorState, slot_id: &str) -> bool {
+        state
+            .active_settlements
+            .values()
+            .any(|entry| entry.slot_id.as_deref().is_none_or(|target| target == slot_id))
+    }
+
+    pub(crate) fn context_reset_gate(&self, slot_id: &str) -> Option<ContextResetGate> {
+        self.lock_state().slots.get(slot_id)?.context_reset.clone()
+    }
+
+    pub(crate) fn replace_pending_handoff(
+        &self,
+        slot_id: &str,
+        request_id: &str,
+        file: Arc<VerifiedHandoffFile>,
+    ) -> bool {
+        let mut state = self.lock_state();
+        let Some(gate) = state
+            .slots
+            .get_mut(slot_id)
+            .and_then(|slot| slot.context_reset.as_mut())
+        else {
+            return false;
+        };
+        if gate.request_id != request_id {
+            return false;
+        }
+        gate.handoff = Some(file);
+        true
+    }
+
+    /// Older durable rows precede newly queued background work in the same
+    /// lane. A directed or foreground enqueue keeps its original priority.
+    pub(crate) fn seed_context_reset_mailbox(
+        &self,
+        slot_id: &str,
+        request_id: &str,
+        role: TeamRunTargetRole,
+        unread_ids: &[String],
+    ) {
+        let mut state = self.lock_state();
+        if state
+            .slots
+            .get(slot_id)
+            .and_then(|slot| slot.context_reset.as_ref())
+            .is_none_or(|gate| gate.request_id != request_id)
+        {
+            return;
+        }
+        for message_id in unread_ids.iter().rev() {
+            if state.intents.values().any(|intent| {
+                intent.slot_id == slot_id
+                    && intent.mailbox_message_id.as_ref() == Some(message_id)
+                    && !intent.state.is_terminal()
+            }) {
+                continue;
+            }
+            let intent_id = generate_id();
+            state.intents.insert(
+                intent_id.clone(),
+                WorkIntent {
+                    intent_id: intent_id.clone(),
+                    session_generation: self.session_generation.clone(),
+                    slot_id: slot_id.to_owned(),
+                    role: role.clone(),
+                    source: WorkSource::RecoveryDrain,
+                    priority: WorkPriority::Background,
+                    cross_team_notice_id: None,
+                    mailbox_message_id: Some(message_id.clone()),
+                    team_run_id: None,
+                    created_at_ms: now_ms(),
+                    state: WorkIntentState::Queued,
+                },
+            );
+            state
+                .slots
+                .get_mut(slot_id)
+                .expect("reset slot exists")
+                .background
+                .push_front(intent_id);
+        }
+    }
+
+    pub(crate) fn release_context_reset(&self, slot_id: &str, request_id: &str) {
+        let mut state = self.lock_state();
+        if let Some(slot) = state.slots.get_mut(slot_id)
+            && slot
+                .context_reset
+                .as_ref()
+                .is_some_and(|gate| gate.request_id == request_id)
+        {
+            slot.context_reset = None;
+        }
+    }
+
+    /// Closed-loop R6 / M-R4: atomically re-verify under the coordinator mutex on
+    /// `expected_generation` that EVERY slot has no `active` batch, no work in any
+    /// of the 4 priority queues (including mailbox-less pure signals), no uncommitted
+    /// `enqueue_leases` (`pending_enqueues`), no `settling_batch_id`, no
+    /// `pending_handoff_first_turn`, and no in-progress MCP refresh; if and only if
+    /// all are clear, transition all slots to `RuntimeConstraint::SessionStopped`
+    /// before releasing the lock so no concurrent `acquire_enqueue` can slip into
+    /// the retiring generation.
+    #[allow(dead_code)]
+    pub(crate) fn try_stop_if_idle(
+        &self,
+        expected_generation: &str,
+    ) -> Result<Vec<RunWorkSummary>, IdleStopBusyReason> {
+        self.try_stop_if_idle_with(expected_generation, || true)
+    }
+
+    pub(crate) fn try_stop_if_idle_with<F>(
+        &self,
+        expected_generation: &str,
+        extra_idle_check: F,
+    ) -> Result<Vec<RunWorkSummary>, IdleStopBusyReason>
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut state = self.lock_state();
+        if self.session_generation != expected_generation {
+            return Err(IdleStopBusyReason::GenerationMismatch);
+        }
+        if !state.enqueue_leases.is_empty() {
+            return Err(IdleStopBusyReason::PendingEnqueues {
+                count: state.enqueue_leases.len(),
+            });
+        }
+        if let Some((_, entry)) = state.active_settlements.iter().next() {
+            return Err(IdleStopBusyReason::SettlingBatch {
+                slot_id: entry.slot_id.clone().unwrap_or_else(|| "*".to_owned()),
+                batch_id: entry.label.clone(),
+            });
+        }
+        for (slot_id, slot) in &state.slots {
+            if slot.runtime_restart.is_some() {
+                return Err(IdleStopBusyReason::MemberRuntimeActive);
+            }
+            if slot.active.is_some() {
+                return Err(IdleStopBusyReason::ActiveBatch {
+                    slot_id: slot_id.clone(),
+                });
+            }
+            if let Some((batch_id, _)) = slot.settling_batches.iter().next() {
+                return Err(IdleStopBusyReason::SettlingBatch {
+                    slot_id: slot_id.clone(),
+                    batch_id: batch_id.clone(),
+                });
+            }
+            if slot.context_reset.is_some() {
+                return Err(IdleStopBusyReason::PendingHandoffFirstTurn {
+                    slot_id: slot_id.clone(),
+                });
+            }
+            if slot.mcp_refresh_in_progress {
+                return Err(IdleStopBusyReason::McpRefreshInProgress {
+                    slot_id: slot_id.clone(),
+                });
+            }
+            for priority in [
+                WorkPriority::Foreground,
+                WorkPriority::Control,
+                WorkPriority::Directed,
+                WorkPriority::Background,
+            ] {
+                if let Some(head_id) = slot.queue(priority).front() {
+                    let pure_signal = state.intents.get(head_id).is_some_and(|intent| {
+                        intent.mailbox_message_id.is_none() && intent.cross_team_notice_id.is_none()
+                    });
+                    return Err(IdleStopBusyReason::QueuedWork {
+                        slot_id: slot_id.clone(),
+                        priority,
+                        pure_signal,
+                    });
+                }
+            }
+        }
+        if state.intents.values().any(|intent| !intent.state.is_terminal()) {
+            return Err(IdleStopBusyReason::NonTerminalIntent);
+        }
+        // `🔴 #9`: evaluate caller-supplied member runtime / background-task / active-lease
+        // predicate WHILE STILL HOLDING `state` mutex so no race window exists between
+        // checking member liveness and irreversibly sealing `state.stopped = true`!
+        if !extra_idle_check() {
+            return Err(IdleStopBusyReason::MemberRuntimeActive);
+        }
+
+        state.stopped = true;
+        let run_ids = Self::all_run_ids(&state);
+        for slot in state.slots.values_mut() {
+            slot.runtime_constraint = RuntimeConstraint::SessionStopped;
+        }
+        let summaries = run_ids
+            .iter()
+            .map(|run_id| Self::run_summary_locked(&state, run_id))
+            .collect::<Vec<_>>();
+        drop(state);
+        self.publish_run_summaries(summaries.clone());
+        Ok(summaries)
     }
 
     pub(crate) fn slot_snapshot(&self, slot_id: &str) -> Option<SlotWorkSnapshot> {
@@ -1503,14 +2342,18 @@ impl SlotWorkCoordinator {
         terminal_state: WorkIntentState,
         classification: &'static str,
         delivery: DeliveryOutcome,
-    ) -> BatchFailureResult {
+        track_settlement: bool,
+    ) -> (BatchFailureResult, Option<TerminalSettlementGuard>) {
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "terminalize_batch");
-            return BatchFailureResult {
-                commit_result: CommitResult::StaleOwner,
-                exhausted_message_ids: Vec::new(),
-            };
+            return (
+                BatchFailureResult {
+                    commit_result: CommitResult::StaleOwner,
+                    exhausted_message_ids: Vec::new(),
+                },
+                None,
+            );
         }
         for intent_id in &batch.intent_ids {
             if let Some(intent) = state.intents.get_mut(intent_id) {
@@ -1526,7 +2369,10 @@ impl SlotWorkCoordinator {
                     slot.delivery_failure_counts.remove(message_id);
                 }
             }
-            DeliveryOutcome::Failed => {
+            DeliveryOutcome::Failed(attempts) => {
+                if attempts.stop_delivery_replay && batch.mailbox_message_ids.is_empty() {
+                    slot.paused = true;
+                }
                 // Only messages this batch actually tried to deliver count toward
                 // the retry limit. Rows merely observed through
                 // `team_read_messages` were never a delivery attempt, so they keep
@@ -1534,16 +2380,26 @@ impl SlotWorkCoordinator {
                 // batch genuinely claims and fails to deliver them.
                 for message_id in &batch.mailbox_message_ids {
                     let failure_count = slot.delivery_failure_counts.entry(message_id.clone()).or_default();
-                    *failure_count = failure_count.saturating_add(1);
+                    *failure_count = if attempts.stop_delivery_replay {
+                        MAX_MESSAGE_DELIVERY_FAILURES
+                    } else {
+                        failure_count.saturating_add(attempts.attempts_consumed.max(1))
+                    };
                     if *failure_count >= MAX_MESSAGE_DELIVERY_FAILURES {
                         exhausted_message_ids.push(message_id.clone());
                     }
                 }
                 if !exhausted_message_ids.is_empty() {
                     slot.paused = true;
+                    // `B12` + `R10`: keep `settling_batches` populated until the caller
+                    // finishes `mailbox.mark_read_batch` + leader exhaustion notification
+                    // and calls `clear_settling_batch`, alongside the per-call token guard.
+                    *slot.settling_batches.entry(batch.batch_id.clone()).or_insert(0) += 1;
                 }
             }
         }
+        let settlement_guard = track_settlement
+            .then(|| self.mint_settlement_guard(&mut state, Some(batch.slot_id.clone()), batch.batch_id.clone()));
         let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
         let summaries = Self::run_summaries_locked(&state, batch.team_run_ids.iter().cloned());
         drop(state);
@@ -1559,10 +2415,13 @@ impl SlotWorkCoordinator {
             exhausted_message_count = exhausted_message_ids.len(),
             "team work batch terminal"
         );
-        BatchFailureResult {
-            commit_result: CommitResult::Committed,
-            exhausted_message_ids,
-        }
+        (
+            BatchFailureResult {
+                commit_result: CommitResult::Committed,
+                exhausted_message_ids,
+            },
+            settlement_guard,
+        )
     }
 
     fn validate_enqueue_constraint(slot_id: &str, slot: &SlotState) -> Result<(), TeamError> {
@@ -1570,6 +2429,7 @@ impl SlotWorkCoordinator {
             return Err(TeamError::InvalidRequest(format!("Team slot was removed: {slot_id}")));
         }
         match slot.runtime_constraint {
+            RuntimeConstraint::Failed { .. } if slot.context_reset.is_some() => Ok(()),
             RuntimeConstraint::Ready | RuntimeConstraint::Starting { .. } => Ok(()),
             RuntimeConstraint::Failed { classification, .. } => Err(TeamError::InvalidRequest(format!(
                 "Team slot runtime failed ({classification}): {slot_id}"

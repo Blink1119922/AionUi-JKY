@@ -100,7 +100,20 @@ impl AgentErrorResolution {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InnerAttemptCount {
+    Known(u8),
+    Unknown,
+}
+
+/// In-process retry evidence. It is deliberately excluded from public error payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntigravityAttemptFailure {
+    pub inner_attempts: InnerAttemptCount,
+    pub transient_503: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentStreamErrorData {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,7 +135,29 @@ pub struct AgentStreamErrorData {
     pub feedback_recommended: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<AgentErrorResolution>,
+    #[serde(skip)]
+    pub antigravity_attempt: Option<AntigravityAttemptFailure>,
+    #[serde(skip)]
+    pub runtime_stream_gen: u64,
+    #[serde(skip)]
+    pub runtime_terminal_seq: u64,
 }
+
+impl PartialEq for AgentStreamErrorData {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+            && self.code == other.code
+            && self.ownership == other.ownership
+            && self.detail == other.detail
+            && self.workspace_path == other.workspace_path
+            && self.retryable == other.retryable
+            && self.feedback_recommended == other.feedback_recommended
+            && self.resolution == other.resolution
+            && self.antigravity_attempt == other.antigravity_attempt
+    }
+}
+
+impl Eq for AgentStreamErrorData {}
 
 impl AgentStreamErrorData {
     pub fn legacy(message: impl Into<String>, code: Option<AgentErrorCode>) -> Self {
@@ -135,6 +170,9 @@ impl AgentStreamErrorData {
             retryable: None,
             feedback_recommended: None,
             resolution: None,
+            antigravity_attempt: None,
+            runtime_stream_gen: 0,
+            runtime_terminal_seq: 0,
         }
     }
 
@@ -156,6 +194,9 @@ impl AgentStreamErrorData {
             retryable: Some(retryable),
             feedback_recommended: Some(feedback_recommended),
             resolution,
+            antigravity_attempt: None,
+            runtime_stream_gen: 0,
+            runtime_terminal_seq: 0,
         }
     }
 }
@@ -255,6 +296,9 @@ mod tests {
             retryable: Some(false),
             feedback_recommended: Some(false),
             resolution: None,
+            antigravity_attempt: None,
+            runtime_stream_gen: 0,
+            runtime_terminal_seq: 0,
         };
 
         let json = serde_json::to_value(&payload).unwrap();

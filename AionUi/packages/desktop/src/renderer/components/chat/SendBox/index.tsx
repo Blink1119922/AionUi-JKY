@@ -57,6 +57,7 @@ import useSWR from 'swr';
 import { useCompositionInput } from '@renderer/hooks/chat/useCompositionInput';
 import { useConversationExport } from '@renderer/hooks/file/useConversationExport';
 import { useDragUpload } from '@renderer/hooks/file/useDragUpload';
+import { useNavigationDraft } from './useNavigationDraft';
 import { useLatestRef } from '@renderer/hooks/ui/useLatestRef';
 import { usePasteService } from '@renderer/hooks/file/usePasteService';
 import { useMessageList } from '@renderer/pages/conversation/Messages/hooks';
@@ -308,8 +309,8 @@ const SendBox: React.FC<{
   disabled,
   sendDisabled = false,
   placeholder,
-  value: input = '',
-  onChange: setInput = constVoid,
+  value: draft = '',
+  onChange: setDraft = constVoid,
   onFilesAdded,
   supportedExts = allSupportedExts,
   defaultMultiLine = false,
@@ -348,6 +349,17 @@ const SendBox: React.FC<{
   const effectiveLockMultiLine = lockMultiLine && !isMobileCompact;
   const effectiveDefaultMultiLine = defaultMultiLine && !isMobileCompact;
   const conversationContext = useConversationContextSafe();
+  const {
+    input,
+    mentionText,
+    setInput,
+    replaceRange,
+    rememberSelection,
+    changeInput,
+    pasteLinks,
+    undoLinkEdit,
+    spans,
+  } = useNavigationDraft(draft, setDraft, conversationContext?.conversation_id);
   const { t, i18n } = useTranslation();
   const [isLoading, setIsLoading] = useState(false);
   const [isSingleLine, setIsSingleLine] = useState(!effectiveDefaultMultiLine);
@@ -358,8 +370,8 @@ const SendBox: React.FC<{
   const singleLineWidthRef = useRef<number>(0);
   const measurementCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mobileUserFocusIntentUntilRef = useRef(0);
-  const latestInputRef = useLatestRef(input);
-  const setInputRef = useLatestRef(setInput);
+  const latestInputRef = useLatestRef(draft);
+  const setInputRef = useLatestRef(setDraft);
   const messageList = useMessageList();
   const [historyNavigationIndex, setHistoryNavigationIndex] = useState<number | null>(null);
   const historyDraftRef = useRef<string | null>(null);
@@ -524,13 +536,13 @@ const SendBox: React.FC<{
     messageApi: message,
   });
   const btwCommand = useBtwCommand(conversationContext?.conversation_id, enableBtw);
-  const btwQuestion = useMemo(() => extractBtwQuestion(input), [input]);
+  const btwQuestion = useMemo(() => extractBtwQuestion(draft), [draft]);
   const activeAtFileQuery = useMemo(() => {
     if (!conversationContext?.workspace) {
       return null;
     }
-    return getActiveAtFileQuery(input, caretPosition);
-  }, [caretPosition, conversationContext?.workspace, input]);
+    return getActiveAtFileQuery(mentionText, caretPosition);
+  }, [caretPosition, conversationContext?.workspace, mentionText]);
   const activeAtFileTokenKey = useMemo(() => {
     if (!activeAtFileQuery) {
       return null;
@@ -543,7 +555,7 @@ const SendBox: React.FC<{
     }
     return `${conversationContext.workspace}:${activeAtFileQuery.start}`;
   }, [activeAtFileQuery, conversationContext?.workspace]);
-  const allAtFileQueries = useMemo(() => getAllAtFileQueries(input), [input]);
+  const allAtFileQueries = useMemo(() => getAllAtFileQueries(mentionText), [mentionText]);
   // `@@` lane. Gated on BOTH the master switch and "not a team conversation"
   // (spec §5.7 rule 4): a picker the agent cannot act on is worse than none.
   const canMentionSessions = crossSessionEnabled && !isTeamConversation;
@@ -551,8 +563,8 @@ const SendBox: React.FC<{
     if (!canMentionSessions) {
       return null;
     }
-    return getActiveAtSessionQuery(input, caretPosition);
-  }, [canMentionSessions, caretPosition, input]);
+    return getActiveAtSessionQuery(mentionText, caretPosition);
+  }, [canMentionSessions, caretPosition, mentionText]);
   const activeAtSessionTokenKey = useMemo(() => {
     if (!activeAtSessionQuery) {
       return null;
@@ -562,8 +574,8 @@ const SendBox: React.FC<{
   // Empty when the feature is unavailable: a `@@` the agent cannot act on is
   // literal text, so painting it would claim a reference that does not exist.
   const allAtSessionQueries = useMemo(
-    () => (canMentionSessions ? getAllAtSessionQueries(input) : []),
-    [canMentionSessions, input]
+    () => (canMentionSessions ? getAllAtSessionQueries(mentionText) : []),
+    [canMentionSessions, mentionText]
   );
   const deferredAtFileQuery = useDeferredValue(activeAtFileQuery?.query ?? '');
   const inputHistory = useMemo(
@@ -648,7 +660,7 @@ const SendBox: React.FC<{
   );
 
   const slashController = useSlashCommandController({
-    input,
+    input: draft,
     commands: mergedSlashCommands,
     onExecuteBuiltin: (name) => {
       if (name === 'copy') {
@@ -669,7 +681,7 @@ const SendBox: React.FC<{
       } else {
         onSlashBuiltinCommand?.(name);
       }
-      setInput('');
+      setDraft('');
     },
     onSelectTemplate: (name) => {
       setInput(`/${name} `);
@@ -744,7 +756,7 @@ const SendBox: React.FC<{
   useConversationSendBoxPrefill(conversationContext?.conversation_id, handleConversationPrefill);
 
   useEffect(() => {
-    if (!prefillFocusRequest || input !== prefillFocusRequest.expectedValue) {
+    if (!prefillFocusRequest || draft !== prefillFocusRequest.expectedValue) {
       return;
     }
     prefillDraftChainRef.current = null;
@@ -756,7 +768,7 @@ const SendBox: React.FC<{
     const end = textarea.value.length;
     textarea.setSelectionRange(end, end);
     setCaretPosition(end);
-  }, [getTextareaElement, input, isMobile, prefillFocusRequest]);
+  }, [getTextareaElement, draft, isMobile, prefillFocusRequest]);
 
   // Selection→focus latch: whether we've already granted focus for the current
   // active session. Reset when this box goes inactive so the next activation
@@ -848,7 +860,7 @@ const SendBox: React.FC<{
     if (conversationExport.isOpen && value) {
       conversationExport.closeExportFlow();
     }
-    setInput(value);
+    changeInput(value, getTextareaElement()?.selectionStart);
     requestAnimationFrame(() => {
       syncCaretPosition();
       syncHighlightScroll();
@@ -856,7 +868,7 @@ const SendBox: React.FC<{
   };
 
   const handleOverlayKeyDown = (event: React.KeyboardEvent) => {
-    return conversationExport.handleKeyDown(event) || slashController.onKeyDown(event);
+    return conversationExport.handleKeyDown(event) || (!spans.length && slashController.onKeyDown(event));
   };
 
   const handleTextAreaKeyUp = (event: React.KeyboardEvent) => {
@@ -1166,7 +1178,7 @@ const SendBox: React.FC<{
       const path = getSelectedItemKey(item);
 
       setDismissedAtFileToken(insertedTokenKey);
-      setInput(nextValue);
+      replaceRange(activeAtFileQuery.start, activeAtFileQuery.end, nextValue.slice(activeAtFileQuery.start, nextCaret));
       if (path) {
         rememberSelectedItem(selectedItemByPathRef.current, item);
         mentionOwnedPathsRef.current.add(path);
@@ -1202,7 +1214,7 @@ const SendBox: React.FC<{
       input,
       onSelectedWorkspaceItemsChange,
       selectedWorkspaceItems,
-      setInput,
+      replaceRange,
     ]
   );
 
@@ -1225,7 +1237,11 @@ const SendBox: React.FC<{
       // own by putting the caret past a boundary, but the user can move the
       // caret back into the token, and mentions spliced mid-text get no space.
       setDismissedAtSessionToken(`${activeAtSessionQuery.start}:${nextInsertion.slice(2)}`);
-      setInput(nextValue);
+      replaceRange(
+        activeAtSessionQuery.start,
+        activeAtSessionQuery.end,
+        nextValue.slice(activeAtSessionQuery.start, nextCaret)
+      );
       // Remember the name so reconciliation can map the token back to this id.
       sessionNameByIdRef.current[item.id] = item.name;
       if (onSelectedSessionsChange) {
@@ -1245,7 +1261,7 @@ const SendBox: React.FC<{
         setCaretPosition(nextCaret);
       });
     },
-    [activeAtSessionQuery, getTextareaElement, input, onSelectedSessionsChange, selectedSessions, setInput]
+    [activeAtSessionQuery, getTextareaElement, input, onSelectedSessionsChange, selectedSessions, replaceRange]
   );
 
   // Deleting a `@@` token must retract the reference. Same shape as the file
@@ -1254,11 +1270,11 @@ const SendBox: React.FC<{
     if (!selectedSessions?.length || !onSelectedSessionsChange) {
       return;
     }
-    const next = reconcileSessionRefs(input, selectedSessions, sessionNameByIdRef.current);
+    const next = reconcileSessionRefs(mentionText, selectedSessions, sessionNameByIdRef.current);
     if (next.length !== selectedSessions.length) {
       onSelectedSessionsChange(next);
     }
-  }, [input, onSelectedSessionsChange, selectedSessions]);
+  }, [mentionText, onSelectedSessionsChange, selectedSessions]);
 
   /**
    * Mention a conversation the user clicked on an earlier message.
@@ -1280,7 +1296,8 @@ const SendBox: React.FC<{
         isAtSessionBoundaryChar
       );
       sessionNameByIdRef.current[target.id] = target.name;
-      setInput(nextValue);
+      const start = Math.max(0, Math.min(caretPosition, input.length));
+      replaceRange(start, start, nextValue.slice(start, nextCaret));
       if (!(selectedSessions ?? []).some((ref) => ref.id === target.id)) {
         onSelectedSessionsChange([...(selectedSessions ?? []), { id: target.id }]);
       }
@@ -1294,7 +1311,15 @@ const SendBox: React.FC<{
         setCaretPosition(nextCaret);
       });
     },
-    [canMentionSessions, caretPosition, getTextareaElement, input, onSelectedSessionsChange, selectedSessions, setInput]
+    [
+      canMentionSessions,
+      caretPosition,
+      getTextareaElement,
+      input,
+      onSelectedSessionsChange,
+      selectedSessions,
+      replaceRange,
+    ]
   );
 
   useAddEventListener(
@@ -1323,18 +1348,16 @@ const SendBox: React.FC<{
       const textarea = document.activeElement as HTMLTextAreaElement;
       if (textarea && textarea.tagName === 'TEXTAREA') {
         const cursorPosition = textarea.selectionStart;
-        const current_value = textarea.value;
         const start = textarea.selectionStart ?? textarea.value.length;
         const end = textarea.selectionEnd ?? start;
-        const newValue = current_value.slice(0, start) + text + current_value.slice(end);
-        setInput(newValue);
+        replaceRange(start, end, text);
         // 设置光标到插入文本后的位置
         setTimeout(() => {
           textarea.setSelectionRange(cursorPosition + text.length, cursorPosition + text.length);
         }, 0);
       } else {
         // 如果无法获取光标位置，回退到追加到末尾的行为
-        setInput(text);
+        replaceRange(0, input.length, text);
       }
     },
   });
@@ -1563,7 +1586,7 @@ const SendBox: React.FC<{
       }
       historyDraftRef.current = null;
       setHistoryNavigationIndex(null);
-      setInput('');
+      setDraft('');
       void btwCommand.ask(normalizedQuestion);
       return;
     }
@@ -1594,7 +1617,7 @@ const SendBox: React.FC<{
     setHistoryNavigationIndex(null);
 
     // 构建消息内容 / Build message content
-    let finalMessage = input;
+    let finalMessage = draft;
 
     // Prepend reply quote as blockquote
     if (replyQuote) {
@@ -1610,19 +1633,19 @@ const SendBox: React.FC<{
       const snippetsHtml = domSnippets
         .map((s) => `\n\n---\nDOM Snippet (${s.tag}):\n\`\`\`html\n${s.html}\n\`\`\``)
         .join('');
-      finalMessage = input + snippetsHtml;
+      finalMessage = draft + snippetsHtml;
     }
 
     // 立即清空输入框，避免异步 onSend 完成后覆盖用户新输入
     // Clear input immediately to prevent async onSend completion from overwriting new user input
-    setInput('');
+    setDraft('');
     clearDomSnippets();
     setReplyQuote(null);
 
     onSend(finalMessage)
       .then((result) => {
         if (result === false) {
-          setInput(finalMessage);
+          setDraft(finalMessage);
         }
       })
       .catch(() => {})
@@ -1818,7 +1841,7 @@ const SendBox: React.FC<{
     // grows `selectedSessions`, so that dependency covers it.
     [selectedSessions]
   );
-  const highlightRanges = useMemo(
+  const mentionRanges = useMemo(
     () =>
       buildAttachedMentionRanges({
         fileTokens: allAtFileQueries,
@@ -1829,6 +1852,13 @@ const SendBox: React.FC<{
     [allAtFileQueries, allAtSessionQueries, attachedFileKeys, attachedSessionNames]
   );
 
+  const highlightRanges = useMemo(
+    () =>
+      [...spans, ...mentionRanges.filter((m) => !spans.some((s) => s.start < m.end && s.end > m.start))].sort(
+        (a, b) => a.start - b.start
+      ),
+    [spans, mentionRanges]
+  );
   const shouldUseHighlightOverlay = !isComposingState && highlightRanges.length > 0;
 
   /**
@@ -2180,7 +2210,9 @@ const SendBox: React.FC<{
                 overflowWrap: 'break-word',
               }}
               onChange={handleTextAreaChange}
-              onPaste={onPaste}
+              onPaste={(event) => {
+                if (!pasteLinks(event)) void onPaste(event);
+              }}
               onTouchStart={markMobileFocusIntent}
               onMouseDown={markMobileFocusIntent}
               onClick={(event) => {
@@ -2189,7 +2221,10 @@ const SendBox: React.FC<{
               onFocus={handleInputFocus}
               onBlur={handleInputBlur}
               onKeyUp={handleTextAreaKeyUp}
+              onBeforeInput={(event) => rememberSelection(event.currentTarget)}
+              onCompositionStartCapture={(event) => rememberSelection(event.currentTarget)}
               onSelect={(event) => {
+                rememberSelection(event.currentTarget);
                 syncCaretPosition(event.currentTarget);
               }}
               onScroll={(event) => {
@@ -2199,6 +2234,7 @@ const SendBox: React.FC<{
               autoSize={isSingleLine ? false : { minRows: 1, maxRows: 10 }}
               onKeyDown={createKeyDownHandler(handlePrimaryAction, (event) => {
                 return (
+                  undoLinkEdit(event) ||
                   handleAddToDraftShortcut(event) ||
                   handleAtSessionMenuKeyDown(event) ||
                   handleAtFileMenuKeyDown(event) ||

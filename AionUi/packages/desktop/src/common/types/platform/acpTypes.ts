@@ -144,14 +144,16 @@ export interface ToolCallUpdate extends BaseSessionUpdate {
   update: {
     sessionUpdate: 'tool_call' | 'tool_call_update';
     tool_call_id: string;
-    status: 'pending' | 'in_progress' | 'completed' | 'failed';
-    title: string;
-    kind: 'read' | 'edit' | 'execute';
+    status?: 'pending' | 'in_progress' | 'completed' | 'failed';
+    title?: string;
+    kind?: 'read' | 'edit' | 'execute';
     rawInput?: Record<string, unknown>;
     rawOutput?: AcpRawOutput;
     raw_output?: AcpRawOutput;
     content?: ToolCallContentItem[];
     locations?: ToolCallLocationItem[];
+    started_at?: number;
+    completed_at?: number;
   };
 }
 

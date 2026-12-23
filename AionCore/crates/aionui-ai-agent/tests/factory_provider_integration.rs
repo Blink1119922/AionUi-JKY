@@ -81,6 +81,7 @@ fn make_factory(
         aionui_process::local_machine_id(tmp.path()),
     ));
     build_agent_factory(AgentFactoryDeps {
+        team_seats: Arc::default(),
         skill_manager: AcpSkillManager::new(skill_paths),
         provider_repo,
         encryption_key: test_encryption_key(),
@@ -91,6 +92,7 @@ fn make_factory(
         broadcaster: Arc::new(BroadcastEventBus::new(16)),
         backend_binary_path: Arc::new(PathBuf::from("/tmp/aionrs-test/aioncore")),
         mcp_server_repo: None,
+        conversation_repo: None,
         session_spawner,
         // No hook bridge in this test: it exercises provider wiring, not the
         // Antigravity permission path.
@@ -125,6 +127,7 @@ fn make_aionrs_options(
             config,
             team: None,
             belongs_to_team: false,
+            anchor_ticket: None,
         })),
     })
 }
@@ -198,4 +201,13 @@ async fn aionrs_factory_respects_use_model_override() {
 
     let result = factory(options).await;
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+    let agent = result.unwrap();
+    agent.require_runtime_selection(Some("gpt-5.4"), None).await.unwrap();
+    let error = agent.require_runtime_selection(Some("gpt-4o"), None).await.unwrap_err();
+    assert!(error.to_string().contains("gpt-5.4"));
+    let error = agent
+        .require_runtime_selection(Some("gpt-5.4"), Some("high"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("does not support explicit reasoning effort"));
 }

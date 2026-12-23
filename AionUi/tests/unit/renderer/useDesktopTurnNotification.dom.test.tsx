@@ -11,6 +11,7 @@ const showInvoke = vi.fn();
 let isDesktop = true;
 let settingEnabled = true;
 let snapshotName: string | undefined;
+let isTeamConv = false;
 
 vi.mock('@/common', () => ({
   ipcBridge: {
@@ -31,6 +32,10 @@ vi.mock('@/renderer/utils/platform', () => ({ isElectronDesktop: () => isDesktop
 vi.mock('@/common/config/configService', () => ({ configService: { get: () => settingEnabled } }));
 vi.mock('@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync', () => ({
   getSnapshotConversationName: () => snapshotName,
+  isSnapshotTeamConversation: () => isTeamConv,
+}));
+vi.mock('@/renderer/pages/team/hooks/useTeamCompletionStore', () => ({
+  resolveTeamAssistantConversation: () => false,
 }));
 // Interpolate the name so tests can assert both the key chosen and the value passed.
 vi.mock('react-i18next', () => ({
@@ -47,6 +52,7 @@ beforeEach(() => {
   isDesktop = true;
   settingEnabled = true;
   snapshotName = undefined;
+  isTeamConv = false;
 });
 
 describe('useDesktopTurnNotification', () => {
@@ -105,5 +111,20 @@ describe('useDesktopTurnNotification', () => {
     expect(streamHandlers).toHaveLength(0);
     emitStream({ type: 'finish', conversation_id: 's1', turn_id: 't1' });
     expect(showInvoke).not.toHaveBeenCalled();
+  });
+
+  it('suppresses finish notifications for team member conversations while keeping confirmation notifications', () => {
+    isTeamConv = true;
+    renderHook(() => useDesktopTurnNotification());
+    emitStream({ type: 'finish', conversation_id: 'team-member-1', turn_id: 't1' });
+    expect(showInvoke).not.toHaveBeenCalled();
+
+    emitStream({ type: 'acp_permission', conversation_id: 'team-member-1', msg_id: 'm1' });
+    expect(showInvoke).toHaveBeenCalledTimes(1);
+    expect(showInvoke).toHaveBeenCalledWith({
+      title: 'AionUi',
+      body: 'settings.browserNotification.bodyConfirmation',
+      conversation_id: 'team-member-1',
+    });
   });
 });

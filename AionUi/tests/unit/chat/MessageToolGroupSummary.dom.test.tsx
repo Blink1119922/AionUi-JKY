@@ -27,7 +27,11 @@ vi.mock('@/renderer/utils/file/download', () => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: (key: string, options?: { defaultValue?: string }) => {
+      if (key === 'common.unit.second_short') return 's';
+      if (key === 'common.unit.minute_short') return 'm';
+      return options?.defaultValue ?? key;
+    },
   }),
 }));
 
@@ -202,5 +206,61 @@ describe('MessageToolGroupSummary ACP image output', () => {
 
     expect(screen.queryByTestId('local-image')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('acp.image.download_aria')).not.toBeInTheDocument();
+  });
+
+  it('shows permanent summary time range and per-item timing, ticks while running, and omits duration on legacy history (029)', () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date(2026, 11, 22, 22, 18, 1, 0).getTime();
+      vi.setSystemTime(start + 2_000);
+
+      const runningMsg: IMessageToolCall = {
+        id: 'tool-run',
+        conversation_id: 'conv-1',
+        type: 'tool_call',
+        created_at: start,
+        content: {
+          call_id: 'tool-run',
+          name: 'Shell',
+          args: {},
+          status: 'running',
+          started_at: start,
+        },
+      };
+      const { rerender } = render(<MessageToolGroupSummary messages={[runningMsg]} />);
+      expect(screen.getByTestId('tool-group-summary-timing')).toHaveTextContent('22:18:01 · 2s');
+      expect(screen.getByTestId('tool-item-timing-tool-run')).toHaveTextContent('22:18:01 · 2s');
+
+      const completedMsg: IMessageToolCall = {
+        ...runningMsg,
+        content: {
+          ...runningMsg.content,
+          status: 'completed',
+          completed_at: start + 7_000,
+        },
+      };
+      rerender(<MessageToolGroupSummary messages={[completedMsg]} defaultExpanded />);
+      expect(screen.getByTestId('tool-group-summary-timing')).toHaveTextContent('22:18:01 – 22:18:08 · 7s');
+      expect(screen.getByTestId('tool-item-timing-tool-run')).toHaveTextContent('22:18:01 · 7s');
+
+      // Legacy tool missing completed_at shows start timestamp only without 0s
+      const legacyMsg: IMessageToolCall = {
+        id: 'tool-legacy',
+        conversation_id: 'conv-1',
+        type: 'tool_call',
+        created_at: start,
+        content: {
+          call_id: 'tool-legacy',
+          name: 'LegacyTool',
+          args: {},
+          status: 'completed',
+        },
+      };
+      rerender(<MessageToolGroupSummary messages={[legacyMsg]} defaultExpanded />);
+      expect(screen.getByTestId('tool-group-summary-timing')).toHaveTextContent(/^22:18:01$/);
+      expect(screen.getByTestId('tool-item-timing-tool-legacy')).toHaveTextContent(/^22:18:01$/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

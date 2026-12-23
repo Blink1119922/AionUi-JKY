@@ -9,12 +9,14 @@ import { normalizeToolCall } from '@/common/chat/normalizeToolCall';
 import type { NormalizedToolStatus } from '@/common/chat/normalizeToolCall';
 import FileChangesPanel from '@/renderer/components/base/FileChangesPanel';
 import { useDiffPreviewHandlers } from '@/renderer/hooks/file/useDiffPreviewHandlers';
+import { getToolCallMessageTiming } from '@/renderer/utils/chat/messageTime';
 import { parseDiff } from '@/renderer/utils/file/diffUtils';
 import { Badge } from '@arco-design/web-react';
 import { IconDown, IconRight } from '@arco-design/web-react/icon';
 import { createTwoFilesPatch } from 'diff';
 import React, { useMemo, useState } from 'react';
 import type { BadgeProps } from '@arco-design/web-react';
+import StepTimingBadge from './StepTimingBadge';
 import './MessageToolGroupSummary.css';
 
 const statusToBadge = (status: NormalizedToolStatus): BadgeProps['status'] => {
@@ -42,6 +44,7 @@ const ReplacePreview: React.FC<{ message: IMessageToolCall }> = ({ message }) =>
   const fileInfo = useMemo(() => parseDiff(diffText, file_path), [diffText, file_path]);
   const display_name = file_path.split(/[/\\]/).pop() || file_path;
   const { handleFileClick, handleDiffClick } = useDiffPreviewHandlers({ diffText, display_name, file_path });
+  const timing = getToolCallMessageTiming(message);
 
   return (
     <FileChangesPanel
@@ -49,6 +52,16 @@ const ReplacePreview: React.FC<{ message: IMessageToolCall }> = ({ message }) =>
       files={[fileInfo]}
       onFileClick={handleFileClick}
       onDiffClick={handleDiffClick}
+      headerExtra={
+        <StepTimingBadge
+          startedAt={timing.startedAt}
+          completedAt={timing.completedAt}
+          durationMs={timing.durationMs}
+          isRunning={timing.isRunning}
+          mode='point'
+          testId='tool-call-timing'
+        />
+      }
       defaultExpanded={true}
     />
   );
@@ -64,7 +77,20 @@ const MessageToolCall: React.FC<{ message: IMessageToolCall }> = ({ message }) =
 
   const normalized = normalizeToolCall(message);
   if (!normalized) {
-    return <div className='text-t-primary'>{name}</div>;
+    const fallbackTiming = getToolCallMessageTiming(message);
+    return (
+      <div className='flex items-center gap-8px text-t-primary'>
+        <span>{name}</span>
+        <StepTimingBadge
+          startedAt={fallbackTiming.startedAt}
+          completedAt={fallbackTiming.completedAt}
+          durationMs={fallbackTiming.durationMs}
+          isRunning={fallbackTiming.isRunning}
+          mode='point'
+          testId='tool-call-timing'
+        />
+      </div>
+    );
   }
 
   const hasDetail = normalized.input || normalized.output;
@@ -87,6 +113,14 @@ const MessageToolCall: React.FC<{ message: IMessageToolCall }> = ({ message }) =
           <span className='font-medium text-13px'>{normalized.name}</span>
           {normalized.description && <span className='m-l-4px opacity-80 text-13px'>{normalized.description}</span>}
         </span>
+        <StepTimingBadge
+          startedAt={normalized.startedAt}
+          completedAt={normalized.completedAt}
+          durationMs={normalized.durationMs}
+          isRunning={normalized.status === 'running' && normalized.completedAt === undefined}
+          mode='point'
+          testId='tool-call-timing'
+        />
         {hasDetail && (
           <span
             className='flex-shrink-0 cursor-pointer hover:color-#4E5969 transition-colors'

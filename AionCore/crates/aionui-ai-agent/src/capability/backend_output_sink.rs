@@ -69,6 +69,8 @@ impl OutputSink for BackendOutputSink {
         );
 
         let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id,
             name: name.to_owned(),
             args: parsed_input.clone(),
@@ -105,6 +107,8 @@ impl OutputSink for BackendOutputSink {
         );
 
         let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id,
             name: name.to_owned(),
             args: serde_json::Value::Null,
@@ -121,9 +125,7 @@ impl OutputSink for BackendOutputSink {
     }
 
     fn emit_stream_start(&self, _msg_id: &str) {
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Start(StartEventData { session_id: None }));
+        let _ = self.event_tx.send(AgentStreamEvent::Start(StartEventData::default()));
     }
 
     fn emit_stream_end(
@@ -135,9 +137,7 @@ impl OutputSink for BackendOutputSink {
         _cache_creation_tokens: u64,
         _cache_read_tokens: u64,
     ) {
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
+        let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
     }
 
     fn emit_error(&self, msg: &str) {

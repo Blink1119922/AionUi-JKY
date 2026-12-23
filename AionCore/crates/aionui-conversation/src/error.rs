@@ -1,4 +1,5 @@
 use aionui_ai_agent::{AcpError, AgentError};
+use aionui_api_types::ContextResetDiagnostic;
 use aionui_db::DbError;
 
 /// Application-level error contract for the conversation domain.
@@ -26,8 +27,17 @@ pub enum ConversationError {
     #[error("Bad request: {reason}")]
     BadRequest { reason: String },
 
+    #[error("{reason}")]
+    ModelNotFound { reason: String },
+
     #[error("Conversation is busy: {reason}")]
     Busy { reason: String },
+
+    #[error("Conversation is busy: {reason}")]
+    ConversationBusy { conversation_id: String, reason: String },
+
+    #[error("A context request with this idempotency key is already in progress")]
+    ContextRequestInFlight,
 
     #[error("Forbidden: {reason}")]
     Forbidden { reason: String },
@@ -71,6 +81,9 @@ pub enum ConversationError {
     #[error("Team runtime is required for conversation: {conversation_id}")]
     TeamRuntimeRequired { conversation_id: String, team_id: String },
 
+    #[error("Context reset rejected ({0})")]
+    ContextReset(#[from] ContextResetDiagnostic),
+
     #[error("Unprocessable entity: {reason}")]
     Unprocessable { reason: String },
 
@@ -99,6 +112,13 @@ impl ConversationError {
         Self::BadRequest { reason: reason.into() }
     }
 
+    pub(crate) fn conversation_busy(conversation_id: &str, reason: &str) -> Self {
+        Self::ConversationBusy {
+            conversation_id: conversation_id.to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+
     pub(crate) fn not_found_reason(reason: impl Into<String>) -> Self {
         Self::NotFoundReason { reason: reason.into() }
     }
@@ -111,7 +131,9 @@ impl ConversationError {
             Self::ActiveAgentNotFound { .. } => AgentError::not_found("No active agent for this conversation"),
             Self::Archived { reason, .. } => AgentError::conversation_archived(reason.clone()),
             Self::BadRequest { reason } => AgentError::bad_request(reason.clone()),
-            Self::Busy { reason } => AgentError::conflict(reason.clone()),
+            Self::ModelNotFound { reason } => AgentError::model_not_found(reason.clone()),
+            Self::Busy { reason } | Self::ConversationBusy { reason, .. } => AgentError::conflict(reason.clone()),
+            Self::ContextRequestInFlight => AgentError::conflict(self.to_string()),
             Self::Forbidden { reason } => AgentError::forbidden(reason.clone()),
             Self::NotFoundReason { reason } => AgentError::not_found(reason.clone()),
             Self::Unauthorized { reason } => AgentError::unauthorized(reason.clone()),
@@ -126,6 +148,8 @@ impl ConversationError {
             Self::TeamRuntimeRequired { .. } => {
                 AgentError::conflict("This conversation belongs to a team; use the team runtime session")
             }
+            Self::ContextReset(ContextResetDiagnostic::AnchorCasConflict) => AgentError::AnchorCasConflict,
+            Self::ContextReset(code) => AgentError::bad_request(code.as_str()),
             Self::Unprocessable { reason } => AgentError::bad_request(reason.clone()),
             Self::Internal { reason } => AgentError::internal(reason.clone()),
             Self::WorkspacePathUnavailable { path } => {
@@ -147,9 +171,12 @@ impl ConversationError {
             | Self::ActiveAgentNotFound { .. }
             | Self::NotFoundReason { .. } => "NOT_FOUND",
             Self::BadRequest { .. } => "BAD_REQUEST",
+            Self::ModelNotFound { .. } => "USER_LLM_PROVIDER_MODEL_NOT_FOUND",
             Self::Unauthorized { .. } => "UNAUTHORIZED",
             Self::Forbidden { .. } => "FORBIDDEN",
             Self::Busy { .. } => "CONFLICT",
+            Self::ConversationBusy { .. } => "CONVERSATION_BUSY",
+            Self::ContextRequestInFlight => "idempotency_in_flight",
             Self::RateLimited => "RATE_LIMITED",
             Self::Internal { .. } | Self::Acp(_) => "INTERNAL_ERROR",
             Self::BadGateway { .. } => "BAD_GATEWAY",
@@ -158,6 +185,7 @@ impl ConversationError {
             Self::ConfigUpdateInProgress { .. } => "config_update_in_progress",
             Self::RuntimeRestarting { .. } => "runtime_restarting",
             Self::TeamRuntimeRequired { .. } => "TEAM_RUNTIME_REQUIRED",
+            Self::ContextReset(code) => code.as_str(),
             Self::Unprocessable { .. } => "UNPROCESSABLE_ENTITY",
             Self::Archived { .. } => "CONVERSATION_ARCHIVED",
             Self::WorkspacePathUnavailable { .. } => "WORKSPACE_PATH_UNAVAILABLE",
@@ -172,12 +200,16 @@ impl From<AgentError> for ConversationError {
         match error {
             AgentError::NotFound(reason) => Self::NotFoundReason { reason },
             AgentError::BadRequest(reason) => Self::BadRequest { reason },
+            AgentError::ModelNotFound(reason) => Self::ModelNotFound { reason },
             AgentError::Unauthorized(reason) => Self::Unauthorized { reason },
             AgentError::Forbidden(reason) => Self::Forbidden { reason },
             AgentError::Conflict(reason) => Self::Busy { reason },
+            AgentError::AnchorCasConflict => ContextResetDiagnostic::AnchorCasConflict.into(),
             AgentError::RateLimited => Self::RateLimited,
             AgentError::Internal(reason) => Self::Internal { reason },
-            AgentError::BadGateway(reason) => Self::BadGateway { reason },
+            AgentError::BadGateway(reason) | AgentError::AntigravityUnavailable { message: reason, .. } => {
+                Self::BadGateway { reason }
+            }
             AgentError::Timeout(reason) => Self::Timeout { reason },
             AgentError::ConversationArchived(reason) => Self::Archived {
                 id: String::new(),

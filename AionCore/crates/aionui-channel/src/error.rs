@@ -43,6 +43,18 @@ pub enum ChannelError {
     #[error("Platform API error: {0}")]
     PlatformApi(String),
 
+    #[error("WeChat rejected message (HTTP {status}, code {code})")]
+    Rejected { status: u16, code: i64 },
+
+    #[error("WeChat HTTP {status}")]
+    HttpError { status: u16 },
+
+    #[error("WeChat unreachable")]
+    Unreachable,
+
+    #[error("WeChat delivery unconfirmed")]
+    Unconfirmed,
+
     #[error("Message send failed: {0}")]
     MessageSendFailed(String),
 
@@ -51,6 +63,19 @@ pub enum ChannelError {
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+/// Chat is best-effort. Only log typed, payload-free failures, once per send.
+pub(crate) fn report_chat<T>(result: Result<T, ChannelError>) {
+    if let Err(
+        error @ (ChannelError::Rejected { .. }
+        | ChannelError::HttpError { .. }
+        | ChannelError::Unreachable
+        | ChannelError::Unconfirmed),
+    ) = result
+    {
+        tracing::warn!(%error, "WeChat chat delivery failed");
+    }
 }
 
 #[cfg(test)]

@@ -38,6 +38,8 @@ export interface FileChangesPanelProps {
   onFileClick?: (file: FileChangeItem) => void;
   /** 点击变更统计的回调（+8/-3 数字触发，打开 diff 对比）/ Callback when change stats are clicked (opens diff view) */
   onDiffClick?: (file: FileChangeItem) => void;
+  /** 标题栏右侧附加元素（如常驻时间与耗时徽标）/ Extra node rendered in the panel header */
+  headerExtra?: React.ReactNode;
   /** 额外的类名 / Additional class name */
   className?: string;
 }
@@ -55,6 +57,7 @@ const FileChangesPanel: React.FC<FileChangesPanelProps> = ({
   defaultExpanded = true,
   onFileClick,
   onDiffClick,
+  headerExtra,
   className,
 }) => {
   const { t } = useTranslation();
@@ -81,6 +84,7 @@ const FileChangesPanel: React.FC<FileChangesPanelProps> = ({
             <span className='text-14px text-t-primary font-medium truncate'>{file.file_name}</span>
           </div>
           <div className='flex items-center gap-8px shrink-0'>
+            {headerExtra}
             {(file.insertions > 0 || file.deletions > 0) && (
               <span
                 className={classNames(
@@ -133,13 +137,16 @@ const FileChangesPanel: React.FC<FileChangesPanelProps> = ({
           {/* 标题 / Title */}
           <span className='text-14px text-t-primary font-medium'>{title}</span>
         </div>
-        {/* 展开/收起箭头 / Expand/collapse arrow */}
-        <Down
-          theme='outline'
-          size='16'
-          fill={iconColors.secondary}
-          className={classNames('transition-transform duration-200', expanded && 'rotate-180')}
-        />
+        <div className='flex items-center gap-8px shrink-0'>
+          {headerExtra}
+          {/* 展开/收起箭头 / Expand/collapse arrow */}
+          <Down
+            theme='outline'
+            size='16'
+            fill={iconColors.secondary}
+            className={classNames('transition-transform duration-200', expanded && 'rotate-180')}
+          />
+        </div>
       </div>
 
       {/* 文件列表 / File list */}

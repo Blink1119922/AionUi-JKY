@@ -114,7 +114,7 @@ mod crash_tests {
 
     #[test]
     fn detect_crash_non_error_returns_none() {
-        let event = AgentStreamEvent::Start(aionui_ai_agent::protocol::events::StartEventData { session_id: None });
+        let event = AgentStreamEvent::Start(aionui_ai_agent::protocol::events::StartEventData::default());
         assert_eq!(detect_crash(&event), None);
     }
 }

@@ -19,6 +19,7 @@ import {
   Export,
   FolderClose,
   Inbox,
+  Link,
   MessageOne,
   MoreOne,
   Pushpin,
@@ -28,6 +29,7 @@ import {
 import ForkBranchIcon from '@renderer/components/base/ForkBranchIcon';
 import classNames from 'classnames';
 import React from 'react';
+import { useCopyDeepLink } from '@renderer/hooks/system/useCopyDeepLink';
 import { useTranslation } from 'react-i18next';
 
 import type { ConversationRowProps } from './types';
@@ -66,6 +68,7 @@ const ConversationRow: React.FC<ConversationRowProps> = (props) => {
     getJobStatus,
   } = props;
   const { t } = useTranslation();
+  const copyDeepLink = useCopyDeepLink();
   const { info: assistantInfo } = usePresetAssistantInfo(conversation);
   const isPinned = isConversationPinned(conversation);
   // Fork-lineage badge: present only on forked conversations (extra.fork is
@@ -278,6 +281,10 @@ const ConversationRow: React.FC<ConversationRowProps> = (props) => {
                       onToggleManualUnread(conversation);
                       return;
                     }
+                    if (key === 'copyDeepLink') {
+                      void copyDeepLink('conversation', conversation.id);
+                      return;
+                    }
                     if (key === 'rename') {
                       onEditStart(conversation);
                       return;
@@ -307,6 +314,12 @@ const ConversationRow: React.FC<ConversationRowProps> = (props) => {
                       <span>
                         {isManualUnread ? t('conversation.history.markAsRead') : t('conversation.history.markAsUnread')}
                       </span>
+                    </div>
+                  </Menu.Item>
+                  <Menu.Item key='copyDeepLink'>
+                    <div className='flex items-center gap-8px'>
+                      <Link theme='outline' size='14' />
+                      <span>{t('common.copyDeepLink')}</span>
                     </div>
                   </Menu.Item>
                   <Menu.Item key='rename'>

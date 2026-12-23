@@ -75,4 +75,45 @@ describe('MessageToolGroupSummary', () => {
     });
     expect(await screen.findByText('full output')).toBeInTheDocument();
   });
+
+  it('auto-collapses after running tools complete and supports controlled expanded/onToggle props', () => {
+    const createToolMsg = (status: 'in_progress' | 'completed'): ToolMessage =>
+      ({
+        id: 'message-run-1',
+        conversation_id: 'conversation-1',
+        type: 'acp_tool_call',
+        content: {
+          update: {
+            session_update: 'tool_call',
+            tool_call_id: 'tool-run-1',
+            status,
+            title: 'search_files',
+            kind: 'search',
+          },
+        },
+      }) as unknown as ToolMessage;
+
+    const { rerender } = render(<MessageToolGroupSummary messages={[createToolMsg('in_progress')]} />);
+    expect(screen.getByText('search_files')).toBeInTheDocument();
+
+    // Once the tool completes without manual user expansion, the body auto-collapses
+    rerender(<MessageToolGroupSummary messages={[createToolMsg('completed')]} />);
+    expect(screen.queryByText('search_files')).not.toBeInTheDocument();
+
+    // User manually expands it
+    fireEvent.click(screen.getByText('View Steps · 1'));
+    expect(screen.getByText('search_files')).toBeInTheDocument();
+
+    // Controlled mode honors expanded and delegates header clicks to onToggle
+    const onToggle = vi.fn();
+    rerender(<MessageToolGroupSummary messages={[createToolMsg('completed')]} expanded={false} onToggle={onToggle} />);
+    expect(screen.queryByText('search_files')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('View Steps · 1'));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('search_files')).not.toBeInTheDocument();
+
+    rerender(<MessageToolGroupSummary messages={[createToolMsg('completed')]} expanded={true} onToggle={onToggle} />);
+    expect(screen.getByText('search_files')).toBeInTheDocument();
+  });
 });

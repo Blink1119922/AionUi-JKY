@@ -14,7 +14,6 @@
 //! the read-write management surface; letting a runtime token reach it would hand
 //! an agent authority over the whole installation's skills.
 
-use aionui_ai_agent::TEAM_RUNTIME_TOKEN_SESSION_GENERATION;
 use aionui_ai_agent::runtime_token::RuntimeTokenScope;
 use aionui_api_types::{
     RuntimeSkillFileQuery, RuntimeSkillFileResponse, RuntimeSkillListResponse, RuntimeSkillShowResponse,
@@ -55,15 +54,11 @@ fn runtime_caller(state: &SkillRuntimeRouterState, headers: &HeaderMap) -> Resul
     let token = required_header(headers, HEADER_RUNTIME_TOKEN)?;
     state
         .runtime_token_service
-        .validate(
+        .validate_for_runtime(
             Some(&token),
             &user_id,
             &conversation_id,
             RuntimeTokenScope::ConversationHelper,
-            // Despite the `TEAM_` prefix this is not team-specific: every
-            // conversation's helper token is issued with this same constant
-            // (value "default"), and passing anything else fails validation.
-            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
         )
         .map_err(|_| SkillRuntimeError::RuntimeAuthFailed)?;
     Ok(RuntimeCaller {

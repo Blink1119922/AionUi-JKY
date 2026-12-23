@@ -1,0 +1,181 @@
+{
+  "title": "Фонові завдання",
+  "description": "Відстежуйте та керуйте локальними завданнями обслуговування й службами окремо від розкладів ШІ.",
+  "addTask": "Додати завдання",
+  "resetSeed": "Відновити пресети",
+  "overallStatus": "Загальний стан",
+  "stale": "Застаріло",
+  "lastUpdated": "Оновлено {{time}}",
+  "autoRefresh": "Автооновлення",
+  "autoRefreshOff": "Вимк.",
+  "everyMinutes": "Кожні {{minutes}} хв",
+  "refreshing": "Оновлення...",
+  "loading": "Завантаження...",
+  "lastRun": "Останній запуск",
+  "nextRun": "Наступний запуск",
+  "emptyTasks": "Фонові завдання ще не налаштовано.",
+  "emptyFiltered": "Немає завдань за вибраним фільтром.",
+  "readOnlyMonitor": "Лише моніторинг (без дій)",
+  "readOnlyOnDemand": "Моніторинг за запитом (лише читання)",
+  "readOnlyTooltip": "Це завдання налаштовано лише для моніторингу та діагностики без прямого запуску/зупинки.",
+  "filters": {
+    "all": "Усі"
+  },
+  "levels": {
+    "red": "Критично",
+    "yellow": "Увага",
+    "green": "Норма",
+    "inactive": "Неактивне"
+  },
+  "modes": {
+    "scheduled": "За розкладом",
+    "resident": "Резидентне",
+    "onDemand": "За запитом"
+  },
+  "sider": {
+    "countRed": "{{count}} критич.",
+    "countYellow": "{{count}} попередж.",
+    "countGreen": "{{count}} у нормі",
+    "countInactive": "{{count}} неакт.",
+    "allHealthy": "Усі активні фонові завдання працюють нормально.",
+    "allInactive": "Активних фонових завдань немає.",
+    "loadFailed": "Не вдалося прочитати стан фонових завдань.",
+    "clickToView": "Натисніть, щоб відкрити монітор фонових завдань."
+  },
+  "actions": {
+    "runNow": "Запустити",
+    "pause": "Пауза",
+    "resume": "Увімкнути",
+    "edit": "Редагувати",
+    "detailAndTroubleshoot": "Деталі та діагностика",
+    "actionSuccess": "{{task}}: {{action}} виконано."
+  },
+  "confirmModal": {
+    "title": "Підтвердження дії",
+    "subtitle": "Перевірте наслідки перед виконанням «{{action}}» для «{{task}}»:",
+    "confirmAction": "Підтвердити: {{action}}",
+    "defaultWarning": "Ця дія може вплинути на активне завдання. Продовжити?",
+    "currentState": "Поточний стан"
+  },
+  "deleteModal": {
+    "title": "Видалити фонове завдання",
+    "content": "Видалити «{{name}}» ({{id}}) з реєстру моніторингу?",
+    "success": "Завдання «{{name}}» видалено.",
+    "failed": "Не вдалося видалити завдання."
+  },
+  "resetSeedModal": {
+    "title": "Відновити пресети",
+    "content": "Буде відновлено відсутні стандартні завдання зі збереженням ваших власних.",
+    "success": "Стандартні завдання відновлено.",
+    "failed": "Не вдалося відновити пресети."
+  },
+  "detail": {
+    "title": "Деталі завдання",
+    "troubleshoot": "Діагностика в чаті",
+    "copyDiagnostic": "Копіювати діагностику",
+    "copySuccess": "Зведення скопійовано.",
+    "copyFailed": "Не вдалося скопіювати зведення.",
+    "loadFailed": "Не вдалося завантажити деталі.",
+    "alerts": "Сповіщення",
+    "noAlerts": "Активних сповіщень немає.",
+    "probes": "Результати перевірок",
+    "scheduledTasks": "Знімки планувальника",
+    "recentRuns": "Останні дії",
+    "noRuns": "Недавніх дій немає.",
+    "rawDetails": "Деталі діагностики",
+    "spec": "Специфікація",
+    "emptySection": "Немає даних.",
+    "exitCode": "Останній код",
+    "runSuccess": "Успішно",
+    "runFailed": "Помилка",
+    "runStarted": "Запущено"
+  },
+  "diagnostic": {
+    "heading": "Діагностика фонового завдання",
+    "taskId": "ID завдання",
+    "level": "Рівень здоров’я",
+    "status": "Статус",
+    "mode": "Режим",
+    "summary": "Підсумок",
+    "troubleshootIntro": "Допоможіть діагностувати проблему фонового завдання за очищеним знімком нижче:",
+    "troubleshootFooter": "Проаналізуйте ймовірну причину та запропонуйте безпечні кроки перевірки й відновлення."
+  },
+  "editor": {
+    "createTitle": "Додати фонове завдання",
+    "editTitle": "Редагувати фонове завдання",
+    "formMode": "Форма",
+    "jsonMode": "Розширений JSON",
+    "formatJson": "Форматувати JSON",
+    "jsonHint": "Редагуйте JSON BackgroundTaskSpec напряму (обов’язкові: id, name, probes).",
+    "probeSection": "Основна перевірка стану",
+    "extraProbesNotice": "Дод. перевірок: {{count}} (зберігаються автоматично). Використовуйте JSON для повного редагування.",
+    "actionsSection": "Керувальні дії (необов’язково)",
+    "createSuccess": "Завдання «{{name}}» додано.",
+    "updateSuccess": "Завдання «{{name}}» оновлено.",
+    "saveFailed": "Не вдалося зберегти завдання.",
+    "fields": {
+      "id": "ID завдання",
+      "name": "Назва",
+      "description": "Опис",
+      "mode": "Режим",
+      "enabled": "Увімкнено",
+      "program": "Програма",
+      "args": "Аргументи (по одному в рядку)",
+      "cwd": "Робоча тека (необов’язково)",
+      "timeoutMs": "Таймаут (мс)",
+      "scheduledTasks": "Шляхи завдань (по одному в рядку)",
+      "folder": "Тека (необов’язково)",
+      "namePrefix": "Префікс назви (необов’язково)",
+      "cronJobId": "ID Cron (необов’язково)",
+      "cronNameContains": "Назва містить",
+      "filePath": "Шлях до файлу / теки",
+      "maxAgeMinutes": "Макс. вік (хв)",
+      "reportSource": "Джерело спільного звіту",
+      "reportSelectId": "ID вибору"
+    },
+    "placeholders": {
+      "name": "напр. Нічна перевірка резервних копій",
+      "description": "Коротко опишіть, що відстежує завдання",
+      "confirmWarning": "Необов’язкове попередження перед виконанням"
+    },
+    "probeKinds": {
+      "command": "Власна команда (JSON)",
+      "scheduledTask": "Планувальник Windows",
+      "aionuiCron": "Завдання Cron AionUi",
+      "fileFreshness": "Актуальність файлу",
+      "reportSelect": "Вибірка зі спільного звіту"
+    },
+    "actionKinds": {
+      "none": "Не прив’язано",
+      "scheduledTask": "Планувальник Windows",
+      "aionuiCron": "Завдання Cron AionUi",
+      "command": "Власна команда"
+    },
+    "errors": {
+      "invalidJson": "Некоректний синтаксис JSON.",
+      "invalidObject": "Специфікація має бути JSON-об’єктом.",
+      "missingId": "Необхідно вказати ID завдання.",
+      "missingName": "Необхідно вказати назву завдання.",
+      "missingProbes": "Потрібна принаймні одна перевірка.",
+      "missingProgram": "Вкажіть програму.",
+      "missingFilePath": "Вкажіть шлях до файлу.",
+      "missingReportSelect": "Вкажіть джерело звіту та ID вибору.",
+      "missingScheduledTarget": "Вкажіть шлях, теку або префікс завдання.",
+      "missingCronTarget": "Вкажіть ID Cron або ключове слово.",
+      "missingActionProgram": "Команда потребує вказаної програми."
+    },
+    "commandCliHint": "Для реєстрації власних перевірок або дій command використовуйте локальний CLI:",
+    "existingCommandReadOnly": "Наявна конфігурація command зберігається без змін; базові поля можна безпечно редагувати.",
+    "reloadLatest": "Перезавантажити актуальну версію"
+  },
+  "errors": {
+    "alreadyRunning": "Це завдання вже виконується.",
+    "actionNotBound": "Ця дія не прив’язана до завдання.",
+    "isolatedForbidden": "Керування хостом вимкнено в ізольованому тестовому середовищі.",
+    "revisionConflict": "Реєстр змінено ззовні. Оновіть і повторіть спробу.",
+    "actionFailed": "Не вдалося виконати дію.",
+    "loadFailed": "Не вдалося завантажити фонові завдання.",
+    "refreshFailedCached": "Помилка оновлення; показано останній збережений стан.",
+    "commandRequiresLocalCli": "Власні завдання command потрібно додавати через локальний CLI: aioncore config background-tasks add --spec <file.json>"
+  }
+}

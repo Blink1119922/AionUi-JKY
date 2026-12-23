@@ -1050,6 +1050,16 @@ async fn replace_existing_path(path: &Path) -> Result<(), ExtensionError> {
         Err(e) => return Err(e.into()),
     };
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt as _;
+        if metadata.file_type().is_symlink_dir() {
+            // RemoveDirectory unlinks the junction or directory symlink
+            // itself, even when its target no longer exists.
+            return tokio::fs::remove_dir(path).await.map_err(ExtensionError::Io);
+        }
+    }
+
     if metadata.file_type().is_symlink() || metadata.is_file() {
         tokio::fs::remove_file(path).await?;
     } else {
@@ -2726,13 +2736,15 @@ mod tests {
         tokio::fs::create_dir_all(&user_root).await.unwrap();
         create_symlink(&stale_skill_dir, &target).await.unwrap();
         std::fs::remove_dir_all(&stale_source).unwrap();
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        assert!(!target.exists(), "the link target must be missing before import");
 
         let fresh_source = tmp.path().join("fresh-source");
         create_skill_in_dir(&fresh_source, "dangling", "Fresh source");
 
         let outcome = import_skills(&paths, &fresh_source).await.unwrap();
 
-        assert_eq!(outcome.imported, vec!["dangling"]);
+        assert_eq!(outcome.imported, vec!["dangling"], "{:?}", outcome.failed);
         assert!(outcome.failed.is_empty());
         assert!(!target.is_symlink());
         assert!(target.join(SKILL_MANIFEST_FILE).exists());

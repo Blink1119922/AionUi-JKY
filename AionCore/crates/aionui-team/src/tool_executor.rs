@@ -1,4 +1,5 @@
-use std::sync::Weak;
+use aionui_ai_agent::team_seat::{TeamSeatGeneration, TeamSeatIdentity};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use aionui_api_types::{
@@ -13,14 +14,35 @@ use crate::scheduler::TeammateManager;
 use crate::service::TeamSessionService;
 use crate::types::TeammateRole;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TeamToolContext {
-    pub team_id: String,
-    pub caller_slot_id: String,
+    pub seat: TeamSeatIdentity,
     pub caller_role: TeammateRole,
-    pub user_id: Option<String>,
-    pub conversation_id: Option<String>,
     pub transport: TeamToolTransport,
+    pub(crate) seats: Arc<TeamSeatGeneration>,
+}
+
+impl std::fmt::Debug for TeamToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamToolContext")
+            .field("seat", &self.seat)
+            .field("caller_role", &self.caller_role)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
+impl TeamToolContext {
+    pub(crate) async fn current_role(&self, scheduler: &TeammateManager) -> Option<TeamToolRole> {
+        let caller = scheduler.get_agent(&self.seat.slot_id).await.ok()?;
+        (caller.conversation_id == self.seat.conversation_id && self.seats.is_current(&self.seat))
+            .then(|| crate::runtime_tools::role_to_tool_role(&caller))
+    }
+
+    pub(crate) async fn check_commit(&self, scheduler: &TeammateManager, tool: &str) -> Result<(), ToolCallError> {
+        let role = self.current_role(scheduler).await.ok_or_else(ToolCallError::revoked)?;
+        crate::mcp::tools::authorize_tool(role, tool).map_err(ToolCallError::from_message)
+    }
 }
 
 pub struct TeamToolExecutor<'a> {
@@ -33,33 +55,28 @@ impl<'a> TeamToolExecutor<'a> {
         Self { scheduler, service }
     }
 
-    pub fn list_tools(&self, context: &TeamToolContext) -> Vec<TeamToolDescriptor> {
-        aionui_api_types::team_tool_descriptors_for_role(team_tool_role(context.caller_role))
+    pub async fn list_tools(&self, context: &TeamToolContext) -> Vec<TeamToolDescriptor> {
+        context
+            .current_role(self.scheduler)
+            .await
+            .map_or_else(Vec::new, aionui_api_types::team_tool_descriptors_for_role)
     }
 
     pub async fn execute(&self, context: &TeamToolContext, call: TeamToolCall) -> Result<Value, TeamToolErrorPayload> {
         let started = Instant::now();
         let tool = call.tool.as_str();
-        let result = crate::mcp::server::dispatch_tool(
-            tool,
-            &call.arguments,
-            self.scheduler,
-            self.service,
-            &context.team_id,
-            &context.caller_slot_id,
-            context.caller_role,
-        )
-        .await
-        .map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text)))
-        .map_err(map_tool_error);
+        let result = crate::mcp::server::dispatch_tool(tool, &call.arguments, self.scheduler, self.service, context)
+            .await
+            .map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text)))
+            .map_err(map_tool_error);
 
         let duration_ms = started.elapsed().as_millis();
         match &result {
             Ok(_) => info!(
                 transport = ?context.transport,
-                team_id = %context.team_id,
-                caller_slot_id = %context.caller_slot_id,
-                conversation_id = context.conversation_id.as_deref().unwrap_or(""),
+                team_id = %context.seat.team_id,
+                caller_slot_id = %context.seat.slot_id,
+                conversation_id = %context.seat.conversation_id,
                 tool,
                 result = "success",
                 duration_ms,
@@ -67,9 +84,9 @@ impl<'a> TeamToolExecutor<'a> {
             ),
             Err(error) => warn!(
                 transport = ?context.transport,
-                team_id = %context.team_id,
-                caller_slot_id = %context.caller_slot_id,
-                conversation_id = context.conversation_id.as_deref().unwrap_or(""),
+                team_id = %context.seat.team_id,
+                caller_slot_id = %context.seat.slot_id,
+                conversation_id = %context.seat.conversation_id,
                 tool,
                 error_code = ?error.code,
                 classification = error.details.as_ref().and_then(|details| details.get("classification")).and_then(|value| value.as_str()).unwrap_or("business_error"),
@@ -88,15 +105,12 @@ pub fn team_tool_call_from_name(tool_name: &str, arguments: Value) -> Result<Tea
     Ok(TeamToolCall { tool, arguments })
 }
 
-fn team_tool_role(role: TeammateRole) -> TeamToolRole {
-    match role {
-        TeammateRole::Lead => TeamToolRole::Lead,
-        TeammateRole::Teammate => TeamToolRole::Teammate,
-    }
-}
-
 fn map_tool_error(error: ToolCallError) -> TeamToolErrorPayload {
-    let code = if error.message.starts_with("Unknown tool:") {
+    let code = if error.domain_code == Some("team_seat_credential_revoked") {
+        TeamToolErrorCode::RuntimeAuthFailed
+    } else if error.domain_code == Some("TEAM_TOOL_SELF_TARGET_FORBIDDEN") {
+        TeamToolErrorCode::SelfTargetForbidden
+    } else if error.message.starts_with("Unknown tool:") {
         TeamToolErrorCode::UnknownTool
     } else if error.message.starts_with("Only Lead") {
         TeamToolErrorCode::PermissionDenied

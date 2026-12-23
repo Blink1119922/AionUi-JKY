@@ -25,7 +25,9 @@ use crate::types::{PluginConfig, PluginStatus, PluginType, UnifiedIncomingMessag
 /// Plugin instances are stored as `Box<dyn ChannelPlugin>` behind a
 /// `DashMap` for lock-free concurrent access.
 pub struct ChannelManager {
-    repo: Arc<dyn IChannelRepository>,
+    pub(crate) repo: Arc<dyn IChannelRepository>,
+    pub(crate) contexts: Arc<crate::contexts::Contexts>,
+    pub(crate) weixin_lifecycle: tokio::sync::Mutex<()>,
     broadcaster: Arc<dyn EventBroadcaster>,
     encryption_key: [u8; 32],
     /// Active plugin instances keyed by owner user ID + plugin ID.
@@ -84,9 +86,27 @@ impl ChannelManager {
             broadcaster,
             encryption_key,
             plugins: DashMap::new(),
+            contexts: Arc::default(),
+            weixin_lifecycle: tokio::sync::Mutex::new(()),
             message_tx,
             confirm_tx,
         }
+    }
+
+    pub fn with_weixin_contexts(mut self, store: aionui_db::ServerPrefStore) -> Self {
+        self.contexts = Arc::new(crate::contexts::Contexts {
+            store: Some(store),
+            ..Default::default()
+        });
+        self
+    }
+
+    /// The callback should enqueue work without blocking normal chat.
+    pub fn on_push_ready(&self, callback: impl Fn(String) + Send + Sync + 'static) {
+        self.contexts
+            .ready
+            .set(Box::new(callback))
+            .unwrap_or_else(|_| panic!("push callback already installed"));
     }
 
     /// Returns the status of all registered plugins from the database.
@@ -128,6 +148,11 @@ impl ChannelManager {
         let plugin_type =
             PluginType::from_str_opt(plugin_id).ok_or_else(|| ChannelError::InvalidPluginType(plugin_id.to_owned()))?;
 
+        let _guard = if plugin_id == "weixin" {
+            Some(self.weixin_lifecycle.lock().await)
+        } else {
+            None
+        };
         // Resolve the effective config. The Settings re-enable toggle sends an
         // empty config and expects the previously stored credentials to be
         // reused, so fall back to the persisted config when no new credentials
@@ -172,24 +197,11 @@ impl ChannelManager {
             return Err(e);
         }
 
-        if let Err(e) = plugin.start().await {
+        if let Err(e) = self.register(owner_user_id, plugin_id, plugin).await {
             self.update_plugin_error(owner_user_id, plugin_id, &e.to_string()).await;
             self.broadcast_status_change(owner_user_id, plugin_id).await;
             return Err(e);
         }
-
-        // Update DB with running status
-        let params = UpdatePluginStatusParams {
-            status: Some(PluginStatus::Running.to_string()),
-            last_connected: Some(now_ms()),
-            enabled: None,
-        };
-        self.repo
-            .update_plugin_status(owner_user_id, plugin_id, &params)
-            .await?;
-
-        // Store active instance
-        self.plugins.insert(Self::runtime_key(owner_user_id, plugin_id), plugin);
 
         info!(owner_user_id = %owner_user_id, plugin_id = %plugin_id, "plugin enabled and started");
         self.broadcast_status_change(owner_user_id, plugin_id).await;
@@ -240,8 +252,17 @@ impl ChannelManager {
     ///
     /// Idempotent — disabling an already-disabled plugin is a no-op.
     pub async fn disable_plugin(&self, owner_user_id: &str, plugin_id: &str) -> Result<(), ChannelError> {
+        let _guard = if plugin_id == "weixin" {
+            Some(self.weixin_lifecycle.lock().await)
+        } else {
+            None
+        };
         // Stop running instance if any
         self.stop_plugin(owner_user_id, plugin_id).await;
+
+        if plugin_id == "weixin" {
+            self.contexts.clear(owner_user_id).await?;
+        }
 
         // Update DB
         let params = UpdatePluginStatusParams {
@@ -253,6 +274,9 @@ impl ChannelManager {
             .update_plugin_status(owner_user_id, plugin_id, &params)
             .await?;
 
+        if plugin_id == "weixin" {
+            self.contexts.notify(owner_user_id);
+        }
         info!(owner_user_id = %owner_user_id, plugin_id = %plugin_id, "plugin disabled");
         self.broadcast_status_change(owner_user_id, plugin_id).await;
         Ok(())
@@ -518,6 +542,22 @@ impl ChannelManager {
         let plugin_type =
             PluginType::from_str_opt(&row.r#type).ok_or_else(|| ChannelError::InvalidPluginType(row.r#type.clone()))?;
 
+        let _guard = if row.id == "weixin" {
+            let guard = self.weixin_lifecycle.lock().await;
+            // A concurrent enable/disable can supersede the startup snapshot.
+            if self.is_plugin_running(owner_user_id, &row.id)
+                || !self
+                    .repo
+                    .get_plugin(owner_user_id, &row.id)
+                    .await?
+                    .is_some_and(|current| current.enabled && current.config == row.config)
+            {
+                return Ok(());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         // Decrypt config
         let config_json = decrypt_string(&row.config, &self.encryption_key)
             .map_err(|e| ChannelError::DecryptionFailed(e.to_string()))?;
@@ -529,19 +569,84 @@ impl ChannelManager {
         let callbacks = self.callbacks_for_owner(owner_user_id);
 
         plugin.initialize(config, callbacks).await?;
-        plugin.start().await?;
+        self.register(owner_user_id, &row.id, plugin).await?;
+        info!(owner_user_id = %owner_user_id, plugin_id = %row.id, "plugin restored");
+        self.broadcast_status_change(owner_user_id, &row.id).await;
+        Ok(())
+    }
 
-        // Update DB with running status
+    async fn register(&self, owner: &str, id: &str, mut plugin: Box<dyn ChannelPlugin>) -> Result<(), ChannelError> {
+        #[cfg(feature = "weixin")]
+        let mut port = None;
+        #[cfg(feature = "weixin")]
+        let mut restored = crate::contexts::Envelope::default();
+        #[cfg(feature = "weixin")]
+        if id == "weixin"
+            && self.contexts.store.is_some()
+            && let Some(bot) = plugin.bot_info()
+        {
+            restored = self.contexts.restore(owner, &bot.id).await?;
+            port = Some(crate::contexts::ChatContextPort {
+                owner: owner.to_owned(),
+                bot: bot.id.clone(),
+                repo: self.repo.clone(),
+                contexts: self.contexts.clone(),
+            });
+        }
+        plugin.start().await?;
         let params = UpdatePluginStatusParams {
             status: Some(PluginStatus::Running.to_string()),
             last_connected: Some(now_ms()),
             enabled: None,
         };
-        self.repo.update_plugin_status(owner_user_id, &row.id, &params).await?;
+        if let Err(err) = self.repo.update_plugin_status(owner, id, &params).await {
+            let _ = plugin.stop().await;
+            return Err(err.into());
+        }
+        let key = Self::runtime_key(owner, id);
+        self.plugins.insert(key.clone(), plugin);
+        #[cfg(feature = "weixin")]
+        if id == "weixin" {
+            if let Some(instance) = self.plugins.get(&key)
+                && let Some(wx) = instance.weixin()
+            {
+                wx.registered(port, restored);
+            }
+            self.contexts.notify(owner);
+        }
+        Ok(())
+    }
 
-        self.plugins.insert(Self::runtime_key(owner_user_id, &row.id), plugin);
-        info!(owner_user_id = %owner_user_id, plugin_id = %row.id, "plugin restored");
-        self.broadcast_status_change(owner_user_id, &row.id).await;
+    #[cfg(feature = "weixin")]
+    pub(crate) fn weixin_api(&self, owner: &str) -> Option<(String, Arc<crate::plugins::weixin::api::WeixinApi>)> {
+        let plugin = self.plugins.get(&Self::runtime_key(owner, "weixin"))?;
+        if plugin.status() != PluginStatus::Running {
+            return None;
+        }
+        Some((plugin.bot_info()?.id.clone(), plugin.weixin()?.api()?))
+    }
+
+    /// Remove the authorization first so a late inbound cannot repopulate the envelope.
+    pub async fn revoke_user(&self, owner: &str, row_id: &str) -> Result<(), ChannelError> {
+        let _guard = self.weixin_lifecycle.lock().await;
+        let row = self
+            .repo
+            .get_all_users(owner)
+            .await?
+            .into_iter()
+            .find(|r| r.id == row_id && r.platform_type == "weixin");
+        self.repo.delete_user(owner, row_id).await?;
+        if let Some(row) = row {
+            #[cfg(feature = "weixin")]
+            if let Some(plugin) = self.plugins.get(&Self::runtime_key(owner, "weixin"))
+                && let Some(wx) = plugin.weixin()
+            {
+                wx.forget_chat(&row.platform_user_id);
+            }
+            let result = self.contexts.forget(owner, &row.platform_user_id).await;
+            self.contexts.notify(owner);
+            result?;
+        }
         Ok(())
     }
 

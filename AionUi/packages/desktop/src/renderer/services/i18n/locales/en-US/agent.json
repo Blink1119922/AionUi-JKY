@@ -55,5 +55,42 @@
     "failed": "Failed to reconnect agent",
     "initializingTooltip": "The agent is initializing. Reconnect when it is ready",
     "processingTooltip": "Wait for the current reply to finish before reconnecting"
+  },
+  "contextReset": {
+    "button": "Start new context",
+    "tooltip": "Start new context (keeps chat history, artifacts, and workspace settings)",
+    "busyTooltip": "Wait for the current reply to finish before starting a new context",
+    "confirmTitle": "Start a new context?",
+    "confirmContent": "Starts a fresh context connection for this chat. Chat history, artifacts, attachments, selected model, permission mode, thinking level, and workspace will all be kept, while reasoning memory from the previous session is cleared.",
+    "confirmOk": "Start new context",
+    "handoffLabel": "Handoff file path (optional)",
+    "handoffPlaceholder": "e.g. .scratch/handoff.md (leave empty to start without handoff)",
+    "handoffHint": "When provided, the new context reads this handoff file first before releasing queued messages.",
+    "toastBound": "New context bound (ID: {{sessionId}})",
+    "toastAwaitingFirstTurn": "Previous context cleared — waiting for the first message to bind a new ID",
+    "failed": "Failed to start a new context. The current context was kept. Please try again.",
+    "outcomeUncertain": "Could not confirm whether the new context took effect. Syncing latest status…",
+    "status": {
+      "boundWithId": "New context bound (ID: {{sessionId}})",
+      "awaitingFirstTurn": "Previous context cleared — waiting for the first message to bind a new ID",
+      "dormantCleared": "Previous context cleared silently — member stays dormant until next wake",
+      "preservedUnread": "{{count}} unread message(s) preserved",
+      "handoffDispatched": "Handoff message delivered — reading handoff document…",
+      "handoffVersionRead": "Specified handoff version read — queued messages released",
+      "handoffPendingProbe": "Handoff turn completed — awaiting confirmation (queued messages held)",
+      "handoffFailed": "Handoff incomplete: {{reason}}",
+      "handoffFailedNoReason": "Handoff incomplete. Retry handoff in the current context or skip to continue.",
+      "handoffSkipped": "Handoff skipped — queued messages released",
+      "retryHandoff": "Retry handoff in current context",
+      "retryPathPlaceholder": "Edit handoff file path before retrying (optional)",
+      "skipHandoff": "Skip handoff & release queued messages",
+      "startupFailed": "The old context was cleared. The assistant couldn’t start ({{reason}}). Select “{{retryAction}}”.",
+      "resumeHandoff": "Resume handoff",
+      "resumeHandoffHint": "If the handoff document changed, restore the original version first.",
+      "resumeHandoffFailed": "Couldn’t resume the handoff. Check the reason and try again.",
+      "retryFailed": "Failed to retry handoff. Check the file path and try again.",
+      "skipSuccess": "Handoff skipped and queued messages released",
+      "skipFailed": "Failed to skip handoff. Please try again."
+    }
   }
 }

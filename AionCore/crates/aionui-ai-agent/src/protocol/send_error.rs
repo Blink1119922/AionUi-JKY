@@ -1,17 +1,22 @@
 use aionui_api_types::{
     AgentErrorCode, AgentErrorOwnership, AgentErrorResolution, AgentErrorResolutionKind, AgentErrorResolutionTarget,
-    AgentStreamErrorData,
+    AgentStreamErrorData, AntigravityAttemptFailure, InnerAttemptCount,
 };
 
 use super::error::AcpError;
 use crate::error::AgentError;
 
 const MAX_DETAIL_CHARS: usize = 1000;
+const AGENT_HANDSHAKE_TIMEOUT_MARKER: &str = "agent handshake timed out";
 const OPENCLAW_BACKEND: &str = "openclaw";
 const OPENCLAW_GATEWAY_MESSAGE: &str = "OpenClaw Gateway is not reachable";
 const OPENCLAW_GATEWAY_DETAIL: &str = "OpenClaw Gateway is not running or cannot be reached at 127.0.0.1:18789.\n\nStart OpenClaw Gateway and try again. You can run:\nopenclaw gateway status\nopenclaw gateway start";
 const AWS_SSO_EXPIRED_DETAIL: &str =
     "Token is expired. To refresh this SSO session run 'aws sso login' with the corresponding profile.";
+
+pub(crate) fn agent_handshake_timeout(context: impl std::fmt::Display, detail: impl std::fmt::Display) -> AgentError {
+    AgentError::timeout(format!("{context}: {AGENT_HANDSHAKE_TIMEOUT_MARKER}: {detail}"))
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentSendError {
@@ -87,6 +92,9 @@ impl AgentSendError {
                         AgentErrorResolutionKind::StartNewSession,
                         Some(AgentErrorResolutionTarget::NewConversation),
                     )),
+                    antigravity_attempt: None,
+                    runtime_stream_gen: 0,
+                    runtime_terminal_seq: 0,
                 },
             },
             AgentError::Internal(_) => Self::new(
@@ -152,6 +160,9 @@ impl AgentSendError {
                 false,
                 None,
             ),
+            AgentError::Timeout(msg) if is_agent_handshake_timeout(&msg.to_ascii_lowercase()) => {
+                agent_handshake_timeout_classification().into_send_error(detail)
+            }
             AgentError::Timeout(_) => Self::new(
                 "The model provider did not respond in time",
                 AgentErrorCode::UserLlmProviderTimeout,
@@ -171,6 +182,8 @@ impl AgentSendError {
                 resolution(AgentErrorResolutionKind::Retry, None),
             ),
             AgentError::BadGateway(_) => classify_upstream_detail(&detail),
+            AgentError::ModelNotFound(_) => Self::model_rejected(detail),
+            AgentError::AntigravityUnavailable { inner_attempts, .. } => Self::antigravity_503(detail, *inner_attempts),
             AgentError::Acp(err) => Self::from_acp_error_ref(err),
             _ => Self::new(
                 "The upstream Agent failed while handling the request",
@@ -185,6 +198,38 @@ impl AgentSendError {
                 ),
             ),
         }
+    }
+
+    pub(crate) fn antigravity_503(detail: String, inner_attempts: InnerAttemptCount) -> Self {
+        let mut error = Self::new(
+            "The model provider is temporarily unavailable",
+            AgentErrorCode::UserLlmProviderGatewayError,
+            AgentErrorOwnership::UserLlmProvider,
+            Some(detail),
+            true,
+            false,
+            resolution(AgentErrorResolutionKind::Retry, None),
+        );
+        error.stream_error.antigravity_attempt = Some(AntigravityAttemptFailure {
+            inner_attempts,
+            transient_503: true,
+        });
+        error
+    }
+
+    pub(crate) fn model_rejected(detail: String) -> Self {
+        Self::new(
+            "Antigravity could not use the selected model",
+            AgentErrorCode::UserLlmProviderModelNotFound,
+            AgentErrorOwnership::UserLlmProvider,
+            Some(detail),
+            false,
+            false,
+            resolution(
+                AgentErrorResolutionKind::ChangeModel,
+                Some(AgentErrorResolutionTarget::AgentSettings),
+            ),
+        )
     }
 
     pub fn from_agent_error_ref_for_backend(err: &AgentError, backend: Option<&str>) -> Self {
@@ -545,6 +590,51 @@ fn unknown_upstream_classification() -> ClassifiedError {
     }
 }
 
+pub(crate) fn is_startup_handshake_timeout_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    contains_any(
+        &lower,
+        &[
+            "acp sessionid not bound",
+            "codex threadid not bound",
+            "claude still starting:",
+            "initialize handshake timed out",
+        ],
+    )
+}
+
+fn has_local_handshake_timeout_prefix(lower: &str, marker: &str) -> bool {
+    let rest = if let Some(rest) = lower.strip_prefix("send: ") {
+        rest
+    } else if let Some(after_open) = lower.strip_prefix("open ") {
+        let Some((backend, rest)) = after_open.split_once(" session: ") else {
+            return false;
+        };
+        if backend.is_empty() || backend.contains(':') {
+            return false;
+        }
+        rest
+    } else {
+        lower
+    };
+    rest == marker || rest.strip_prefix(marker).is_some_and(|tail| tail.starts_with(':'))
+}
+
+fn is_agent_handshake_timeout(lower: &str) -> bool {
+    lower.contains("initialize handshake timed out")
+        || has_local_handshake_timeout_prefix(lower, AGENT_HANDSHAKE_TIMEOUT_MARKER)
+        || has_local_handshake_timeout_prefix(lower, "backend handshake timed out (agent still starting)")
+}
+
+fn agent_handshake_timeout_classification() -> ClassifiedError {
+    agent_error(
+        "The selected Agent did not finish starting in time",
+        AgentErrorCode::UserAgentHandshakeTimeout,
+        true,
+        AgentErrorResolutionKind::ReconnectAgent,
+    )
+}
+
 fn classify_agent_lifecycle(lower: &str) -> Option<ClassifiedError> {
     // codex dead resume anchor (ELECTRON-3Q0): `thread/resume` against a threadId
     // with no on-disk rollout / `turn/start` against a threadId unknown to the
@@ -577,13 +667,8 @@ fn classify_agent_lifecycle(lower: &str) -> Option<ClassifiedError> {
             AgentErrorResolutionKind::ReconnectAgent,
         ));
     }
-    if lower.contains("initialize handshake timed out") {
-        return Some(agent_error(
-            "The selected Agent did not finish starting in time",
-            AgentErrorCode::UserAgentHandshakeTimeout,
-            true,
-            AgentErrorResolutionKind::ReconnectAgent,
-        ));
+    if is_agent_handshake_timeout(lower) {
+        return Some(agent_handshake_timeout_classification());
     }
     if lower.contains("cli found but acp initialization failed") || lower.contains("找到 cli 但 acp 初始化失败")
     {
@@ -811,6 +896,8 @@ fn classify_provider_text(lower: &str) -> Option<ClassifiedError> {
             "model does not exist",
             "unknown model",
             "invalid model",
+            "model rejected",
+            "unsupported model",
             "model_not_found",
             "model identifier is invalid",
         ],
@@ -2044,5 +2131,107 @@ mod tests {
             AgentErrorOwnership::Aionui,
             AgentErrorResolutionKind::WaitForCurrentResponse,
         );
+    }
+
+    fn assert_agent_handshake_timeout(error: AgentError, detail: &str) {
+        let error = AgentSendError::from_agent_error(error);
+        let stream = error.stream_error();
+        assert_eq!(
+            stream.message, "The selected Agent did not finish starting in time",
+            "{detail}"
+        );
+        assert_eq!(
+            error.code(),
+            Some(AgentErrorCode::UserAgentHandshakeTimeout),
+            "{detail}"
+        );
+        assert_eq!(error.ownership(), Some(AgentErrorOwnership::UserAgent), "{detail}");
+        assert_eq!(stream.detail.as_deref(), Some(detail));
+        assert_eq!(stream.retryable, Some(true), "{detail}");
+        assert_eq!(stream.feedback_recommended, Some(false), "{detail}");
+        assert_eq!(
+            stream.resolution.map(|resolution| resolution.kind),
+            Some(AgentErrorResolutionKind::ReconnectAgent),
+            "{detail}",
+        );
+    }
+
+    #[test]
+    fn classifies_agent_handshake_timeout_with_original_stage() {
+        for (context, detail) in [
+            (
+                "open antigravity session",
+                "acp sessionId not bound (session/new response not received within handshake budget)",
+            ),
+            (
+                "send",
+                "acp sessionId not bound (initialize response not received within handshake budget)",
+            ),
+            (
+                "open antigravity session",
+                "acp sessionId not bound (session/load response not received within handshake budget)",
+            ),
+            (
+                "open antigravity session",
+                "acp sessionId not bound (session/resume response not received within handshake budget)",
+            ),
+            (
+                "open codex session",
+                "codex threadId not bound (thread/started not received within 30s)",
+            ),
+        ] {
+            let error = agent_handshake_timeout(context, detail);
+            assert!(matches!(&error, AgentError::Timeout(_)));
+            assert_agent_handshake_timeout(error, &format!("{context}: agent handshake timed out: {detail}"));
+        }
+    }
+
+    #[test]
+    fn classifies_gateway_wrapped_agent_handshake_timeout() {
+        for detail in [
+            "open codex session: backend handshake timed out (agent still starting): codex threadId not bound (thread/started not received within 30s)",
+            "send: Agent handshake timed out: acp sessionId not bound (initialize response not received within handshake budget)",
+        ] {
+            assert_agent_handshake_timeout(AgentError::bad_gateway(detail), detail);
+        }
+    }
+
+    #[test]
+    fn keeps_provider_and_tls_timeouts_out_of_agent_handshake_classification() {
+        for (error, code) in [
+            (
+                AgentError::timeout("request timed out after 600s"),
+                AgentErrorCode::UserLlmProviderTimeout,
+            ),
+            (
+                AgentError::bad_gateway("504 gateway timeout"),
+                AgentErrorCode::UserLlmProviderTimeout,
+            ),
+            (
+                AgentError::timeout("tls handshake timed out"),
+                AgentErrorCode::UserLlmProviderTimeout,
+            ),
+            (
+                AgentError::bad_gateway("tls handshake timed out"),
+                AgentErrorCode::UserLlmProviderNetworkError,
+            ),
+            (
+                AgentError::bad_gateway("unexpected status 504 Gateway Timeout: HTTP agent handshake timed out"),
+                AgentErrorCode::UserLlmProviderTimeout,
+            ),
+            (
+                AgentError::timeout("unexpected status 504 Gateway Timeout: HTTP agent handshake timed out"),
+                AgentErrorCode::UserLlmProviderTimeout,
+            ),
+        ] {
+            let detail = error.public_message();
+            let error = AgentSendError::from_agent_error(error);
+            assert_eq!(error.code(), Some(code), "{detail}");
+            assert_eq!(
+                error.ownership(),
+                Some(AgentErrorOwnership::UserLlmProvider),
+                "{detail}"
+            );
+        }
     }
 }

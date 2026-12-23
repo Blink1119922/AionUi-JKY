@@ -319,13 +319,19 @@ impl MemberRuntimeRegistry {
     }
 
     pub(crate) fn owns_attach(&self, lease: &AttachLease) -> bool {
+        self.with_attach(lease, || ()).is_some()
+    }
+
+    pub(crate) fn with_attach<T>(&self, lease: &AttachLease, action: impl FnOnce() -> T) -> Option<T> {
+        let entries = self.lock_entries();
         if lease.session_generation != self.session_generation || self.stopped.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         matches!(
-            self.lock_entries().get(&lease.agent_id),
+            entries.get(&lease.agent_id),
             Some(MemberRuntimeEntry::Attaching { operation_id, .. }) if *operation_id == lease.operation_id()
         )
+        .then(action)
     }
 
     pub(crate) fn commit_ready(&self, lease: &AttachLease) -> bool {
@@ -350,6 +356,76 @@ impl MemberRuntimeRegistry {
         entries.insert(lease.agent_id.clone(), MemberRuntimeEntry::Ready);
         outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Ready));
         true
+    }
+
+    /// Complete a silent dormant context reset without attaching a runtime.
+    /// Leaves the slot in `Absent` (dormant) so the next ordinary delivery
+    /// performs a fresh lazy attach.
+    pub(crate) fn commit_dormant(&self, lease: &AttachLease) -> bool {
+        if lease.session_generation != self.session_generation {
+            return false;
+        }
+        let mut entries = self.lock_entries();
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(MemberRuntimeEntry::Attaching {
+            operation_id,
+            outcome_tx,
+        }) = entries.get(&lease.agent_id)
+        else {
+            return false;
+        };
+        if *operation_id != lease.operation_id() {
+            return false;
+        }
+        let outcome_tx = outcome_tx.clone();
+        entries.remove(&lease.agent_id);
+        outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Removed));
+        true
+    }
+
+    /// Release an untouched restart lease when the pre-clear operation aborts.
+    pub(crate) fn restore_restart(&self, lease: &AttachLease, previous: MemberRuntimeSnapshot) {
+        if lease.session_generation != self.session_generation {
+            return;
+        }
+        let mut entries = self.lock_entries();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(MemberRuntimeEntry::Attaching {
+            operation_id,
+            outcome_tx,
+        }) = entries.get(&lease.agent_id)
+        else {
+            return;
+        };
+        if *operation_id != lease.operation_id() {
+            return;
+        }
+        let outcome_tx = outcome_tx.clone();
+        match previous {
+            MemberRuntimeSnapshot::Ready => {
+                entries.insert(lease.agent_id.clone(), MemberRuntimeEntry::Ready);
+                outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Ready));
+            }
+            MemberRuntimeSnapshot::Failed { operation_id, failure } => {
+                entries.insert(
+                    lease.agent_id.clone(),
+                    MemberRuntimeEntry::Failed {
+                        operation_id,
+                        failure: failure.clone(),
+                        outcome_tx: outcome_tx.clone(),
+                    },
+                );
+                outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Failed(failure)));
+            }
+            _ => {
+                entries.remove(&lease.agent_id);
+                outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Removed));
+            }
+        }
     }
 
     pub(crate) fn commit_failed(&self, lease: &AttachLease, failure: MemberRuntimeFailure) -> bool {

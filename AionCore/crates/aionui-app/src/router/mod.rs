@@ -2,12 +2,15 @@
 
 mod antigravity_hook;
 mod clipboard_writer;
+mod cross_team;
 mod fs_monitor;
 mod health;
 mod item_revealer;
 mod routes;
+mod runtime_background;
 mod runtime_team_tools;
 mod scm_monitor;
+mod skill_governance;
 mod state;
 mod system_file_opener;
 mod team_capability_resolver;

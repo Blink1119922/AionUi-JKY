@@ -5,11 +5,13 @@ use aionui_common::{generate_id, now_ms};
 use aionui_db::ITeamRepository;
 use aionui_db::UpdateTaskParams;
 use aionui_db::models::TeamTaskRow;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::activity_mapping::task_to_response;
 use crate::error::TeamError;
 use crate::events::TeamEventEmitter;
+use crate::review_guard::merge_task_metadata;
 use crate::types::{TaskStatus, TeamTask};
 
 pub struct TaskBoard {
@@ -19,6 +21,7 @@ pub struct TaskBoard {
     /// directly.
     events: Option<Arc<TeamEventEmitter>>,
     user_id: String,
+    mutations: Mutex<()>,
 }
 
 /// Optional fields for task update.
@@ -41,6 +44,7 @@ impl TaskBoard {
             repo,
             events: None,
             user_id: user_id.into(),
+            mutations: Mutex::new(()),
         }
     }
 
@@ -58,6 +62,20 @@ impl TaskBoard {
         owner: Option<&str>,
         blocked_by: &[String],
     ) -> Result<TeamTask, TeamError> {
+        self.create_task_with_metadata(team_id, subject, description, owner, blocked_by, None)
+            .await
+    }
+
+    pub async fn create_task_with_metadata(
+        &self,
+        team_id: &str,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<TeamTask, TeamError> {
+        let _mutation = self.mutations.lock().await;
         for dep_id in blocked_by {
             let dep = self.repo.find_task_by_id(&self.user_id, team_id, dep_id).await?;
             if dep.is_none() {
@@ -78,7 +96,7 @@ impl TaskBoard {
             owner: owner.map(str::to_owned),
             blocked_by: blocked_by_json,
             blocks: "[]".to_owned(),
-            metadata: None,
+            metadata: metadata.as_ref().map(serde_json::to_string).transpose()?,
             created_at: now,
             updated_at: now,
         };
@@ -101,18 +119,44 @@ impl TaskBoard {
     }
 
     pub async fn update_task(&self, team_id: &str, task_id: &str, update: &TaskUpdate) -> Result<TeamTask, TeamError> {
+        self.update_task_matching(team_id, task_id, update, None)
+            .await?
+            .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))
+    }
+
+    pub(crate) async fn update_task_matching(
+        &self,
+        team_id: &str,
+        task_id: &str,
+        update: &TaskUpdate,
+        expected: Option<&TeamTask>,
+    ) -> Result<Option<TeamTask>, TeamError> {
+        let _mutation = self.mutations.lock().await;
         let existing = self
             .repo
             .find_task_by_id(&self.user_id, team_id, task_id)
             .await?
             .ok_or_else(|| TeamError::TaskNotFound(task_id.to_owned()))?;
 
+        if let Some(expected) = expected
+            && &TeamTask::from_row(&existing)? != expected
+        {
+            return Ok(None);
+        }
+        let metadata = update
+            .metadata
+            .as_ref()
+            .map(|patch| {
+                let previous = existing.metadata.as_deref().map(serde_json::from_str).transpose()?;
+                serde_json::to_string(&merge_task_metadata(previous, patch))
+            })
+            .transpose()?;
         let params = UpdateTaskParams {
             status: update.status.map(|s| s.to_string()),
             description: update.description.clone(),
             owner: update.owner.clone(),
             blocked_by: update.blocked_by.as_ref().map(serde_json::to_string).transpose()?,
-            metadata: update.metadata.as_ref().map(serde_json::to_string).transpose()?,
+            metadata,
         };
 
         self.repo.update_task(&self.user_id, team_id, task_id, &params).await?;
@@ -135,7 +179,7 @@ impl TaskBoard {
         if let Some(events) = &self.events {
             events.broadcast_task_changed(task_to_response(&task), TeamTaskChange::Updated);
         }
-        Ok(task)
+        Ok(Some(task))
     }
 
     pub async fn list_tasks(&self, team_id: &str) -> Result<Vec<TeamTask>, TeamError> {

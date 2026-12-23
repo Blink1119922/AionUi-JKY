@@ -378,3 +378,251 @@ async fn apply_handshake_merges_partial_config_option_updates_before_persisting(
         }))
     );
 }
+
+#[tokio::test]
+async fn older_empty_model_and_mode_options_cannot_replace_persisted_selectors() {
+    use super::{CatalogSource, CatalogSyncMessage};
+
+    let registry = registry().await;
+    let agent = registry.find_builtin_by_backend("opencode").await.unwrap();
+    let option = |id: &str, value: &str, options| {
+        serde_json::json!({
+            "id": id, "name": id, "type": "select", "category": id, "current_value": value, "options": options,
+        })
+    };
+    let new_axes = serde_json::json!([
+        option(
+            "mode",
+            "new-mode",
+            serde_json::json!([{"value":"new-mode","name":"New Mode"}])
+        ),
+        option(
+            "model",
+            "new-model",
+            serde_json::json!([{"value":"new-model","name":"New Model"}])
+        ),
+    ]);
+    let empty_axes = [
+        option("mode", "old-mode", serde_json::json!([])),
+        option("model", "old-model", serde_json::json!([])),
+    ];
+    let apply = |epoch, config_options| CatalogSyncMessage {
+        persisted: None,
+        user_id: "user-a".into(),
+        agent_metadata_id: agent.id.clone(),
+        handshake: AgentHandshake {
+            config_options: Some(config_options),
+            ..Default::default()
+        },
+        source: CatalogSource::session(Some(format!("conv-{epoch}")), epoch, Arc::new(|| false)),
+    };
+    registry.process_catalog_message(apply(2, new_axes)).await.unwrap();
+    let before = registry.get(&agent.id).await.unwrap().handshake;
+    let custom = serde_json::json!({
+        "id":"new_custom","name":"Custom","type":"select","current_value":"x","options":[{"value":"x","name":"X"}]
+    });
+    registry
+        .process_catalog_message(apply(1, serde_json::json!([empty_axes[0], empty_axes[1], custom,])))
+        .await
+        .unwrap();
+    let after = registry.get(&agent.id).await.unwrap().handshake;
+    assert_eq!(after.available_modes, before.available_modes);
+    assert_eq!(after.available_models, before.available_models);
+    let before = extract_config_options_from_value(before.config_options.as_ref().unwrap()).unwrap();
+    let after = extract_config_options_from_value(after.config_options.as_ref().unwrap()).unwrap();
+    assert_eq!(before.as_slice(), &after[..2]);
+    assert_eq!(after[2].id.to_string(), "new_custom");
+}
+
+#[tokio::test]
+async fn catalog_consumer_pre_enriches_filters_stale_derived_axes_and_advances_watermarks_after_persist() {
+    use super::{CatalogSource, CatalogSyncMessage, next_catalog_source_epoch};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let reg = registry().await;
+    let opencode = reg.find_builtin_by_backend("opencode").await.unwrap();
+
+    let older_epoch = next_catalog_source_epoch();
+    let newer_epoch = next_catalog_source_epoch();
+
+    // 1. If a newer-epoch message for a non-existent row fails to persist (`Ok(None)`),
+    //    it MUST NOT advance watermarks, and a mid-flight revoked message must also leave
+    //    watermarks untouched (`R13`).
+    let midflight_revoked = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&midflight_revoked);
+    let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let checks_clone = Arc::clone(&checks);
+    reg.process_catalog_message(CatalogSyncMessage {
+        persisted: None,
+        user_id: "user-a".into(),
+        agent_metadata_id: opencode.id.clone(),
+        handshake: AgentHandshake {
+            available_models: Some(serde_json::json!({
+                "current_model_id": "aborted-model",
+                "current_model_label": "Aborted",
+                "available_models": [{"id": "aborted-model", "label": "Aborted"}]
+            })),
+            ..Default::default()
+        },
+        source: CatalogSource::session(
+            Some("conv-revoked".into()),
+            newer_epoch + 100,
+            Arc::new(move || {
+                // Pass initial pre-filter check (call 1), become revoked before DB persist (call 2).
+                let call = checks_clone.fetch_add(1, Ordering::SeqCst);
+                if call >= 1 {
+                    flag_clone.store(true, Ordering::SeqCst);
+                }
+                flag_clone.load(Ordering::SeqCst)
+            }),
+        ),
+    })
+    .await
+    .unwrap();
+
+    // 2. Newer session B (`newer_epoch`, `user-a`) updates `available_models` on the shared row:
+    let newer_models = serde_json::json!({
+        "current_model_id": "claude-sonnet-4-6",
+        "current_model_label": "Claude Sonnet 4.6",
+        "available_models": [{"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"}]
+    });
+    reg.process_catalog_message(CatalogSyncMessage {
+        persisted: None,
+        user_id: "user-a".into(),
+        agent_metadata_id: opencode.id.clone(),
+        handshake: AgentHandshake {
+            available_models: Some(newer_models.clone()),
+            ..Default::default()
+        },
+        source: CatalogSource::session(Some("conv-new".into()), newer_epoch, Arc::new(|| false)),
+    })
+    .await
+    .unwrap();
+
+    // 3. Older session A (`older_epoch`, even from a different user `user-b` sharing the same
+    //    `agent_metadata` row) arrives later with `config_options` containing a STALE `models`
+    //    select plus a still-eligible `modes` select and `reasoning_effort` select (`R13`):
+    reg.process_catalog_message(CatalogSyncMessage {
+        persisted: None,
+        user_id: "user-b".into(),
+        agent_metadata_id: opencode.id.clone(),
+        handshake: AgentHandshake {
+            config_options: Some(serde_json::json!({
+                "config_options": [
+                    {
+                        "id": "modes",
+                        "name": "Mode",
+                        "type": "select",
+                        "category": "mode",
+                        "current_value": "plan",
+                        "options": [{"value": "plan", "name": "Plan"}]
+                    },
+                    {
+                        "id": "models",
+                        "name": "Model",
+                        "type": "select",
+                        "category": "model",
+                        "current_value": "stale-model",
+                        "options": [{"value": "stale-model", "name": "Stale Model"}]
+                    },
+                    {
+                        "id": "reasoning_effort",
+                        "name": "Effort",
+                        "type": "select",
+                        "category": "thought_level",
+                        "current_value": "high",
+                        "options": [{"value": "high", "name": "High"}]
+                    }
+                ]
+            })),
+            ..Default::default()
+        },
+        source: CatalogSource::session(Some("conv-old".into()), older_epoch, Arc::new(|| false)),
+    })
+    .await
+    .unwrap();
+
+    let refreshed = reg.get(&opencode.id).await.unwrap();
+    assert_eq!(
+        refreshed.handshake.available_models,
+        Some(newer_models),
+        "older session's config_options must never re-derive or overwrite newer available_models (R13)"
+    );
+    assert_eq!(
+        refreshed.handshake.available_modes,
+        Some(serde_json::json!({
+            "current_mode_id": "plan",
+            "available_modes": [{"id": "plan", "name": "Plan"}]
+        })),
+        "eligible non-stale axes on the older session still persist cleanly"
+    );
+    let persisted_opts =
+        extract_config_options_from_value(refreshed.handshake.config_options.as_ref().expect("config_options"))
+            .expect("decoded options");
+    assert!(
+        persisted_opts.iter().all(|opt| opt.id.to_string() != "models"),
+        "stale model select must also be stripped from persisted config_options: {persisted_opts:?}"
+    );
+    assert!(persisted_opts.iter().any(|opt| opt.id.to_string() == "modes"));
+    assert!(
+        persisted_opts
+            .iter()
+            .any(|opt| opt.id.to_string() == "reasoning_effort")
+    );
+}
+
+#[tokio::test]
+async fn model_probe_ack_follows_persistence_and_rejects_stale_results() {
+    let reg = registry().await;
+    let id = reg.find_builtin_by_backend("codex").await.unwrap().id;
+    let other = reg.find_builtin_by_backend("claude").await.unwrap();
+    let sender = reg.catalog_sender();
+    let old = super::CatalogSource::unscoped();
+    reg.apply_handshake_inner(
+        SYSTEM_DEFAULT_USER_ID,
+        &id,
+        &AgentHandshake {
+            config_options: Some(
+                serde_json::json!([{"id":"mode","currentValue":"plan"},{"id":"model","currentValue":"saved"}]),
+            ),
+            available_models: Some(
+                serde_json::json!({"current_model_id":"saved","available_models":[{"id":"saved","label":"Saved"}]}),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let partial = |id: &str| {
+        crate::session_agent::catalog_partial_from_caps(&aionui_session::Capabilities {
+            available_models: vec![aionui_session::ModelInfo {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                reasoning_efforts: vec!["high".into()],
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let source = super::CatalogSource::unscoped();
+    assert!(sender.publish_models(id.clone(), partial("new"), source).await);
+    assert!(!sender.publish_models(id.clone(), partial("old"), old).await);
+    assert!(
+        !sender
+            .publish_models("absent".into(), partial("bad"), super::CatalogSource::unscoped())
+            .await
+    );
+    let saved = reg.get(&id).await.unwrap().handshake;
+    let models = saved.available_models.unwrap();
+    assert_eq!(models["available_models"][0]["id"], "new");
+    assert_eq!(models["current_model_id"], "saved");
+    let options = saved.config_options.unwrap();
+    let options = options.as_array().unwrap();
+    assert!(options.iter().any(|o| o["id"] == "mode" && o["currentValue"] == "plan"));
+    assert_eq!(options.iter().filter(|o| o["id"] == "model").count(), 1);
+    assert_eq!(
+        reg.get(&other.id).await.unwrap().handshake.available_models,
+        other.handshake.available_models
+    );
+}

@@ -5,18 +5,28 @@
  */
 
 import { ipcBridge } from '@/common';
+import { isBackendHttpError } from '@/common/adapter/httpBridge';
 import type { IConversationMcpStatus, IProvider, TChatConversation, TProviderWithModel } from '@/common/config/storage';
+import {
+  isConfirmedBusyPreClearRejection,
+  isConfirmedPreClearRejection,
+  resolveHonestBindingView,
+} from '@/common/types/contextReset';
 import { uuid } from '@/common/utils';
 import addChatIcon from '@/renderer/assets/icons/add-chat.svg';
 import { CronJobManager } from '@/renderer/pages/cron';
 import { resolveCronJobId } from '@/renderer/pages/cron/cronUtils';
-import { classifyConfigSetError, useAcpConfigOptions } from '@/renderer/hooks/agent/useAcpConfigOptions';
+import {
+  classifyConfigSetError,
+  revalidateAcpConfigOptions,
+  useAcpConfigOptions,
+} from '@/renderer/hooks/agent/useAcpConfigOptions';
 import { useLayoutContext } from '@/renderer/hooks/context/LayoutContext';
 import { usePresetAssistantInfo } from '@/renderer/hooks/agent/usePresetAssistantInfo';
 import { iconColors } from '@/renderer/styles/colors';
 import { Button, Dropdown, Menu, Message, Tooltip, Typography } from '@arco-design/web-react';
 import { History } from '@icon-park/react';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import useSWR from 'swr';
@@ -26,6 +36,13 @@ import ChatLayout from './ChatLayout';
 import ChatSlider from './ChatSlider.tsx';
 import AcpModelSelector from '@/renderer/components/agent/AcpModelSelector';
 import AcpRuntimeRestartButton from '@/renderer/components/agent/AcpRuntimeRestartButton';
+import {
+  ContextResetStatusBanner,
+  openContextResetConfirmModal,
+  presentContextHandoffRetryToast,
+  useContextResetStateTracker,
+  useStableResetIdempotencyKey,
+} from '@/renderer/components/agent/ContextResetControls';
 import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conversationCache';
 import { getConversationCreateErrorMessage } from '@/renderer/pages/conversation/utils/conversationCreateError';
 import GoogleModelSelector from '../platforms/gemini/GoogleModelSelector';
@@ -265,6 +282,189 @@ const AionrsConversationPanel: React.FC<{ conversation: AionrsConversation; slid
   );
 };
 
+export function isStandaloneAntigravityConversation(
+  conversation: TChatConversation | undefined,
+  resolvedBackend: string | undefined
+): boolean {
+  if (!conversation || isLegacyReadOnlyConversationType(conversation.type) || conversation.type === 'aionrs') {
+    return false;
+  }
+  const extraRecord = conversation.extra as Record<string, unknown> | undefined;
+  if (extraRecord?.team_id || extraRecord?.teamId || extraRecord?.team_mcp_stdio_config) {
+    return false;
+  }
+  return conversation.type === 'antigravity' || resolvedBackend === 'antigravity';
+}
+
+const SingleChatContextResetSection: React.FC<{
+  conversation_id: string;
+  observedResetState?: import('@/common/types/contextReset').ContextResetState | null;
+  isScopeHydrated: boolean;
+  nextRequestSeq: (explicitScopeKey?: string) => number;
+  onStatusUpdated: (
+    next: import('@/common/types/contextReset').ContextResetState | null | undefined,
+    options?: import('@/common/types/contextReset').MergeContextResetOptions,
+    explicitScopeKey?: string
+  ) => void;
+}> = ({ conversation_id, observedResetState, isScopeHydrated, nextRequestSeq, onStatusUpdated }) => {
+  const { t } = useTranslation();
+  const runtimeView = useConversationRuntimeView(conversation_id);
+  const [resetting, setResetting] = useState(false);
+  const { getKeyForAttempt, clearKeyAfterSuccess } = useStableResetIdempotencyKey(
+    `conv:${conversation_id}`,
+    observedResetState,
+    isScopeHydrated
+  );
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const isBusy =
+    runtimeView.isProcessing ||
+    runtimeView.state === 'starting' ||
+    runtimeView.state === 'running' ||
+    runtimeView.state === 'cancelling' ||
+    runtimeView.state === 'restarting' ||
+    runtimeView.state === 'waiting_confirmation';
+
+  const refreshStatus = useCallback(async () => {
+    const statusApi = ipcBridge.conversation?.getContextResetStatus;
+    if (!statusApi) return;
+    const targetConversationId = conversation_id;
+    const seq = nextRequestSeq(targetConversationId);
+    try {
+      const next = await statusApi.invoke({ id: targetConversationId });
+      onStatusUpdated(next, { allowGenerationChange: true, clearOnNull: true, requestSeq: seq }, targetConversationId);
+    } catch (error) {
+      if (isBackendHttpError(error) && error.status === 404) {
+        onStatusUpdated(
+          null,
+          { allowGenerationChange: true, clearOnNull: true, requestSeq: seq },
+          targetConversationId
+        );
+      }
+    }
+  }, [conversation_id, nextRequestSeq, onStatusUpdated]);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    const unsubs: Array<() => void> = [];
+    if (ipcBridge.realtime?.reconnected) {
+      unsubs.push(
+        ipcBridge.realtime.reconnected.on(() => {
+          void refreshStatus();
+        })
+      );
+    }
+    if (ipcBridge.conversation?.turnCompleted) {
+      unsubs.push(
+        ipcBridge.conversation.turnCompleted.on((event) => {
+          if (event.session_id === conversation_id) {
+            void refreshStatus();
+          }
+        })
+      );
+    }
+    return () => {
+      unsubs.forEach((unsub) => unsub());
+    };
+  }, [conversation_id, refreshStatus]);
+
+  const handleOpenConfirm = useCallback(() => {
+    if (isBusy || resetting) return;
+    openContextResetConfirmModal({
+      title: t('agent.contextReset.confirmTitle'),
+      content: t('agent.contextReset.confirmContent'),
+      okText: t('agent.contextReset.confirmOk'),
+      cancelText: t('common.cancel'),
+      handoffLabel: t('agent.contextReset.handoffLabel'),
+      handoffPlaceholder: t('agent.contextReset.handoffPlaceholder'),
+      handoffHint: t('agent.contextReset.handoffHint'),
+      resolveIdempotencyKey: getKeyForAttempt,
+      onSubmit: async ({ handoffPath, idempotencyKey }) => {
+        if (isMountedRef.current) setResetting(true);
+        const targetConversationId = conversation_id;
+        let nextState: import('@/common/types/contextReset').ContextResetState;
+        try {
+          nextState = await ipcBridge.conversation.resetContext.invoke({
+            id: targetConversationId,
+            ...(handoffPath ? { handoff_path: handoffPath } : {}),
+            idempotency_key: idempotencyKey,
+          });
+        } catch (error) {
+          if (isConfirmedPreClearRejection(error)) {
+            clearKeyAfterSuccess();
+            if (isConfirmedBusyPreClearRejection(error)) {
+              Message.error(t('agent.contextReset.busyTooltip'));
+            } else {
+              Message.error(t('agent.contextReset.failed'));
+            }
+          } else {
+            Message.warning(t('agent.contextReset.outcomeUncertain'));
+            void refreshStatus();
+          }
+          if (isMountedRef.current) setResetting(false);
+          return;
+        }
+        try {
+          const seq = nextRequestSeq(targetConversationId);
+          clearKeyAfterSuccess();
+          onStatusUpdated(nextState, { allowGenerationChange: true, requestSeq: seq }, targetConversationId);
+          const bindingView = resolveHonestBindingView(nextState);
+          if (bindingView.kind === 'bound') {
+            Message.success(t('agent.contextReset.toastBound', { sessionId: bindingView.sessionId }));
+          } else {
+            Message.info(t('agent.contextReset.toastAwaitingFirstTurn'));
+          }
+          try {
+            await revalidateAcpConfigOptions(targetConversationId);
+          } catch {
+            // Post-reset config option refresh is best-effort and must not mask a completed reset.
+          }
+        } finally {
+          if (isMountedRef.current) setResetting(false);
+        }
+      },
+    });
+  }, [
+    clearKeyAfterSuccess,
+    conversation_id,
+    getKeyForAttempt,
+    isBusy,
+    nextRequestSeq,
+    onStatusUpdated,
+    refreshStatus,
+    resetting,
+    t,
+  ]);
+
+  return (
+    <Tooltip content={isBusy ? t('agent.contextReset.busyTooltip') : t('agent.contextReset.tooltip')}>
+      <span className='inline-flex'>
+        <Button
+          type='text'
+          size='mini'
+          className='h-28px px-8px text-12px'
+          loading={resetting}
+          disabled={isBusy || resetting}
+          aria-label={t('agent.contextReset.button')}
+          data-testid={`conversation-context-reset-${conversation_id}`}
+          onClick={handleOpenConfirm}
+        >
+          {t('agent.contextReset.button')}
+        </Button>
+      </span>
+    </Tooltip>
+  );
+};
+
 const ChatConversation: React.FC<{
   conversation?: TChatConversation;
   hideSendBox?: boolean;
@@ -293,6 +493,70 @@ const ChatConversation: React.FC<{
   const { info: presetAssistantInfo, isLoading: isLoadingPreset } = usePresetAssistantInfo(acpConversation);
   const acpAssistantId = presetAssistantInfo?.assistantId;
   const resolvedConversationBackend = resolveConversationBackend(conversation, presetAssistantInfo?.backend);
+  const showSingleChatContextReset = isStandaloneAntigravityConversation(conversation, resolvedConversationBackend);
+  const {
+    state: singleChatContextResetState,
+    isHydrated: isSingleChatContextResetHydrated,
+    nextRequestSeq: nextSingleChatResetRequestSeq,
+    applyIncomingState: applySingleChatContextResetState,
+  } = useContextResetStateTracker(conversation?.id ?? '');
+
+  const handleSingleChatRetryHandoff = useCallback(
+    async ({ handoff_path, idempotency_key }: { handoff_path?: string; idempotency_key: string }): Promise<boolean> => {
+      const targetId = conversation?.id;
+      if (!targetId) return false;
+      try {
+        const nextState = await ipcBridge.conversation.retryContextHandoff.invoke({
+          id: targetId,
+          ...(handoff_path ? { handoff_path } : {}),
+          idempotency_key,
+        });
+        if (nextState?.reset_status === 'not_applied') {
+          Message.error(t('agent.contextReset.status.retryFailed'));
+          return false;
+        }
+        applySingleChatContextResetState(
+          nextState,
+          { allowGenerationChange: true, requestSeq: nextSingleChatResetRequestSeq(targetId) },
+          targetId
+        );
+        if (nextState) presentContextHandoffRetryToast(nextState, t);
+        return true;
+      } catch {
+        Message.error(t('agent.contextReset.status.retryFailed'));
+        return false;
+      }
+    },
+    [applySingleChatContextResetState, conversation?.id, nextSingleChatResetRequestSeq, t]
+  );
+
+  const handleSingleChatSkipHandoff = useCallback(
+    async ({ idempotency_key }: { idempotency_key: string }): Promise<boolean> => {
+      const targetId = conversation?.id;
+      if (!targetId) return false;
+      try {
+        const nextState = await ipcBridge.conversation.skipContextHandoff.invoke({
+          id: targetId,
+          idempotency_key,
+        });
+        if (nextState?.reset_status === 'not_applied') {
+          Message.error(t('agent.contextReset.status.skipFailed'));
+          return false;
+        }
+        applySingleChatContextResetState(
+          nextState,
+          { allowGenerationChange: true, requestSeq: nextSingleChatResetRequestSeq(targetId) },
+          targetId
+        );
+        Message.success(t('agent.contextReset.status.skipSuccess'));
+        return true;
+      } catch {
+        Message.error(t('agent.contextReset.status.skipFailed'));
+        return false;
+      }
+    },
+    [applySingleChatContextResetState, conversation?.id, nextSingleChatResetRequestSeq, t]
+  );
 
   const conversationAgentName = (conversation?.extra as { agent_name?: string } | undefined)?.agent_name;
   const assistantDisplayName = presetAssistantInfo?.name || conversationAgentName;
@@ -413,6 +677,18 @@ const ChatConversation: React.FC<{
         </div>
       )}
       {modelSelector && <div className='shrink-0'>{modelSelector}</div>}
+      {conversation && showSingleChatContextReset && (
+        <div className='shrink-0'>
+          <SingleChatContextResetSection
+            key={`context-reset-section:${conversation.id}`}
+            conversation_id={conversation.id}
+            observedResetState={singleChatContextResetState}
+            isScopeHydrated={isSingleChatContextResetHydrated}
+            nextRequestSeq={nextSingleChatResetRequestSeq}
+            onStatusUpdated={applySingleChatContextResetState}
+          />
+        </div>
+      )}
       {conversation && conversation.type === 'acp' && !isMobile && !isLegacyReadOnlyConversation && (
         <div className='shrink-0'>
           <AcpRuntimeRestartButton
@@ -440,7 +716,18 @@ const ChatConversation: React.FC<{
       }
       conversation_id={conversation?.id}
     >
-      {conversationNode}
+      <div className='flex flex-col flex-1 min-h-0 h-full'>
+        {showSingleChatContextReset && (
+          <ContextResetStatusBanner
+            key={`context-reset-banner:${conversation?.id ?? 'none'}`}
+            state={singleChatContextResetState}
+            onRetryHandoff={handleSingleChatRetryHandoff}
+            onSkipHandoff={handleSingleChatSkipHandoff}
+            testIdPrefix={conversation ? `conversation-context-reset-banner-${conversation.id}` : undefined}
+          />
+        )}
+        {conversationNode}
+      </div>
     </ChatLayout>
   );
 };

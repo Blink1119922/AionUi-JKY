@@ -5,8 +5,13 @@ use crate::protocol::error::AcpError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentError {
+    #[error("anchor_cas_conflict")]
+    AnchorCasConflict,
+
     #[error("Bad request: {0}")]
     BadRequest(String),
+    #[error("{0}")]
+    ModelNotFound(String),
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
     #[error("Forbidden: {0}")]
@@ -17,6 +22,11 @@ pub enum AgentError {
     Conflict(String),
     #[error("Bad gateway: {0}")]
     BadGateway(String),
+    #[error("{message}")]
+    AntigravityUnavailable {
+        message: String,
+        inner_attempts: aionui_api_types::InnerAttemptCount,
+    },
     #[error("Timeout: {0}")]
     Timeout(String),
     #[error("Rate limited")]
@@ -34,6 +44,10 @@ pub enum AgentError {
 impl AgentError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
+    }
+
+    pub fn model_not_found(message: impl Into<String>) -> Self {
+        Self::ModelNotFound(message.into())
     }
 
     pub fn unauthorized(message: impl Into<String>) -> Self {
@@ -75,6 +89,8 @@ impl AgentError {
     pub(crate) fn public_message(&self) -> String {
         match self {
             Self::BadRequest(message)
+            | Self::ModelNotFound(message)
+            | Self::AntigravityUnavailable { message, .. }
             | Self::Unauthorized(message)
             | Self::Forbidden(message)
             | Self::NotFound(message)
@@ -85,6 +101,7 @@ impl AgentError {
             | Self::WorkspacePathRuntimeUnavailable(message)
             | Self::Internal(message) => message.clone(),
             Self::RateLimited => "Rate limited".to_owned(),
+            Self::AnchorCasConflict => "The conversation context changed before the update could finish.".into(),
             Self::Acp(err) => err.to_string(),
         }
     }

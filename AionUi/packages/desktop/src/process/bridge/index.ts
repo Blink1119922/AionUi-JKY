@@ -10,6 +10,7 @@ import { initUpdateBridge } from './updateBridge';
 import { initSystemSettingsBridge } from './systemSettingsBridge';
 import { initWindowControlsBridge } from './windowControlsBridge';
 import { initNotificationBridge } from './notificationBridge';
+import { initCrossTeamInboxBridge } from './crossTeamInboxBridge';
 import { initWebuiBridge } from './webuiBridge';
 import { initThemeBridge } from './themeBridge';
 
@@ -22,12 +23,14 @@ export function initAllBridges(_deps: BridgeDependencies = {}): void {
   initUpdateBridge();
   initSystemSettingsBridge();
   initNotificationBridge();
+  initCrossTeamInboxBridge();
   initWebuiBridge();
   initThemeBridge();
 }
 
 export {
   initApplicationBridge,
+  initCrossTeamInboxBridge,
   initDialogBridge,
   initNotificationBridge,
   initSystemSettingsBridge,
@@ -36,5 +39,6 @@ export {
   initWindowControlsBridge,
   initWebuiBridge,
 };
+export { startCrossTeamInboxPolling, stopCrossTeamInboxPolling } from './crossTeamInboxBridge';
 export { registerWindowMaximizeListeners } from './windowControlsBridge';
 export const disposeAllTeamSessions = (): Promise<void> => Promise.resolve();

@@ -40,6 +40,8 @@ const AionrsChat: React.FC<{
   agent_name?: string;
   teamSendMessage?: (payload: { input: string; files: ChatFileRef[] }) => Promise<void>;
   teamRuntime?: TeamSendBoxRuntime;
+  contextUsageMode?: 'single' | 'team';
+  compactionCount?: number;
   assistantId?: string;
   forkCapability?: { at_turn: boolean };
 }> = ({
@@ -55,6 +57,8 @@ const AionrsChat: React.FC<{
   agent_name,
   teamSendMessage,
   teamRuntime,
+  contextUsageMode,
+  compactionCount,
   assistantId,
   forkCapability,
 }) => {
@@ -99,6 +103,8 @@ const AionrsChat: React.FC<{
             agent_name={agent_name}
             teamSendMessage={teamSendMessage}
             teamRuntime={teamRuntime}
+            contextUsageMode={contextUsageMode}
+            compactionCount={compactionCount}
           />
         </div>
       </ConversationArtifactProvider>

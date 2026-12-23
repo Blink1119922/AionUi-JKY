@@ -57,6 +57,9 @@ use crate::{ConversationAgentTurnRequest, ConversationAgentTurnStatus, Conversat
 #[path = "service_test/acp_error_recovery_test.rs"]
 mod acp_error_recovery_test;
 
+#[path = "service_test/context_reset_review.rs"]
+mod context_reset_review;
+
 #[path = "service_test/runtime_create_test.rs"]
 mod runtime_create_test;
 
@@ -68,6 +71,7 @@ struct RecordedViewSync {
 }
 
 struct RecordingSkillResolver {
+    catalog_calls: AtomicUsize,
     names: Vec<String>,
     views: Arc<Mutex<Vec<RecordedViewSync>>>,
     view_removals: Arc<Mutex<Vec<(String, String)>>>,
@@ -120,6 +124,7 @@ impl RecordingSkillResolver {
     fn new(names: Vec<String>) -> Self {
         Self {
             names,
+            catalog_calls: AtomicUsize::new(0),
             views: Arc::new(Mutex::new(Vec::new())),
             view_removals: Arc::new(Mutex::new(Vec::new())),
         }
@@ -129,6 +134,7 @@ impl RecordingSkillResolver {
 #[async_trait::async_trait]
 impl SkillResolver for RecordingSkillResolver {
     async fn auto_inject_names(&self) -> Vec<String> {
+        self.catalog_calls.fetch_add(1, Ordering::Relaxed);
         self.names.clone()
     }
 
@@ -1122,6 +1128,49 @@ struct CreateAcpSessionCall {
 
 #[async_trait::async_trait]
 impl IAcpSessionRepository for StubAcpSessionRepo {
+    async fn compare_and_swap_anchor_for_user(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        ticket: &aionui_db::AcpAnchorTicket,
+        write: aionui_db::AcpAnchorWrite<'_>,
+    ) -> Result<bool, DbError> {
+        if self.session_id.lock().unwrap().as_ref() != ticket.expected_prev_session_id.as_ref() {
+            return Ok(false);
+        }
+        match write {
+            aionui_db::AcpAnchorWrite::Bind(sid) => {
+                self.update_session_id_for_user(user_id, conversation_id, sid).await
+            }
+            aionui_db::AcpAnchorWrite::ClearForReset { .. }
+            | aionui_db::AcpAnchorWrite::ClearForContextReset { .. }
+            | aionui_db::AcpAnchorWrite::ClearDeadAnchor => {
+                self.clear_session_id_for_user(user_id, conversation_id).await
+            }
+            aionui_db::AcpAnchorWrite::SaveRuntime(params) => {
+                let mut selection_map = self
+                    .load_runtime_state_for_user(user_id, conversation_id)
+                    .await?
+                    .and_then(|state| state.config_selections_json)
+                    .and_then(|value| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&value).ok())
+                    .unwrap_or_default();
+                let json = params.config_selection.map(|(key, value)| {
+                    selection_map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+                    serde_json::Value::Object(selection_map).to_string()
+                });
+                let params = SaveRuntimeStateParams {
+                    config_selections_json: json.as_deref().map(Some).or(params.config_selections_json),
+                    ..params
+                };
+                self.save_runtime_state_for_user(user_id, conversation_id, &params)
+                    .await
+            }
+            aionui_db::AcpAnchorWrite::AdvanceAttempt(_) | aionui_db::AcpAnchorWrite::SaveContextResetReceipt(_) => {
+                Ok(false)
+            }
+        }
+    }
+
     async fn get_for_user(&self, _user_id: &str, conversation_id: &str) -> Result<Option<AcpSessionRow>, DbError> {
         Ok(Some(self.row_for(conversation_id)))
     }
@@ -2025,11 +2074,14 @@ fn create_team_temp_workspace_uses_date_partition() {
 #[tokio::test]
 async fn create_rejects_unavailable_workspace_with_trailing_whitespace_in_request() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
-    let dir = std::env::temp_dir().join(format!("aionui-test-{}", aionui_common::generate_short_id()));
-    std::fs::create_dir(&dir).unwrap();
-    let workspace = dir.join("workspace");
+    let dir = tempfile::tempdir().unwrap();
+    // On Windows the verbatim path keeps the trailing space significant.
+    let root = dir.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
-    let workspace_with_trailing_space = format!("{} ", workspace.to_string_lossy());
+    let missing_workspace = root.join("workspace ");
+    assert!(!missing_workspace.exists());
+    let workspace_with_trailing_space = missing_workspace.to_string_lossy();
 
     let req: CreateConversationRequest = serde_json::from_value(json!({
         "type": "acp",
@@ -2042,15 +2094,13 @@ async fn create_rejects_unavailable_workspace_with_trailing_whitespace_in_reques
         ConversationError::WorkspacePathUnavailable { path }
             if path == workspace_with_trailing_space
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn create_accepts_existing_workspace_with_trailing_whitespace_in_name() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
-    let dir = std::env::temp_dir().join(format!("aionui-test-{}", aionui_common::generate_short_id()));
-    std::fs::create_dir(&dir).unwrap();
-    let workspace = dir.join("workspace ");
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap().join("workspace ");
     std::fs::create_dir(&workspace).unwrap();
 
     let req: CreateConversationRequest = serde_json::from_value(json!({
@@ -2060,7 +2110,6 @@ async fn create_accepts_existing_workspace_with_trailing_whitespace_in_name() {
     .unwrap();
     let resp = svc.create("user_1", req).await.unwrap();
     assert_eq!(resp.extra["workspace"], workspace.to_string_lossy().to_string());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3387,6 +3436,7 @@ impl MockTaskManager {
 
 struct RebuildingScriptedTaskManager {
     agents: Mutex<VecDeque<AgentInstance>>,
+    current: Mutex<Option<(String, AgentInstance)>>,
     build_count: AtomicUsize,
     kill_count: AtomicUsize,
     captured_options: Mutex<Vec<BuildTaskOptions>>,
@@ -3396,6 +3446,7 @@ impl RebuildingScriptedTaskManager {
     fn new(agents: Vec<AgentInstance>) -> Self {
         Self {
             agents: Mutex::new(agents.into()),
+            current: Mutex::new(None),
             build_count: AtomicUsize::new(0),
             kill_count: AtomicUsize::new(0),
             captured_options: Mutex::new(Vec::new()),
@@ -3417,25 +3468,37 @@ impl RebuildingScriptedTaskManager {
 
 #[async_trait::async_trait]
 impl IWorkerTaskManager for RebuildingScriptedTaskManager {
-    fn get_task(&self, _conversation_id: &str) -> Option<AgentInstance> {
-        None
+    fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
+        self.current
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(id, _)| id == conversation_id)
+            .map(|(_, agent)| agent.clone())
     }
 
     async fn get_or_build_task(
         &self,
-        _conversation_id: &str,
+        conversation_id: &str,
         options: BuildTaskOptions,
     ) -> Result<AgentInstance, AgentError> {
         self.build_count.fetch_add(1, Ordering::SeqCst);
         self.captured_options.lock().unwrap().push(options);
-        self.agents
+        let agent = self
+            .agents
             .lock()
             .unwrap()
             .pop_front()
-            .ok_or_else(|| AgentError::bad_gateway("no scripted agent left"))
+            .ok_or_else(|| AgentError::bad_gateway("no scripted agent left"))?;
+        *self.current.lock().unwrap() = Some((conversation_id.to_owned(), agent.clone()));
+        Ok(agent)
     }
 
-    fn kill(&self, _conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+    fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        let mut current = self.current.lock().unwrap();
+        if current.as_ref().is_some_and(|(id, _)| id == conversation_id) {
+            *current = None;
+        }
         self.kill_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -3875,6 +3938,7 @@ struct ScriptedAgent {
     scripts: Mutex<VecDeque<Vec<AgentStreamEvent>>>,
     sent_contents: Mutex<Vec<String>>,
     send_error: Option<AgentSendError>,
+    proven_resume_failure_sid: Option<String>,
 }
 
 impl ScriptedAgent {
@@ -3888,6 +3952,7 @@ impl ScriptedAgent {
             scripts: Mutex::new(VecDeque::from(scripts)),
             sent_contents: Mutex::new(vec![]),
             send_error: None,
+            proven_resume_failure_sid: None,
         }
     }
 
@@ -3913,6 +3978,10 @@ impl ScriptedAgent {
 
 #[async_trait::async_trait]
 impl IAgentTask for ScriptedAgent {
+    fn has_positive_resume_failure_proof(&self, expected_session_id: &str) -> bool {
+        self.proven_resume_failure_sid.as_deref() == Some(expected_session_id)
+    }
+
     fn agent_type(&self) -> AgentType {
         self.agent_type
     }
@@ -4218,6 +4287,2083 @@ async fn midturn_steer_rejection_turn_ended_falls_back_to_a_new_turn() {
     wait_for_turn_released(&svc, &conv.id).await;
 }
 
+/// Ticket 24 guard 7: When a previous turn's `TurnClaim` is STILL held in production
+/// (e.g. a lingering `StreamRelay` whose terminal was missed or has not yet drained)
+/// and `deliver_midturn` returns `"backend transport error: no active turn to steer"`,
+/// `send_message` must converge/release that ended turn claim instead of hitting a
+/// self-inflicted `409 CONFLICT` (`already running`) after persisting the user row.
+#[tokio::test]
+async fn midturn_turn_ended_fallback_converges_lingering_turn_claim_without_409() {
+    struct NoAutoDropMidturnAgent {
+        conversation_id: String,
+        event_tx: broadcast::Sender<AgentStreamEvent>,
+        steer_err: std::sync::Mutex<Option<AgentSendError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IAgentTask for NoAutoDropMidturnAgent {
+        fn agent_type(&self) -> AgentType {
+            AgentType::Acp
+        }
+        fn conversation_id(&self) -> &str {
+            &self.conversation_id
+        }
+        fn workspace(&self) -> &str {
+            "/w"
+        }
+        fn status(&self) -> Option<ConversationStatus> {
+            Some(ConversationStatus::Running)
+        }
+        fn last_activity_at(&self) -> aionui_common::TimestampMs {
+            0
+        }
+        fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
+            self.event_tx.subscribe()
+        }
+        fn supports_midturn_delivery(&self) -> bool {
+            true
+        }
+        async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
+            let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
+            Ok(())
+        }
+        async fn cancel(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+        fn kill(&self, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IMockAgent for NoAutoDropMidturnAgent {
+        async fn deliver_midturn(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
+            if let Some(err) = self.steer_err.lock().unwrap().take() {
+                // Critically: do NOT drop any TurnClaim here — reproduce the real
+                // production bug where `active_turns` still holds the ended turn id!
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    let (svc, _broadcaster, repo, _d) = make_service();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let lingering_claim = svc
+        .runtime_state()
+        .try_claim_turn(&conv.id, "turn_stuck_old")
+        .expect("claim lingering turn");
+
+    let (event_tx, _) = broadcast::channel(64);
+    let agent = Arc::new(NoAutoDropMidturnAgent {
+        conversation_id: conv.id.clone(),
+        event_tx,
+        steer_err: std::sync::Mutex::new(Some(AgentSendError::from_agent_error(AgentError::bad_gateway(
+            "backend transport error: no active turn to steer",
+        )))),
+    });
+    let task_mgr = Arc::new(MockTaskManager::new());
+    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent));
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr;
+
+    let response = svc
+        .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .expect("TurnEnded fallback must release lingering ended turn claim instead of 409 CONFLICT");
+
+    assert_ne!(response.turn_id, "turn_stuck_old");
+    assert!(!response.delivered_midturn);
+    let rows: Vec<_> = repo
+        .messages
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.msg_id.as_deref() == Some(response.msg_id.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(rows.len(), 1, "reused persisted user message without duplicate");
+    assert_eq!(rows[0].status.as_deref(), Some("finish"));
+
+    // Dropping the stale claim afterwards must be a harmless no-op (turn id mismatch).
+    drop(lingering_claim);
+    wait_for_turn_released(&svc, &conv.id).await;
+}
+
+/// Ticket 24 / Ticket 01 end-to-end guard: Over a real `AgentInstance::Session(SessionAgentTask)`
+/// and real in-memory SQLite repository, both Codex (`codex_capabilities()`) and `agy acp`
+/// (`antigravity_acp_capabilities()`) share the `"no active turn to steer"` ->
+/// `MidturnOutcome::TurnEnded` boundary fallback:
+/// 1. `send_message` drops the mid-turn admission guard, releases ONLY the ended turn id,
+///    and claims a new turn for the already-persisted user message without `409 CONFLICT`.
+/// 2. When the retiring `StreamRelay` drops its old `TurnClaim` WHILE the new turn is still
+///    actively running, the turn-id check ignores the stale drop so the new turn's lock
+///    remains held until the new turn actually emits `TurnResult`.
+struct CodexAndAgyMetadataRepo;
+
+impl CodexAndAgyMetadataRepo {
+    fn rows() -> Vec<AgentMetadataRow> {
+        let mut codex = claude_metadata_row();
+        codex.id = "codex-builtin".into();
+        codex.name = "Codex CLI".into();
+        codex.backend = Some("codex".into());
+        codex.agent_type = "acp".into();
+        codex.command = Some("codex".into());
+
+        let mut agy = claude_metadata_row();
+        agy.id = "agy-builtin".into();
+        agy.name = "Antigravity".into();
+        agy.backend = Some("antigravity".into());
+        agy.agent_type = "antigravity".into();
+        agy.command = Some("agy".into());
+
+        vec![codex, agy]
+    }
+}
+
+#[async_trait::async_trait]
+impl IAgentMetadataRepository for CodexAndAgyMetadataRepo {
+    async fn list_all(&self) -> Result<Vec<AgentMetadataRow>, DbError> {
+        Ok(Self::rows())
+    }
+    async fn list_all_for_user(&self, _user_id: &str) -> Result<Vec<AgentMetadataRow>, DbError> {
+        self.list_all().await
+    }
+    async fn get(&self, id: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(Self::rows().into_iter().find(|r| r.id == id))
+    }
+    async fn get_for_user(&self, _user_id: &str, id: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+        self.get(id).await
+    }
+    async fn find_by_source_and_name(
+        &self,
+        _agent_source: &str,
+        _name: &str,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(None)
+    }
+    async fn find_by_source_and_name_for_user(
+        &self,
+        _user_id: &str,
+        _agent_source: &str,
+        _name: &str,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(None)
+    }
+    async fn find_builtin_by_backend(&self, backend: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(Self::rows().into_iter().find(|r| r.backend.as_deref() == Some(backend)))
+    }
+    async fn find_builtin_by_backend_for_user(
+        &self,
+        _user_id: &str,
+        backend: &str,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        self.find_builtin_by_backend(backend).await
+    }
+    async fn upsert(&self, _params: &UpsertAgentMetadataParams<'_>) -> Result<AgentMetadataRow, DbError> {
+        Err(DbError::Init("stub".into()))
+    }
+    async fn upsert_for_user(
+        &self,
+        _user_id: &str,
+        params: &UpsertAgentMetadataParams<'_>,
+    ) -> Result<AgentMetadataRow, DbError> {
+        self.upsert(params).await
+    }
+    async fn apply_handshake(
+        &self,
+        _id: &str,
+        _params: &UpdateAgentHandshakeParams<'_>,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(None)
+    }
+    async fn apply_handshake_for_user(
+        &self,
+        _user_id: &str,
+        id: &str,
+        params: &UpdateAgentHandshakeParams<'_>,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        self.apply_handshake(id, params).await
+    }
+    async fn update_availability_snapshot(
+        &self,
+        _id: &str,
+        _params: &UpdateAgentAvailabilitySnapshotParams<'_>,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        Ok(None)
+    }
+    async fn update_availability_snapshot_for_user(
+        &self,
+        _user_id: &str,
+        id: &str,
+        params: &UpdateAgentAvailabilitySnapshotParams<'_>,
+    ) -> Result<Option<AgentMetadataRow>, DbError> {
+        self.update_availability_snapshot(id, params).await
+    }
+    async fn update_agent_overrides(
+        &self,
+        _id: &str,
+        _command_override: Option<&str>,
+        _env_override: Option<&str>,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+    async fn update_agent_overrides_for_user(
+        &self,
+        _user_id: &str,
+        id: &str,
+        command_override: Option<&str>,
+        env_override: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.update_agent_overrides(id, command_override, env_override).await
+    }
+    async fn set_enabled(&self, _id: &str, _enabled: bool) -> Result<bool, DbError> {
+        Ok(true)
+    }
+    async fn set_enabled_for_user(&self, _user_id: &str, _id: &str, _enabled: bool) -> Result<bool, DbError> {
+        Ok(true)
+    }
+    async fn delete(&self, _id: &str) -> Result<bool, DbError> {
+        Ok(false)
+    }
+    async fn delete_for_user(&self, _user_id: &str, _id: &str) -> Result<bool, DbError> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn session_agent_midturn_turn_ended_fallback_preserves_new_turn_lock_for_codex_and_agy_acp() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope, SessionEvent,
+        TurnOutcome, antigravity_acp_capabilities, codex_capabilities,
+    };
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+
+    struct TurnEndedBoundaryBackend {
+        session_id: String,
+        capabilities: Capabilities,
+        event_tx: broadcast::Sender<SessionEnvelope>,
+        send_dispatched: Arc<Notify>,
+        allow_finish: Arc<Notify>,
+        steer_calls: AtomicUsize,
+        send_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for TurnEndedBoundaryBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            match command {
+                Command::Steer { .. } => {
+                    self.steer_calls.fetch_add(1, Ordering::SeqCst);
+                    Err(BackendError::Transport("no active turn to steer".into()))
+                }
+                Command::Send { .. } => {
+                    self.send_calls.fetch_add(1, Ordering::SeqCst);
+                    let epoch = 2;
+                    let _ = self.event_tx.send(SessionEnvelope {
+                        session_id: self.session_id.clone(),
+                        turn_gen: epoch,
+                        event: SessionEvent::TurnStarted { epoch },
+                    });
+                    let _ = self.event_tx.send(SessionEnvelope {
+                        session_id: self.session_id.clone(),
+                        turn_gen: epoch,
+                        event: SessionEvent::MessageDelta {
+                            item_id: "item-new-turn".into(),
+                            text: "reply from fallback turn".into(),
+                        },
+                    });
+                    self.send_dispatched.notify_waiters();
+
+                    let tx = self.event_tx.clone();
+                    let sid = self.session_id.clone();
+                    let gate = Arc::clone(&self.allow_finish);
+                    tokio::spawn(async move {
+                        gate.notified().await;
+                        let _ = tx.send(SessionEnvelope {
+                            session_id: sid,
+                            turn_gen: epoch,
+                            event: SessionEvent::TurnResult {
+                                is_error: false,
+                                api_error_status: None,
+                                result_text: String::new(),
+                                epoch,
+                                outcome: TurnOutcome::default(),
+                            },
+                        });
+                    });
+                    Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::Started,
+                        turn_gen: epoch,
+                    })
+                }
+                _ => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 2,
+                }),
+            }
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            let mut rx = self.event_tx.subscribe();
+            futures_util::stream::unfold((), move |()| {
+                let mut rx_inner = rx.resubscribe();
+                std::mem::swap(&mut rx, &mut rx_inner);
+                async move {
+                    loop {
+                        match rx_inner.recv().await {
+                            Ok(env) => return Some((env, ())),
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.capabilities.clone()
+        }
+    }
+
+    for (label, backend_name, agent_type, capabilities) in [
+        ("codex", "codex", AgentType::Acp, codex_capabilities()),
+        (
+            "agy-acp",
+            "antigravity",
+            AgentType::Antigravity,
+            antigravity_acp_capabilities(),
+        ),
+    ] {
+        assert!(
+            capabilities.supports_midturn_delivery,
+            "{label} capabilities must advertise mid-turn steering"
+        );
+
+        let db = init_database_memory().await.unwrap();
+        seed_test_user(db.pool(), "user_1").await;
+        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        let broadcaster = Arc::new(MockBroadcaster::new());
+        let task_mgr = Arc::new(MockTaskManager::new());
+        let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+        let svc = ConversationService::new(
+            std::env::temp_dir(),
+            broadcaster.clone(),
+            Arc::new(FixedSkillResolver { names: vec![] }),
+            task_mgr_dyn.clone(),
+            repo.clone(),
+            Arc::new(CodexAndAgyMetadataRepo),
+            Arc::new(StubAcpSessionRepo::default()),
+        );
+
+        let conv = svc
+            .create("user_1", make_create_req_with_backend(backend_name))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: create conversation failed: {e}"));
+
+        let lingering_claim = svc
+            .runtime_state()
+            .try_claim_turn(&conv.id, "turn_ended_old")
+            .expect("pre-claim ended turn");
+
+        let (event_tx, _) = broadcast::channel(64);
+        let send_dispatched = Arc::new(Notify::new());
+        let allow_finish = Arc::new(Notify::new());
+        let backend = Arc::new(TurnEndedBoundaryBackend {
+            session_id: format!("sid-{label}"),
+            capabilities,
+            event_tx,
+            send_dispatched: Arc::clone(&send_dispatched),
+            allow_finish: Arc::clone(&allow_finish),
+            steer_calls: AtomicUsize::new(0),
+            send_calls: AtomicUsize::new(0),
+        });
+        let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
+        let session_task = SessionAgentTask::new(
+            agent_type,
+            conv.id.clone(),
+            "user_1".into(),
+            ensure_test_workspace_path(),
+            backend_dyn,
+            None,
+        );
+        task_mgr.insert_agent(&conv.id, AgentInstance::Session(session_task));
+
+        let dispatched_waiter = send_dispatched.notified();
+        let response = svc
+            .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: TurnEnded fallback must open a new turn without 409: {e}"));
+
+        assert_ne!(response.turn_id, "turn_ended_old", "{label}: must mint a fresh turn id");
+        assert!(
+            !response.delivered_midturn,
+            "{label}: fallback must report new-turn send"
+        );
+        assert_eq!(
+            backend.steer_calls.load(Ordering::SeqCst),
+            1,
+            "{label}: mid-turn steer must be attempted first"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), dispatched_waiter)
+            .await
+            .unwrap_or_else(|_| panic!("{label}: fallback Command::Send did not reach backend"));
+        assert_eq!(
+            backend.send_calls.load(Ordering::SeqCst),
+            1,
+            "{label}: fallback must dispatch Command::Send exactly once"
+        );
+        assert_eq!(
+            svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+            Some(response.turn_id.as_str()),
+            "{label}: new turn must hold active_turns before old relay retires"
+        );
+
+        // Simulate the retiring StreamRelay dropping its old TurnClaim AFTER the new turn started:
+        // must be a turn-id-mismatch no-op and must NOT release the active new turn's lock!
+        drop(lingering_claim);
+        assert_eq!(
+            svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+            Some(response.turn_id.as_str()),
+            "{label}: delayed drop of old TurnClaim must not clear the new turn's lock"
+        );
+        let err = svc
+            .runtime_state()
+            .try_claim_turn(&conv.id, "turn_concurrent_intruder")
+            .expect_err("new turn lock must still reject concurrent claims");
+        assert!(
+            err.to_string().contains("already running"),
+            "{label}: new turn concurrency guard must remain intact, got: {err}"
+        );
+
+        // Verify real SQLite persistence: single reused user message row flipped to "finish".
+        let page = repo
+            .list_messages_page(
+                "user_1",
+                &conv.id,
+                &MessagePageParams {
+                    limit: 50,
+                    direction: MessagePageDirection::InitialLatest,
+                },
+            )
+            .await
+            .unwrap();
+        let user_rows: Vec<_> = page
+            .items
+            .iter()
+            .filter(|m| m.msg_id.as_deref() == Some(response.msg_id.as_str()))
+            .collect();
+        assert_eq!(
+            user_rows.len(),
+            1,
+            "{label}: persisted user row must be reused without duplication"
+        );
+        assert_eq!(user_rows[0].status.as_deref(), Some("finish"));
+
+        // Let the new turn finish and verify clean convergence to Idle.
+        allow_finish.notify_waiters();
+        wait_for_turn_released(&svc, &conv.id).await;
+    }
+}
+
+/// L2 R1 Standards #1 service-level lifecycle guard: spawning `BackgroundStreamWatcher`
+/// on a `SessionAgentTask` conversation mounts only `Weak<SessionRuntime>` lag-probe
+/// closures (no strong `AgentInstance` or `SessionRuntime` cycle). When the conversation
+/// is deleted (`service.delete(...)` + task teardown), `SessionRuntime` and `tx` drop
+/// immediately and the watcher task exits cleanly (`RecvError::Closed`) within `<500ms`.
+#[tokio::test]
+async fn background_watcher_lag_probe_exits_cleanly_on_conversation_delete() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_common::OnConversationDelete;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope, SessionEvent,
+        TurnOutcome, codex_capabilities,
+    };
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+
+    struct ClosableSessionBackend {
+        session_id: String,
+        event_tx: Mutex<Option<broadcast::Sender<SessionEnvelope>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for ClosableSessionBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            if matches!(command, Command::Send { .. })
+                && let Some(tx) = self.event_tx.lock().unwrap().as_ref()
+            {
+                let _ = tx.send(SessionEnvelope {
+                    session_id: self.session_id.clone(),
+                    turn_gen: 1,
+                    event: SessionEvent::TurnStarted { epoch: 1 },
+                });
+                let _ = tx.send(SessionEnvelope {
+                    session_id: self.session_id.clone(),
+                    turn_gen: 1,
+                    event: SessionEvent::MessageDelta {
+                        item_id: "item-1".into(),
+                        text: "hello before delete".into(),
+                    },
+                });
+                let _ = tx.send(SessionEnvelope {
+                    session_id: self.session_id.clone(),
+                    turn_gen: 1,
+                    event: SessionEvent::TurnResult {
+                        is_error: false,
+                        api_error_status: None,
+                        result_text: String::new(),
+                        epoch: 1,
+                        outcome: TurnOutcome::default(),
+                    },
+                });
+            }
+            Ok(CommandReceipt {
+                accepted: true,
+                admission: Admission::Started,
+                turn_gen: 1,
+            })
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            let rx = self
+                .event_tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("event_tx open")
+                .subscribe();
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(env) => return Some((env, rx)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            codex_capabilities()
+        }
+
+        async fn terminate(&self) {
+            let _ = self.event_tx.lock().unwrap().take();
+        }
+    }
+
+    struct TaskTeardownDeleteHook {
+        task_mgr: Arc<MockTaskManager>,
+    }
+
+    #[async_trait::async_trait]
+    impl OnConversationDelete for TaskTeardownDeleteHook {
+        async fn on_conversation_deleted(&self, _user_id: &str, conversation_id: &str) {
+            if let Some(agent) = self.task_mgr.get_task(conversation_id) {
+                let _ = agent.kill(Some(AgentKillReason::ConversationDeleted));
+            }
+            self.task_mgr
+                .kill_and_wait(conversation_id, Some(AgentKillReason::ConversationDeleted))
+                .await;
+        }
+    }
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo,
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+    svc.with_delete_hook(Arc::new(TaskTeardownDeleteHook {
+        task_mgr: Arc::clone(&task_mgr),
+    }));
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let (event_tx, _) = broadcast::channel(64);
+    let backend = Arc::new(ClosableSessionBackend {
+        session_id: conv.id.clone(),
+        event_tx: Mutex::new(Some(event_tx.clone())),
+    });
+    let weak_backend = Arc::downgrade(&backend);
+    let backend_dyn: Arc<dyn SessionBackend> = backend;
+    let session_task = SessionAgentTask::new(
+        AgentType::Acp,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    let weak_task = Arc::downgrade(&session_task);
+    let mut rx_probe = session_task.subscribe();
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(session_task));
+
+    // Run Turn 1 through ConversationService to spawn BackgroundStreamWatcher and
+    // populate `last_terminal`, then run an orphan turn so per-turn relay probes run too.
+    svc.send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    broadcaster.take_events();
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::MessageDelta {
+            item_id: "orphan-1".into(),
+            text: "orphan report".into(),
+        },
+    });
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 2,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    drop(event_tx);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if broadcaster.take_events().iter().any(|e| e.name == "turn.completed") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("orphan turn must complete before delete");
+
+    while rx_probe.try_recv().is_ok() {}
+    let watcher_join = svc
+        .take_background_watcher_join(&conv.id)
+        .expect("BackgroundStreamWatcher must be registered");
+    assert!(
+        !watcher_join.is_finished(),
+        "watcher must still be running before conversation delete"
+    );
+
+    svc.delete("user_1", &conv.id).await.unwrap();
+
+    tokio::time::timeout(Duration::from_millis(500), watcher_join)
+        .await
+        .expect("Standards #1: BackgroundStreamWatcher must exit cleanly within <500ms on conversation delete")
+        .expect("watcher task must exit cleanly without panic or abort");
+
+    let closed = tokio::time::timeout(Duration::from_millis(500), rx_probe.recv())
+        .await
+        .expect("broadcast receiver must observe Closed within <500ms");
+    assert!(
+        matches!(closed, Err(broadcast::error::RecvError::Closed)),
+        "SessionRuntime broadcast::Sender must be dropped (got {closed:?})"
+    );
+    assert!(
+        weak_task.upgrade().is_none(),
+        "SessionAgentTask must not leak after conversation delete"
+    );
+    assert!(
+        weak_backend.upgrade().is_none(),
+        "SessionBackend must not leak after conversation delete"
+    );
+}
+
+/// L2 R1 Spec #1 service-level test: over a real `CodexSessionBackend` (`FakeAgentIo`
+/// holding `turn/started` gated after Turn 1 `service.send_message` writes `turn/start`),
+/// a mid-turn `service.send_message` must NOT misclassify the unbound in-flight turn as
+/// `MidturnOutcome::TurnEnded`: Turn 1's lock in `runtime_state` stays bound to Turn 1
+/// and stdin contains only ONE `"method":"turn/start"`.
+#[tokio::test]
+async fn midturn_codex_unbound_turn_preserves_turn1_lock_and_single_turn_start() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::testing::FakeAgentIo;
+    use aionui_session::{CodexSessionBackend, SessionBackend};
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster,
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo,
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let prefix = format!(
+        "{}\n",
+        r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-svc-spec1"}}}"#
+    )
+    .into_bytes();
+    let seg_bind = format!(
+        "{}\n",
+        r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-svc-spec1","turn":{"id":"turn-1"}}}"#
+    )
+    .into_bytes();
+    let seg_complete = format!(
+        "{}\n",
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-svc-spec1","turn":{"id":"turn-1","status":"completed"}}}"#
+    )
+    .into_bytes();
+    let fake =
+        FakeAgentIo::never_exits(prefix).with_gated_segments(vec![seg_bind, seg_complete, b"keep-open\n".to_vec()]);
+    let release = fake.segment_releaser();
+    let captured_stdin = fake.captured_stdin();
+    let backend = Arc::new(CodexSessionBackend::build_with_io("codex-svc-spec1", Box::new(fake)).await);
+    backend.seed_thread_binding_for_test("th-svc-spec1").await;
+    backend.set_turn_bind_wait_for_test(50);
+
+    let backend_dyn: Arc<dyn SessionBackend> = backend;
+    let session_task = SessionAgentTask::new(
+        AgentType::Acp,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(Arc::clone(&session_task)));
+
+    let turn1 = svc
+        .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+
+    // Wait until Turn 1 has written `turn/start` onto stdin while `turn/started` stays gated.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let written = String::from_utf8_lossy(&captured_stdin.lock().await).into_owned();
+            if written.contains(r#""method":"turn/start""#) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 1 must write turn/start to stdin");
+
+    // Mid-turn `send_message` arrives while `turn/started` is still gated.
+    let midturn_req: SendMessageRequest = serde_json::from_value(json!({
+        "content": "mid-turn message while turn/started unbound"
+    }))
+    .unwrap();
+    let midturn_resp = svc
+        .send_message("user_1", &conv.id, midturn_req, &task_mgr_dyn)
+        .await
+        .expect("mid-turn send during unbound window returns tip response without releasing Turn 1");
+    assert!(
+        !midturn_resp.delivered_midturn,
+        "unbound steer timeout must surface tip rather than claiming mid-turn delivery"
+    );
+
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some(turn1.turn_id.as_str()),
+        "Spec #1: Turn 1's lock in runtime_state must remain bound to Turn 1"
+    );
+    let stdin_after = String::from_utf8_lossy(&captured_stdin.lock().await).into_owned();
+    assert_eq!(
+        stdin_after.matches(r#""method":"turn/start""#).count(),
+        1,
+        "Spec #1: stdin must contain only ONE turn/start, got: {stdin_after}"
+    );
+
+    release();
+    release();
+    wait_for_turn_released(&svc, &conv.id).await;
+    let _ = session_task.kill(None);
+}
+
+/// L2 R1 Spec #2 service-level test: over a real `AcpSessionBackend`
+/// (`antigravity_acp_dialect`) + `SessionAgentTask`, when Turn 1's `TurnResult` is
+/// emitted on the wire right as mid-turn `service.send_message` hits
+/// `"no active turn to steer"` -> `MidturnOutcome::TurnEnded` -> fallback Turn 2,
+/// Turn 1's `TurnResult` flushes before Turn 2 subscribes, does NOT prematurely close
+/// Turn 2, and Turn 2 persists its own assistant reply and completes cleanly.
+#[tokio::test]
+async fn midturn_acp_turn_ended_fallback_turn2_not_closed_by_turn1_result() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        AcpSessionBackend, AgentIo, ExitStatusLite, SessionBackend, SessionConfig, antigravity_acp_dialect,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    struct AcpDuplexIo {
+        stdio: tokio::sync::Mutex<Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentIo for AcpDuplexIo {
+        async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+            self.stdio.lock().await.take()
+        }
+        async fn wait_for_exit(&self) -> Option<ExitStatusLite> {
+            std::future::pending().await
+        }
+        async fn terminate_checked(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let (stdin_write, stdin_read) = tokio::io::duplex(8192);
+    let (mut stdout_write, stdout_read) = tokio::io::duplex(8192);
+    let mut peer_stdin = tokio::io::BufReader::new(stdin_read).lines();
+    let io = Box::new(AcpDuplexIo {
+        stdio: tokio::sync::Mutex::new(Some((Box::new(stdin_write), Box::new(stdout_read)))),
+    });
+
+    let backend = Arc::new(
+        AcpSessionBackend::build_with_io_and_dialect(
+            "acp-svc-spec2",
+            io,
+            antigravity_acp_dialect(),
+            SessionConfig::default(),
+        )
+        .await,
+    );
+    backend.bind_for_test("wire-sid-spec2").await;
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo.clone(),
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("antigravity"))
+        .await
+        .unwrap();
+
+    let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
+    let session_task = SessionAgentTask::new(
+        AgentType::Antigravity,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(Arc::clone(&session_task)));
+
+    // 1. Start Turn 1 and stream Turn 1's assistant text on the ACP wire.
+    let turn1_req: SendMessageRequest = serde_json::from_value(json!({ "content": "turn 1 hello" })).unwrap();
+    let turn1 = svc
+        .send_message("user_1", &conv.id, turn1_req, &task_mgr_dyn)
+        .await
+        .unwrap();
+
+    let line1 = tokio::time::timeout(Duration::from_secs(2), peer_stdin.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("Turn 1 session/prompt frame");
+    let prompt1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(prompt1["method"], "session/prompt");
+
+    let chunk1 = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "wire-sid-spec2",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Turn 1 assistant reply" }
+            }
+        }
+    });
+    stdout_write.write_all(format!("{chunk1}\n").as_bytes()).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let saw_chunk1 = broadcaster.take_events().iter().any(|e| {
+                e.name == "message.stream"
+                    && e.data
+                        .pointer("/data/content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("Turn 1 assistant reply"))
+            });
+            if saw_chunk1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 1 assistant chunk must reach StreamRelay");
+
+    // 2. Emit Turn 1's `stopReason: end_turn` on the wire and immediately send Turn 2 at the
+    //    exact boundary where `AcpSessionBackend` cleared `turn_in_flight` (`!has_active_turn`)
+    //    while `turn1.turn_id` is still claimed in `runtime_state`!
+    let result1 = json!({
+        "jsonrpc": "2.0",
+        "id": prompt1["id"],
+        "result": { "stopReason": "end_turn" }
+    });
+    stdout_write.write_all(format!("{result1}\n").as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.has_active_turn().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("AcpSessionBackend reader must process end_turn");
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some(turn1.turn_id.as_str()),
+        "Turn 1 claim must still be active at the steer-rejection race boundary"
+    );
+
+    let turn2_req: SendMessageRequest = serde_json::from_value(json!({ "content": "turn 2 fallback" })).unwrap();
+    let turn2 = svc
+        .send_message("user_1", &conv.id, turn2_req, &task_mgr_dyn)
+        .await
+        .expect("mid-turn steer rejection must fall back to Turn 2 cleanly");
+    assert_ne!(turn2.turn_id, turn1.turn_id);
+    assert!(!turn2.delivered_midturn, "TurnEnded fallback must report a fresh turn");
+    let boundary_events = broadcaster.take_events();
+    assert!(
+        boundary_events.iter().any(|e| {
+            e.name == "message.statusChanged"
+                && e.data.get("msg_id").and_then(|v| v.as_str()) == Some(turn2.msg_id.as_str())
+        }),
+        "must have traversed deliver_midturn -> no active turn to steer -> TurnEnded fallback"
+    );
+
+    // 3. Observe Turn 2's `session/prompt` on the wire and verify Turn 1's TurnResult did NOT
+    //    prematurely close Turn 2!
+    let line2 = tokio::time::timeout(Duration::from_secs(2), peer_stdin.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("Turn 2 session/prompt frame");
+    let prompt2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(prompt2["method"], "session/prompt");
+
+    let chunk2 = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "wire-sid-spec2",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Turn 2 assistant reply" }
+            }
+        }
+    });
+    stdout_write.write_all(format!("{chunk2}\n").as_bytes()).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let saw_chunk2 = broadcaster.take_events().iter().any(|e| {
+                e.name == "message.stream"
+                    && e.data
+                        .pointer("/data/content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("Turn 2 assistant reply"))
+            });
+            if saw_chunk2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 2 assistant chunk must stream while Turn 2 remains open");
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some(turn2.turn_id.as_str()),
+        "Spec #2: Turn 1's TurnResult must NOT prematurely release Turn 2's lock"
+    );
+
+    // 4. Complete Turn 2 cleanly and verify both assistant replies persisted in SQLite.
+    let result2 = json!({
+        "jsonrpc": "2.0",
+        "id": prompt2["id"],
+        "result": { "stopReason": "end_turn" }
+    });
+    stdout_write.write_all(format!("{result2}\n").as_bytes()).await.unwrap();
+
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let page = repo
+        .list_messages_page(
+            "user_1",
+            &conv.id,
+            &MessagePageParams {
+                limit: 50,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    let assistant_contents: Vec<&str> = page
+        .items
+        .iter()
+        .filter(|m| m.position.as_deref() == Some("left") && m.r#type == "text")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert!(
+        assistant_contents.iter().any(|c| c.contains("Turn 1 assistant reply")),
+        "Turn 1 reply must be persisted, got: {assistant_contents:?}"
+    );
+    assert!(
+        assistant_contents.iter().any(|c| c.contains("Turn 2 assistant reply")),
+        "Spec #2: Turn 2 reply must be persisted cleanly, got: {assistant_contents:?}"
+    );
+
+    let _ = session_task.kill(None);
+}
+
+/// L2 R1 Spec Advisory #1 service-level test: when `service.cancel(...)` (`stop_conversation`)
+/// is invoked on a running `SessionAgentTask` whose backend reports `has_active_turn() == false`
+/// (e.g. an orphaned Codex `turn_in_flight` mark with no pending `opens_turn` RPC), `cancel`
+/// converges the turn claim to idle in `<500ms` without waiting for the 15s watchdog.
+#[tokio::test]
+async fn stop_conversation_cancel_converges_subsecond_when_backend_idle() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope,
+        codex_capabilities,
+    };
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+
+    struct OrphanedIdleBackend {
+        event_tx: broadcast::Sender<SessionEnvelope>,
+        cancel_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for OrphanedIdleBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            match command {
+                Command::Send { .. } => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::Started,
+                    turn_gen: 1,
+                }),
+                Command::Cancel { .. } => {
+                    self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::NoTurn,
+                        turn_gen: 1,
+                    })
+                }
+                _ => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 1,
+                }),
+            }
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            let rx = self.event_tx.subscribe();
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(env) => return Some((env, rx)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            codex_capabilities()
+        }
+
+        async fn has_active_turn(&self) -> bool {
+            false
+        }
+    }
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster,
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo,
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let (event_tx, _) = broadcast::channel(32);
+    let backend = Arc::new(OrphanedIdleBackend {
+        event_tx,
+        cancel_calls: AtomicUsize::new(0),
+    });
+    let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
+    let session_task = SessionAgentTask::new(
+        AgentType::Acp,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(Arc::clone(&session_task)));
+
+    let send = svc
+        .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+        .await
+        .unwrap();
+
+    // Wait until `SessionAgentTask::send_message` has set status to Running.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session_task.status() != Some(ConversationStatus::Running) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("SessionAgentTask must enter Running status");
+    assert!(svc.runtime_state().is_claimed(&conv.id));
+
+    let started = std::time::Instant::now();
+    svc.cancel("user_1", &conv.id, &send.turn_id, &task_mgr_dyn)
+        .await
+        .expect("service.cancel must succeed");
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while svc.runtime_state().is_claimed(&conv.id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Spec Advisory #1: stop_conversation (cancel) must converge turn claim in <500ms when backend is idle");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancel convergence must be sub-second, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(backend.cancel_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        task_mgr.kill_count(),
+        0,
+        "must converge cleanly via Finish without firing the 15s kill watchdog"
+    );
+
+    let _ = session_task.kill(None);
+}
+
+/// L2 R2 Spec #2 residual-window service-level guard: when `deliver_midturn` exceeds its
+/// wait budget while Turn 1's retiring `StreamRelay` still awaits Turn 1's delayed `TurnResult`:
+/// - Sub-window A (before Turn 2 `Started` returns): Turn 2's `StreamRelay` has already
+///   subscribed (`min_runtime_stream_gen = 2`) and `Command::Send` is suspended inside
+///   `backend.dispatch`. Emitting `TurnResult(turn_gen = 1)` delivers `Finish(stream_gen = 1)`
+///   to Turn 1's retiring `StreamRelay` (persisting Turn 1's reply cleanly) while Turn 2's
+///   `StreamRelay` ignores it and stays open until Turn 2's own `TurnResult(turn_gen = 2)`.
+/// - Sub-window B (after Turn 4 `Started` returns): `TurnResult(turn_gen = 3)` arriving after
+///   `Started(turn_gen = 4)` is NOT globally dropped — Turn 3's retiring `StreamRelay` still
+///   receives its `Finish(stream_gen = 3)` and Turn 4 settles on `Finish(stream_gen = 4)`.
+#[tokio::test]
+async fn midturn_delayed_turn1_finish_settles_retiring_turn1_and_keeps_turn2_open() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope, SessionEvent,
+        TurnOutcome, codex_capabilities,
+    };
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+    use std::sync::atomic::AtomicU64;
+
+    struct GatedResidualWindowBackend {
+        event_tx: broadcast::Sender<SessionEnvelope>,
+        next_turn_gen: AtomicU64,
+        active_turn: std::sync::atomic::AtomicBool,
+        gate_next_send: std::sync::atomic::AtomicBool,
+        send_entered: Notify,
+        send_release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for GatedResidualWindowBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            match command {
+                Command::Send { .. } => {
+                    if self.gate_next_send.swap(false, Ordering::SeqCst) {
+                        self.send_entered.notify_waiters();
+                        self.send_release.notified().await;
+                    }
+                    self.active_turn.store(true, Ordering::SeqCst);
+                    let turn_gen = self.next_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::Started,
+                        turn_gen,
+                    })
+                }
+                Command::Steer { .. } => Err(BackendError::Transport("no active turn to steer".into())),
+                _ => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: self.next_turn_gen.load(Ordering::SeqCst),
+                }),
+            }
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            let rx = self.event_tx.subscribe();
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(env) => return Some((env, rx)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            codex_capabilities()
+        }
+
+        async fn has_active_turn(&self) -> bool {
+            self.active_turn.load(Ordering::SeqCst)
+        }
+
+        fn can_fold_send_into_active_turn(&self) -> bool {
+            true
+        }
+    }
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster.clone(),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo.clone(),
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let (event_tx, _) = broadcast::channel(64);
+    let backend = Arc::new(GatedResidualWindowBackend {
+        event_tx: event_tx.clone(),
+        next_turn_gen: AtomicU64::new(0),
+        active_turn: std::sync::atomic::AtomicBool::new(false),
+        gate_next_send: std::sync::atomic::AtomicBool::new(false),
+        send_entered: Notify::new(),
+        send_release: Notify::new(),
+    });
+    let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
+    let session_task = SessionAgentTask::new(
+        AgentType::Acp,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    // Short fast-path wait budget for deterministic sub-50ms testing of post-timeout residual windows.
+    session_task.set_midturn_settle_wait_ms_for_test(20);
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(Arc::clone(&session_task)));
+
+    // ── Sub-window A: delayed Turn 1 Finish arrives AFTER Turn 2 subscribes, BEFORE Turn 2 Started ──
+    let turn1 = svc
+        .send_message(
+            "user_1",
+            &conv.id,
+            serde_json::from_value(json!({ "content": "turn 1 prompt" })).unwrap(),
+            &task_mgr_dyn,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.next_turn_gen.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 1 must dispatch");
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 1,
+        event: SessionEvent::MessageDelta {
+            item_id: "t1-item".into(),
+            text: "Turn 1 retiring reply".into(),
+        },
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if broadcaster.take_events().iter().any(|e| {
+                e.name == "message.stream"
+                    && e.data
+                        .pointer("/data/content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("Turn 1 retiring reply"))
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 1 delta must reach relay 1");
+
+    // Backend wire turn 1 ends, while Turn 1's `TurnResult` is still delayed!
+    backend.active_turn.store(false, Ordering::SeqCst);
+    backend.gate_next_send.store(true, Ordering::SeqCst);
+    let send2_entered = backend.send_entered.notified();
+    tokio::pin!(send2_entered);
+    send2_entered.as_mut().enable();
+
+    let turn2 = svc
+        .send_message(
+            "user_1",
+            &conv.id,
+            serde_json::from_value(json!({ "content": "turn 2 fallback prompt" })).unwrap(),
+            &task_mgr_dyn,
+        )
+        .await
+        .expect("Turn 2 fallback must succeed after 20ms midturn wait timeout");
+    assert_ne!(turn2.turn_id, turn1.turn_id);
+    send2_entered.await;
+
+    // Emit Turn 1's `TurnResult(turn_gen = 1)` right while Turn 2's `Command::Send` is suspended!
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 1,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 1,
+            outcome: TurnOutcome::default(),
+        },
+    });
+
+    // Turn 1's retiring `StreamRelay` MUST receive `Finish(runtime_stream_gen=1)` and persist its
+    // finalized text row in SQLite WHILE Turn 2's `Command::Send` is still gated!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = repo
+                .list_messages_page(
+                    "user_1",
+                    &conv.id,
+                    &MessagePageParams {
+                        limit: 50,
+                        direction: MessagePageDirection::InitialLatest,
+                    },
+                )
+                .await
+                .unwrap();
+            let turn1_finalized = page.items.iter().any(|m| {
+                m.position.as_deref() == Some("left")
+                    && m.status.as_deref() == Some("finish")
+                    && m.content.contains("Turn 1 retiring reply")
+            });
+            if turn1_finalized {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Spec #2: retiring Turn 1 relay must still receive its own Finish and finalize in SQLite");
+
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some(turn2.turn_id.as_str()),
+        "Spec #2: Turn 2 relay must ignore Finish(runtime_stream_gen=1) in the pre-Started window"
+    );
+
+    // Release Turn 2 `Started(turn_gen = 2)` and complete Turn 2 cleanly.
+    backend.send_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.next_turn_gen.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 2 Started must complete");
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::MessageDelta {
+            item_id: "t2-item".into(),
+            text: "Turn 2 active reply".into(),
+        },
+    });
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 2,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    // ── Sub-window B: delayed Turn 3 Finish arrives AFTER Turn 4 Started(turn_gen = 4) ──
+    let _turn3 = svc
+        .send_message(
+            "user_1",
+            &conv.id,
+            serde_json::from_value(json!({ "content": "turn 3 prompt" })).unwrap(),
+            &task_mgr_dyn,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.next_turn_gen.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 3 must dispatch");
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 3,
+        event: SessionEvent::MessageDelta {
+            item_id: "t3-item".into(),
+            text: "Turn 3 retiring reply".into(),
+        },
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if broadcaster.take_events().iter().any(|e| {
+                e.name == "message.stream"
+                    && e.data
+                        .pointer("/data/content")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("Turn 3 retiring reply"))
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 3 delta must reach relay 3");
+
+    backend.active_turn.store(false, Ordering::SeqCst);
+    let turn4 = svc
+        .send_message(
+            "user_1",
+            &conv.id,
+            serde_json::from_value(json!({ "content": "turn 4 fallback prompt" })).unwrap(),
+            &task_mgr_dyn,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.next_turn_gen.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Turn 4 Started(turn_gen=4) must return before Turn 3 TurnResult");
+
+    // Emit Turn 4 delta first (advancing `last_seen_turn_gen = 4`), then delayed `TurnResult(turn_gen = 3)`!
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 4,
+        event: SessionEvent::MessageDelta {
+            item_id: "t4-item".into(),
+            text: "Turn 4 active reply".into(),
+        },
+    });
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 3,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 3,
+            outcome: TurnOutcome::default(),
+        },
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = repo
+                .list_messages_page(
+                    "user_1",
+                    &conv.id,
+                    &MessagePageParams {
+                        limit: 50,
+                        direction: MessagePageDirection::InitialLatest,
+                    },
+                )
+                .await
+                .unwrap();
+            let turn3_finalized = page.items.iter().any(|m| {
+                m.position.as_deref() == Some("left")
+                    && m.status.as_deref() == Some("finish")
+                    && m.content.contains("Turn 3 retiring reply")
+            });
+            if turn3_finalized {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Spec #2: Turn 3 retiring relay must not be starved after Turn 4 Started");
+    assert_eq!(
+        svc.runtime_state().active_turn_id_for(&conv.id).as_deref(),
+        Some(turn4.turn_id.as_str()),
+        "Turn 4 must remain claimed until Turn 4's own TurnResult(turn_gen=4)"
+    );
+
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 4,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 4,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let page = repo
+        .list_messages_page(
+            "user_1",
+            &conv.id,
+            &MessagePageParams {
+                limit: 50,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    for expected in [
+        "Turn 1 retiring reply",
+        "Turn 2 active reply",
+        "Turn 3 retiring reply",
+        "Turn 4 active reply",
+    ] {
+        assert!(
+            page.items
+                .iter()
+                .any(|m| m.position.as_deref() == Some("left") && m.content.contains(expected)),
+            "missing persisted assistant reply {expected:?}"
+        );
+    }
+
+    let _ = session_task.kill(None);
+}
+
+/// L2 Spec Advisory #1 service-level coverage: exercises BOTH remaining `ConversationService::send_message`
+/// acceptance paths end-to-end over `SessionAgentTask`:
+/// 1) Same-`turn_gen` `Admission::NoTurn` fold (`can_fold_send_into_active_turn() == true`) after an
+///    earlier `turn_gen = 1` terminal settled, re-arming `spawn_event_pump` and persisting the merged reply.
+/// 2) Per-turn `StreamRelay` lag terminal recovery when >4,096 frames overflow `SessionRuntime.tx`
+///    past `Finish` while `StreamRelay` is paused in tool-call persistence.
+#[tokio::test]
+async fn service_send_message_noturn_fold_and_lag_probe_recovery() {
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_db::SqliteConversationRepository;
+    use aionui_session::{
+        Admission, BackendError, Capabilities, Command, CommandReceipt, ModeInfo, ModelInfo, SessionBackend,
+        SessionEnvelope, SessionEvent, SubagentKind, TurnOutcome, codex_capabilities,
+    };
+    use futures_util::StreamExt as _;
+    use futures_util::stream::BoxStream;
+
+    struct GatedServiceRepo {
+        inner: Arc<SqliteConversationRepository>,
+        gate_tool_call: std::sync::atomic::AtomicBool,
+        tool_entered: Notify,
+        tool_release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl IConversationRepository for GatedServiceRepo {
+        async fn get(&self, user_id: &str, id: &str) -> Result<Option<ConversationRow>, aionui_db::DbError> {
+            self.inner.get(user_id, id).await
+        }
+        async fn owner_user_id(&self, id: &str) -> Result<Option<String>, aionui_db::DbError> {
+            self.inner.owner_user_id(id).await
+        }
+        async fn create(&self, row: &ConversationRow) -> Result<(), aionui_db::DbError> {
+            self.inner.create(row).await
+        }
+        async fn update(
+            &self,
+            user_id: &str,
+            id: &str,
+            updates: &ConversationRowUpdate,
+        ) -> Result<(), aionui_db::DbError> {
+            self.inner.update(user_id, id, updates).await
+        }
+        async fn delete(&self, user_id: &str, id: &str) -> Result<(), aionui_db::DbError> {
+            self.inner.delete(user_id, id).await
+        }
+        async fn list_paginated(
+            &self,
+            user_id: &str,
+            filters: &ConversationFilters,
+        ) -> Result<PaginatedResult<ConversationRow>, aionui_db::DbError> {
+            self.inner.list_paginated(user_id, filters).await
+        }
+        async fn find_by_source_and_chat(
+            &self,
+            user_id: &str,
+            source: &str,
+            chat_id: &str,
+            agent_type: &str,
+        ) -> Result<Option<ConversationRow>, aionui_db::DbError> {
+            self.inner
+                .find_by_source_and_chat(user_id, source, chat_id, agent_type)
+                .await
+        }
+        async fn list_by_cron_job(
+            &self,
+            user_id: &str,
+            cron_job_id: &str,
+        ) -> Result<Vec<ConversationRow>, aionui_db::DbError> {
+            self.inner.list_by_cron_job(user_id, cron_job_id).await
+        }
+        async fn list_associated(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+        ) -> Result<Vec<ConversationRow>, aionui_db::DbError> {
+            self.inner.list_associated(user_id, conversation_id).await
+        }
+        async fn list_messages_page(
+            &self,
+            user_id: &str,
+            conv_id: &str,
+            params: &MessagePageParams,
+        ) -> Result<MessagePageResult, aionui_db::DbError> {
+            self.inner.list_messages_page(user_id, conv_id, params).await
+        }
+        async fn insert_message(&self, user_id: &str, message: &MessageRow) -> Result<(), aionui_db::DbError> {
+            if message.r#type == "tool_call" && self.gate_tool_call.swap(false, Ordering::SeqCst) {
+                self.tool_entered.notify_waiters();
+                self.tool_release.notified().await;
+            }
+            self.inner.insert_message(user_id, message).await
+        }
+        async fn update_message(
+            &self,
+            user_id: &str,
+            conversation_id: &str,
+            id: &str,
+            updates: &MessageRowUpdate,
+        ) -> Result<(), aionui_db::DbError> {
+            self.inner.update_message(user_id, conversation_id, id, updates).await
+        }
+        async fn delete_messages_by_conversation(
+            &self,
+            user_id: &str,
+            conv_id: &str,
+        ) -> Result<(), aionui_db::DbError> {
+            self.inner.delete_messages_by_conversation(user_id, conv_id).await
+        }
+        async fn get_message_by_msg_id(
+            &self,
+            user_id: &str,
+            conv_id: &str,
+            msg_id: &str,
+            msg_type: &str,
+        ) -> Result<Option<MessageRow>, aionui_db::DbError> {
+            self.inner
+                .get_message_by_msg_id(user_id, conv_id, msg_id, msg_type)
+                .await
+        }
+        async fn search_messages(
+            &self,
+            user_id: &str,
+            keyword: &str,
+            page: u32,
+            page_size: u32,
+        ) -> Result<PaginatedResult<MessageSearchRow>, aionui_db::DbError> {
+            self.inner.search_messages(user_id, keyword, page, page_size).await
+        }
+    }
+
+    struct ServiceAcceptanceBackend {
+        event_tx: broadcast::Sender<SessionEnvelope>,
+        send_count: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for ServiceAcceptanceBackend {
+        async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+            match command {
+                Command::Send { .. } => {
+                    let idx = self.send_count.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        // Turn 1: `Admission::NoTurn` folding into `turn_gen = 1`.
+                        Ok(CommandReceipt {
+                            accepted: true,
+                            admission: Admission::NoTurn,
+                            turn_gen: 1,
+                        })
+                    } else {
+                        // Turn 2: `Admission::Started` at `turn_gen = 2`.
+                        Ok(CommandReceipt {
+                            accepted: true,
+                            admission: Admission::Started,
+                            turn_gen: 2,
+                        })
+                    }
+                }
+                _ => Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::NoTurn,
+                    turn_gen: 1,
+                }),
+            }
+        }
+
+        fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+            let rx = self.event_tx.subscribe();
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(env) => return Some((env, rx)),
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            })
+            .boxed()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            codex_capabilities()
+        }
+
+        fn can_fold_send_into_active_turn(&self) -> bool {
+            true
+        }
+    }
+
+    let db = init_database_memory().await.unwrap();
+    seed_test_user(db.pool(), "user_1").await;
+    let sqlite_repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+    let gated_repo = Arc::new(GatedServiceRepo {
+        inner: Arc::clone(&sqlite_repo),
+        gate_tool_call: std::sync::atomic::AtomicBool::new(false),
+        tool_entered: Notify::new(),
+        tool_release: Notify::new(),
+    });
+    let repo_dyn: Arc<dyn IConversationRepository> = gated_repo.clone();
+    let broadcaster = Arc::new(MockBroadcaster::new());
+    let task_mgr = Arc::new(MockTaskManager::new());
+    let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        broadcaster,
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        task_mgr_dyn.clone(),
+        repo_dyn,
+        Arc::new(CodexAndAgyMetadataRepo),
+        Arc::new(StubAcpSessionRepo::default()),
+    );
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+
+    let (event_tx, _) = broadcast::channel(8_192);
+    let backend = Arc::new(ServiceAcceptanceBackend {
+        event_tx: event_tx.clone(),
+        send_count: AtomicUsize::new(0),
+    });
+    let backend_dyn: Arc<dyn SessionBackend> = backend.clone();
+    let session_task = SessionAgentTask::new(
+        AgentType::Acp,
+        conv.id.clone(),
+        "user_1".into(),
+        ensure_test_workspace_path(),
+        backend_dyn,
+        None,
+    );
+    task_mgr.insert_agent(&conv.id, AgentInstance::Session(Arc::clone(&session_task)));
+
+    // Pre-settle `turn_gen = 1` so `terminal_result_seen == true` before the service-level `NoTurn` send.
+    let mut pre_rx = session_task.subscribe();
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 1,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 1,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = pre_rx.recv().await {
+            if matches!(ev, AgentStreamEvent::Finish(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial turn_gen=1 Finish must arrive");
+
+    // 1. Service-level `NoTurn` send: folds into `turn_gen = 1`, re-arms pump, persists reply, and settles!
+    svc.send_message(
+        "user_1",
+        &conv.id,
+        serde_json::from_value(json!({ "content": "merged via service" })).unwrap(),
+        &task_mgr_dyn,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.send_count.load(Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("service NoTurn send must dispatch");
+
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 1,
+        event: SessionEvent::MessageDelta {
+            item_id: "merged-item".into(),
+            text: "Merged NoTurn service reply".into(),
+        },
+    });
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 1,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 1,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    // 2. Service-level broadcast lag terminal recovery (>4,096 frames overflowing `SessionRuntime.tx`
+    //    past `Finish` while `StreamRelay` is paused in `persist_tool_call`).
+    gated_repo.gate_tool_call.store(true, Ordering::SeqCst);
+    let tool_entered = gated_repo.tool_entered.notified();
+    tokio::pin!(tool_entered);
+    tool_entered.as_mut().enable();
+
+    svc.send_message(
+        "user_1",
+        &conv.id,
+        serde_json::from_value(json!({ "content": "lag recovery via service" })).unwrap(),
+        &task_mgr_dyn,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.send_count.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("service Turn 2 must dispatch");
+
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::MessageDelta {
+            item_id: "lag-text".into(),
+            text: "Service lag-recovered reply".into(),
+        },
+    });
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::ToolCall {
+            tool_use_id: "call-svc-lag".into(),
+            name: "Bash".into(),
+            subagent: SubagentKind::Inline,
+            input: json!({ "command": "echo lag" }),
+            parent_tool_use_id: None,
+        },
+    });
+    tool_entered.await;
+
+    let mut overflow_probe_rx = session_task.subscribe();
+    let _ = event_tx.send(SessionEnvelope {
+        session_id: conv.id.clone(),
+        turn_gen: 2,
+        event: SessionEvent::TurnResult {
+            is_error: false,
+            api_error_status: None,
+            result_text: String::new(),
+            epoch: 2,
+            outcome: TurnOutcome::default(),
+        },
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match overflow_probe_rx.recv().await {
+                Ok(AgentStreamEvent::Finish(_)) => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => panic!("session_task stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("Turn 2 Finish must broadcast onto SessionRuntime.tx");
+
+    // Emit 4,200 catalog snapshots onto `SessionRuntime.tx` so `Finish` is evicted from the 4,096-slot ring!
+    for idx in 0..4_200 {
+        let _ = event_tx.send(SessionEnvelope {
+            session_id: conv.id.clone(),
+            turn_gen: 2,
+            event: SessionEvent::CatalogUpdated {
+                modes: vec![ModeInfo {
+                    id: "auto".into(),
+                    name: format!("Auto {idx}"),
+                    description: None,
+                }],
+                models: vec![ModelInfo {
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    ..Default::default()
+                }],
+                slash_commands: vec![],
+            },
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut count = 0usize;
+        loop {
+            match overflow_probe_rx.recv().await {
+                Ok(AgentStreamEvent::AcpConfigOption(_)) => {
+                    count += 1;
+                    if count >= 4_150 {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    count += skipped as usize;
+                    if count >= 4_150 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("session_task stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("4,150+ frames must flush onto SessionRuntime.tx, evicting Turn 2 Finish");
+
+    gated_repo.tool_release.notify_waiters();
+    wait_for_turn_released(&svc, &conv.id).await;
+
+    let page = sqlite_repo
+        .list_messages_page(
+            "user_1",
+            &conv.id,
+            &MessagePageParams {
+                limit: 50,
+                direction: MessagePageDirection::InitialLatest,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        page.items
+            .iter()
+            .any(|m| m.position.as_deref() == Some("left") && m.content.contains("Merged NoTurn service reply")),
+        "Advisory #1: service-level NoTurn reply must be persisted"
+    );
+    assert!(
+        page.items
+            .iter()
+            .any(|m| m.position.as_deref() == Some("left") && m.content.contains("Service lag-recovered reply")),
+        "Advisory #1: service-level lag-recovered reply must be persisted"
+    );
+
+    let _ = session_task.kill(None);
+}
+
 /// §4.6 (review fix): a turn blocked on a pending permission confirmation
 /// must NOT be steered into, even for a supporting backend — the mid-turn
 /// branch falls through to the claim, restoring the exact pre-B5 409 at the
@@ -4346,6 +6492,75 @@ async fn send_message_injects_configured_runtime_helper_context() {
 }
 
 #[tokio::test]
+async fn run_agent_turn_returns_only_the_uncancelled_final_article() {
+    let manager = Arc::new(MockTaskManager::new());
+    let (service, _, repo) = make_service_with_mock_task_manager(manager.clone());
+    let conv = service.create("user_1", make_create_req()).await.unwrap();
+    let script = vec![
+        AgentStreamEvent::Text(TextEventData {
+            content: "research".into(),
+        }),
+        AgentStreamEvent::SegmentBreak,
+        AgentStreamEvent::Text(TextEventData {
+            content: "answer".into(),
+        }),
+        AgentStreamEvent::Finish(FinishEventData::default()),
+    ];
+    let agent = Arc::new(ScriptedAgent::new(&conv.id, vec![script.clone()]));
+    manager.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+    let mut request = ConversationAgentTurnRequest {
+        delivery_budget: Default::default(),
+        user_id: "user_1".into(),
+        conversation_id: conv.id.clone(),
+        content: "scheduled".into(),
+        files: vec![],
+        inject_skills: vec![],
+        required_runtime_mode: None,
+        required_runtime_model: None,
+        required_runtime_thought_level: None,
+        persist_user_message: true,
+        user_message_hidden: true,
+        on_started: None,
+    };
+    let first = service.run_agent_turn(request.clone()).await.unwrap();
+    assert_eq!(first.status, ConversationAgentTurnStatus::Completed);
+    let article = first.final_article_ref.unwrap();
+    assert_eq!(article.conversation_id, conv.id);
+    assert!(article.matches_content("answer"));
+    assert!(repo.messages.lock().unwrap().iter().any(|row| {
+        row.id == article.message_id
+            && !row.hidden
+            && row.status.as_deref() == Some("finish")
+            && serde_json::from_str::<serde_json::Value>(&row.content).unwrap()["content"] == "answer"
+    }));
+
+    // Cancellation can be acknowledged before the backend emits Finish.
+    let cancelled = service
+        .create("user_1", make_create_req_with_backend("codex"))
+        .await
+        .unwrap();
+    let cancelled_agent = Arc::new(ScriptedAgent::new(&cancelled.id, vec![script]));
+    manager.insert_agent(&cancelled.id, AgentInstance::Mock(cancelled_agent.clone()));
+    request.conversation_id = cancelled.id;
+    let runtime = service.runtime_state();
+    request.on_started = Some(Arc::new(move |started| {
+        runtime.mark_cancelling(&started.conversation_id);
+        runtime.clear_cancelling(&started.conversation_id);
+        Box::pin(async {})
+    }));
+    let second = service.run_agent_turn(request).await.unwrap();
+    assert_eq!(
+        second.status,
+        ConversationAgentTurnStatus::Completed,
+        "{:?}",
+        second.error_message
+    );
+    assert_eq!(agent.sent_contents().len() + cancelled_agent.sent_contents().len(), 2);
+    assert_eq!(cancelled_agent.sent_contents(), ["scheduled"]);
+    assert!(second.final_article_ref.is_none());
+}
+
+#[tokio::test]
 async fn run_agent_turn_injects_conversation_runtime_context() {
     let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(Arc::new(
         MockAgent::new("placeholder"),
@@ -4365,12 +6580,15 @@ async fn run_agent_turn_injects_conversation_runtime_context() {
 
     let outcome = service
         .run_agent_turn(ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
             user_id: "user_1".into(),
             conversation_id: conv.id.clone(),
             content: "run scheduled task".into(),
             files: Vec::new(),
             inject_skills: Vec::new(),
             required_runtime_mode: None,
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
@@ -4451,6 +6669,283 @@ async fn runtime_summary_reports_backend_static_midturn_bit_without_live_agent()
     // Unknown conversation id → conservative false, no panic.
     let runtime = svc.runtime_summary_for("conv-does-not-exist").await;
     assert!(!runtime.supports_midturn_delivery);
+}
+
+#[tokio::test]
+async fn antigravity_runtime_summary_midturn_bit_tracks_version_cli_override_and_legacy_env() {
+    static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+    let _env_guard = ENV_LOCK.lock().await;
+
+    struct ScopedLegacyEnv(Option<String>);
+    impl ScopedLegacyEnv {
+        fn set(value: Option<&str>) -> Self {
+            let prev = std::env::var("AIONUI_ANTIGRAVITY_LEGACY_CLI").ok();
+            match value {
+                Some(v) => unsafe { std::env::set_var("AIONUI_ANTIGRAVITY_LEGACY_CLI", v) },
+                None => unsafe { std::env::remove_var("AIONUI_ANTIGRAVITY_LEGACY_CLI") },
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for ScopedLegacyEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("AIONUI_ANTIGRAVITY_LEGACY_CLI", v) },
+                None => unsafe { std::env::remove_var("AIONUI_ANTIGRAVITY_LEGACY_CLI") },
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum ProbeReply {
+        Version(String),
+        Fail,
+    }
+
+    struct FakeVersionSpawner {
+        reply: Arc<Mutex<ProbeReply>>,
+        observed_programs: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_process::Spawner for FakeVersionSpawner {
+        async fn spawn(
+            &self,
+            spec: aionui_common::CommandSpec,
+            _extra_env: &[(String, String)],
+            _opaque_owner_tag: &str,
+        ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
+            self.observed_programs.lock().unwrap().push(spec.command.clone());
+            let reply = self.reply.lock().unwrap().clone();
+            match reply {
+                ProbeReply::Fail => Err(aionui_process::ProcessError::internal("simulated probe failure")),
+                ProbeReply::Version(line) => {
+                    #[cfg(windows)]
+                    let echo_spec = aionui_common::CommandSpec {
+                        command: PathBuf::from("cmd.exe"),
+                        args: vec!["/C".into(), format!("echo {line}")],
+                        env: Vec::new(),
+                        cwd: None,
+                    };
+                    #[cfg(not(windows))]
+                    let echo_spec = aionui_common::CommandSpec {
+                        command: PathBuf::from("/bin/sh"),
+                        args: vec!["-c".into(), format!("printf '%s\\n' '{line}'")],
+                        env: Vec::new(),
+                        cwd: None,
+                    };
+                    let proc = aionui_process::ManagedProcess::spawn(echo_spec, &[]).await?;
+                    Ok(Arc::new(proc))
+                }
+            }
+        }
+    }
+
+    struct AntigravityOverrideMetadataRepo {
+        command_override: Option<String>,
+    }
+
+    impl AntigravityOverrideMetadataRepo {
+        fn row(&self) -> AgentMetadataRow {
+            let mut row = claude_metadata_row();
+            row.id = "agy-builtin".into();
+            row.name = "Antigravity".into();
+            row.backend = Some("antigravity".into());
+            row.agent_type = "antigravity".into();
+            row.command = Some("agy".into());
+            row.command_override = self.command_override.clone();
+            row
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IAgentMetadataRepository for AntigravityOverrideMetadataRepo {
+        async fn list_all(&self) -> Result<Vec<AgentMetadataRow>, DbError> {
+            Ok(vec![self.row()])
+        }
+        async fn list_all_for_user(&self, _user_id: &str) -> Result<Vec<AgentMetadataRow>, DbError> {
+            self.list_all().await
+        }
+        async fn get(&self, id: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok((id == "agy-builtin").then(|| self.row()))
+        }
+        async fn get_for_user(&self, _user_id: &str, id: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+            self.get(id).await
+        }
+        async fn find_by_source_and_name(
+            &self,
+            _agent_source: &str,
+            _name: &str,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok(None)
+        }
+        async fn find_by_source_and_name_for_user(
+            &self,
+            _user_id: &str,
+            _agent_source: &str,
+            _name: &str,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok(None)
+        }
+        async fn find_builtin_by_backend(&self, backend: &str) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok((backend == "antigravity").then(|| self.row()))
+        }
+        async fn find_builtin_by_backend_for_user(
+            &self,
+            _user_id: &str,
+            backend: &str,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            self.find_builtin_by_backend(backend).await
+        }
+        async fn upsert(&self, _params: &UpsertAgentMetadataParams<'_>) -> Result<AgentMetadataRow, DbError> {
+            Ok(self.row())
+        }
+        async fn upsert_for_user(
+            &self,
+            _user_id: &str,
+            params: &UpsertAgentMetadataParams<'_>,
+        ) -> Result<AgentMetadataRow, DbError> {
+            self.upsert(params).await
+        }
+        async fn apply_handshake(
+            &self,
+            _id: &str,
+            _params: &UpdateAgentHandshakeParams<'_>,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok(Some(self.row()))
+        }
+        async fn apply_handshake_for_user(
+            &self,
+            _user_id: &str,
+            id: &str,
+            params: &UpdateAgentHandshakeParams<'_>,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            self.apply_handshake(id, params).await
+        }
+        async fn update_availability_snapshot(
+            &self,
+            _id: &str,
+            _params: &UpdateAgentAvailabilitySnapshotParams<'_>,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok(Some(self.row()))
+        }
+        async fn update_availability_snapshot_for_user(
+            &self,
+            _user_id: &str,
+            _id: &str,
+            _params: &UpdateAgentAvailabilitySnapshotParams<'_>,
+        ) -> Result<Option<AgentMetadataRow>, DbError> {
+            Ok(Some(self.row()))
+        }
+        async fn update_agent_overrides(
+            &self,
+            _id: &str,
+            _command_override: Option<&str>,
+            _env_override: Option<&str>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+        async fn update_agent_overrides_for_user(
+            &self,
+            _user_id: &str,
+            _id: &str,
+            _command_override: Option<&str>,
+            _env_override: Option<&str>,
+        ) -> Result<(), DbError> {
+            Ok(())
+        }
+        async fn set_enabled(&self, _id: &str, _enabled: bool) -> Result<bool, DbError> {
+            Ok(true)
+        }
+        async fn set_enabled_for_user(&self, _user_id: &str, _id: &str, _enabled: bool) -> Result<bool, DbError> {
+            Ok(true)
+        }
+        async fn delete(&self, _id: &str) -> Result<bool, DbError> {
+            Ok(false)
+        }
+        async fn delete_for_user(&self, _user_id: &str, _id: &str) -> Result<bool, DbError> {
+            Ok(false)
+        }
+    }
+
+    let _clean_env = ScopedLegacyEnv::set(None);
+    let cli_dir = tempfile::tempdir().unwrap();
+    let custom_cli_file = cli_dir.path().join("agy-custom");
+    std::fs::write(&custom_cli_file, b"agy-bin-1.5.8").unwrap();
+    let custom_cli_path = custom_cli_file.to_string_lossy().into_owned();
+
+    let reply = Arc::new(Mutex::new(ProbeReply::Version("agy 1.5.8".into())));
+    let observed_programs = Arc::new(Mutex::new(Vec::new()));
+    let spawner: Arc<dyn aionui_process::Spawner> = Arc::new(FakeVersionSpawner {
+        reply: reply.clone(),
+        observed_programs: observed_programs.clone(),
+    });
+    let svc = ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(MockBroadcaster::new()),
+        Arc::new(FixedSkillResolver { names: vec![] }),
+        Arc::new(MockTaskManager::new()),
+        Arc::new(MockRepo::new()),
+        Arc::new(AntigravityOverrideMetadataRepo {
+            command_override: Some(custom_cli_path.clone()),
+        }),
+        Arc::new(StubAcpSessionRepo::default()),
+    )
+    .with_session_spawner(spawner);
+
+    let conv = svc
+        .create("user_1", make_create_req_with_backend("antigravity"))
+        .await
+        .unwrap();
+
+    // 1) agy >= 1.5.1 + legacy override off → supports_midturn_delivery = true, probing custom CLI override,
+    //    and a second cold-start GET reuses the cached probe without spawning another subprocess (`🔴 #15`).
+    let summary_acp = svc.runtime_summary_for(&conv.id).await;
+    assert!(
+        summary_acp.supports_midturn_delivery,
+        "agy >= 1.5.1 must advertise mid-turn steering"
+    );
+    let summary_acp_cached = svc.runtime_summary_for(&conv.id).await;
+    assert!(summary_acp_cached.supports_midturn_delivery);
+    assert_eq!(
+        observed_programs.lock().unwrap().len(),
+        1,
+        "repeated cold-start summary queries for unchanged binary must hit cache without re-spawning"
+    );
+    assert_eq!(
+        observed_programs.lock().unwrap().last().and_then(|p| p.to_str()),
+        Some(custom_cli_path.as_str()),
+        "cold-start probe must honour persisted command_override"
+    );
+
+    // 2) Binary replaced on disk with agy < 1.5.1 → cache invalidates via file metadata → DirectCli fallback → false.
+    std::fs::write(&custom_cli_file, b"agy-bin-1.5.0-older-release").unwrap();
+    *reply.lock().unwrap() = ProbeReply::Version("agy 1.5.0".into());
+    let summary_old = svc.runtime_summary_for(&conv.id).await;
+    assert!(
+        !summary_old.supports_midturn_delivery,
+        "agy < 1.5.1 must not overclaim mid-turn delivery"
+    );
+
+    // 3) Binary replaced with broken build → probe failure → DirectCli fallback → supports_midturn_delivery = false.
+    std::fs::write(&custom_cli_file, b"agy-bin-corrupted-probe-failure-build").unwrap();
+    *reply.lock().unwrap() = ProbeReply::Fail;
+    let summary_fail = svc.runtime_summary_for(&conv.id).await;
+    assert!(
+        !summary_fail.supports_midturn_delivery,
+        "probe failure must conservatively report false"
+    );
+
+    // 4) AIONUI_ANTIGRAVITY_LEGACY_CLI=1 even on agy 1.5.8 → DirectCli fallback → false without spawning.
+    std::fs::write(&custom_cli_file, b"agy-bin-1.5.8-restored").unwrap();
+    *reply.lock().unwrap() = ProbeReply::Version("agy 1.5.8".into());
+    let _legacy_on = ScopedLegacyEnv::set(Some("1"));
+    let summary_legacy = svc.runtime_summary_for(&conv.id).await;
+    assert!(
+        !summary_legacy.supports_midturn_delivery,
+        "AIONUI_ANTIGRAVITY_LEGACY_CLI=1 must force DirectCli (supports_midturn_delivery=false)"
+    );
 }
 
 #[tokio::test]
@@ -4598,7 +7093,7 @@ async fn ensure_runtime_rejects_team_owned_conversation() {
         "slot_id": "slot-1",
         "role": "lead"
     });
-    let conv = svc.create("user_1", req).await.unwrap();
+    let conv = svc.create_team_conversation("user_1", req).await.unwrap();
 
     let err = svc
         .ensure_runtime("user_1", &conv.id, &(task_mgr.clone() as Arc<dyn IWorkerTaskManager>))
@@ -4985,12 +7480,15 @@ async fn run_agent_turn_applies_required_runtime_mode_after_stream_subscription(
 
     let outcome = svc
         .run_agent_turn(ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
             user_id: "user_1".to_owned(),
             conversation_id: conv.id.clone(),
             content: "run scheduled task".to_owned(),
             files: Vec::new(),
             inject_skills: Vec::new(),
             required_runtime_mode: Some("yolo".to_owned()),
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
@@ -5952,12 +8450,15 @@ async fn run_agent_turn_returns_error_message_when_agent_build_fails() {
     let conv = service.create("user_1", make_create_req()).await.unwrap();
     let outcome = service
         .run_agent_turn(ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
             user_id: "user_1".into(),
             conversation_id: conv.id,
             content: "run scheduled task".into(),
             files: Vec::new(),
             inject_skills: Vec::new(),
             required_runtime_mode: None,
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
@@ -6636,6 +9137,7 @@ async fn send_message_auto_replays_clean_retryable_acp_error_once() {
     let first = Arc::new(ScriptedAgent::new(
         &conv.id,
         vec![vec![AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -6644,6 +9146,7 @@ async fn send_message_auto_replays_clean_retryable_acp_error_once() {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         })]],
     ));
     let second = Arc::new(ScriptedAgent::new(
@@ -6700,6 +9203,7 @@ async fn auto_replay_rebuild_keeps_existing_acp_session_id_in_build_options() {
     let first = Arc::new(ScriptedAgent::new(
         &conv.id,
         vec![vec![AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -6708,6 +9212,7 @@ async fn auto_replay_rebuild_keeps_existing_acp_session_id_in_build_options() {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         })]],
     ));
     let second = Arc::new(ScriptedAgent::new(
@@ -6751,6 +9256,7 @@ async fn send_message_does_not_auto_replay_after_visible_output() {
                 content: "partial".into(),
             }),
             AgentStreamEvent::Error(ErrorEventData {
+                antigravity_attempt: None,
                 message: "temporary provider failure".into(),
                 code: Some(AgentErrorCode::UnknownUpstreamError),
                 ownership: None,
@@ -6759,6 +9265,7 @@ async fn send_message_does_not_auto_replay_after_visible_output() {
                 retryable: Some(true),
                 feedback_recommended: None,
                 resolution: None,
+                ..Default::default()
             }),
         ]],
     ));
@@ -6797,6 +9304,8 @@ async fn send_message_does_not_auto_replay_after_tool_side_effect() {
         &conv.id,
         vec![vec![
             AgentStreamEvent::ToolCall(ToolCallEventData {
+                started_at: None,
+                completed_at: None,
                 call_id: "call-1".into(),
                 name: "write_file".into(),
                 args: serde_json::json!({ "path": "a.txt" }),
@@ -6807,6 +9316,7 @@ async fn send_message_does_not_auto_replay_after_tool_side_effect() {
                 parent_call_id: None,
             }),
             AgentStreamEvent::Error(ErrorEventData {
+                antigravity_attempt: None,
                 message: "temporary provider failure".into(),
                 code: Some(AgentErrorCode::UnknownUpstreamError),
                 ownership: None,
@@ -6815,6 +9325,7 @@ async fn send_message_does_not_auto_replay_after_tool_side_effect() {
                 retryable: Some(true),
                 feedback_recommended: None,
                 resolution: None,
+                ..Default::default()
             }),
         ]],
     ));
@@ -6845,6 +9356,7 @@ async fn send_message_does_not_auto_replay_model_not_found() {
     let first = Arc::new(ScriptedAgent::new(
         &conv.id,
         vec![vec![AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "model not found".into(),
             code: Some(AgentErrorCode::UserLlmProviderModelNotFound),
             ownership: None,
@@ -6853,6 +9365,7 @@ async fn send_message_does_not_auto_replay_model_not_found() {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         })]],
     ));
     let second = Arc::new(ScriptedAgent::new(
@@ -6889,6 +9402,7 @@ async fn send_message_auto_replay_stops_after_second_retryable_failure() {
     let first = Arc::new(ScriptedAgent::new(
         &conv.id,
         vec![vec![AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure one".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -6897,11 +9411,13 @@ async fn send_message_auto_replay_stops_after_second_retryable_failure() {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         })]],
     ));
     let second = Arc::new(ScriptedAgent::new(
         &conv.id,
         vec![vec![AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure two".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -6910,6 +9426,7 @@ async fn send_message_auto_replay_stops_after_second_retryable_failure() {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         })]],
     ));
     let third = Arc::new(ScriptedAgent::new(
@@ -7190,7 +9707,7 @@ async fn warmup_keeps_existing_acp_session_anchor_in_build_options() {
         "slot_id": "slot-1",
         "role": "teammate",
     });
-    let conv = svc.create("user_1", request).await.unwrap();
+    let conv = svc.create_team_conversation("user_1", request).await.unwrap();
     let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(Arc::new(
         MockAgent::new(&conv.id),
     ))]));
@@ -7213,7 +9730,8 @@ async fn warmup_keeps_existing_acp_session_anchor_in_build_options() {
 #[tokio::test]
 async fn warmup_injects_runtime_token_for_mcp_team_conversation() {
     let (svc, _broadcaster, _repo, _default_task_mgr) = make_service();
-    let svc = svc.with_runtime_token_service(Arc::new(RuntimeTokenService::new()));
+    let tokens = Arc::new(RuntimeTokenService::new());
+    let svc = svc.with_runtime_token_service(tokens.clone());
     let mut req = make_create_req();
     req.extra = serde_json::json!({
         "teamId": "team-1",
@@ -7227,7 +9745,15 @@ async fn warmup_injects_runtime_token_for_mcp_team_conversation() {
             "binary_path": "/tmp/aioncore"
         }
     });
-    let conv = svc.create("user_1", req).await.unwrap();
+    let conv = svc.create_team_conversation("user_1", req).await.unwrap();
+    let seats = aionui_ai_agent::team_seat::TeamSeatGeneration::new(
+        tokens.team_seats(),
+        "team-1".into(),
+        "user_1".into(),
+        "generation-2".into(),
+    );
+    seats.rotate("slot-1", &conv.id, true).unwrap();
+    assert!(conv.extra.get("team_mcp_stdio_config").is_none());
     let task_mgr = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(Arc::new(
         MockAgent::new(&conv.id),
     ))]));
@@ -9078,10 +11604,8 @@ async fn get_backfills_legacy_row_and_persists() {
 
 #[tokio::test]
 async fn list_backfills_mixed_rows() {
-    let resolver = Arc::new(FixedSkillResolver {
-        names: vec!["cron".into()],
-    });
-    let (svc, _broadcaster, repo, _task_mgr) = make_service_with_resolver(resolver);
+    let resolver = Arc::new(RecordingSkillResolver::new(vec!["cron".into()]));
+    let (svc, _broadcaster, repo, _task_mgr) = make_service_with_resolver(resolver.clone());
 
     // Row 1: legacy (needs backfill).
     let legacy = ConversationRow {
@@ -9135,6 +11659,20 @@ async fn list_backfills_mixed_rows() {
     let resp = svc.list("u", ListConversationsQuery::default()).await.unwrap();
     let extras: Vec<_> = resp.items.iter().map(|c| c.extra.clone()).collect();
     assert!(extras.iter().any(|e| e["skills"] == json!(["cron", "pdf"])));
+    assert_eq!(resolver.catalog_calls.swap(0, Ordering::Relaxed), 1);
+    svc.list("u", ListConversationsQuery::default()).await.unwrap();
+    assert_eq!(resolver.catalog_calls.load(Ordering::Relaxed), 0);
+    for row in repo.rows.lock().unwrap().iter_mut() {
+        row.extra = legacy.extra.clone();
+    }
+    let page = svc.list("u", ListConversationsQuery::default()).await.unwrap();
+    assert_eq!(resolver.catalog_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(page.items.len(), 2);
+    assert!(
+        page.items
+            .iter()
+            .all(|row| row.extra["skills"] == json!(["cron", "pdf"]))
+    );
 }
 
 #[tokio::test]
@@ -9351,12 +11889,15 @@ async fn cron_required_runtime_mode_wins_over_resolved_permission_seed() {
 
     let outcome = svc
         .run_agent_turn(ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
             user_id: "user_1".to_owned(),
             conversation_id: row.id.clone(),
             content: "run scheduled task".to_owned(),
             files: Vec::new(),
             inject_skills: Vec::new(),
             required_runtime_mode: Some("default".to_owned()),
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
             persist_user_message: true,
             user_message_hidden: true,
             on_started: None,
@@ -9491,10 +12032,11 @@ async fn a_deferred_cancel_does_not_leak_into_a_later_turn() {
 #[tokio::test]
 async fn session_not_found_clears_the_persisted_session_id() {
     let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("df6f811c-dead-session"));
-    let (svc, _broadcaster, _repo, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+    let (svc, _broadcaster, _repo, _task_mgr) = make_service_with_resolver_and_acp_session_repo(
         Arc::new(RecordingSkillResolver::new(Vec::new())),
         acp_repo.clone(),
     );
+    let (task_mgr, failed_task) = managed_recovery_mock();
 
     let outcome = crate::stream_relay::RelayOutcome {
         system_responses: Vec::new(),
@@ -9506,7 +12048,17 @@ async fn session_not_found_clears_the_persisted_session_id() {
     };
 
     let evicted = svc
-        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
+        .evict_acp_task_after_terminal_error(
+            "user-1",
+            "conv-1",
+            AgentType::Acp,
+            &outcome,
+            &task_mgr,
+            Some("df6f811c-dead-session"),
+            None,
+            Some(&failed_task),
+            None,
+        )
         .await;
 
     assert!(evicted, "an ACP terminal error must evict the task");
@@ -9526,10 +12078,11 @@ async fn other_terminal_errors_keep_the_session_id_for_replay() {
         AgentErrorCode::UnknownUpstreamError,
     ] {
         let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("sess-live"));
-        let (svc, _b, _r, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+        let (svc, _b, _r, _task_mgr) = make_service_with_resolver_and_acp_session_repo(
             Arc::new(RecordingSkillResolver::new(Vec::new())),
             acp_repo.clone(),
         );
+        let (task_mgr, failed_task) = managed_recovery_mock();
 
         let outcome = crate::stream_relay::RelayOutcome {
             system_responses: Vec::new(),
@@ -9539,8 +12092,18 @@ async fn other_terminal_errors_keep_the_session_id_for_replay() {
             },
             attempt: Default::default(),
         };
-        svc.evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
-            .await;
+        svc.evict_acp_task_after_terminal_error(
+            "user-1",
+            "conv-1",
+            AgentType::Acp,
+            &outcome,
+            &task_mgr,
+            Some("sess-live"),
+            None,
+            Some(&failed_task),
+            None,
+        )
+        .await;
 
         assert_eq!(
             acp_repo.session_id.lock().unwrap().as_deref(),
@@ -9554,10 +12117,11 @@ async fn other_terminal_errors_keep_the_session_id_for_replay() {
 #[tokio::test]
 async fn a_clean_finish_leaves_the_session_id_alone() {
     let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("live-session"));
-    let (svc, _b, _r, task_mgr) = make_service_with_resolver_and_acp_session_repo(
+    let (svc, _b, _r, _task_mgr) = make_service_with_resolver_and_acp_session_repo(
         Arc::new(RecordingSkillResolver::new(Vec::new())),
         acp_repo.clone(),
     );
+    let (task_mgr, failed_task) = managed_recovery_mock();
 
     let outcome = crate::stream_relay::RelayOutcome {
         system_responses: Vec::new(),
@@ -9566,7 +12130,17 @@ async fn a_clean_finish_leaves_the_session_id_alone() {
     };
 
     let evicted = svc
-        .evict_acp_task_after_terminal_error("user-1", "conv-1", AgentType::Acp, &outcome, &task_mgr)
+        .evict_acp_task_after_terminal_error(
+            "user-1",
+            "conv-1",
+            AgentType::Acp,
+            &outcome,
+            &task_mgr,
+            Some("live-session"),
+            None,
+            Some(&failed_task),
+            None,
+        )
         .await;
 
     assert!(!evicted, "a clean finish must not evict");
@@ -9588,8 +12162,15 @@ async fn session_not_found_during_task_build_clears_the_persisted_session_id() {
         acp_repo.clone(),
     );
 
-    svc.clear_persisted_acp_session_after_disown("user-1", "conv-1", Some(AgentErrorCode::UserAgentSessionNotFound))
-        .await;
+    svc.clear_persisted_acp_session_after_disown(
+        "user-1",
+        "conv-1",
+        Some(AgentErrorCode::UserAgentSessionNotFound),
+        Some("deb7c49d-dead"),
+        Some(crate::acp_error_recovery::AcpDisownStage::BuildResumeHandshake),
+        None,
+    )
+    .await;
 
     assert!(
         acp_repo.session_id.lock().unwrap().is_none(),
@@ -9607,14 +12188,279 @@ async fn other_build_failures_keep_the_persisted_session_id() {
         acp_repo.clone(),
     );
 
-    svc.clear_persisted_acp_session_after_disown("user-1", "conv-1", Some(AgentErrorCode::UnknownUpstreamError))
-        .await;
+    svc.clear_persisted_acp_session_after_disown(
+        "user-1",
+        "conv-1",
+        Some(AgentErrorCode::UnknownUpstreamError),
+        Some("sess-live"),
+        Some(crate::acp_error_recovery::AcpDisownStage::BuildResumeHandshake),
+        None,
+    )
+    .await;
 
     assert_eq!(
         acp_repo.session_id.lock().unwrap().as_deref(),
         Some("sess-live"),
         "an unrelated build failure must not drop a resumable session"
     );
+}
+
+#[tokio::test]
+async fn disown_clear_uses_cas_and_preserves_newer_generation_or_missing_expected_anchor() {
+    // 1. G2 already bound `"sid-g2"` after G1 released the task slot: G1's late disown
+    //    for `"sid-g1"` MUST NOT clobber `"sid-g2"` (`R11`).
+    let acp_repo = Arc::new(StubAcpSessionRepo::with_session_id("sid-g2"));
+    let (svc, _b, _r, _task_mgr) = make_service_with_resolver_and_acp_session_repo(
+        Arc::new(RecordingSkillResolver::new(Vec::new())),
+        acp_repo.clone(),
+    );
+    svc.clear_persisted_acp_session_after_disown(
+        "user-1",
+        "conv-1",
+        Some(AgentErrorCode::UserAgentSessionNotFound),
+        Some("sid-g1"),
+        Some(crate::acp_error_recovery::AcpDisownStage::BuildResumeHandshake),
+        None,
+    )
+    .await;
+    assert_eq!(
+        acp_repo.session_id.lock().unwrap().as_deref(),
+        Some("sid-g2"),
+        "stale G1 disown must not wipe G2's newly bound session id (R11)"
+    );
+
+    // 2. Missing expected_session_id (Fresh open) or missing resume stage proof -> preserve DB value!
+    svc.clear_persisted_acp_session_after_disown(
+        "user-1",
+        "conv-1",
+        Some(AgentErrorCode::UserAgentSessionNotFound),
+        None,
+        Some(crate::acp_error_recovery::AcpDisownStage::BuildResumeHandshake),
+        None,
+    )
+    .await;
+    svc.clear_persisted_acp_session_after_disown(
+        "user-1",
+        "conv-1",
+        Some(AgentErrorCode::UserAgentSessionNotFound),
+        Some("sid-g2"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        acp_repo.session_id.lock().unwrap().as_deref(),
+        Some("sid-g2"),
+        "missing expected session id or missing resume stage must preserve DB anchor (R11)"
+    );
+
+    // 3. Mid-turn failure after visible output (`!safe_to_auto_replay()`) is not a resume-stage
+    //    failure, so `evict_acp_task_after_terminal_error` must retain `"sid-g2"`!
+    let midturn_outcome = crate::stream_relay::RelayOutcome {
+        system_responses: Vec::new(),
+        terminal: crate::stream_relay::RelayTerminal::Error {
+            code: Some(AgentErrorCode::UserAgentSessionNotFound),
+            retryable: Some(true),
+        },
+        attempt: crate::stream_relay::TurnAttemptSummary {
+            saw_visible_output: true,
+            ..Default::default()
+        },
+    };
+    let (task_mgr, failed_task) = managed_recovery_mock();
+    svc.evict_acp_task_after_terminal_error(
+        "user-1",
+        "conv-1",
+        AgentType::Antigravity,
+        &midturn_outcome,
+        &task_mgr,
+        Some("sid-g2"),
+        None,
+        Some(&failed_task),
+        None,
+    )
+    .await;
+    assert_eq!(
+        acp_repo.session_id.lock().unwrap().as_deref(),
+        Some("sid-g2"),
+        "post-output mid-turn error is not a resume failure and must keep the persisted anchor (R11)"
+    );
+}
+
+fn managed_recovery_mock() -> (Arc<dyn IWorkerTaskManager>, AgentInstance) {
+    let manager = Arc::new(MockTaskManager::new());
+    let task = AgentInstance::Mock(Arc::new(MockAgent::new("conv-1")));
+    manager.insert_agent("conv-1", task.clone());
+    (manager, task)
+}
+
+#[tokio::test]
+async fn acp_build_never_replaces_an_unconfirmed_handshake_process() {
+    use aionui_ai_agent::WorkerTaskManagerImpl;
+    use aionui_ai_agent::session_agent::SessionAgentTask;
+    use aionui_ai_agent::task_manager::AgentFactory;
+    use aionui_session::{AcpConnection, AgentIo, BackendConnection, SessionConfig, SessionSpec};
+    use futures_util::FutureExt as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    #[derive(Default)]
+    struct TeardownControl {
+        entered: Notify,
+        release_failure: Notify,
+        attempts: AtomicUsize,
+        allow_exit_confirmation: AtomicBool,
+        confirmed: AtomicBool,
+    }
+    struct StartupIo {
+        stdio: tokio::sync::Mutex<Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)>>,
+        teardown: Arc<TeardownControl>,
+    }
+    #[async_trait::async_trait]
+    impl AgentIo for StartupIo {
+        async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+            self.stdio.lock().await.take()
+        }
+        async fn wait_for_exit(&self) -> Option<aionui_session::ExitStatusLite> {
+            std::future::pending().await
+        }
+        async fn terminate_checked(&self) -> Result<(), String> {
+            if self.teardown.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.teardown.entered.notify_one();
+                self.teardown.release_failure.notified().await;
+            }
+            if !self.teardown.allow_exit_confirmation.load(Ordering::SeqCst) {
+                return Err("scripted startup process exit unconfirmed".into());
+            }
+            self.teardown.confirmed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    for handshake_error in [false, true] {
+        let (svc, _, repo, _) = make_service();
+        let created = svc.create("user_1", make_create_req()).await.unwrap();
+        let row = repo.get("user_1", &created.id).await.unwrap().unwrap();
+        let options = svc.build_task_options(&row).await.unwrap();
+        let (stdin, agent_input) = tokio::io::duplex(4096);
+        let (mut agent_output, stdout) = tokio::io::duplex(4096);
+        let mut agent_input = BufReader::new(agent_input).lines();
+        let teardown = Arc::new(TeardownControl::default());
+        let startup_io: Box<dyn AgentIo> = Box::new(StartupIo {
+            stdio: tokio::sync::Mutex::new(Some((Box::new(stdin), Box::new(stdout)))),
+            teardown: Arc::clone(&teardown),
+        });
+        let startup_io = Arc::new(Mutex::new(Some(startup_io)));
+        let first_process = Arc::clone(&teardown);
+        let builds = Arc::new(AtomicUsize::new(0));
+        let build_counter = Arc::clone(&builds);
+        let factory: AgentFactory = Arc::new(move |options| {
+            let id = options.context.conversation.conversation_id;
+            let startup_io = Arc::clone(&startup_io);
+            let first_process = Arc::clone(&first_process);
+            let generation = build_counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if generation > 0 {
+                    assert!(first_process.confirmed.load(Ordering::SeqCst));
+                    return Ok(AgentInstance::Mock(Arc::new(MockAgent::new(&id))));
+                }
+                let connection = AcpConnection::new(
+                    Arc::new(aionui_session::testing::FakeSpawner::new()),
+                    aionui_common::CommandSpec {
+                        command: "test-only-agent".into(),
+                        args: vec![],
+                        env: vec![],
+                        cwd: None,
+                    },
+                )
+                .with_startup_io_for_test(move || startup_io.lock().unwrap().take().unwrap());
+                let backend = connection
+                    .open_session(SessionSpec::Fresh { session_id: id.clone() }, SessionConfig::default())
+                    .await
+                    .map_err(|error| AgentError::bad_gateway(error.to_string()))?;
+                Ok(AgentInstance::Session(SessionAgentTask::new(
+                    AgentType::Antigravity,
+                    id,
+                    "user_1".into(),
+                    "/w".into(),
+                    backend,
+                    None,
+                )))
+            }
+            .boxed()
+        });
+        let manager = Arc::new(WorkerTaskManagerImpl::new(factory));
+        let first = {
+            let manager = Arc::clone(&manager);
+            let id = created.id.clone();
+            let options = options.clone();
+            tokio::spawn(async move { manager.get_or_build_task(&id, options).await })
+        };
+        let (initialize, open) = tokio::time::timeout(Duration::from_secs(3), async {
+            let initialize: serde_json::Value =
+                serde_json::from_str(&agent_input.next_line().await.unwrap().unwrap()).unwrap();
+            let open: serde_json::Value =
+                serde_json::from_str(&agent_input.next_line().await.unwrap().unwrap()).unwrap();
+            (initialize, open)
+        })
+        .await
+        .unwrap();
+        assert_eq!(initialize["method"], "initialize");
+        assert_eq!(open["method"], "session/new");
+
+        if handshake_error {
+            let rejected = json!({"jsonrpc":"2.0","id":open["id"],"error":{"code":-32602,"message":"scripted handshake rejection"}});
+            agent_output
+                .write_all(format!("{rejected}\n").as_bytes())
+                .await
+                .unwrap();
+        } else {
+            first.abort();
+        }
+        tokio::time::timeout(Duration::from_secs(3), teardown.entered.notified())
+            .await
+            .unwrap();
+        if handshake_error {
+            teardown.release_failure.notify_one();
+            let error = first.await.unwrap().err().expect("handshake error");
+            assert!(error.to_string().contains("scripted handshake rejection"));
+            assert!(error.to_string().contains("scripted startup process exit unconfirmed"));
+        } else {
+            assert!(first.await.err().expect("caller was aborted").is_cancelled());
+            let mut kill = manager.kill_and_wait_checked(&created.id, Some(AgentKillReason::RuntimeRestart));
+            assert!(futures_util::poll!(kill.as_mut()).is_pending());
+            let mut next = Box::pin(manager.get_or_build_task(&created.id, options.clone()));
+            assert!(futures_util::poll!(next.as_mut()).is_pending());
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            teardown.release_failure.notify_one();
+            assert!(
+                kill.await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("scripted startup process exit unconfirmed")
+            );
+            assert!(
+                next.await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("failed to confirm process exit")
+            );
+            assert_eq!(teardown.attempts.load(Ordering::SeqCst), 1);
+        }
+        let retry = manager.get_or_build_task(&created.id, options.clone()).await;
+        assert!(
+            retry
+                .err()
+                .expect("failed confirmation must block replacement")
+                .to_string()
+                .contains("scripted startup process exit unconfirmed")
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        teardown.allow_exit_confirmation.store(true, Ordering::SeqCst);
+        manager.get_or_build_task(&created.id, options).await.unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        manager.clear().await;
+    }
 }
 
 // ── `@@` session mentions at the send boundary ──────────────────────
@@ -9975,3 +12821,6 @@ mod session_mentions_integration {
         }
     }
 }
+
+#[path = "../tests/list_wal/mod.rs"]
+mod list_wal;

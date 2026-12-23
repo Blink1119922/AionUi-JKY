@@ -5,9 +5,9 @@
  */
 
 import { ipcBridge } from '@/common';
-import { isErrorTipMessage, transformMessage } from '@/common/chat/chatLib';
+import { isEmptyTextCloseFrame, isErrorTipMessage, transformMessage } from '@/common/chat/chatLib';
 import type { IResponseMessage } from '@/common/adapter/ipcBridge';
-import type { TChatConversation, TokenUsageData } from '@/common/config/storage';
+import type { TokenUsageData } from '@/common/config/storage';
 import { uuid } from '@/common/utils';
 import type { ThoughtData } from '@/renderer/components/chat/ThoughtDisplay';
 import { useMergeLiveMessage } from '@/renderer/pages/conversation/Messages/hooks';
@@ -16,12 +16,8 @@ import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conve
 import { isConversationProcessing } from '@/renderer/pages/conversation/utils/conversationRuntime';
 import { beginConversationTurn, endConversationTurn } from '@/renderer/pages/conversation/utils/conversationTurnClock';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { tokenUsageFromAcpUsage } from '../acp/useAcpMessage';
 import { processLocalCronResponse } from './localCronCommands';
-
-type TokenUsage = {
-  input_tokens?: number;
-  output_tokens?: number;
-};
 
 export const useAionrsMessage = (
   conversation_id: string,
@@ -43,6 +39,9 @@ export const useAionrsMessage = (
     subject: '',
   });
   const [tokenUsage, setTokenUsage] = useState<TokenUsageData | null>(null);
+  const [context_limit, setContextLimit] = useState(0);
+  const liveUsageSeqRef = useRef(0);
+  const usageResetSeqRef = useRef(0);
   // Turn start origin for the elapsed indicator; backed by the module-level
   // conversation turn clock so it survives unmount on conversation switches.
   const [turnStartedAtMs, setTurnStartedAtMs] = useState<number | null>(null);
@@ -267,21 +266,6 @@ export const useAionrsMessage = (
         case 'finish':
           {
             logStreamTerminalObserved(conversation_id, message.turn_id, 'aionrs', message.type);
-            // aionrs stream_end carries usage in data field
-            const usageData = message.data as TokenUsage | undefined;
-            if (usageData && typeof usageData === 'object' && 'input_tokens' in usageData) {
-              const newTokenUsage: TokenUsageData = {
-                total_tokens: (usageData.input_tokens || 0) + (usageData.output_tokens || 0),
-              };
-              setTokenUsage(newTokenUsage);
-              void ipcBridge.conversation.update.invoke({
-                id: conversation_id,
-                updates: {
-                  extra: { last_token_usage: newTokenUsage } as TChatConversation['extra'],
-                },
-                merge_extra: true,
-              });
-            }
             setStreamRunning(false);
             setWaitingResponse(false);
             setThought({ subject: '', description: '' });
@@ -290,6 +274,57 @@ export const useAionrsMessage = (
             }
           }
           break;
+        case 'acp_context_usage': {
+          const usageData = message.data as {
+            used?: number | null;
+            size?: number | null;
+            reset?: boolean;
+            cost?: { amount: number; currency: string };
+            _meta?: Record<string, unknown>;
+          };
+          if (!usageData || typeof usageData !== 'object') {
+            break;
+          }
+          liveUsageSeqRef.current += 1;
+          if (usageData.reset === true) {
+            usageResetSeqRef.current += 1;
+            setTokenUsage(null);
+            setContextLimit(0);
+            break;
+          }
+          if (typeof usageData.size === 'number' && usageData.size > 0) {
+            setContextLimit(usageData.size);
+          }
+          if (typeof usageData.used === 'number' && usageData.used > 0) {
+            setTokenUsage(
+              tokenUsageFromAcpUsage({
+                used: usageData.used,
+                cost: usageData.cost,
+                _meta: usageData._meta,
+              })
+            );
+          } else {
+            const meta = tokenUsageFromAcpUsage({
+              used: 0,
+              cost: usageData.cost,
+              _meta: usageData._meta,
+            });
+            if (meta.breakdown || meta.cost || meta.source !== undefined || meta.estimated !== undefined) {
+              setTokenUsage((prev) => ({
+                total_tokens: prev?.total_tokens ?? 0,
+                ...(prev?.breakdown ? { breakdown: prev.breakdown } : {}),
+                ...(prev?.cost ? { cost: prev.cost } : {}),
+                ...(prev?.source !== undefined ? { source: prev.source } : {}),
+                ...(prev?.estimated !== undefined ? { estimated: prev.estimated } : {}),
+                ...(meta.breakdown ? { breakdown: meta.breakdown } : {}),
+                ...(meta.cost ? { cost: meta.cost } : {}),
+                ...(meta.source !== undefined ? { source: meta.source } : {}),
+                ...(meta.estimated !== undefined ? { estimated: meta.estimated } : {}),
+              }));
+            }
+          }
+          break;
+        }
         case 'tool_group':
           {
             // Mark that current turn has content output
@@ -356,6 +391,7 @@ export const useAionrsMessage = (
           onConfigChangedRef.current?.(message.data as Record<string, unknown>);
           break;
         default: {
+          const transformedMessage = transformMessage(message);
           if (message.type === 'error') {
             logStreamTerminalObserved(conversation_id, message.turn_id, 'aionrs', message.type);
             setStreamRunning(false);
@@ -364,6 +400,8 @@ export const useAionrsMessage = (
             waitingResponseRef.current = false;
             setThought({ subject: '', description: '' });
             onError?.(message as IResponseMessage);
+          } else if (transformedMessage?.type === 'text' && isEmptyTextCloseFrame(transformedMessage)) {
+            // Segment finalization frame with empty delta — merge metadata without re-lighting streamRunning.
           } else {
             // Mark that current turn has content output (exclude error type)
             hasContentInTurnRef.current = true;
@@ -379,7 +417,7 @@ export const useAionrsMessage = (
             }
           }
           // Backend handles persistence, Frontend only updates UI
-          mergeLiveMessage(transformMessage(message));
+          mergeLiveMessage(transformedMessage);
           break;
         }
       }
@@ -392,8 +430,54 @@ export const useAionrsMessage = (
 
     setThought({ subject: '', description: '' });
     setTokenUsage(null);
+    setContextLimit(0);
     hasContentInTurnRef.current = false;
     setHasHydratedRunningState(false);
+
+    // Hydrate context usage directly from GET /api/conversations/{id}/usage
+    // (supports both active runtimes and cold/dormant persisted snapshots).
+    const usageSeqAtStart = liveUsageSeqRef.current;
+    const resetSeqAtStart = usageResetSeqRef.current;
+    if (ipcBridge.conversation.getUsage?.invoke) {
+      void ipcBridge.conversation.getUsage
+        .invoke({ conversation_id })
+        .then((usage) => {
+          if (cancelled) return;
+          if (usageResetSeqRef.current !== resetSeqAtStart) {
+            return;
+          }
+          const size = usage && typeof usage.size === 'number' && usage.size > 0 && !usage.reset ? usage.size : 0;
+          if (liveUsageSeqRef.current !== usageSeqAtStart) {
+            if (size > 0) {
+              setContextLimit((prev) => (prev > 0 ? prev : size));
+            }
+            return;
+          }
+          if (usage?.reset === true) {
+            usageResetSeqRef.current += 1;
+          }
+          if (!usage || usage.reset === true) {
+            setTokenUsage(null);
+            setContextLimit(size);
+            return;
+          }
+          if (typeof usage.used !== 'number' || usage.used <= 0) {
+            const meta = tokenUsageFromAcpUsage({
+              used: 0,
+              cost: usage.cost,
+              _meta: usage._meta,
+            });
+            setTokenUsage(
+              meta.breakdown || meta.cost || meta.source !== undefined || meta.estimated !== undefined ? meta : null
+            );
+            setContextLimit(size);
+            return;
+          }
+          setTokenUsage(tokenUsageFromAcpUsage({ ...usage, used: usage.used }));
+          setContextLimit(size);
+        })
+        .catch(() => {});
+    }
 
     // Check actual conversation status from backend before resetting all running states
     // to avoid flicker when switching to a running conversation
@@ -430,13 +514,6 @@ export const useAionrsMessage = (
       hasActiveToolsRef.current = false;
       setWaitingResponse(isRunning);
       waitingResponseRef.current = isRunning;
-      // Load persisted token usage stats
-      if (res.type === 'aionrs' && res.extra?.last_token_usage) {
-        const { last_token_usage } = res.extra;
-        if (last_token_usage.total_tokens > 0) {
-          setTokenUsage(last_token_usage);
-        }
-      }
       setHasHydratedRunningState(true);
     });
 
@@ -465,6 +542,7 @@ export const useAionrsMessage = (
     hasHydratedRunningState,
     turnStartedAtMs,
     tokenUsage,
+    context_limit,
     setActiveMsgId,
     setWaitingResponse,
     resetState,

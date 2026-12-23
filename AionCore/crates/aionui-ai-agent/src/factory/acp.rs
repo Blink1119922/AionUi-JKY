@@ -97,6 +97,7 @@ pub(super) async fn build(
                 belongs_to_team: build_context.belongs_to_team,
                 session_id: build_context.session_id,
                 session_snapshot: build_context.session_snapshot,
+                anchor_ticket: build_context.anchor_ticket,
             },
             ctx,
         )
@@ -131,7 +132,13 @@ pub(super) async fn build(
                 skill_delivery: delivery,
                 session_snapshot: build_context.session_snapshot.as_ref(),
                 backend_session_id: build_context.session_id.clone(),
+                anchor_ticket: build_context.anchor_ticket,
                 mcp_server_repo: deps.mcp_server_repo.as_ref(),
+                dynamic_mcp_server: ctx.team_mcp_provider(
+                    &deps.team_seats,
+                    config.team_mcp_stdio_config.as_ref(),
+                    backend_label == "claude",
+                ),
                 // The AIONUI_* conversation runtime context the legacy path
                 // injects via apply_acp_launch_policy — forwarded into
                 // SessionConfig.spawn_env so direct-CLI spawns get it too.
@@ -153,6 +160,7 @@ pub(super) async fn build(
                 // claude/codex gate permissions through their own CLI flags, not
                 // through an installed hook file.
                 permission_hook_body: None,
+                antigravity_hook: None,
             },
             deps.session_spawner.clone(),
         )
@@ -265,6 +273,7 @@ pub(super) async fn build(
         }
     }
 
+    ctx.hydrate_team_mcp(&deps.team_seats, &mut config.team_mcp_stdio_config);
     let params = Arc::new(
         assemble_acp_params(
             ctx.conversation_id.clone(),
@@ -287,16 +296,32 @@ pub(super) async fn build(
     let skill_mgr = deps.skill_manager.clone();
     let catalog_tx = deps.agent_registry.catalog_sender();
 
+    let ticket = build_context
+        .anchor_ticket
+        .unwrap_or_else(|| aionui_db::AcpAnchorTicket {
+            expected_prev_session_id: build_context.session_id.clone(),
+            ..Default::default()
+        });
+    let anchor = Arc::new(crate::session_agent::SessionAnchorGuard::new_for_conversation(
+        &ctx.conversation_id,
+        crate::session_agent::SessionAnchorOrigin::Captured {
+            resume_session_id: ticket.expected_prev_session_id.clone(),
+            ticket,
+            requires_first_turn: false,
+        },
+    ));
+
     let (agent, domain_rx, notification_rx) = AcpAgentManager::build(params, skill_mgr, &catalog_tx).await?;
 
     let arc = Arc::new(agent);
     arc.start_permission_handler();
     arc.start_session_event_tracker(notification_rx);
-    CatalogForwarder::spawn(
+    CatalogForwarder::spawn_with_source(
         ctx.user_id.clone(),
         arc.agent_id().to_owned(),
         crate::IAgentTask::subscribe(arc.as_ref()),
         catalog_tx,
+        arc.catalog_source(),
     );
 
     // Desired (mode/model/config) are seeded from `params.session_snapshot`
@@ -307,22 +332,13 @@ pub(super) async fn build(
         arc.set_session_id(sid).await;
     }
 
-    // Open the ACP session eagerly so runtime preparation returns only after
-    // session/new (or claude-meta-resume / session/load) and the first
-    // reconcile pass have completed. Matches aionrs factory behaviour:
-    // the caller sees "warmed up" == "ready for PUT /mode | /model".
-    arc.warmup_session().await?;
-
-    let instance = AgentInstance::Acp(Arc::clone(&arc));
-
-    // Hand the service the domain event receiver so it can
-    // persist user intent changes without reverse-engineering
-    // them from CLI observations.
+    arc.attach_anchor_persistence(deps.acp_agent_service.repo(), anchor.clone());
     deps.acp_agent_service
-        .attach(ctx.user_id, ctx.conversation_id, domain_rx)
+        .attach(ctx.user_id, ctx.conversation_id, domain_rx, anchor)
         .await;
 
-    Ok(instance)
+    arc.warmup_session().await?;
+    Ok(AgentInstance::Acp(arc))
 }
 
 pub(super) async fn resolve_catalog_metadata(
@@ -437,13 +453,7 @@ async fn load_user_mcp_servers(
 
     let mut servers = Vec::with_capacity(rows.len());
     for row in rows {
-        let selected = selected_ids
-            .map(|ids| ids.iter().any(|id| id == &row.id))
-            .unwrap_or(row.enabled);
-        // `aionui-team` is the reserved team coordination MCP name; a user row
-        // that collides with it is never injected here (the team bridge is
-        // folded in separately and must win).
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        if !crate::mcp_resolve::is_selected_for_runtime(&row, selected_ids) {
             continue;
         }
         if !row_supported_by_capabilities(&row, capabilities) {
@@ -1242,18 +1252,27 @@ mod tests {
             rows: vec![
                 make_row("enabled", "stdio", &stdio_config, true, false),
                 make_row("disabled-picked", "stdio", &stdio_config, false, false),
+                make_row("builtin-picked", "stdio", &stdio_config, true, true),
+                make_row(TEAM_MCP_SERVER_NAME, "stdio", &stdio_config, true, true),
             ],
             fail: false,
         });
 
-        let selected = vec!["mcp_disabled-picked".to_owned()];
+        let selected = [
+            "mcp_disabled-picked".into(),
+            "mcp_builtin-picked".into(),
+            format!("mcp_{TEAM_MCP_SERVER_NAME}"),
+        ];
         let servers = load_user_mcp_servers(repo.as_ref(), Some(&selected), TEST_USER_ID, "conv-1", &caps).await;
 
-        assert_eq!(servers.len(), 1);
-        match &servers[0] {
-            McpServer::Stdio(s) => assert_eq!(s.name, "disabled-picked"),
-            _ => panic!("expected stdio"),
-        }
+        let names = servers
+            .iter()
+            .map(|server| match server {
+                McpServer::Stdio(server) => server.name.as_str(),
+                _ => panic!("expected stdio"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["disabled-picked", "builtin-picked"]);
     }
 
     #[tokio::test]

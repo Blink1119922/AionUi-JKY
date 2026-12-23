@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,7 +9,6 @@ import type { TTeam } from '@/common/types/team/teamTypes';
 const {
   getConversationOrNullMock,
   acpSelectorPropsBySlot,
-  restartPropsBySlot,
   ensureSessionMock,
   teamEventHandlers,
   makeTeamEventChannel,
@@ -32,7 +31,6 @@ const {
   return {
     getConversationOrNullMock: vi.fn(),
     acpSelectorPropsBySlot: new Map<string, { status: string; trigger?: () => Promise<void> }>(),
-    restartPropsBySlot: new Map<string, { availability: string; disabled?: boolean; disabledReason?: string }>(),
     ensureSessionMock: vi.fn(async () => undefined),
     teamEventHandlers: handlers,
     makeTeamEventChannel: makeChannel,
@@ -80,8 +78,13 @@ vi.mock('@/common', () => ({
       removeAgent: { invoke: vi.fn() },
       attachAgent: { invoke: vi.fn(async () => undefined) },
       resetAgentContext: { invoke: (...args: unknown[]) => resetAgentContextMock(...args) },
+      selfResetAgentContext: { invoke: vi.fn() },
+      retryAgentContextHandoff: { invoke: vi.fn() },
+      skipAgentContextHandoff: { invoke: vi.fn() },
       pauseSlotWork: { invoke: vi.fn() },
       getRunState: { invoke: vi.fn(async () => ({ session_generation: null, active_run: null, slot_work: [] })) },
+      listActivity: { invoke: vi.fn(async () => ({ items: [], has_more: false })) },
+      listTasks: { invoke: vi.fn(async () => []) },
       activeLease: { invoke: vi.fn(async () => ({ renewed_count: 2 })) },
       ensureSession: { invoke: (...args: unknown[]) => ensureSessionMock(...args) },
       agentStatusChanged: makeTeamEventChannel('agentStatusChanged'),
@@ -90,6 +93,7 @@ vi.mock('@/common', () => ({
       agentRenamed: makeTeamEventChannel('agentRenamed'),
       agentRuntimeStatusChanged: makeTeamEventChannel('agentRuntimeStatusChanged'),
       sessionStatusChanged: makeTeamEventChannel('sessionStatusChanged'),
+      mailboxChanged: makeTeamEventChannel('mailboxChanged'),
       taskChanged: makeTeamEventChannel('taskChanged'),
       sessionChanged: makeTeamEventChannel('sessionChanged'),
       runAccepted: makeTeamEventChannel('runAccepted'),
@@ -147,14 +151,7 @@ vi.mock('@/renderer/components/agent/AcpModelSelector', () => ({
 vi.mock('@/renderer/components/agent/AcpRuntimeRestartButton', () => ({
   __esModule: true,
   useAcpRuntimeRestart: () => ({ restart: restartTeamMemberMock, restarting: false }),
-  default: (props: { conversation_id: string; availability: string; disabled?: boolean; disabledReason?: string }) => {
-    restartPropsBySlot.set(props.conversation_id, {
-      availability: props.availability,
-      disabled: props.disabled,
-      disabledReason: props.disabledReason,
-    });
-    return <div data-testid={`runtime-restart-${props.conversation_id}`} />;
-  },
+  default: (props: { conversation_id: string }) => <div data-testid={`runtime-restart-${props.conversation_id}`} />,
 }));
 
 vi.mock('@/renderer/hooks/agent/useAcpConfigOptions', async () => {
@@ -194,12 +191,16 @@ vi.mock('@/renderer/pages/conversation/Preview/context/PreviewContext', () => ({
 
 import { ipcBridge } from '@/common';
 import TeamPage from '@/renderer/pages/team/TeamPage';
+import {
+  resetCrossTeamInboxStoreForTest,
+  setCrossTeamInboxStateForTest,
+} from '@/renderer/pages/team/hooks/useCrossTeamInboxStore';
 
 describe('TeamPage teammate warmup wiring', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetCrossTeamInboxStoreForTest();
     acpSelectorPropsBySlot.clear();
-    restartPropsBySlot.clear();
     ensureSessionMock.mockReset();
     resetAgentContextMock.mockReset();
     restartTeamMemberMock.mockReset().mockResolvedValue(undefined);
@@ -224,7 +225,16 @@ describe('TeamPage teammate warmup wiring', () => {
     await screen.findByTestId('acp-model-selector-member-conv');
     await waitFor(() => expect(acpSelectorPropsBySlot.get('member-conv')?.status).toBe('dormant'));
     expect(acpSelectorPropsBySlot.get('member-conv')?.trigger).toBeUndefined();
-    expect(screen.getByRole('button', { name: 'team.agentActions.label' })).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('team-slot-header-leader-slot')).getByRole('button', {
+        name: 'team.agentActions.label',
+      })
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('team-slot-header-member-slot')).getByRole('button', {
+        name: 'team.agentActions.label',
+      })
+    ).toBeInTheDocument();
   });
 
   it('wires the trigger to attachAgent once warming finishes, and reflects runtime status', async () => {
@@ -250,7 +260,11 @@ describe('TeamPage teammate warmup wiring', () => {
       }
     });
     await waitFor(() => expect(acpSelectorPropsBySlot.get('member-conv')?.status).toBe('pending'));
-    expect(screen.getByRole('button', { name: 'team.agentActions.label' })).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('team-slot-header-member-slot')).getByRole('button', {
+        name: 'team.agentActions.label',
+      })
+    ).toBeInTheDocument();
 
     act(() => {
       for (const handler of teamEventHandlers.agentRuntimeStatusChanged ?? []) {
@@ -278,14 +292,20 @@ describe('TeamPage teammate warmup wiring', () => {
     );
 
     await waitFor(() => expect(acpSelectorPropsBySlot.get('member-conv')?.status).toBe('ready'));
-    expect(restartPropsBySlot.get('leader-conv')).toMatchObject({ availability: 'ready', disabled: false });
+    expect(screen.queryByTestId('runtime-restart-leader-conv')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'team.agentActions.label' }));
-    const contextResetTitle = await screen.findByText('team.agentActions.contextReset.title');
-    expect(contextResetTitle.closest('[role="menuitem"]')).not.toHaveClass('arco-dropdown-menu-disabled');
+    await user.click(screen.getByTestId('team-agent-actions-trigger-leader-slot'));
+    const leaderReconnectItem = await screen.findByTestId('team-agent-action-reconnect-leader-slot');
+    expect(leaderReconnectItem).not.toHaveClass('arco-dropdown-menu-disabled');
+
+    await user.click(screen.getByTestId('team-agent-actions-trigger-member-slot'));
+    const contextResetItem = await screen.findByTestId('team-agent-action-context-reset-member-slot');
+    expect(contextResetItem).toHaveTextContent('team.agentActions.contextReset.title');
+    expect(contextResetItem).not.toHaveClass('arco-dropdown-menu-disabled');
   });
 
   it('keeps the leader reconnect visible but disabled after idle cleanup', async () => {
+    const user = userEvent.setup();
     ensureSessionMock.mockResolvedValue(undefined);
 
     render(
@@ -293,7 +313,7 @@ describe('TeamPage teammate warmup wiring', () => {
         <TeamPage team={team()} />
       </MemoryRouter>
     );
-    await waitFor(() => expect(restartPropsBySlot.get('leader-conv')?.availability).toBe('ready'));
+    await waitFor(() => expect(acpSelectorPropsBySlot.get('leader-conv')?.status).toBe('ready'));
 
     act(() => {
       for (const handler of teamEventHandlers.sessionStatusChanged ?? []) {
@@ -301,13 +321,11 @@ describe('TeamPage teammate warmup wiring', () => {
       }
     });
 
-    await waitFor(() => {
-      expect(restartPropsBySlot.get('leader-conv')).toMatchObject({
-        availability: 'initializing',
-        disabled: true,
-        disabledReason: 'team.agentActions.disabled.sessionStopped',
-      });
-    });
+    await user.click(screen.getByTestId('team-agent-actions-trigger-leader-slot'));
+    const leaderReconnectItem = await screen.findByTestId('team-agent-action-reconnect-leader-slot');
+    expect(leaderReconnectItem).toHaveTextContent('agent.runtimeRestart.tooltip');
+    expect(leaderReconnectItem).toHaveTextContent('team.agentActions.disabled.sessionStopped');
+    expect(leaderReconnectItem).toHaveClass('arco-dropdown-menu-disabled');
   });
 
   it('shows the session-stopped reason for teammate actions after idle cleanup', async () => {
@@ -326,14 +344,20 @@ describe('TeamPage teammate warmup wiring', () => {
         handler({ team_id: 'team-1', status: 'stopped' });
       }
     });
-    await user.click(screen.getByRole('button', { name: 'team.agentActions.label' }));
+    await user.click(screen.getByTestId('team-agent-actions-trigger-member-slot'));
 
-    const contextResetTitle = await screen.findByText('team.agentActions.contextReset.title');
-    expect(screen.getAllByText('team.agentActions.disabled.sessionStopped').length).toBeGreaterThan(0);
-    expect(contextResetTitle.closest('[role="menuitem"]')).toHaveClass('arco-dropdown-menu-disabled');
+    const reconnectItem = await screen.findByTestId('team-agent-action-reconnect-member-slot');
+    const contextResetItem = await screen.findByTestId('team-agent-action-context-reset-member-slot');
+    expect(reconnectItem).toHaveTextContent('agent.runtimeRestart.tooltip');
+    expect(reconnectItem).toHaveTextContent('team.agentActions.disabled.sessionStopped');
+    expect(reconnectItem).toHaveClass('arco-dropdown-menu-disabled');
+    // R2 (Ticket 14): desktop owners can initiate context reset on a stopped team session,
+    // while runtime reconnect remains disabled until the session is active again.
+    expect(contextResetItem).not.toHaveClass('arco-dropdown-menu-disabled');
   });
 
   it('re-enables the leader reconnect after the idle-cleaned session recovers', async () => {
+    const user = userEvent.setup();
     ensureSessionMock.mockResolvedValue(undefined);
 
     render(
@@ -341,14 +365,16 @@ describe('TeamPage teammate warmup wiring', () => {
         <TeamPage team={team()} />
       </MemoryRouter>
     );
-    await waitFor(() => expect(restartPropsBySlot.get('leader-conv')?.availability).toBe('ready'));
+    await waitFor(() => expect(acpSelectorPropsBySlot.get('leader-conv')?.status).toBe('ready'));
 
     act(() => {
       for (const handler of teamEventHandlers.sessionStatusChanged ?? []) {
         handler({ team_id: 'team-1', status: 'stopped' });
       }
     });
-    await waitFor(() => expect(restartPropsBySlot.get('leader-conv')?.disabled).toBe(true));
+    await user.click(screen.getByTestId('team-agent-actions-trigger-leader-slot'));
+    const disabledReconnect = await screen.findByTestId('team-agent-action-reconnect-leader-slot');
+    expect(disabledReconnect).toHaveClass('arco-dropdown-menu-disabled');
 
     act(() => {
       for (const handler of teamEventHandlers.sessionStatusChanged ?? []) {
@@ -357,9 +383,23 @@ describe('TeamPage teammate warmup wiring', () => {
       }
     });
 
-    await waitFor(() => {
-      expect(restartPropsBySlot.get('leader-conv')).toMatchObject({ availability: 'ready', disabled: false });
-    });
+    await waitFor(() =>
+      expect(screen.getByTestId('team-agent-action-reconnect-leader-slot')).not.toHaveClass(
+        'arco-dropdown-menu-disabled'
+      )
+    );
+    const enabledReconnect = screen.getByTestId('team-agent-action-reconnect-leader-slot');
+    await waitFor(() => expect(getComputedStyle(enabledReconnect).pointerEvents).not.toBe('none'));
+    await user.click(enabledReconnect);
+    expect(modalConfirmMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'agent.runtimeRestart.tooltip',
+        content: 'agent.runtimeRestart.confirmContent',
+      })
+    );
+    const onOk = modalConfirmMock.mock.calls.at(-1)?.[0]?.onOk as (() => Promise<void>) | undefined;
+    await act(async () => onOk?.());
+    expect(restartTeamMemberMock).toHaveBeenCalledTimes(1);
   });
 
   it('targets the selected teammate through the dedicated context-reset action', async () => {
@@ -384,9 +424,9 @@ describe('TeamPage teammate warmup wiring', () => {
     });
     await waitFor(() => expect(acpSelectorPropsBySlot.get('member-conv')?.status).toBe('ready'));
 
-    expect(screen.getByTestId('runtime-restart-leader-conv')).toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: 'team.agentActions.label' })).toHaveLength(1);
-    await user.click(screen.getByRole('button', { name: 'team.agentActions.label' }));
+    expect(screen.queryByTestId('runtime-restart-leader-conv')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'team.agentActions.label' })).toHaveLength(2);
+    await user.click(screen.getByTestId('team-agent-actions-trigger-member-slot'));
     const contextResetTitle = await screen.findByText('team.agentActions.contextReset.title');
     await waitFor(() => expect(getComputedStyle(contextResetTitle).pointerEvents).not.toBe('none'));
     await user.click(contextResetTitle);
@@ -402,7 +442,11 @@ describe('TeamPage teammate warmup wiring', () => {
     await act(async () => onOk?.());
 
     await waitFor(() => {
-      expect(resetAgentContextMock).toHaveBeenCalledWith({ team_id: 'team-1', slot_id: 'member-slot' });
+      expect(resetAgentContextMock).toHaveBeenCalledWith({
+        team_id: 'team-1',
+        slot_id: 'member-slot',
+        idempotency_key: expect.stringMatching(/^ctxreset-/),
+      });
     });
     expect(messageSuccessMock).toHaveBeenCalledWith('team.agentActions.contextReset.success');
     expect(revalidateConfigOptionsMock).toHaveBeenCalledWith('member-conv');
@@ -429,7 +473,7 @@ describe('TeamPage teammate warmup wiring', () => {
       }
     });
 
-    await user.click(screen.getByRole('button', { name: 'team.agentActions.label' }));
+    await user.click(screen.getByTestId('team-agent-actions-trigger-member-slot'));
     const contextResetTitle = await screen.findByText('team.agentActions.contextReset.title');
     await waitFor(() => expect(getComputedStyle(contextResetTitle).pointerEvents).not.toBe('none'));
     await user.click(contextResetTitle);
@@ -453,7 +497,7 @@ describe('TeamPage teammate warmup wiring', () => {
       </MemoryRouter>
     );
     await screen.findByTestId('acp-model-selector-member-conv');
-    await user.click(screen.getByRole('button', { name: 'team.agentActions.label' }));
+    await user.click(screen.getByTestId('team-agent-actions-trigger-member-slot'));
 
     const contextResetTitle = await screen.findByText('team.agentActions.contextReset.title');
     expect(screen.getAllByText('team.agentActions.disabled.unsupported').length).toBeGreaterThan(0);
@@ -471,9 +515,68 @@ describe('TeamPage teammate warmup wiring', () => {
       </MemoryRouter>
     );
 
-    expect(await screen.findByRole('button', { name: 'team.agentActions.label' })).toBeInTheDocument();
-    expect(screen.getByTestId('runtime-restart-leader-conv')).toBeInTheDocument();
+    expect(await screen.findByTestId('team-agent-actions-trigger-leader-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('team-agent-actions-trigger-member-slot')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'team.agentActions.label' })).toHaveLength(2);
+    expect(screen.queryByTestId('runtime-restart-leader-conv')).not.toBeInTheDocument();
     expect(screen.queryByTestId('acp-model-selector-member-conv')).not.toBeInTheDocument();
+  });
+
+  it('renders CrossTeamActivitySection once outside TeamWarmupOverlay and default-expanded in board view', async () => {
+    localStorage.setItem('team-view-mode-team-1', 'board');
+    ensureSessionMock.mockReturnValue(new Promise<void>(() => {})); // keep warmup overlay visible
+    setCrossTeamInboxStateForTest({
+      userKey: 'local',
+      stateSeq: 1,
+      snapshot: {
+        revision: 1,
+        counts: { 'team-1': { unread: 0, pending: 0, failed: 0 } },
+        items: [
+          {
+            notice_id: 'n-board-1',
+            source_team_id: 'team-other',
+            source_slot_id: 's1',
+            target_team_id: 'team-1',
+            target_slot_id: 'leader-slot',
+            reason: 'exception',
+            summary: 'Already read woken cross-team notice',
+            resource: null,
+            coord_msg_id: '12',
+            status: 'woken',
+            persisted: true,
+            revision: 1,
+            accepted_at: 1797942800000,
+            updated_at: 1797942810000,
+            started_at: 1797942810000,
+            read_at: 1797942820000,
+            error_code: null,
+            execution_error: null,
+          },
+        ],
+      },
+      stale: false,
+      errorCode: null,
+      lastSuccessAt: 1797942830000,
+      lastErrorAt: null,
+      hasLoadedOnce: true,
+    });
+
+    render(
+      <MemoryRouter>
+        <TeamPage team={team()} />
+      </MemoryRouter>
+    );
+
+    const sections = await screen.findAllByTestId('cross-team-activity-section');
+    expect(sections).toHaveLength(1);
+    const section = sections[0];
+    expect(section).toHaveAttribute('data-expanded', 'true');
+
+    const overlay = await screen.findByTestId('team-warmup-overlay');
+    expect(overlay.parentElement).not.toBeNull();
+    // Activity card must sit OUTSIDE the warmup overlay's container so warmup cannot cover it
+    expect(overlay.parentElement!.contains(section)).toBe(false);
+    expect(screen.getByTestId('team-activity-view').contains(section)).toBe(false);
   });
 });
 

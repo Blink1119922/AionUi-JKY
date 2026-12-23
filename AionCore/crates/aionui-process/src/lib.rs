@@ -18,6 +18,7 @@ mod capabilities;
 mod containment;
 mod error;
 mod instance_lock;
+mod private_file;
 mod proc_control;
 mod proc_tree;
 mod process;
@@ -29,6 +30,7 @@ pub use capabilities::{Capabilities, ContainmentKind, ReapSupport};
 pub use containment::{Containment, ContainmentKillOutcome, ProcessGroupContainment, ReapGuarantee};
 pub use error::ProcessError;
 pub use instance_lock::{InstanceLock, LockHeld, acquire_instance_lock};
+pub use private_file::restrict_path_to_current_user;
 pub use proc_control::{
     Liveness, ObservedLiveness, classify_liveness, force_kill, probe, process_group_alive, read_process_start_time,
 };
@@ -36,7 +38,9 @@ pub use process::{BoxedStdin, BoxedStdout, ManagedProcess, TerminalExit};
 pub use registry_store::{
     FileRegistryStore, LOCK_FILE, ProcessIdentity, REGISTRY_FILE, RegisteredProcess, RegistryStore, SUBDIR,
 };
-pub use spawner::{RealSpawner, Spawner, local_machine_id};
+pub use spawner::{
+    RealSpawner, SpawnedProcess, Spawner, StartupProcessObserver, local_machine_id, with_startup_process_observer,
+};
 pub use supervisor::{
     Action, LockState, ObservedState, execute_actions, gather_observed, reconcile, reconcile_with_capability,
     run_startup_reap,

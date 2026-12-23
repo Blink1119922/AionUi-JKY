@@ -617,6 +617,20 @@ pub enum SessionEvent {
         client_msg_id: String,
         phase: MessageLifecyclePhase,
     },
+
+    /// Backend-neutral context compaction milestone (e.g. claude
+    /// `system{subtype:"compact_boundary"}`). Reducer no-op (never moves turn
+    /// FSM); consumed by the session pump to trigger a post-compaction
+    /// `QuerySessionInfo { ContextUsage }` refresh and by team governance
+    /// compaction counters.
+    ContextCompacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_tokens: Option<u64>,
+    },
 }
 
 // ==========================================================================
@@ -784,6 +798,18 @@ pub enum TurnOutcome {
         reason: CancelReason,
     },
     Failed,
+    /// The selected model was rejected before a trustworthy reply could be delivered.
+    ModelRejected,
+    /// A protocol terminal with evidence about the number of provider attempts.
+    CountedFailure {
+        inner_attempts: aionui_api_types::InnerAttemptCount,
+    },
+    /// The backend observed this failure before the requested resume bound.
+    ResumeFailed,
+    /// The transport went away while this prompt still awaited its result.
+    Disconnected {
+        exit: Option<ExitStatusLite>,
+    },
     #[default]
     EndTurn,
 }
@@ -984,7 +1010,8 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         | SessionInfo { .. }
         | SessionTitle { .. }
         | CheckpointList { .. }
-        | MessageLifecycle { .. } => EventClass::BackendProduced,
+        | MessageLifecycle { .. }
+        | ContextCompacted { .. } => EventClass::BackendProduced,
     }
 }
 
@@ -1024,6 +1051,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             // Task 2: a pure liveness/correlation signal (queued→started→completed/
             // cancelled), re-derivable from the next turn's own frames — not history.
             MessageLifecycle { .. } => PersistTier::Ephemeral,
+            ContextCompacted { .. } => PersistTier::Ephemeral,
             ToolCall { .. }
             | ToolResult { .. }
             | UsageDelta { .. }

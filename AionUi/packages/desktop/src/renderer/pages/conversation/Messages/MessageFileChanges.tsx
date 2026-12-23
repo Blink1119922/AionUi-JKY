@@ -10,6 +10,7 @@ import { extractContentFromDiff, parseDiff, type FileChangeInfo } from '@/render
 import { getFileTypeInfo } from '@/renderer/utils/file/fileType';
 import React, { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
+import StepTimingBadge from './components/StepTimingBadge';
 import type { WriteFileResult } from './types';
 
 export { parseDiff, type FileChangeInfo } from '@/renderer/utils/file/diffUtils';
@@ -18,12 +19,20 @@ export interface MessageFileChangesProps {
   writeFileChanges?: WriteFileResult[];
   className?: string;
   diffsChanges?: FileChangeInfo[];
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
+  isRunning?: boolean;
 }
 
 const MessageFileChanges: React.FC<MessageFileChangesProps> = ({
   writeFileChanges = [],
   diffsChanges = [],
   className,
+  startedAt,
+  completedAt,
+  durationMs,
+  isRunning = false,
 }) => {
   const { t } = useTranslation();
   const { launchPreview } = usePreviewLauncher();
@@ -79,12 +88,25 @@ const MessageFileChanges: React.FC<MessageFileChangesProps> = ({
     return null;
   }
 
+  const headerExtra =
+    startedAt !== undefined || durationMs !== undefined ? (
+      <StepTimingBadge
+        startedAt={startedAt}
+        completedAt={completedAt}
+        durationMs={durationMs}
+        isRunning={isRunning}
+        mode='point'
+        testId='file-changes-timing'
+      />
+    ) : undefined;
+
   return (
     <FileChangesPanel
       title={t('messages.fileChangesCount', { count: fileChanges.length })}
       files={fileChanges}
       onFileClick={handleFileClick}
       onDiffClick={handleDiffClick}
+      headerExtra={headerExtra}
       className={className}
     />
   );

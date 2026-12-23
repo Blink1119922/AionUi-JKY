@@ -9,7 +9,7 @@ use aionui_ai_agent::{
     RuntimeTokenService, WorkerTaskManagerImpl, build_agent_factory,
 };
 use aionui_auth::{CookieConfig, JwtService, QrTokenStore, resolve_encryption_secret, resolve_jwt_secret};
-use aionui_common::OnConversationDelete;
+use aionui_common::{AgentKillReason, OnConversationDelete};
 use aionui_conversation::{ConversationService, runtime_state::ConversationRuntimeStateService};
 use aionui_db::{
     Database, IAcpSessionRepository, IAgentMetadataRepository, IConversationRepository, IMcpServerRepository,
@@ -59,8 +59,7 @@ pub struct AppServices {
     pub user_order_store: Arc<dyn IUserOrderStore>,
     /// Same instance as `worker_task_manager`, exposed through the
     /// `OnConversationDelete` trait so `ConversationService::with_delete_hook`
-    /// can wire it up. Optional because tests construct `AppServices` with a
-    /// mock `worker_task_manager` that does not implement the trait.
+    /// can wire it up.
     pub task_manager_delete_hook: Option<Arc<dyn OnConversationDelete>>,
     pub agent_registry: Arc<AgentRegistry>,
     pub conversation_repo: Arc<dyn IConversationRepository>,
@@ -70,6 +69,7 @@ pub struct AppServices {
     /// by `jwt_service`, so signing can rotate without changing the key.
     pub encryption_secret_raw: String,
     pub data_dir: PathBuf,
+    pub instance_guard_held: bool,
     pub dump_prompts: bool,
     pub work_dir: PathBuf,
     /// When `true`, skip JWT authentication and use a fixed default user.
@@ -87,6 +87,21 @@ pub struct AppServices {
     runtime_base_url: String,
     /// Shared with the Antigravity hook endpoint so it can authenticate callbacks.
     pub(crate) antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
+    /// Shared subprocess spawner so cold-start `ConversationService` and
+    /// `TeamCapabilityResolver` run the same Antigravity transport probe as
+    /// `factory::antigravity` (`R5`).
+    pub(crate) session_spawner: Arc<dyn aionui_process::Spawner>,
+}
+
+struct WorkerDeleteHook(Arc<dyn IWorkerTaskManager>);
+
+#[async_trait::async_trait]
+impl OnConversationDelete for WorkerDeleteHook {
+    async fn on_conversation_deleted(&self, _user_id: &str, conversation_id: &str) {
+        self.0
+            .kill_and_wait(conversation_id, Some(AgentKillReason::ConversationDeleted))
+            .await;
+    }
 }
 
 /// ELECTRON-3T0 decision: must startup be refused because a fresh signing
@@ -110,6 +125,11 @@ fn must_refuse_startup_on_unreadable_system_user(
 }
 
 impl AppServices {
+    pub fn start_model_refresh(&self) {
+        self.agent_registry
+            .start_model_refresh(self.session_spawner.clone(), &self.data_dir);
+    }
+
     pub(crate) fn backend_binary_path(&self) -> Arc<PathBuf> {
         self.backend_binary_path.clone()
     }
@@ -118,10 +138,13 @@ impl AppServices {
     ///
     /// Primarily used by tests to inject mock implementations.
     pub fn with_worker_task_manager(mut self, wtm: Arc<dyn IWorkerTaskManager>) -> Self {
+        self.task_manager_delete_hook = Some(Arc::new(WorkerDeleteHook(wtm.clone())));
         self.worker_task_manager = wtm;
         self.conversation_service = build_conversation_service(ConversationServiceDeps {
             database: &self.database,
             work_dir: self.work_dir.clone(),
+            data_dir: self.data_dir.clone(),
+            local_mode: self.identity_mode.is_local(),
             event_bus: self.event_bus.clone(),
             skill_paths: self.skill_paths.clone(),
             skill_repo: self.skill_repo.clone(),
@@ -134,7 +157,16 @@ impl AppServices {
             runtime_token_service: self.runtime_token_service.clone(),
             project_service: self.project_service.clone(),
             user_order_store: self.user_order_store.clone(),
+            session_spawner: self.session_spawner.clone(),
         });
+        self
+    }
+
+    /// Use one process spawner for conversation and team transport probes.
+    /// Integration tests inject their isolated backend probe here.
+    pub fn with_session_spawner(mut self, spawner: Arc<dyn aionui_process::Spawner>) -> Self {
+        self.session_spawner = spawner.clone();
+        self.conversation_service = self.conversation_service.with_session_spawner(spawner);
         self
     }
 
@@ -273,7 +305,7 @@ impl AppServices {
         let acp_agent_service = AcpSessionSyncService::new(acp_session_repo.clone());
 
         let conversation_repo: Arc<dyn IConversationRepository> =
-            Arc::new(SqliteConversationRepository::new(database.pool().clone()));
+            Arc::new(SqliteConversationRepository::new(database.pool().clone()).with_write_gate(database.write_gate()));
         let skill_repo: Arc<dyn ISkillRepository> = Arc::new(SqliteSkillRepository::new(database.pool().clone()));
 
         // Project-bind service (side branch). temp_root mirrors the existing
@@ -358,7 +390,9 @@ impl AppServices {
             machine_id,
         ));
 
+        let runtime_token_service = Arc::new(RuntimeTokenService::new());
         let factory = build_agent_factory(AgentFactoryDeps {
+            team_seats: runtime_token_service.team_seats(),
             skill_manager: AcpSkillManager::new_with_repo(skill_paths.clone(), skill_repo.clone()),
             provider_repo,
             encryption_key,
@@ -369,7 +403,8 @@ impl AppServices {
             broadcaster: event_bus.clone(),
             backend_binary_path: backend_binary_path.clone(),
             mcp_server_repo: Some(mcp_server_repo),
-            session_spawner,
+            conversation_repo: Some(conversation_repo.clone()),
+            session_spawner: session_spawner.clone(),
             // agy cannot prompt for tool permission in headless mode, so AionUi
             // registers itself as its PreToolUse hook; the hook process calls
             // back here to raise the user's permission card.
@@ -381,7 +416,6 @@ impl AppServices {
         // that get written to `agent_metadata` will show up after the
         // relevant service calls `AgentRegistry::hydrate`.
         let active_lease_registry = Arc::new(ActiveLeaseRegistry::new());
-        let runtime_token_service = Arc::new(RuntimeTokenService::new());
         let task_manager_concrete = Arc::new(
             WorkerTaskManagerImpl::new_with_active_leases(factory, active_lease_registry.clone())
                 .with_runtime_token_service(runtime_token_service.clone()),
@@ -392,6 +426,8 @@ impl AppServices {
         let conversation_service = build_conversation_service(ConversationServiceDeps {
             database: &database,
             work_dir: work_dir.clone(),
+            data_dir: data_dir.clone(),
+            local_mode: local,
             event_bus: event_bus.clone(),
             skill_paths: skill_paths.clone(),
             skill_repo: skill_repo.clone(),
@@ -404,6 +440,7 @@ impl AppServices {
             runtime_token_service: runtime_token_service.clone(),
             project_service: project_service.clone(),
             user_order_store: user_order_store.clone(),
+            session_spawner: session_spawner.clone(),
         });
 
         let session_message_queue = Arc::new(DeliveryQueue::new(Arc::new(SystemClock)));
@@ -425,6 +462,7 @@ impl AppServices {
             .with_turn_cancelled_hook(Arc::new(QueueClearingCancelHook::new(session_message_queue.clone())));
 
         Ok(Self {
+            instance_guard_held: false,
             database,
             jwt_service: Arc::new(JwtService::new(secret.clone())),
             antigravity_hook_tokens,
@@ -460,6 +498,7 @@ impl AppServices {
             backend_binary_path,
             runtime_helper_bin,
             runtime_base_url,
+            session_spawner,
         })
     }
 }
@@ -467,6 +506,8 @@ impl AppServices {
 struct ConversationServiceDeps<'a> {
     database: &'a Database,
     work_dir: PathBuf,
+    data_dir: PathBuf,
+    local_mode: bool,
     event_bus: Arc<BroadcastEventBus>,
     skill_paths: Arc<aionui_extension::SkillPaths>,
     skill_repo: Arc<dyn ISkillRepository>,
@@ -482,6 +523,7 @@ struct ConversationServiceDeps<'a> {
     /// conversation cascades away its `user_order` rows (sidebar design §4.3,
     /// path 1).
     user_order_store: Arc<dyn IUserOrderStore>,
+    session_spawner: Arc<dyn aionui_process::Spawner>,
 }
 
 fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> ConversationService {
@@ -498,9 +540,12 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
         Arc::new(SqliteAgentMetadataRepository::new(deps.database.pool().clone())),
         Arc::new(SqliteAcpSessionRepository::new(deps.database.pool().clone())),
     )
+    .with_data_dir(deps.data_dir)
+    .with_local_context_routes(deps.local_mode)
     .with_runtime_state(deps.conversation_runtime_state)
     .with_runtime_helper_context(deps.runtime_helper_bin, deps.runtime_base_url)
-    .with_runtime_token_service(deps.runtime_token_service);
+    .with_runtime_token_service(deps.runtime_token_service)
+    .with_session_spawner(deps.session_spawner);
     service.with_mcp_server_repo(Arc::new(SqliteMcpServerRepository::new(deps.database.pool().clone())));
     service.with_assistant_definition_repo(Arc::new(SqliteAssistantDefinitionRepository::new(
         deps.database.pool().clone(),

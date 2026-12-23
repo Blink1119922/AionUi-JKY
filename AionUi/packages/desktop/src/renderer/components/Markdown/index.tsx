@@ -20,12 +20,45 @@ import React, { useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { convertLatexDelimiters } from '@renderer/utils/chat/latexDelimiters';
 import LocalImageView from '@renderer/components/media/LocalImageView';
+import { findNavigationLinks, parseNavigationLink } from '@renderer/utils/deepLink';
+import { NavigationLink } from './NavigationLink';
 import CodeBlock from './CodeBlock';
 import LocalFileLink from './LocalFileLink';
 import ShadowView from './ShadowView';
 import { MARKDOWN_REMARK_PLUGINS, MarkdownTable, MarkdownTd } from './markdownComponents';
 import { resolveLocalFileLinkPath, resolveLocalFileLinkReference } from './markdownUtils';
 import type { LocalFileLinkReference } from './markdownUtils';
+
+// Link bare protocol URLs after Markdown parsing so code, math and existing links stay intact.
+type HtmlRoot = Parameters<ReturnType<typeof rehypeKatex>>[0];
+function rehypeNavigationLinks() {
+  return function visit(parent: HtmlRoot | Extract<HtmlRoot['children'][number], { type: 'element' }>) {
+    for (let i = 0; i < parent.children.length; i++) {
+      const node = parent.children[i];
+      if (node.type === 'element' && !['a', 'code', 'pre', 'math'].includes(node.tagName)) visit(node);
+      if (node.type !== 'text' || !node.value.includes('aionui://')) continue;
+      const links = findNavigationLinks(node.value);
+      if (!links.length) continue;
+      const parts: typeof parent.children = [];
+      let offset = 0;
+      for (const link of links) {
+        parts.push(
+          { type: 'text', value: node.value.slice(offset, link.start) },
+          {
+            type: 'element',
+            tagName: 'a',
+            properties: { href: link.url },
+            children: [{ type: 'text', value: link.label }],
+          }
+        );
+        offset = link.end;
+      }
+      parts.push({ type: 'text', value: node.value.slice(offset) });
+      parent.children.splice(i, 1, ...parts);
+      i += parts.length - 1;
+    }
+  };
+}
 
 const isLocalFilePath = (src: string): boolean => {
   if (src.startsWith('http://') || src.startsWith('https://')) return false;
@@ -51,9 +84,16 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
 
     const normalizedChildren = useMemo(() => {
       if (typeof childrenProp === 'string') {
-        let text = childrenProp.replace(/file:\/\//g, '');
-        text = convertLatexDelimiters(text);
-        return text;
+        const text = childrenProp.replace(/file:\/\//g, '');
+        // Escaped brackets in titles are Markdown punctuation, even across adjacent links.
+        let result = '',
+          cursor = 0;
+        for (const { start, end } of findNavigationLinks(text, window.location.href)) {
+          if (text[start] !== '[') continue;
+          result += convertLatexDelimiters(text.slice(cursor, start)) + text.slice(start, end);
+          cursor = end;
+        }
+        return result + convertLatexDelimiters(text.slice(cursor));
       }
       return childrenProp;
     }, [childrenProp]);
@@ -99,6 +139,9 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
         a: ({ node: _node, ...rest }: Record<string, unknown>) => {
           const anchorProps = rest as React.AnchorHTMLAttributes<HTMLAnchorElement>;
           const rawHref = typeof anchorProps.href === 'string' ? anchorProps.href : '';
+          if (!rawHref) return <span>{anchorProps.children}</span>;
+          const target = parseNavigationLink(rawHref, window.location.href);
+          if (target) return <NavigationLink route={target.route}>{anchorProps.children}</NavigationLink>;
           const localFileReference = resolveLocalFileLinkReference(rawHref);
           if (localFileReference) {
             return (
@@ -125,7 +168,10 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
       [codeStyle, hiddenCodeCopyButton, handleLinkClick, onLocalFileLink]
     );
 
-    const rehypePlugins = useMemo(() => (allowHtml ? [rehypeRaw, rehypeKatex] : [rehypeKatex]), [allowHtml]);
+    const rehypePlugins = useMemo(
+      () => (allowHtml ? [rehypeRaw, rehypeNavigationLinks, rehypeKatex] : [rehypeNavigationLinks, rehypeKatex]),
+      [allowHtml]
+    );
 
     return (
       <div className={classNames('relative w-full', className)}>
@@ -135,7 +181,10 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
               remarkPlugins={MARKDOWN_REMARK_PLUGINS}
               rehypePlugins={rehypePlugins}
               components={components}
-              urlTransform={(url) => (resolveLocalFileLinkPath(url) ? url : defaultUrlTransform(url))}
+              urlTransform={(url, key) => {
+                if (/^aionui:/i.test(url)) return key === 'href' && parseNavigationLink(url) ? url : '';
+                return resolveLocalFileLinkPath(url) ? url : defaultUrlTransform(url);
+              }}
             >
               {normalizedChildren}
             </ReactMarkdown>

@@ -1,0 +1,181 @@
+{
+  "title": "背景任務",
+  "description": "獨立於 AI 排程任務，集中監控電腦上的背景維運、同步與常駐守護任務，並支援排障與動態管理。",
+  "addTask": "新增背景任務",
+  "resetSeed": "恢復預設項目",
+  "overallStatus": "整體健康狀態",
+  "stale": "資料待重新整理",
+  "lastUpdated": "更新於 {{time}}",
+  "autoRefresh": "自動重新整理",
+  "autoRefreshOff": "關閉",
+  "everyMinutes": "每 {{minutes}} 分鐘",
+  "refreshing": "重新整理中...",
+  "loading": "正在讀取背景任務狀態...",
+  "lastRun": "上次執行",
+  "nextRun": "下次排程",
+  "emptyTasks": "尚未設定任何背景任務。",
+  "emptyFiltered": "目前的狀態篩選條件下沒有符合的背景任務。",
+  "readOnlyMonitor": "僅監控（未綁定控制動作）",
+  "readOnlyOnDemand": "按需唯讀監控（不提供一鍵啟停）",
+  "readOnlyTooltip": "此任務預設僅提供健康監控與排障，未開放一鍵啟停以避免誤觸。",
+  "filters": {
+    "all": "全部"
+  },
+  "levels": {
+    "red": "異常",
+    "yellow": "需關注",
+    "green": "正常",
+    "inactive": "未啟用"
+  },
+  "modes": {
+    "scheduled": "排程",
+    "resident": "常駐",
+    "onDemand": "按需"
+  },
+  "sider": {
+    "countRed": "{{count}} 項異常",
+    "countYellow": "{{count}} 項需關注",
+    "countGreen": "{{count}} 項正常",
+    "countInactive": "{{count}} 項未啟用",
+    "allHealthy": "所有啟用中的背景任務皆運作正常。",
+    "allInactive": "目前沒有啟用中的背景任務。",
+    "loadFailed": "讀取背景任務狀態失敗。",
+    "clickToView": "點擊開啟背景任務監控中心。"
+  },
+  "actions": {
+    "runNow": "立即執行",
+    "pause": "暫停",
+    "resume": "啟用",
+    "edit": "編輯",
+    "detailAndTroubleshoot": "詳情與排障",
+    "actionSuccess": "「{{task}}」已完成「{{action}}」。"
+  },
+  "confirmModal": {
+    "title": "操作風險確認",
+    "subtitle": "對「{{task}}」執行「{{action}}」前，請先確認以下影響說明：",
+    "confirmAction": "確認{{action}}",
+    "defaultWarning": "此操作可能會影響正在執行的背景任務，確定要繼續嗎？",
+    "currentState": "目前狀態"
+  },
+  "deleteModal": {
+    "title": "刪除背景任務",
+    "content": "確定要從註冊表移除「{{name}}」（{{id}}）嗎？此操作僅移除監控項目。",
+    "success": "已刪除背景任務「{{name}}」。",
+    "failed": "刪除背景任務失敗。"
+  },
+  "resetSeedModal": {
+    "title": "恢復預設項目",
+    "content": "將補齊缺少的預設背景任務，您自訂的新增任務會完整保留。",
+    "success": "已恢復預設背景任務。",
+    "failed": "恢復預設項目失敗。"
+  },
+  "detail": {
+    "title": "背景任務詳情",
+    "troubleshoot": "帶上下文排障",
+    "copyDiagnostic": "複製診斷摘要",
+    "copySuccess": "已複製脫敏診斷摘要。",
+    "copyFailed": "複製診斷摘要失敗。",
+    "loadFailed": "讀取任務詳情失敗。",
+    "alerts": "告警原因",
+    "noAlerts": "目前沒有告警。",
+    "probes": "探針檢查結果",
+    "scheduledTasks": "排程任務快照",
+    "recentRuns": "近期動作紀錄",
+    "noRuns": "尚無近期控制動作紀錄。",
+    "rawDetails": "詳細診斷資料",
+    "spec": "任務設定規格",
+    "emptySection": "尚無資料。",
+    "exitCode": "上次結果碼",
+    "runSuccess": "成功",
+    "runFailed": "失敗",
+    "runStarted": "進行中"
+  },
+  "diagnostic": {
+    "heading": "背景任務診斷摘要",
+    "taskId": "任務 ID",
+    "level": "健康等級",
+    "status": "目前狀態",
+    "mode": "執行模式",
+    "summary": "核心摘要",
+    "troubleshootIntro": "請依據以下已脫敏的背景任務狀態快照，協助我排查異常原因：",
+    "troubleshootFooter": "請先分析可能的根本原因，並提供安全的檢查與修復步驟。"
+  },
+  "editor": {
+    "createTitle": "新增背景任務",
+    "editTitle": "編輯背景任務",
+    "formMode": "表單精靈",
+    "jsonMode": "進階 JSON",
+    "formatJson": "格式化 JSON",
+    "jsonHint": "可直接編輯完整 BackgroundTaskSpec JSON（必填：id、name、probes）。",
+    "probeSection": "主要健康探針",
+    "extraProbesNotice": "此任務另包含 {{count}} 個探針並將自動保留，如需編輯請切換至進階 JSON。",
+    "actionsSection": "控制動作（選填）",
+    "createSuccess": "已新增背景任務「{{name}}」。",
+    "updateSuccess": "已更新背景任務「{{name}}」。",
+    "saveFailed": "儲存背景任務失敗。",
+    "fields": {
+      "id": "任務 ID",
+      "name": "任務名稱",
+      "description": "描述（選填）",
+      "mode": "執行模式",
+      "enabled": "啟用",
+      "program": "執行程式",
+      "args": "參數清單（每行一項）",
+      "cwd": "工作目錄（選填）",
+      "timeoutMs": "逾時時間（毫秒）",
+      "scheduledTasks": "排程任務路徑（每行一項）",
+      "folder": "排程資料夾（選填）",
+      "namePrefix": "名稱前綴（選填）",
+      "cronJobId": "Cron 任務 ID（選填）",
+      "cronNameContains": "名稱關鍵字",
+      "filePath": "檔案或目錄路徑",
+      "maxAgeMinutes": "最大允許間隔（分鐘）",
+      "reportSource": "共用報告來源",
+      "reportSelectId": "報告項目 ID"
+    },
+    "placeholders": {
+      "name": "例如：夜間備份檢查",
+      "description": "簡述此背景任務監控的對象",
+      "confirmWarning": "選填：執行動作前顯示的確認警示"
+    },
+    "probeKinds": {
+      "command": "自訂指令（JSON）",
+      "scheduledTask": "Windows 排程任務",
+      "aionuiCron": "AionUi 排程任務",
+      "fileFreshness": "檔案新鮮度",
+      "reportSelect": "共用報告選取"
+    },
+    "actionKinds": {
+      "none": "未綁定",
+      "scheduledTask": "Windows 排程任務",
+      "aionuiCron": "AionUi 排程任務",
+      "command": "自訂指令"
+    },
+    "errors": {
+      "invalidJson": "JSON 格式無效，請檢查括號、引號與逗號。",
+      "invalidObject": "任務規格必須為 JSON 物件。",
+      "missingId": "請填寫任務 ID。",
+      "missingName": "請填寫任務名稱。",
+      "missingProbes": "至少需要一個健康探針。",
+      "missingProgram": "請填寫探針執行程式。",
+      "missingFilePath": "檔案新鮮度探針必須填寫路徑。",
+      "missingReportSelect": "請同時填寫報告來源與選取 ID。",
+      "missingScheduledTarget": "請填寫任務路徑、資料夾或名稱前綴。",
+      "missingCronTarget": "請填寫 Cron 任務 ID 或名稱關鍵字。",
+      "missingActionProgram": "自訂指令動作必須填寫程式路徑。"
+    },
+    "commandCliHint": "如需註冊自訂指令（command）探針或動作，請於本機終端執行離線 CLI：",
+    "existingCommandReadOnly": "既有自訂指令設定在介面中維持唯讀不變，您仍可安全修改名稱與基礎資訊。",
+    "reloadLatest": "重新載入最新設定"
+  },
+  "errors": {
+    "alreadyRunning": "此任務目前正在執行中，請稍候。",
+    "actionNotBound": "此任務未綁定該控制動作。",
+    "isolatedForbidden": "隔離測試環境下禁止控制主機背景任務。",
+    "revisionConflict": "任務註冊表已在別處更新，請重新整理後再試。",
+    "actionFailed": "執行控制動作失敗。",
+    "loadFailed": "無法讀取背景任務狀態。",
+    "refreshFailedCached": "重新整理失敗，目前顯示上次快取的狀態。",
+    "commandRequiresLocalCli": "自訂指令（command）類型任務須透過本機離線 CLI 註冊：aioncore config background-tasks add --spec <file.json>"
+  }
+}

@@ -1,4 +1,6 @@
 {
+  "notFound": "Équipe introuvable ou accès refusé.",
+  "loadError": "Impossible de charger l’équipe.",
   "sider": {
     "title": "Équipes",
     "createTeam": "Nouvelle équipe",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Équipe supprimée",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Tout marquer comme consulté",
+    "unreadCompleted": "Terminé, non consulté",
+    "unreadFailed": "Échec, non consulté",
+    "unreadCancelled": "Interrompu, non consulté"
   },
   "newAgent": "Nouvel agent",
   "noMessages": "Aucun message pour l'instant.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Membres sélectionnés {{count}}",
     "leaderLegend": "= Chef",
     "membersHelper": "Choisissez les membres et désignez un chef. Le même assistant peut être sélectionné plusieurs fois.",
-    "memberHint": "Aucun assistant adapté comme membre ? Après la création, laissez le chef créer des membres temporaires dans la discussion."
+    "memberHint": "Aucun assistant adapté comme membre ? Après la création, laissez le chef créer des membres temporaires dans la discussion.",
+    "driverLabel": "Pilote",
+    "modelLabel": "Modèle",
+    "modelAuto": "Automatique (par défaut)",
+    "driverAssistantDefault": "Par défaut de l’assistant ({{driver}})",
+    "driverAssistantDefaultPlain": "Par défaut de l’assistant"
   },
   "removeAgent": {
     "confirmTitle": "Retirer un membre de l'équipe",
@@ -99,7 +110,8 @@
     "noSearchResults": "Aucun résultat trouvé",
     "tellLeaderHint": "Pas de bon candidat ? Vous pouvez aussi demander au chef de s'en charger.",
     "tellLeaderCta": "Dire au chef →",
-    "tellLeaderPrefill": "Aide-moi à ajouter à l'équipe un membre doué pour ___"
+    "tellLeaderPrefill": "Aide-moi à ajouter à l'équipe un membre doué pour ___",
+    "confirmAdd": "Ajouter à l'équipe"
   },
   "reorderMember": "Faites glisser pour réorganiser le membre",
   "interruptAndSend": "Interrompre et envoyer",
@@ -124,15 +136,23 @@
       "confirmContent": "La session actuelle de l’agent sera arrêtée et une nouvelle session backend sera créée avec le prochain message. L’historique, les tâches, les fichiers, le modèle et les réglages du membre seront conservés, mais l’agent perdra le contexte de raisonnement de la session précédente.",
       "confirm": "Démarrer un nouveau contexte",
       "success": "Un nouveau contexte a été démarré pour {{memberName}}.",
+      "dormantSuccess": "Contexte précédent effacé pour {{memberName}}. Un nouveau contexte démarrera au prochain réveil.",
       "partialSuccess": "Le contexte de {{memberName}} a été réinitialisé, mais l’agent n’a pas redémarré. Utilisez « Réessayer le démarrage ».",
       "notApplied": "Impossible de démarrer un nouveau contexte. Le contexte actuel a été conservé.",
-      "failed": "Impossible de démarrer un nouveau contexte. Veuillez réessayer."
-    }
+      "failed": "Impossible de démarrer un nouveau contexte. Veuillez réessayer.",
+      "leaderConfirmTitle": "Démarrer un nouveau contexte pour le chef {{memberName}} ?",
+      "leaderConfirmContent": "Ouvre une nouvelle connexion de contexte pour le chef d’équipe. L’historique, les tâches, les réglages des membres, le modèle choisi et l’espace de travail sont conservés, mais la mémoire de raisonnement précédente est effacée."
+    },
+    "leaderResetTitle": "Démarrer un nouveau contexte pour le chef",
+    "leaderResetTooltip": "Démarrer un nouveau contexte pour le chef d’équipe (conserve l’historique, les tâches et les réglages)",
+    "leaderUnsupportedTooltip": "Le démarrage d’un nouveau contexte n’est pas pris en charge pour ce chef d’équipe (chefs Antigravity, Codex et Claude uniquement)."
   },
   "systemNotice": {
     "sender": "Équipe",
     "contextResetSuccess": "Un nouveau contexte a été démarré pour {{memberName}}.",
-    "contextResetRuntimeFailed": "Le contexte de {{memberName}} a été réinitialisé, mais l’agent n’a pas redémarré."
+    "contextResetDormant": "Contexte précédent de {{memberName}} effacé silencieusement (en veille ; nouveau contexte au prochain réveil).",
+    "contextResetRuntimeFailed": "Le contexte de {{memberName}} a été réinitialisé, mais l’agent n’a pas redémarré.",
+    "contextResetAutoIdle": "Contexte précédent de {{memberName}} effacé automatiquement à {{time}} après {{hours}} h d'inactivité (en veille ; repartira à neuf au prochain réveil)."
   },
   "view": {
     "label": "Vue",
@@ -151,7 +171,9 @@
     "unknownError": "n'a pas pu démarrer",
     "memberFailedHint": "Changez son modèle ci-dessus, ou retirez-le de la barre en haut, puis réessayez.",
     "leaderFailedHint": "Changez son modèle ci-dessus, puis réessayez.",
-    "retry": "Réessayer"
+    "retry": "Réessayer",
+    "deputyFailedTitle": "Le chef adjoint {{name}} n'a pas pu démarrer",
+    "deputySuffix": " (Adjoint)"
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "Message",
       "idle_notification": "Notif. d’inactivité",
       "shutdown_request": "Demande d’arrêt"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Module précédent « {{subject}} » terminé. Démarrez un nouveau contexte avant de prendre en charge le module suivant.",
+    "awaitingResetGeneric": "La tâche du module précédent est terminée. Démarrez un nouveau contexte avant de prendre en charge le module suivant.",
+    "startNewContext": "Démarrer un nouveau contexte",
+    "tabAwaitingResetTooltip": "Module précédent terminé — nouveau contexte recommandé",
+    "compactionYellowBanner": "Le compactage du contexte s'est déclenché {{count}} fois. Concentrez-vous sur la finalisation et l'intégration du module actuel, puis démarrez un nouveau contexte après clôture (la collaboration en cours ne sera pas interrompue).",
+    "tabCompactionYellowTooltip": "Compacté {{count}} fois — terminez le module actuel puis démarrez un nouveau contexte après clôture",
+    "compactionYellowBannerDeputy": "Le compactage du contexte s'est déclenché {{count}} fois (le chef d'équipe adjoint ne réinitialise pas automatiquement son contexte après chaque module). Enregistrez un document de passation en fin de vague actuelle, puis démarrez un nouveau contexte.",
+    "tabCompactionYellowTooltipDeputy": "Compacté {{count}} fois — enregistrez un document de passation en fin de vague actuelle, puis démarrez un nouveau contexte",
+    "compactionYellowBannerLeader": "Le compactage du contexte s'est déclenché {{count}} fois. Enregistrez un document de passation à une limite d'étape, puis démarrez un nouveau contexte.",
+    "tabCompactionYellowTooltipLeader": "Compacté {{count}} fois — enregistrez un document de passation à une limite d'étape, puis démarrez un nouveau contexte",
+    "autoResetBlockedMissingPath": "Marqueur de passation détecté sans chemin de fichier .md valide ; le contexte actuel a été conservé. Indiquez le chemin pour démarrer un nouveau contexte.",
+    "autoResetBlockedAmbiguousPaths": "Plusieurs chemins de passation contradictoires ont été détectés ; le contexte actuel a été conservé. Confirmez le chemin pour démarrer un nouveau contexte.",
+    "autoResetBlockedUnreadableFile": "Le fichier de passation indiqué est introuvable ou illisible ; le contexte actuel a été conservé. Vérifiez le chemin pour démarrer un nouveau contexte.",
+    "autoResetBlockedAction": "Définir la passation et démarrer un nouveau contexte",
+    "leaderAutoIdleResetBanner": "Nouveau contexte démarré automatiquement à {{time}} après {{hours}} h d'inactivité"
+  },
+  "driver": {
+    "customRuleBadge": "Règle"
+  },
+  "switchDriver": {
+    "actionTitle": "Changer de pilote…",
+    "actionDescription": "Changer de pilote sur place en conservant le poste et l'historique.",
+    "unsupportedTooltip": "Le changement sur place est pris en charge uniquement pour Codex, Antigravity et Claude.",
+    "modalTitle": "Changer le pilote de {{memberName}}",
+    "preservedHint": "Conservé : identité du poste, attribution des tâches et tout l'historique visible.",
+    "freshSessionHint": "Nouveau : le pilote cible ouvre une nouvelle session de modèle. Indiquez éventuellement un fichier handoff ci-dessous.",
+    "targetDriverLabel": "Pilote cible",
+    "currentDriverLabel": "Actuel : {{driver}}",
+    "currentBadge": "Actuel",
+    "handoffLabel": "Chemin du fichier handoff (optionnel)",
+    "handoffPlaceholder": "ex. .scratch/handoff.md",
+    "handoffHint": "Fichier Markdown de passation optionnel dans le workspace pour le premier tour.",
+    "confirm": "Changer de pilote",
+    "interruptAndSwitch": "Interrompre le tour et changer",
+    "busyConfirmMessage": "Ce poste exécute actuellement un tour. Interrompre le tour en cours et changer maintenant ?",
+    "rolledBackMessage": "Échec du changement de pilote : retour automatique sur {{driver}}. Historique et tâches intacts.",
+    "unsupportedMessage": "Le changement sur place est indisponible pour ce pilote.",
+    "failedMessage": "Échec du changement de pilote. Vérifiez la configuration et réessayez.",
+    "unchangedNotice": "{{memberName}} utilise déjà {{driver}}.",
+    "switchedNotice": "{{memberName}} a basculé sur place de {{fromDriver}} vers {{toDriver}}.",
+    "switchedWithConflictsNotice": "{{memberName}} basculé de {{fromDriver}} vers {{toDriver}}. Conflits de revue : {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "Appliquer les dernières règles",
+    "applyLatestShort": "Appliquer règles",
+    "applyDescription": "Appliquer les dernières règles au tour suivant sans réinitialiser le contexte.",
+    "staleMenuDescription": "Les règles ont été mises à jour. Appliquer sans réinitialiser le contexte.",
+    "staleTooltip": "Règles mises à jour disponibles",
+    "pendingDeliveryDescription": "Les dernières règles sont en attente pour le tour suivant.",
+    "syncAll": "Synchroniser les règles de l'équipe",
+    "syncAllTooltip": "Appliquer les dernières règles à tous les postes sans interrompre le contexte.",
+    "slotApplied": "Dernières règles appliquées à {{memberName}} (effet au tour suivant).",
+    "slotUnchanged": "{{memberName}} utilise déjà les dernières règles.",
+    "slotSkippedNoAssistant": "{{memberName}} ignoré : aucun assistant associé.",
+    "slotSkippedAssistantDeleted": "{{memberName}} ignoré : l'assistant associé a été supprimé.",
+    "teamSummary": "Règles synchronisées : {{applied}} appliquée(s) (prochain tour), {{unchanged}} inchangée(s), {{skipped}} ignorée(s).",
+    "applyFailed": "Échec de l'application des dernières règles."
+  },
+  "deputy": {
+    "badge": "Adjoint",
+    "badgeShort": "A",
+    "badgeTooltip": "Chef d'équipe adjoint",
+    "setAction": "Définir comme adjoint",
+    "setDescription": "Coordonne les tâches quotidiennes et rend compte des jalons clés au chef d'équipe.",
+    "unsetAction": "Retirer le rôle d'adjoint",
+    "unsetDescription": "Redevient équipier standard ; les comptes-rendus quotidiens reviennent au chef d'équipe.",
+    "replaceConfirmTitle": "Changer de chef d'équipe adjoint",
+    "replaceConfirmContent": "{{currentName}} est actuellement adjoint. Passer le rôle d'adjoint à {{nextName}} ? {{currentName}} redeviendra équipier standard.",
+    "replaceConfirmOk": "Confirmer le changement",
+    "setSuccess": "{{memberName}} a été défini comme adjoint.",
+    "replaceSuccess": "Le rôle d'adjoint a été transféré à {{memberName}} ({{previousName}} redevient équipier standard).",
+    "unsetSuccess": "Le rôle d'adjoint a été retiré à {{memberName}}.",
+    "errorAwaitingReset": "{{memberName}} attend un nouveau contexte après avoir terminé un module. Démarrez un nouveau contexte avant de le définir comme adjoint.",
+    "errorTargetInvalid": "Ce membre ne peut pas être défini comme adjoint (chef d'équipe, introuvable ou en cours de suppression).",
+    "errorFailed": "Impossible de mettre à jour le rôle d'adjoint. Veuillez réessayer."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Paramètres de réinitialisation auto de l'équipe",
+    "menuDescription": "Configurer la réinitialisation automatique par inactivité pour le leader de cette équipe.",
+    "modalTitle": "Paramètres de réinitialisation auto du leader",
+    "modalHint": "Efface silencieusement uniquement le contexte précédent du leader en veille (zéro jeton LLM) lorsque toute l'équipe est inactive et sans message non lu. L'historique et les tâches sont conservés.",
+    "unsupportedNotice": "Ce pilote de leader (Aion CLI ou pilote non pris en charge) ne prend pas en charge la réinitialisation automatique par inactivité. Seuls les leaders Antigravity, Codex et Claude sont pris en charge.",
+    "modeLabel": "Mode de politique",
+    "modeInherit": "Hériter du paramètre global",
+    "modeInheritDesc": "Suit la politique par défaut définie dans les Paramètres système.",
+    "globalEnabledSummary": "Global : Activé · {{hours}} h",
+    "globalDisabledSummary": "Global : Désactivé",
+    "modeDisabled": "Désactiver pour cette équipe",
+    "modeDisabledDesc": "Ne jamais effacer automatiquement le contexte de ce leader en cas d'inactivité.",
+    "modeCustom": "Personnalisé pour cette équipe",
+    "modeCustomDesc": "Activer la réinitialisation automatique avec un seuil d'heures et une protection de tâches personnalisés.",
+    "idleHours": "Seuil d'inactivité",
+    "idleHoursHint": "Entier entre 1 et 720 heures.",
+    "hoursSuffix": "h",
+    "requireNoActiveTasks": "Réinitialiser uniquement sans tâche active",
+    "requireNoActiveTasksDesc": "Ignorer la réinitialisation automatique tant que le tableau contient des tâches en attente ou en cours.",
+    "save": "Enregistrer",
+    "saveSuccess": "Paramètres de réinitialisation automatique du leader enregistrés.",
+    "saveFailed": "Échec de l'enregistrement des paramètres de réinitialisation automatique.",
+    "loadFailed": "Échec du chargement des paramètres de réinitialisation automatique."
+  },
+  "notification": {
+    "runCompleted": "L'équipe a terminé sa tâche",
+    "runCompletedNamed": "« {{name}} » a terminé sa tâche",
+    "runFailed": "L'exécution de l'équipe a échoué",
+    "runFailedNamed": "L’exécution de « {{name}} » a échoué",
+    "runCancelled": "L'exécution de l'équipe a été interrompue",
+    "runCancelledNamed": "« {{name}} » a été interrompue"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Notifications inter-équipes",
+    "siderTooltip": "Notifications inter-équipes : {{unread}} non lus · {{pending}} en attente · {{failed}} échoués",
+    "siderTooltipStale": "Notifications inter-équipes (périmées) : {{unread}} non lus · {{pending}} en attente · {{failed}} échoués",
+    "siderStaleTooltip": "Échec de l’actualisation des notifications inter-équipes. Affichage du cache ; cliquer pour réessayer.",
+    "countUnread": "{{count}} non lus",
+    "countPending": "{{count}} en attente",
+    "countFailed": "{{count}} échoués",
+    "persisted": "Enregistré",
+    "markRead": "Marquer comme lu",
+    "markReadFailed": "Impossible de marquer la notification inter-équipes comme lue. Veuillez réessayer.",
+    "read": "Lu",
+    "unread": "Non lu",
+    "fromTeam": "De {{source}}",
+    "resource": "Ressource : {{resource}}",
+    "coordRef": "Journal #{{id}}",
+    "acceptedAt": "Accepté {{time}}",
+    "startedAt": "Réveillé {{time}}",
+    "readAt": "Lu {{time}}",
+    "staleBanner": "Échec de l’actualisation des notifications inter-équipes. Affichage des données en cache (périmées).",
+    "staleBannerWithCode": "Échec de l’actualisation des notifications inter-équipes ({{code}}). Affichage des données en cache (périmées).",
+    "staleTag": "Périmé",
+    "retry": "Réessayer",
+    "expand": "Déplier",
+    "collapse": "Replier",
+    "executionError": "Erreur d’exécution après réveil : {{detail}}",
+    "reason": {
+      "exception": "Dérogation",
+      "urgent": "Urgent"
+    },
+    "status": {
+      "queued_busy": "En attente · Équipe occupée",
+      "queued_dormant": "En attente · Équipe en veille",
+      "queued_resetting": "En attente · Réinitialisation du contexte",
+      "woken": "Réveillé",
+      "failed": "Échec de remise"
+    },
+    "errorCode": {
+      "TARGET_GONE": "L’équipe cible a été supprimée ou est indisponible",
+      "REVOKED": "L’autorisation de l’expéditeur a été révoquée",
+      "LEAD_CHANGED": "Le responsable de l’équipe cible a changé",
+      "REVIEW_BLOCKED": "Bloqué par la porte de revue",
+      "ATTACH_FAILED": "Impossible de joindre le responsable de l’équipe cible",
+      "DISPATCH_UNKNOWN": "Résultat d’envoi incertain ; vérification manuelle requise",
+      "STORE_UNAVAILABLE": "La boîte inter-équipes est temporairement indisponible",
+      "STORE_CORRUPT": "Les données de la boîte inter-équipes sont corrompues",
+      "NETWORK_ERROR": "Impossible de joindre le service backend",
+      "UNKNOWN": "Code d’erreur : {{code}}"
+    },
+    "notification": {
+      "pending": "Nouvelle notification inter-équipes en attente de remise",
+      "failed": "Échec de remise d’une notification inter-équipes"
     }
   }
 }

@@ -141,13 +141,15 @@ async fn send_action_response(
         match response.behavior {
             ActionBehavior::Edit => {
                 if let Some(ref edit_id) = response.edit_message_id {
-                    let _ = sender
-                        .edit_message(owner_user_id, plugin_id, chat_id, edit_id, outgoing)
-                        .await;
+                    crate::error::report_chat(
+                        sender
+                            .edit_message(owner_user_id, plugin_id, chat_id, edit_id, outgoing)
+                            .await,
+                    );
                 }
             }
             _ => {
-                let _ = sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await;
+                crate::error::report_chat(sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await);
             }
         }
     }
@@ -195,7 +197,7 @@ async fn handle_dispatched(
                 reply_to_message_id: None,
                 silent: None,
             };
-            let _ = sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await;
+            crate::error::report_chat(sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await);
             return;
         }
     };

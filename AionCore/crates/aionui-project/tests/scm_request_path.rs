@@ -699,7 +699,7 @@ async fn repositories_changed_stops_after_the_session_disconnects() {
     );
 }
 
-/// A folder whose directory basename is blank (literally named "   ") must not
+/// A folder whose directory basename is entirely whitespace must not
 /// yield a blank label. The derived `default_display_name` has to filter blanks
 /// the same way the scm seam does, or `display_name || default_display_name ||
 /// pe_id` renders whitespace. Reverting `build_folder_dto` to a non-trim filter
@@ -708,9 +708,12 @@ async fn repositories_changed_stops_after_the_session_disconnects() {
 async fn a_blank_basename_folder_does_not_become_a_blank_label() {
     let fx = fixture().await;
 
-    // A git repo whose own directory name is three spaces.
+    // Win32 trims trailing ASCII spaces from directory names. A non-breaking
+    // space is preserved by the filesystem and still trimmed by Rust.
+    let blank_name = if cfg!(windows) { "\u{a0}" } else { "   " };
+    assert!(blank_name.trim().is_empty());
     let base = tempfile::tempdir().expect("tempdir");
-    let blank_dir = base.path().join("   ");
+    let blank_dir = base.path().join(blank_name);
     std::fs::create_dir(&blank_dir).expect("mkdir blank");
     init_committed_repo(&blank_dir);
 

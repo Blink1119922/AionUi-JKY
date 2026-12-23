@@ -544,7 +544,11 @@
     "output": "输出",
     "thought": "思考",
     "cachedRead": "缓存读",
-    "cachedWrite": "缓存写"
+    "cachedWrite": "缓存写",
+    "estimatedHint": "基于本地上下文统计估算",
+    "compactionCount": "已自动压缩：{{count}} 次",
+    "teamNormalHint": "当前模块可继续闭环，临近上限会自动压缩",
+    "teamCompactionWarningHint": "已多次自动压缩，请聚焦当前模块完整收尾，结单后再换新上下文"
   },
   "skill_generator": {
     "title": "生成 Skill/规则",

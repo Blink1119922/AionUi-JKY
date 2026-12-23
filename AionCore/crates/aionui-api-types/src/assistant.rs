@@ -24,6 +24,65 @@ pub struct AssistantMcpBindingChanged {
 // Response + source enum
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DriverModelMode {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverProfileDto {
+    pub driver_id: String,
+    pub has_custom_rule: bool,
+    pub rule_content: String,
+    pub default_model_mode: DriverModelMode,
+    pub default_model_value: Option<String>,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantDriverProfiles {
+    pub assistant_id: String,
+    pub default_driver: String,
+    pub profiles: HashMap<String, DriverProfileDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateDriverProfileRequest {
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rule_content: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present_mode", skip_serializing_if = "Option::is_none")]
+    pub default_model_mode: Option<DriverModelMode>,
+    #[serde(
+        default,
+        deserialize_with = "present_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_model_value: Option<Option<String>>,
+}
+
+fn present_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DriverModelMode>, D::Error> {
+    DriverModelMode::deserialize(d).map(Some)
+}
+
+fn present_nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteDriverProfileResponse {
+    pub deleted: bool,
+}
+
 /// Origin of an assistant in the merged list.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

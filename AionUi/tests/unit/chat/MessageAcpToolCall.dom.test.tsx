@@ -5,9 +5,9 @@
  */
 
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { IMessageAcpToolCall } from '@/common/chat/chatLib';
+import { mergeAcpToolCallMessage, type IMessageAcpToolCall } from '@/common/chat/chatLib';
 import type { FileChangesPanelProps } from '@/renderer/components/base/FileChangesPanel';
 import MessageAcpToolCall from '@/renderer/pages/conversation/Messages/acp/MessageAcpToolCall';
 
@@ -28,7 +28,11 @@ vi.mock('@/renderer/utils/file/download', () => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string) => key,
+    t: (key: string, options?: { defaultValue?: string }) => {
+      if (key === 'common.unit.second_short') return 's';
+      if (key === 'common.unit.minute_short') return 'm';
+      return options?.defaultValue ?? key;
+    },
   }),
 }));
 
@@ -53,13 +57,15 @@ vi.mock('@renderer/components/Markdown', () => ({
 
 vi.mock('@/renderer/components/base/FileChangesPanel', () => ({
   __esModule: true,
-  default: ({ title, files }: FileChangesPanelProps) => (
+  default: ({ title, files, headerExtra }: FileChangesPanelProps) => (
     <div
       data-testid='file-changes-panel'
       data-title={title}
       data-insertions={files[0]?.insertions ?? 0}
       data-deletions={files[0]?.deletions ?? 0}
-    />
+    >
+      {headerExtra}
+    </div>
   ),
 }));
 
@@ -395,5 +401,124 @@ describe('MessageAcpToolCall image output', () => {
     );
 
     expect(screen.getByTestId('file-changes-panel')).toBeInTheDocument();
+  });
+
+  it('displays permanent second-level start time and duration in card and diff-only modes without fabricating 0s (029)', () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date(2026, 11, 22, 22, 18, 1, 0).getTime();
+      vi.setSystemTime(start + 5_000);
+
+      const { rerender } = render(
+        <MessageAcpToolCall
+          message={{
+            ...createMessage({
+              ...baseUpdate,
+              status: 'completed',
+              started_at: start,
+              completed_at: start + 3_000,
+            }),
+            created_at: start,
+          }}
+        />
+      );
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · 3s');
+
+      // Diff-only mode passes timing through FileChangesPanel headerExtra
+      rerender(
+        <MessageAcpToolCall
+          message={{
+            ...createMessage({
+              ...baseUpdate,
+              status: 'completed',
+              started_at: start,
+              completed_at: start + 500,
+              content: [{ type: 'diff', path: '/workspace/a.ts', old_text: 'a', new_text: 'b' }],
+            }),
+            created_at: start,
+          }}
+        />
+      );
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · <1s');
+
+      // Legacy completed ACP tool missing completed_at displays start only
+      rerender(
+        <MessageAcpToolCall
+          message={{
+            ...createMessage({ ...baseUpdate, status: 'completed' }),
+            created_at: start,
+          }}
+        />
+      );
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent(/^22:18:01$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps ticking through status-less partial updates until completed or failed (029 B1)', () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date(2026, 11, 22, 22, 18, 1, 0).getTime();
+      vi.setSystemTime(start);
+
+      const initial: IMessageAcpToolCall = {
+        ...createMessage({
+          sessionUpdate: 'tool_call',
+          tool_call_id: 'acp-tick-1',
+          status: 'in_progress',
+          title: 'Running command',
+          kind: 'execute',
+          started_at: start,
+        }),
+        created_at: start,
+      };
+      const { rerender } = render(<MessageAcpToolCall message={initial} />);
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · <1s');
+
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · 2s');
+
+      // Partial update omits status (title update only) -> must remain in_progress and keep ticking
+      const mergedPartial = mergeAcpToolCallMessage(initial, {
+        ...createMessage({
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-tick-1',
+          title: 'Running command (step 2)',
+          started_at: start,
+        }),
+        created_at: start,
+      });
+      rerender(<MessageAcpToolCall message={mergedPartial} />);
+      expect(screen.getByText('In Progress')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · 5s');
+
+      // Completed terminal freezes at exact duration and stops ticking
+      const mergedCompleted = mergeAcpToolCallMessage(mergedPartial, {
+        ...createMessage({
+          sessionUpdate: 'tool_call_update',
+          tool_call_id: 'acp-tick-1',
+          status: 'completed',
+          started_at: start,
+          completed_at: start + 6_000,
+        }),
+        created_at: start,
+      });
+      rerender(<MessageAcpToolCall message={mergedCompleted} />);
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · 6s');
+
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByTestId('acp-tool-call-timing')).toHaveTextContent('22:18:01 · 6s');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

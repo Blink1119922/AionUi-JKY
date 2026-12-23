@@ -7,6 +7,11 @@
 import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  readVerifiedIsolatedFileSync,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from './isolatedRuntime';
 
 // 持久化文件：userData/gpu.config.json
 const GPU_CONFIG_FILE = 'gpu.config.json';
@@ -27,16 +32,15 @@ interface GpuConfig {
   userOverride?: GpuOverride;
 }
 
-function getConfigPath(): string {
-  return path.join(app.getPath('userData'), GPU_CONFIG_FILE);
-}
-
 function readConfig(): GpuConfig {
   try {
-    const p = getConfigPath();
-    if (!fs.existsSync(p)) return {};
-    const raw = fs.readFileSync(p, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const configPath = path.join(verifiedRoot ?? app.getPath('userData'), GPU_CONFIG_FILE);
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, configPath, { label: 'gpuConfigFile' })
+      : fs.readFileSync(configPath);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw.toString('utf8'));
     return parsed && typeof parsed === 'object' ? (parsed as GpuConfig) : {};
   } catch {
     return {};
@@ -45,7 +49,14 @@ function readConfig(): GpuConfig {
 
 function writeConfig(cfg: GpuConfig): void {
   try {
-    fs.writeFileSync(getConfigPath(), JSON.stringify(cfg, null, 2), 'utf-8');
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const configPath = path.join(verifiedRoot ?? app.getPath('userData'), GPU_CONFIG_FILE);
+    const payload = JSON.stringify(cfg, null, 2);
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, configPath, payload, { label: 'gpuConfigFile' });
+    } else {
+      fs.writeFileSync(configPath, payload, 'utf8');
+    }
   } catch (err) {
     console.warn('[GPU] Failed to write gpu config:', err);
   }

@@ -2,7 +2,9 @@
 
 //! Multi-agent team sessions with role-based prompts, task board, mailbox, and scheduling.
 pub mod activity_mapping;
+pub mod agy_compaction;
 pub mod capability;
+pub mod context_governance;
 pub mod crash_detection;
 pub mod error;
 pub mod event_loop;
@@ -15,6 +17,7 @@ pub mod ports;
 pub mod prompt_dump;
 pub mod prompts;
 pub mod provisioning;
+mod review_guard;
 pub mod routes;
 pub mod runtime_tools;
 pub mod scheduler;
@@ -51,8 +54,8 @@ pub use ports::{
 pub use prompt_dump::TeamPromptDumpConfig;
 pub use prompts::{build_lead_prompt, build_teammate_prompt, build_wake_payload};
 pub use provisioning::{
-    TeamAgentProvisioner, TeamConversationCreateRequest, TeamConversationCreateResult, TeamConversationModelFacts,
-    TeamConversationProvisioningPort, TeamMcpSnapshotResolution,
+    TeamAgentProvisioner, TeamConversationCompactionFacts, TeamConversationCreateRequest, TeamConversationCreateResult,
+    TeamConversationModelFacts, TeamConversationProvisioningPort, TeamMcpSnapshotResolution,
 };
 pub use routes::{TeamRouterState, team_routes};
 pub use runtime_tools::ResolvedTeamToolContext;
@@ -63,6 +66,7 @@ pub use task_board::{TaskBoard, TaskUpdate};
 pub use team_run::{TeamRunManager, target_role_for};
 pub use tool_executor::{TeamToolContext, TeamToolExecutor, team_tool_call_from_name};
 pub use types::{
-    MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeamTask, TeammateRole, TeammateStatus,
+    ContextGovernanceState, MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeamTask, TeammateRole,
+    TeammateStatus,
 };
 pub use visibility::TeamVisibilityPolicy;

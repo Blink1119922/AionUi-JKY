@@ -163,5 +163,33 @@
     "conversationNotFound": "Диалог не найден",
     "scheduledTimePassed": "Запланированное время прошло",
     "conversationBusy": "Диалог занят после {{count}} попыток"
+  },
+  "delivery": {
+    "title": "Отправка в WeChat",
+    "notSentYet": "Ещё не отправлено",
+    "redelivered": "Попытка повторной отправки",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "Код {{code}}",
+    "partialWithParts": "Частичная отправка (принято частей: {{count}})",
+    "partsCount": "Частей: {{count}}",
+    "waitingRetryUntil": "Ожидает повторной отправки (при следующем сообщении WeChat), до {{time}}",
+    "status": {
+      "sending": "Отправка",
+      "accepted": "Принято WeChat (проверьте получение на телефоне)",
+      "failed": "Ошибка отправки",
+      "unknown": "Результат неизвестен"
+    },
+    "reason": {
+      "rejected": "Отклонено WeChat",
+      "http_error": "Ошибка HTTP",
+      "not_running": "Канал WeChat не запущен",
+      "unreachable": "Не удалось связаться со службой WeChat",
+      "no_context": "Нет доступного контекста диалога WeChat",
+      "unauthorized": "Получатель не авторизован или отозван",
+      "bot_changed": "Аккаунт бота WeChat изменился",
+      "no_text": "Нет текста сообщения для отправки",
+      "unconfirmed": "Ответ WeChat не подтверждён",
+      "interrupted": "Отправка прервана"
+    }
   }
 }

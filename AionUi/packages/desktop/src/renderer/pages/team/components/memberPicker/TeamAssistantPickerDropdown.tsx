@@ -32,6 +32,8 @@ type Props = {
   subtitle?: React.ReactNode;
   /** 列表底部的辅助说明（如“同一助手可重复添加”）。 */
   footer?: React.ReactNode;
+  /** 列表下方的可选扩展内容区（如选定助手后的驱动与模型配置）。 */
+  extraContent?: React.ReactNode;
   /** 列表下方常驻的引导区（带上分隔线），如「找 Leader 拉人」。 */
   guidanceFooter?: React.ReactNode;
   /** 助手列表为空时展示的文案；不传则由内部 picker 展示默认空状态。 */
@@ -53,6 +55,7 @@ const TeamAssistantPickerDropdown: React.FC<Props> = ({
   title,
   subtitle,
   footer,
+  extraContent,
   guidanceFooter,
   emptyText,
   density = 'modal',
@@ -71,7 +74,7 @@ const TeamAssistantPickerDropdown: React.FC<Props> = ({
       popup={() => (
         <div
           data-testid={panelTestId}
-          className='flex max-h-[min(360px,60vh)] w-260px min-h-0 flex-col rounded-10px border border-solid border-3 bg-dialog-fill-0 p-8px shadow-[0_4px_12px_rgba(0,0,0,0.1)]'
+          className={`flex ${extraContent ? 'max-h-[min(480px,75vh)]' : 'max-h-[min(360px,60vh)]'} w-260px min-h-0 flex-col rounded-10px border border-solid border-3 bg-dialog-fill-0 p-8px shadow-[0_4px_12px_rgba(0,0,0,0.1)]`}
           style={{ zIndex: 10020 }}
         >
           {title ? (
@@ -99,6 +102,9 @@ const TeamAssistantPickerDropdown: React.FC<Props> = ({
               footer={footer}
             />
           )}
+          {extraContent ? (
+            <div className='shrink-0 -mx-8px mt-8px px-10px pt-8px border-t border-solid border-3'>{extraContent}</div>
+          ) : null}
           {guidanceFooter ? (
             // 上分隔线贯穿整个下拉宽度（用负边距抵消 panel 的 p-8px），只留一根线 + 文字，不成盒子。
             <div

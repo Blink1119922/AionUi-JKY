@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
+use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService};
 use aionui_api_types::{
     ConversationCliEnvelope, ConversationCreateRequest, ConversationCreateResponse, ConversationToolErrorCode,
     ConversationToolErrorPayload,
@@ -52,14 +52,11 @@ fn runtime_caller(state: &ConversationRuntimeRouterState, headers: &HeaderMap) -
     let token = required_header(headers, HEADER_RUNTIME_TOKEN)?;
     state
         .runtime_token_service
-        .validate(
+        .validate_for_runtime(
             Some(&token),
             &user_id,
             &conversation_id,
             RuntimeTokenScope::ConversationHelper,
-            // Every conversation's helper token is issued with this constant;
-            // despite the prefix it is not team-specific.
-            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
         )
         .ok()?;
     Some(RuntimeCaller {

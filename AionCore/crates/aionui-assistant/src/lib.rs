@@ -8,12 +8,14 @@
 
 pub mod agent_catalog;
 pub mod builtin;
+mod driver_profiles;
 pub mod error;
 pub mod routes;
 pub mod service;
 pub mod state;
 
 pub use agent_catalog::AssistantAgentCatalogPort;
+pub use aionui_extension::classifier::{EffectiveRule, EffectiveRuleSource};
 pub use builtin::{AvatarAsset, BuiltinAssistant, BuiltinAssistantRegistry};
 pub use error::AssistantError;
 pub use routes::{AssistantRouterState, assistant_routes};

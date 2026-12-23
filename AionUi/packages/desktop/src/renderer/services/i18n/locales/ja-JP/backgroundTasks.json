@@ -1,0 +1,181 @@
+{
+  "title": "バックグラウンドタスク",
+  "description": "AI スケジュールとは独立して、ローカルの保守・同期・常駐タスクの稼働状況を監視・管理します。",
+  "addTask": "タスクを追加",
+  "resetSeed": "既定プリセットを復元",
+  "overallStatus": "全体ステータス",
+  "stale": "更新待ち",
+  "lastUpdated": "更新: {{time}}",
+  "autoRefresh": "自動更新",
+  "autoRefreshOff": "オフ",
+  "everyMinutes": "{{minutes}} 分ごと",
+  "refreshing": "更新中...",
+  "loading": "読み込み中...",
+  "lastRun": "前回実行",
+  "nextRun": "次回予定",
+  "emptyTasks": "バックグラウンドタスクはまだ設定されていません。",
+  "emptyFiltered": "選択した状態に一致するタスクはありません。",
+  "readOnlyMonitor": "監視のみ（操作未設定）",
+  "readOnlyOnDemand": "オンデマンド監視のみ（開始・停止なし）",
+  "readOnlyTooltip": "このタスクは誤操作防止のため監視とトラブルシューティング専用として構成されています。",
+  "filters": {
+    "all": "すべて"
+  },
+  "levels": {
+    "red": "異常",
+    "yellow": "警告",
+    "green": "正常",
+    "inactive": "非アクティブ"
+  },
+  "modes": {
+    "scheduled": "定期実行",
+    "resident": "常駐",
+    "onDemand": "オンデマンド"
+  },
+  "sider": {
+    "countRed": "異常 {{count}} 件",
+    "countYellow": "警告 {{count}} 件",
+    "countGreen": "正常 {{count}} 件",
+    "countInactive": "非アクティブ {{count}} 件",
+    "allHealthy": "有効なバックグラウンドタスクはすべて正常です。",
+    "allInactive": "現在有効なバックグラウンドタスクはありません。",
+    "loadFailed": "バックグラウンドタスクの状態を読み込めませんでした。",
+    "clickToView": "クリックしてバックグラウンドタスクを開きます。"
+  },
+  "actions": {
+    "runNow": "今すぐ実行",
+    "pause": "一時停止",
+    "resume": "有効化",
+    "edit": "編集",
+    "detailAndTroubleshoot": "詳細とトラブルシューティング",
+    "actionSuccess": "{{task}}: {{action}} を完了しました。"
+  },
+  "confirmModal": {
+    "title": "操作の確認",
+    "subtitle": "「{{task}}」に対して「{{action}}」を実行する前に影響を確認してください：",
+    "confirmAction": "{{action}} を続行",
+    "defaultWarning": "この操作は実行中のタスクに影響する可能性があります。続行しますか？",
+    "currentState": "現在の状態"
+  },
+  "deleteModal": {
+    "title": "バックグラウンドタスクを削除",
+    "content": "監視レジストリから「{{name}}」（{{id}}）を削除しますか？",
+    "success": "「{{name}}」を削除しました。",
+    "failed": "バックグラウンドタスクの削除に失敗しました。"
+  },
+  "resetSeedModal": {
+    "title": "既定プリセットを復元",
+    "content": "不足している既定プリセットを復元します。カスタムタスクは保持されます。",
+    "success": "既定プリセットを復元しました。",
+    "failed": "既定プリセットの復元に失敗しました。"
+  },
+  "detail": {
+    "title": "タスク詳細",
+    "troubleshoot": "チャットで原因調査",
+    "copyDiagnostic": "診断サマリーをコピー",
+    "copySuccess": "診断サマリーをコピーしました。",
+    "copyFailed": "コピーに失敗しました。",
+    "loadFailed": "詳細の読み込みに失敗しました。",
+    "alerts": "アラート",
+    "noAlerts": "アラートはありません。",
+    "probes": "プローブ結果",
+    "scheduledTasks": "スケジュールタスク状態",
+    "recentRuns": "最近の操作履歴",
+    "noRuns": "最近の操作履歴はありません。",
+    "rawDetails": "診断詳細",
+    "spec": "タスク仕様",
+    "emptySection": "データがありません。",
+    "exitCode": "終了コード",
+    "runSuccess": "成功",
+    "runFailed": "失敗",
+    "runStarted": "実行中"
+  },
+  "diagnostic": {
+    "heading": "バックグラウンドタスク診断",
+    "taskId": "タスク ID",
+    "level": "ヘルスレベル",
+    "status": "状態",
+    "mode": "モード",
+    "summary": "概要",
+    "troubleshootIntro": "以下のマスク済みスナップショットをもとに、バックグラウンドタスクの問題を調査してください：",
+    "troubleshootFooter": "想定される原因と安全な確認・復旧手順を提案してください。"
+  },
+  "editor": {
+    "createTitle": "バックグラウンドタスクを追加",
+    "editTitle": "バックグラウンドタスクを編集",
+    "formMode": "フォーム",
+    "jsonMode": "詳細 JSON",
+    "formatJson": "JSON 整形",
+    "jsonHint": "BackgroundTaskSpec JSON を直接編集します（必須: id, name, probes）。",
+    "probeSection": "メインヘルスプローブ",
+    "extraProbesNotice": "追加の {{count}} 件のプローブは自動保持されます。編集するには詳細 JSON に切り替えてください。",
+    "actionsSection": "制御アクション（任意）",
+    "createSuccess": "タスク「{{name}}」を追加しました。",
+    "updateSuccess": "タスク「{{name}}」を更新しました。",
+    "saveFailed": "保存に失敗しました。",
+    "fields": {
+      "id": "タスク ID",
+      "name": "タスク名",
+      "description": "説明（任意）",
+      "mode": "モード",
+      "enabled": "有効",
+      "program": "実行プログラム",
+      "args": "引数（1 行に 1 つ）",
+      "cwd": "作業ディレクトリ（任意）",
+      "timeoutMs": "タイムアウト (ms)",
+      "scheduledTasks": "タスクパス（1 行に 1 つ）",
+      "folder": "タスクフォルダ（任意）",
+      "namePrefix": "名前プレフィックス（任意）",
+      "cronJobId": "Cron ジョブ ID（任意）",
+      "cronNameContains": "名前キーワード",
+      "filePath": "対象ファイル／ディレクトリ",
+      "maxAgeMinutes": "許容経過時間（分）",
+      "reportSource": "共有レポートソース",
+      "reportSelectId": "選択 ID"
+    },
+    "placeholders": {
+      "name": "例: 夜間バックアップ監視",
+      "description": "このタスクの監視内容を簡潔に入力",
+      "confirmWarning": "任意: 実行前に表示する確認メッセージ"
+    },
+    "probeKinds": {
+      "command": "カスタムコマンド (JSON)",
+      "scheduledTask": "Windows タスクスケジューラ",
+      "aionuiCron": "AionUi Cron ジョブ",
+      "fileFreshness": "ファイル鮮度チェック",
+      "reportSelect": "共有レポート参照"
+    },
+    "actionKinds": {
+      "none": "未設定",
+      "scheduledTask": "Windows タスクスケジューラ",
+      "aionuiCron": "AionUi Cron ジョブ",
+      "command": "カスタムコマンド"
+    },
+    "errors": {
+      "invalidJson": "JSON 構文が無効です。",
+      "invalidObject": "タスク仕様は JSON オブジェクトである必要があります。",
+      "missingId": "タスク ID は必須です。",
+      "missingName": "タスク名は必須です。",
+      "missingProbes": "少なくとも 1 つのプローブが必要です。",
+      "missingProgram": "実行プログラムを入力してください。",
+      "missingFilePath": "ファイルパスを入力してください。",
+      "missingReportSelect": "レポートソースと選択 ID を両方入力してください。",
+      "missingScheduledTarget": "タスクパス・フォルダ・プレフィックスのいずれかを指定してください。",
+      "missingCronTarget": "Cron ジョブ ID または名前キーワードを指定してください。",
+      "missingActionProgram": "コマンドアクションには実行プログラムが必要です。"
+    },
+    "commandCliHint": "カスタム command プローブ／アクションを登録するにはローカル CLI を使用してください：",
+    "existingCommandReadOnly": "既存の command 設定はそのまま保持されます。基本情報は安全に編集できます。",
+    "reloadLatest": "最新設定を再読み込み"
+  },
+  "errors": {
+    "alreadyRunning": "このタスクはすでに実行中です。",
+    "actionNotBound": "この操作はタスクに紐付けられていません。",
+    "isolatedForbidden": "分離テスト環境ではホスト操作は無効です。",
+    "revisionConflict": "別の場所で更新されました。再読み込みしてやり直してください。",
+    "actionFailed": "操作の実行に失敗しました。",
+    "loadFailed": "バックグラウンドタスクの読み込みに失敗しました。",
+    "refreshFailedCached": "更新に失敗したため、前回の状態を表示しています。",
+    "commandRequiresLocalCli": "カスタム command タスクはローカル CLI で登録してください: aioncore config background-tasks add --spec <file.json>"
+  }
+}

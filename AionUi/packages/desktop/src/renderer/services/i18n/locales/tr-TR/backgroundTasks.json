@@ -1,0 +1,181 @@
+{
+  "title": "Arka Plan Görevleri",
+  "description": "Yerel bakım ve arka plan servis görevlerini yapay zeka zamanlı görevlerinden bağımsız izleyin ve yönetin.",
+  "addTask": "Görev Ekle",
+  "resetSeed": "Varsayılanları Geri Yükle",
+  "overallStatus": "Genel Durum",
+  "stale": "Eski Veri",
+  "lastUpdated": "Güncelleme: {{time}}",
+  "autoRefresh": "Otomatik yenile",
+  "autoRefreshOff": "Kapalı",
+  "everyMinutes": "Her {{minutes}} dk",
+  "refreshing": "Yenileniyor...",
+  "loading": "Yükleniyor...",
+  "lastRun": "Son çalışma",
+  "nextRun": "Sonraki plan",
+  "emptyTasks": "Henüz yapılandırılmış arka plan görevi yok.",
+  "emptyFiltered": "Seçilen filtreyle eşleşen görev yok.",
+  "readOnlyMonitor": "Yalnızca izleme (eylem bağlı değil)",
+  "readOnlyOnDemand": "İsteğe bağlı salt okunur izleme",
+  "readOnlyTooltip": "Bu görev yalnızca güvenli sağlık izleme ve sorun giderme için salt okunur yapılandırılmıştır.",
+  "filters": {
+    "all": "Tümü"
+  },
+  "levels": {
+    "red": "Kritik",
+    "yellow": "Uyarı",
+    "green": "Sağlıklı",
+    "inactive": "Etkin Değil"
+  },
+  "modes": {
+    "scheduled": "Zamanlanmış",
+    "resident": "Sürekli",
+    "onDemand": "İsteğe Bağlı"
+  },
+  "sider": {
+    "countRed": "{{count}} kritik",
+    "countYellow": "{{count}} uyarı",
+    "countGreen": "{{count}} sağlıklı",
+    "countInactive": "{{count}} etkin değil",
+    "allHealthy": "Tüm etkin arka plan görevleri sağlıklı çalışıyor.",
+    "allInactive": "Şu anda etkin arka plan görevi yok.",
+    "loadFailed": "Arka plan görev durumu okunamadı.",
+    "clickToView": "Arka plan görev izleyiciyi açmak için tıklayın."
+  },
+  "actions": {
+    "runNow": "Şimdi Çalıştır",
+    "pause": "Duraklat",
+    "resume": "Etkinleştir",
+    "edit": "Düzenle",
+    "detailAndTroubleshoot": "Ayrıntılar ve Sorun Giderme",
+    "actionSuccess": "{{task}}: {{action}} tamamlandı."
+  },
+  "confirmModal": {
+    "title": "İşlemi Onayla",
+    "subtitle": "\"{{task}}\" üzerinde \"{{action}}\" çalıştırmadan önce etkiyi inceleyin:",
+    "confirmAction": "{{action}} Onayla",
+    "defaultWarning": "Bu işlem çalışan bir arka plan görevini etkileyebilir. Devam edilsin mi?",
+    "currentState": "Mevcut durum"
+  },
+  "deleteModal": {
+    "title": "Arka Plan Görevini Sil",
+    "content": "\"{{name}}\" ({{id}}) izleme kaydından kaldırılsın mı?",
+    "success": "\"{{name}}\" silindi.",
+    "failed": "Görev silinemedi."
+  },
+  "resetSeedModal": {
+    "title": "Varsayılanları Geri Yükle",
+    "content": "Eksik varsayılan görevleri geri yükler, kendi eklediğiniz görevleri korur.",
+    "success": "Varsayılan görevler geri yüklendi.",
+    "failed": "Varsayılanlar geri yüklenemedi."
+  },
+  "detail": {
+    "title": "Görev Ayrıntıları",
+    "troubleshoot": "Sohbette Sorun Gider",
+    "copyDiagnostic": "Tanı Özetini Kopyala",
+    "copySuccess": "Tanı özeti kopyalandı.",
+    "copyFailed": "Kopyalama başarısız.",
+    "loadFailed": "Görev ayrıntıları yüklenemedi.",
+    "alerts": "Uyarılar",
+    "noAlerts": "Aktif uyarı yok.",
+    "probes": "Prob Sonuçları",
+    "scheduledTasks": "Zamanlanmış Görev Anlık Görüntüleri",
+    "recentRuns": "Son Kontrol Çalıştırmaları",
+    "noRuns": "Son kontrol kaydı yok.",
+    "rawDetails": "Tanı Ayrıntıları",
+    "spec": "Görev Tanımı",
+    "emptySection": "Veri yok.",
+    "exitCode": "Son sonuç",
+    "runSuccess": "Başarılı",
+    "runFailed": "Başarısız",
+    "runStarted": "Başlatıldı"
+  },
+  "diagnostic": {
+    "heading": "Arka Plan Görevi Tanısı",
+    "taskId": "Görev ID",
+    "level": "Sağlık Düzeyi",
+    "status": "Durum",
+    "mode": "Mod",
+    "summary": "Özet",
+    "troubleshootIntro": "Aşağıdaki temizlenmiş anlık görüntüye göre bu arka plan görevi sorununu teşhis etmeme yardım et:",
+    "troubleshootFooter": "Olası kök nedeni analiz et ve güvenli doğrulama/kurtarma adımları öner."
+  },
+  "editor": {
+    "createTitle": "Arka Plan Görevi Ekle",
+    "editTitle": "Arka Plan Görevini Düzenle",
+    "formMode": "Kılavuzlu Form",
+    "jsonMode": "Gelişmiş JSON",
+    "formatJson": "JSON Biçimlendir",
+    "jsonHint": "Tam BackgroundTaskSpec JSON tanımını düzenleyin (zorunlu: id, name, probes).",
+    "probeSection": "Ana Sağlık Probu",
+    "extraProbesNotice": "{{count}} ek prob otomatik korunur. Tümünü düzenlemek için Gelişmiş JSON sekmesine geçin.",
+    "actionsSection": "Kontrol Eylemleri (İsteğe Bağlı)",
+    "createSuccess": "\"{{name}}\" görevi eklendi.",
+    "updateSuccess": "\"{{name}}\" görevi güncellendi.",
+    "saveFailed": "Görev kaydedilemedi.",
+    "fields": {
+      "id": "Görev ID",
+      "name": "Görev Adı",
+      "description": "Açıklama",
+      "mode": "Mod",
+      "enabled": "Etkin",
+      "program": "Program",
+      "args": "Argümanlar (satır başına bir)",
+      "cwd": "Çalışma Dizini (isteğe bağlı)",
+      "timeoutMs": "Zaman Aşımı (ms)",
+      "scheduledTasks": "Görev Yolları (satır başına bir)",
+      "folder": "Klasör (isteğe bağlı)",
+      "namePrefix": "Ad Ön Eki (isteğe bağlı)",
+      "cronJobId": "Cron Görev ID (isteğe bağlı)",
+      "cronNameContains": "Ad İçerir",
+      "filePath": "Hedef Dosya / Dizin Yolu",
+      "maxAgeMinutes": "Maks. Yaş (dakika)",
+      "reportSource": "Paylaşılan Rapor Kaynağı",
+      "reportSelectId": "Seçim ID"
+    },
+    "placeholders": {
+      "name": "örn. Gece Yedekleme Kontrolü",
+      "description": "Bu görevin neyi izlediğini kısaca yazın",
+      "confirmWarning": "İsteğe bağlı: çalıştırmadan önce gösterilecek uyarı"
+    },
+    "probeKinds": {
+      "command": "Özel Komut (JSON)",
+      "scheduledTask": "Windows Zamanlanmış Görev",
+      "aionuiCron": "AionUi Cron Görevi",
+      "fileFreshness": "Dosya Güncelliği",
+      "reportSelect": "Paylaşılan Rapor Seçimi"
+    },
+    "actionKinds": {
+      "none": "Bağlı değil",
+      "scheduledTask": "Windows Zamanlanmış Görev",
+      "aionuiCron": "AionUi Cron Görevi",
+      "command": "Özel Komut"
+    },
+    "errors": {
+      "invalidJson": "Geçersiz JSON sözdizimi.",
+      "invalidObject": "Görev tanımı bir JSON nesnesi olmalıdır.",
+      "missingId": "Görev ID zorunludur.",
+      "missingName": "Görev adı zorunludur.",
+      "missingProbes": "En az bir prob gereklidir.",
+      "missingProgram": "Program alanı zorunludur.",
+      "missingFilePath": "Dosya yolu zorunludur.",
+      "missingReportSelect": "Rapor kaynağı ve seçim ID zorunludur.",
+      "missingScheduledTarget": "En az bir yol, klasör veya ön ek girin.",
+      "missingCronTarget": "Cron ID veya ad anahtar kelimesi girin.",
+      "missingActionProgram": "Komut eylemi için program zorunludur."
+    },
+    "commandCliHint": "Özel command probu veya eylemi eklemek için yerel CLI kullanın:",
+    "existingCommandReadOnly": "Mevcut command yapılandırması salt okunur korunur; temel alanları güvenle düzenleyebilirsiniz.",
+    "reloadLatest": "En son sürümü yeniden yükle"
+  },
+  "errors": {
+    "alreadyRunning": "Bu görev zaten çalışıyor.",
+    "actionNotBound": "Bu eylem bu göreve bağlı değil.",
+    "isolatedForbidden": "İzole test ortamında ana bilgisayar kontrolü devre dışıdır.",
+    "revisionConflict": "Kayıt başka yerde güncellendi. Yenileyip tekrar deneyin.",
+    "actionFailed": "İşlem başarısız oldu.",
+    "loadFailed": "Arka plan görev durumu yüklenemedi.",
+    "refreshFailedCached": "Yenileme başarısız; son bilinen durum gösteriliyor.",
+    "commandRequiresLocalCli": "Özel command görevleri yerel CLI ile eklenmelidir: aioncore config background-tasks add --spec <file.json>"
+  }
+}

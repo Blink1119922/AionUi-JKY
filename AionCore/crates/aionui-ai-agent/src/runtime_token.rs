@@ -1,5 +1,8 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::SystemTime;
+
+use crate::team_seat::{TeamSeatIdentity, TeamSeatRegistry};
 
 use dashmap::DashMap;
 use getrandom::getrandom;
@@ -50,6 +53,7 @@ pub struct RuntimeTokenClaims {
     pub scopes: HashSet<RuntimeTokenScope>,
     pub issued_at: SystemTime,
     pub session_generation: String,
+    pub team_seat: Option<TeamSeatIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +69,8 @@ pub enum RuntimeTokenError {
 #[derive(Default)]
 pub struct RuntimeTokenService {
     tokens: DashMap<String, RuntimeTokenEntry>,
+    team_seats: Arc<TeamSeatRegistry>,
+    issuance: std::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -85,11 +91,66 @@ impl RuntimeTokenService {
         session_generation: impl Into<String>,
         scopes: impl IntoIterator<Item = RuntimeTokenScope>,
     ) -> RuntimeTokenIssue {
-        let user_id = user_id.into();
-        let conversation_id = conversation_id.into();
-        let session_generation = session_generation.into();
+        let _issue = self.issuance.lock().unwrap_or_else(|error| error.into_inner());
+        self.issue_bound(
+            user_id.into(),
+            conversation_id.into(),
+            session_generation.into(),
+            scopes,
+            None,
+        )
+    }
+
+    pub fn team_seats(&self) -> Arc<TeamSeatRegistry> {
+        self.team_seats.clone()
+    }
+
+    pub fn issue_for_runtime(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        team_id: Option<&str>,
+    ) -> Option<RuntimeTokenIssue> {
+        let _issue = self.issuance.lock().unwrap_or_else(|error| error.into_inner());
+        let mut scopes = vec![RuntimeTokenScope::ConversationHelper];
+        let seat = if let Some(team_id) = team_id {
+            let seat = self.team_seats.current(user_id, conversation_id)?;
+            if seat.team_id != team_id {
+                return None;
+            }
+            scopes.extend([RuntimeTokenScope::TeamContext, RuntimeTokenScope::TeamCall]);
+            Some(seat)
+        } else {
+            None
+        };
+        let generation = seat
+            .as_ref()
+            .map_or(TEAM_RUNTIME_TOKEN_SESSION_GENERATION, |seat| &seat.session_generation);
+        Some(self.issue_bound(
+            user_id.to_owned(),
+            conversation_id.to_owned(),
+            generation.to_owned(),
+            scopes,
+            seat,
+        ))
+    }
+
+    fn issue_bound(
+        &self,
+        user_id: String,
+        conversation_id: String,
+        session_generation: String,
+        scopes: impl IntoIterator<Item = RuntimeTokenScope>,
+        team_seat: Option<TeamSeatIdentity>,
+    ) -> RuntimeTokenIssue {
         let scopes = scopes.into_iter().collect::<HashSet<_>>();
-        if let Some(existing) = self.existing_token(&user_id, &conversation_id, &session_generation, &scopes) {
+        if let Some(existing) = self.existing_token(
+            &user_id,
+            &conversation_id,
+            &session_generation,
+            &scopes,
+            team_seat.as_ref(),
+        ) {
             return existing;
         }
         let token = generate_token();
@@ -99,6 +160,7 @@ impl RuntimeTokenService {
             scopes,
             issued_at: SystemTime::now(),
             session_generation,
+            team_seat,
         };
         self.invalidate_conversation(&claims.user_id, &claims.conversation_id);
         self.tokens.insert(
@@ -117,6 +179,7 @@ impl RuntimeTokenService {
         conversation_id: &str,
         session_generation: &str,
         scopes: &HashSet<RuntimeTokenScope>,
+        team_seat: Option<&TeamSeatIdentity>,
     ) -> Option<RuntimeTokenIssue> {
         self.tokens.iter().find_map(|entry| {
             let token_entry = entry.value();
@@ -124,6 +187,7 @@ impl RuntimeTokenService {
             if claims.user_id == user_id
                 && claims.conversation_id == conversation_id
                 && claims.session_generation == session_generation
+                && claims.team_seat.as_ref() == team_seat
                 && scopes.is_subset(&claims.scopes)
             {
                 Some(RuntimeTokenIssue {
@@ -144,6 +208,37 @@ impl RuntimeTokenService {
         scope: RuntimeTokenScope,
         session_generation: &str,
     ) -> Result<RuntimeTokenClaims, RuntimeTokenError> {
+        let claims = self.validate_binding(raw_token, user_id, conversation_id, scope)?;
+        if claims.session_generation != session_generation {
+            return Err(RuntimeTokenError::GenerationMismatch);
+        }
+        Ok(claims)
+    }
+
+    pub fn validate_for_runtime(
+        &self,
+        raw_token: Option<&str>,
+        user_id: &str,
+        conversation_id: &str,
+        scope: RuntimeTokenScope,
+    ) -> Result<RuntimeTokenClaims, RuntimeTokenError> {
+        let claims = self.validate_binding(raw_token, user_id, conversation_id, scope)?;
+        if claims.team_seat.is_none()
+            && (claims.session_generation != TEAM_RUNTIME_TOKEN_SESSION_GENERATION
+                || self.team_seats.current(user_id, conversation_id).is_some())
+        {
+            return Err(RuntimeTokenError::GenerationMismatch);
+        }
+        Ok(claims)
+    }
+
+    fn validate_binding(
+        &self,
+        raw_token: Option<&str>,
+        user_id: &str,
+        conversation_id: &str,
+        scope: RuntimeTokenScope,
+    ) -> Result<RuntimeTokenClaims, RuntimeTokenError> {
         let raw_token = raw_token
             .map(str::trim)
             .filter(|value| !value.is_empty())
@@ -162,7 +257,11 @@ impl RuntimeTokenService {
         if !claims.scopes.contains(&scope) {
             return Err(RuntimeTokenError::ScopeMissing);
         }
-        if claims.session_generation != session_generation {
+        if claims
+            .team_seat
+            .as_ref()
+            .is_some_and(|seat| !self.team_seats.is_current(seat))
+        {
             return Err(RuntimeTokenError::GenerationMismatch);
         }
         Ok(claims)
@@ -186,13 +285,13 @@ impl RuntimeTokenService {
     }
 }
 
-fn generate_token() -> String {
+pub(crate) fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom(&mut bytes).expect("OS random source must be available");
     hex::encode(bytes)
 }
 
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())

@@ -14,6 +14,11 @@ import path from 'path';
 import { ipcBridge } from '@/common';
 import { createSkillFileService } from '@process/services/skills';
 import { getSystemDir, ProcessEnv } from '@process/utils/initStorage';
+import {
+  isIsolatedDesktopRuntime,
+  resolveVerifiedIsolatedUserDataDir,
+  sanitizeIsolatedDirConfigWithinRoot,
+} from '@process/utils/isolatedRuntime';
 import { copyDirectoryRecursively, getConfigPath, getDataPath, resolveCliSafePath } from '@process/utils';
 
 export function initApplicationBridgeCore(): void {
@@ -28,9 +33,23 @@ export function initApplicationBridgeCore(): void {
   // main-process-only APIs (copyDirectoryRecursively, os.homedir()).
   ipcBridge.application.updateSystemInfo.provider(async ({ cacheDir, workDir, logDir }) => {
     const oldDir = getSystemDir();
-    const safeCacheDir = resolveCliSafePath(cacheDir, getConfigPath());
-    const safeWorkDir = resolveCliSafePath(workDir, getDataPath());
-    const safeLogDir = logDir ? resolveCliSafePath(logDir, oldDir.logDir) : oldDir.logDir;
+    let safeCacheDir = resolveCliSafePath(cacheDir, getConfigPath());
+    let safeWorkDir = resolveCliSafePath(workDir, getDataPath());
+    let safeLogDir = logDir ? resolveCliSafePath(logDir, oldDir.logDir) : oldDir.logDir;
+
+    if (isIsolatedDesktopRuntime(process.env, process.argv)) {
+      const verifiedIsolatedRoot = resolveVerifiedIsolatedUserDataDir({
+        env: process.env,
+        argv: process.argv,
+      });
+      const canonicalDirs = sanitizeIsolatedDirConfigWithinRoot(
+        { cacheDir: safeCacheDir, workDir: safeWorkDir, logDir: safeLogDir },
+        verifiedIsolatedRoot
+      );
+      safeCacheDir = canonicalDirs.cacheDir ?? safeCacheDir;
+      safeWorkDir = canonicalDirs.workDir ?? safeWorkDir;
+      safeLogDir = canonicalDirs.logDir ?? safeLogDir;
+    }
 
     if (oldDir.cacheDir !== safeCacheDir) {
       await copyDirectoryRecursively(oldDir.cacheDir, safeCacheDir);

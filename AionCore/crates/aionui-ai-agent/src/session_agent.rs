@@ -11,8 +11,9 @@
 //! `SessionBackend::dispatch`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
+use aionui_api_types::{AgentErrorCode, AgentErrorOwnership};
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, now_ms};
 use aionui_session::{
     BackendError, Command, CommandMeta, ContentBlock, ModeInfo, ModelInfo, SessionBackend, SessionEnvelope,
@@ -22,22 +23,28 @@ use futures_util::stream::BoxStream;
 use tokio::sync::broadcast;
 
 use crate::agent_task::IAgentTask;
+use crate::anchor_binding::{BindingPublication, commit_anchor_write};
 use crate::error::AgentError;
+use crate::idle_scanner::{AntigravityIdentityProbe, probe_antigravity_identity_fingerprint};
 use crate::protocol::events::session_updates::AvailableCommandsEventData;
 use crate::protocol::events::session_updates::ThinkingEventData;
 use crate::protocol::events::tool_call::{ToolCallEventData, ToolCallStatus};
 use crate::protocol::events::{
-    AgentStreamEvent, FinishEventData, StartEventData, TextEventData, TipType, TipsEventData,
+    AgentStreamEvent, ContextCompactedEventData, FinishEventData, StartEventData, TextEventData, TipType, TipsEventData,
 };
 use crate::protocol::send_error::AgentSendError;
 use crate::shared_kernel::PersistedSessionState;
 use crate::types::{PromptMediaCaps, SendMessageData};
-use aionui_api_types::{AcpBuildExtra, TEAM_MCP_SERVER_NAME};
-use aionui_common::AgentType;
-use aionui_db::{IAcpSessionRepository, IMcpServerRepository, SaveRuntimeStateParams};
+use crate::{AnchorBindingError, AnchorBindingResult, BoundSessionInfo};
+use aionui_api_types::{AcpBuildExtra, AntigravityAttemptFailure, InnerAttemptCount, TEAM_MCP_SERVER_NAME};
+use aionui_common::{AgentType, ModelSelectionKind};
+use aionui_db::{
+    AcpAnchorControl, AcpAnchorTicket, AcpAnchorWrite, IAcpSessionRepository, IMcpServerRepository,
+    SaveRuntimeStateParams, lock_acp_session_anchor,
+};
 use aionui_realtime::EventBroadcaster;
 
-const EVENT_CHANNEL_CAPACITY: usize = 512;
+const EVENT_CHANNEL_CAPACITY: usize = 4_096;
 
 // Option ids for the generic tool-approval card. `confirm()` maps the incoming
 // `data` string against these to pick the PermissionDecision; anything else is
@@ -52,7 +59,19 @@ const PERM_REJECT: &str = "reject";
 /// it after open (there is no spawn-time effort flag; it rides a post-open
 /// control_request). The three accepted incoming option ids (`effort`/`reasoning_effort`/
 /// `thought_level`) all normalize to this one storage key.
-const EFFORT_CONFIG_KEY: &str = "effort";
+use aionui_common::thought_level::EFFORT_CONFIG_KEY;
+
+pub const DEAD_RESUME_ANCHOR_CLEARED_TIP_CONTENT: &str = "原会话恢复记录缺失，后续使用新会话";
+
+pub fn dead_resume_anchor_cleared_tip() -> TipsEventData {
+    TipsEventData {
+        content: DEAD_RESUME_ANCHOR_CLEARED_TIP_CONTENT.to_owned(),
+        tip_type: TipType::Warning,
+        code: None,
+        params: None,
+        supersedes_key: None,
+    }
+}
 
 /// Resolve the reasoning-effort catalog to surface for the effort picker, mirroring the
 /// backend's `effort_is_supported` current-model precedence: the efforts of the resolved
@@ -83,14 +102,13 @@ struct SessionRuntime {
     /// `workflow_cards` ledger size, mirrored here so the idle scanner can see
     /// that background work outlives the turn (status=Finished + no frames
     /// otherwise reads as idle and gets the agent killed mid-flight).
-    live_background_tasks: std::sync::atomic::AtomicUsize,
     /// Coarse status derived from the FSM edge the translator observes.
     status: std::sync::Mutex<Option<ConversationStatus>>,
     /// The CLI-assigned backend session id, learned from `BackendBound`. The ACP
     /// path stamps every Start/Finish with its session id; we mirror that so the
     /// frontend + resume-anchor consumer see the same id. `None` until the backend
     /// binds (first turn); a resume seeds it via the first BackendBound echo.
-    session_id: std::sync::Mutex<Option<String>>,
+    binding: BindingPublication,
     /// Optimistic mode/model selections set via `set_config_option`. The frontend's
     /// `hasObservedValue` contract requires set_config_option to return
     /// `confirmation: Observed` AND the option's `current_value == requested` — but
@@ -120,16 +138,394 @@ struct SessionRuntime {
     /// Empty until the first catalog lands; a confirmation arriving before that
     /// degrades to "update the override, emit nothing" (REST re-read still corrects).
     last_catalog: std::sync::Mutex<Option<(Vec<ModeInfo>, Vec<ModelInfo>)>>,
-    /// Last per-axis values the BACKEND reported (`capabilities().current_*`), as opposed
-    /// to values the user picked (the `*_override` fields above).
-    ///
-    /// The pump needs these because a pushed frame REPLACES the frontend's whole
-    /// snapshot, so every axis it re-sends overwrites the picker — including axes the
-    /// user never touched, whose override is `None`. Without this the effort level went
-    /// blank on every mode confirmation. Filled by `get_config_options`, which is the one
-    /// place holding both the backend handle and the same fallback order.
-    /// Order is `override → this`, identical to REST.
     caps_fallback: std::sync::Mutex<CapsFallback>,
+    /// Set irreversibly when `kill` / `kill_and_wait` is invoked on this task (`🔴 #9`).
+    revoked: std::sync::atomic::AtomicBool,
+    idle_detached: AtomicBool,
+    reap_on_turn_end: std::sync::atomic::AtomicBool,
+    reap_ready_notify: tokio::sync::Notify,
+    provider_identity_fingerprint: Option<String>,
+    identity_probe: Option<AntigravityIdentityProbe>,
+    identity_reap_callback: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Sends and event frames can still be settling after the coarse status becomes idle.
+    idle_reap_work: AtomicU64,
+    /// Mutual-exclusion gate between `send_message`/`deliver_midturn` and
+    /// `kill_if_still_idle`/team idle stop (`B11`).
+    idle_gate: crate::agent_runtime::IdleAdmissionGate,
+    /// True once at least one turn has completed without error on this session (`🔴 #12`),
+    /// scoping dead-resume-anchor self-heal strictly to startup/resume before any turn succeeds.
+    any_turn_completed: std::sync::atomic::AtomicBool,
+    turn_finished_normally: std::sync::atomic::AtomicBool,
+    /// Monotonic id generator for pre-dispatch `Admission::NoTurn` terminal re-arm guards.
+    next_noturn_rearm_id: AtomicU64,
+    /// Armed pre-dispatch `(rearm_id, pre_dispatch_terminal_seq, stream_gen)` guard for
+    /// `send_message` on folding backends with an active turn, allowing `spawn_event_pump`
+    /// to re-arm `terminal_result_seen` and bind `stream_gen` even if `TurnResult` arrives
+    /// before `dispatch().await` resumes while expiring harmlessly if a terminal already fired.
+    pending_noturn_rearm: std::sync::Mutex<Option<(u64, u64, u64)>>,
+    /// Monotonic per-`send_message` stream generation used to isolate retiring vs active
+    /// `StreamRelay` subscribers without globally dropping a retiring turn's terminal.
+    stream_gen: AtomicU64,
+    /// Bounded mapping from backend `turn_gen` to the latest `runtime_stream_gen` bound
+    /// by `send_message` (`Admission::Started` or merged `Admission::NoTurn`).
+    turn_stream_gens: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+    /// Fast-path wait budget (ms) in `deliver_midturn` when `"no active turn to steer"`
+    /// races an in-flight terminal flush in `spawn_event_pump` (5,000ms in production).
+    midturn_settle_wait_ms: AtomicU64,
+    /// True while `spawn_event_pump` is translating/persisting an unsuppressed terminal
+    /// before `send_terminal` broadcasts it onto `tx`.
+    terminal_flush_pending: std::sync::atomic::AtomicBool,
+    /// Notified whenever a terminal settles onto `tx`, status flips to `Finished`, or
+    /// the session task is killed.
+    turn_settled_notify: tokio::sync::Notify,
+    /// Monotonic counter incremented on every terminal (`Finish` / `Error`) sent on `tx`.
+    terminal_seq: AtomicU64,
+    /// Sticky record of the most recent terminal (`Finish` / `Error`) paired with its
+    /// monotonic `terminal_seq`, allowing lagging `StreamRelay` subscribers to recover
+    /// a terminal dropped during a high-frequency broadcast burst without replaying
+    /// terminals from earlier turns.
+    last_terminal: std::sync::Mutex<Option<(u64, AgentStreamEvent)>>,
+}
+
+/// How a [`SessionAgentTask`] obtained its initial backend session anchor (`B13` + `B15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAnchorOrigin {
+    /// Session opened via `SessionSpec::Fresh`: turn-1 errors MUST NEVER clear a newly
+    /// bound `acp_session.session_id` (`B15`).
+    Fresh,
+    /// Session opened via `SessionSpec::Resume { backend_session_id: Some(sid) }`:
+    /// dead-anchor self-heal may clear `acp_session.session_id` ONLY while no turn has
+    /// completed AND the stored value in SQLite still equals `sid` (`B13` + `B15`).
+    Resume(String),
+    /// Direct `SessionAgentTask::new` / `new_with_preload` call without `SessionSpec`:
+    /// snapshots the DB row's initial `session_id` once and uses CAS updates/clears.
+    LegacySnapshot,
+    Captured {
+        ticket: AcpAnchorTicket,
+        resume_session_id: Option<String>,
+        requires_first_turn: bool,
+    },
+}
+
+impl SessionAnchorOrigin {
+    fn captured(
+        spec: &aionui_session::SessionSpec,
+        ticket: Option<AcpAnchorTicket>,
+        requires_first_turn: bool,
+    ) -> Self {
+        let resume_session_id = match Self::from_spec(spec) {
+            Self::Resume(sid) => Some(sid),
+            _ => None,
+        };
+        let ticket = ticket.unwrap_or_else(|| AcpAnchorTicket {
+            expected_prev_session_id: resume_session_id.clone(),
+            ..Default::default()
+        });
+        Self::Captured {
+            ticket,
+            resume_session_id,
+            requires_first_turn,
+        }
+    }
+
+    fn resume_session_id(&self) -> Option<&str> {
+        match self {
+            Self::Resume(sid) => Some(sid),
+            Self::Captured { resume_session_id, .. } => resume_session_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn from_spec(spec: &aionui_session::SessionSpec) -> Self {
+        match spec {
+            aionui_session::SessionSpec::Resume {
+                backend_session_id: Some(sid),
+                ..
+            } => Self::Resume(sid.clone()),
+            _ => Self::Fresh,
+        }
+    }
+}
+
+struct SessionAnchorState {
+    origin: SessionAnchorOrigin,
+    ticket: Option<AcpAnchorTicket>,
+    resume_anchor_to_clear: Option<String>,
+}
+
+pub(crate) struct SessionAnchorGuard {
+    attempt_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    revoked_atomic: std::sync::atomic::AtomicBool,
+    state: tokio::sync::Mutex<SessionAnchorState>,
+}
+
+impl SessionAnchorGuard {
+    #[cfg(test)]
+    fn new(origin: SessionAnchorOrigin) -> Self {
+        Self::new_for_conversation("", origin)
+    }
+
+    pub(crate) fn new_for_conversation(conversation_id: &str, origin: SessionAnchorOrigin) -> Self {
+        let resume_anchor_to_clear = origin.resume_session_id().map(str::to_owned);
+        let ticket = match &origin {
+            SessionAnchorOrigin::Captured { ticket, .. } => Some(ticket.clone()),
+            SessionAnchorOrigin::LegacySnapshot => None,
+            _ => Some(AcpAnchorTicket {
+                expected_prev_session_id: resume_anchor_to_clear.clone(),
+                ..Default::default()
+            }),
+        };
+        let attempt_revoked = ticket
+            .as_ref()
+            .and_then(|ticket| aionui_db::acp_attach_attempt_flag(conversation_id, ticket));
+        Self {
+            attempt_revoked,
+            revoked_atomic: std::sync::atomic::AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(SessionAnchorState {
+                origin,
+                ticket,
+                resume_anchor_to_clear,
+            }),
+        }
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked_atomic.load(Ordering::SeqCst)
+            || self
+                .attempt_revoked
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) async fn matches_attempt(&self, expected: &AcpAnchorTicket) -> bool {
+        !self.is_revoked() && self.ticket().await.is_some_and(|ticket| ticket.same_attempt(expected))
+    }
+
+    pub(crate) async fn ticket(&self) -> Option<AcpAnchorTicket> {
+        self.state.lock().await.ticket.clone()
+    }
+
+    pub(crate) async fn matches_attempt_with_repo(
+        &self,
+        repo: Option<&dyn IAcpSessionRepository>,
+        user_id: &str,
+        conversation_id: &str,
+        expected: &AcpAnchorTicket,
+    ) -> bool {
+        !self.is_revoked()
+            && self
+                .initialized_ticket(repo, user_id, conversation_id)
+                .await
+                .is_some_and(|ticket| ticket.same_attempt(expected))
+    }
+
+    pub(crate) async fn initialized_ticket(
+        &self,
+        repo: Option<&dyn IAcpSessionRepository>,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Option<AcpAnchorTicket> {
+        if self.is_revoked() {
+            return None;
+        }
+        if let Some(ticket) = self.state.lock().await.ticket.clone() {
+            return Some(ticket);
+        }
+        repo?;
+        self.lock_initialized(repo, user_id, conversation_id)
+            .await
+            .ok()
+            .and_then(|guard| guard.ticket.clone())
+    }
+
+    async fn check_current_attempt_locked(
+        &self,
+        repo: &dyn IAcpSessionRepository,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), AnchorBindingError> {
+        let guard = self.lock_initialized(Some(repo), user_id, conversation_id).await?;
+        let expected = guard.ticket.as_ref().expect("initialized anchor ticket");
+        let row = repo
+            .get_for_user(user_id, conversation_id)
+            .await
+            .map_err(|_| AnchorBindingError::Persistence)?
+            .ok_or(AnchorBindingError::AnchorCasConflict)?;
+        let control = AcpAnchorControl::decode(&row.session_config).map_err(|_| AnchorBindingError::Persistence)?;
+        if !expected.same_attempt(&control.ticket(row.session_id)) {
+            return Err(AnchorBindingError::AnchorCasConflict);
+        }
+        Ok(())
+    }
+
+    fn reject_config_conflict(&self, binding: &BindingPublication, error: AnchorBindingError) {
+        if error == AnchorBindingError::AnchorCasConflict {
+            self.mark_revoked_sync();
+            binding.reject(error);
+        }
+    }
+
+    pub(crate) fn mark_revoked_sync(&self) {
+        self.revoked_atomic.store(true, Ordering::SeqCst);
+    }
+
+    async fn drain_and_revoke(&self) {
+        self.mark_revoked_sync();
+        let _drained = self.state.lock().await;
+    }
+
+    async fn lock_initialized(
+        &self,
+        repo: Option<&dyn IAcpSessionRepository>,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<tokio::sync::MutexGuard<'_, SessionAnchorState>, AnchorBindingError> {
+        let mut guard = self.state.lock().await;
+        if self.is_revoked() {
+            return Err(AnchorBindingError::AnchorCasConflict);
+        }
+        if guard.ticket.is_none() {
+            // The normal build path always captures a ticket before open_session.
+            // This branch supports standalone tasks built without SessionSpec.
+            let ticket = if let Some(repo) = repo {
+                let row = repo
+                    .get_for_user(user_id, conversation_id)
+                    .await
+                    .map_err(|_| AnchorBindingError::Persistence)?
+                    .ok_or(AnchorBindingError::AnchorCasConflict)?;
+                let control =
+                    AcpAnchorControl::decode(&row.session_config).map_err(|_| AnchorBindingError::Persistence)?;
+                if control != AcpAnchorControl::default() {
+                    return Err(AnchorBindingError::AnchorCasConflict);
+                }
+                control.ticket(row.session_id)
+            } else {
+                AcpAnchorTicket::default()
+            };
+            guard
+                .resume_anchor_to_clear
+                .clone_from(&ticket.expected_prev_session_id);
+            guard.ticket = Some(ticket);
+        }
+        Ok(guard)
+    }
+
+    pub(crate) async fn try_bind_session_id(
+        &self,
+        repo: Option<&dyn IAcpSessionRepository>,
+        user_id: &str,
+        conversation_id: &str,
+        sid: &str,
+        binding: Option<&BindingPublication>,
+    ) -> Result<(), AnchorBindingError> {
+        let _commit = lock_acp_session_anchor(conversation_id).await;
+        let result = async {
+            let mut guard = self.lock_initialized(repo, user_id, conversation_id).await?;
+            if guard.origin.resume_session_id().is_some() && guard.resume_anchor_to_clear.is_none() {
+                return Err(AnchorBindingError::AnchorCasConflict);
+            }
+            let ticket = guard.ticket.as_mut().expect("initialized anchor ticket");
+            if let Some(repo) = repo {
+                commit_anchor_write(repo, user_id, conversation_id, ticket, AcpAnchorWrite::Bind(sid)).await?;
+            }
+            ticket.expected_prev_session_id = Some(sid.to_owned());
+            if let Some(binding) = binding {
+                binding.publish(sid, ticket, repo.is_some());
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            if error == AnchorBindingError::AnchorCasConflict {
+                self.mark_revoked_sync();
+            }
+            if let Some(binding) = binding {
+                binding.reject(error);
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn try_clear_dead_anchor(
+        &self,
+        repo: &dyn IAcpSessionRepository,
+        user_id: &str,
+        conversation_id: &str,
+        binding: Option<&BindingPublication>,
+    ) -> Result<bool, AnchorBindingError> {
+        let _commit = lock_acp_session_anchor(conversation_id).await;
+        let mut guard = self.lock_initialized(Some(repo), user_id, conversation_id).await?;
+        let expected = guard.resume_anchor_to_clear.as_deref();
+        let ticket = guard.ticket.as_ref().expect("initialized anchor ticket");
+        if expected.is_none() || expected != ticket.expected_prev_session_id.as_deref() {
+            return Ok(false);
+        }
+        commit_anchor_write(repo, user_id, conversation_id, ticket, AcpAnchorWrite::ClearDeadAnchor).await?;
+        guard.ticket = Some(AcpAnchorTicket {
+            anchor_epoch: ticket.anchor_epoch,
+            ..Default::default()
+        });
+        guard.resume_anchor_to_clear = None;
+        if let Some(binding) = binding {
+            binding.clear();
+        }
+        tracing::info!(conversation_id, "Cleared disowned ACP resume anchor");
+        Ok(true)
+    }
+
+    pub(crate) async fn save_runtime_state(
+        &self,
+        repo: &dyn IAcpSessionRepository,
+        user_id: &str,
+        conversation_id: &str,
+        params: SaveRuntimeStateParams<'_>,
+    ) -> Result<(), AnchorBindingError> {
+        let _commit = lock_acp_session_anchor(conversation_id).await;
+        self.save_runtime_state_locked(repo, user_id, conversation_id, params)
+            .await
+    }
+
+    async fn save_runtime_state_locked(
+        &self,
+        repo: &dyn IAcpSessionRepository,
+        user_id: &str,
+        conversation_id: &str,
+        params: SaveRuntimeStateParams<'_>,
+    ) -> Result<(), AnchorBindingError> {
+        let guard = self.lock_initialized(Some(repo), user_id, conversation_id).await?;
+        let ticket = guard.ticket.as_ref().expect("initialized anchor ticket");
+        commit_anchor_write(
+            repo,
+            user_id,
+            conversation_id,
+            ticket,
+            AcpAnchorWrite::SaveRuntime(params),
+        )
+        .await
+    }
+}
+
+struct PreparedAnchor {
+    guard: Arc<SessionAnchorGuard>,
+    binding: BindingPublication,
+    requires_first_turn: bool,
+}
+
+impl PreparedAnchor {
+    fn new(conversation_id: &str, origin: SessionAnchorOrigin) -> Self {
+        let requires_first_turn = matches!(
+            &origin,
+            SessionAnchorOrigin::Captured {
+                requires_first_turn: true,
+                ..
+            }
+        );
+        Self {
+            guard: Arc::new(SessionAnchorGuard::new_for_conversation(conversation_id, origin)),
+            binding: BindingPublication::default(),
+            requires_first_turn,
+        }
+    }
 }
 
 /// Backend-reported current values, mirrored out of `capabilities()` so the
@@ -141,25 +537,189 @@ struct CapsFallback {
     effort: Option<String>,
 }
 
+struct IdleReapWorkGuard<'a>(&'a SessionRuntime);
+
+impl Drop for IdleReapWorkGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.idle_reap_work.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.notify_reap_if_idle();
+        }
+    }
+}
+
 impl SessionRuntime {
+    pub(crate) fn is_idle_detached(&self) -> bool {
+        self.idle_detached.load(Ordering::SeqCst)
+    }
+
+    fn begin_idle_reap_work(&self) -> IdleReapWorkGuard<'_> {
+        self.idle_reap_work.fetch_add(1, Ordering::SeqCst);
+        IdleReapWorkGuard(self)
+    }
+
+    fn idle_reap_work_pending(&self) -> bool {
+        self.idle_reap_work.load(Ordering::SeqCst) != 0
+    }
+
+    fn reap_ready(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+            || (matches!(self.status(), None | Some(ConversationStatus::Finished))
+                && self.idle_gate.live_background_tasks() == 0
+                && !self.idle_reap_work_pending())
+    }
+
+    fn provider_identity_mismatched(&self) -> bool {
+        self.provider_identity_fingerprint.as_ref().is_some_and(|birth| {
+            self.identity_probe
+                .as_ref()
+                .and_then(|probe| probe())
+                .is_some_and(|current| current != *birth)
+        })
+    }
+
+    fn refresh_provider_identity_reap(&self) -> bool {
+        if !self.reap_on_turn_end.load(Ordering::Acquire) && self.provider_identity_mismatched() {
+            self.mark_reap_on_turn_end();
+        }
+        self.reap_on_turn_end.load(Ordering::Acquire)
+    }
+
+    fn mark_reap_on_turn_end(&self) {
+        self.reap_on_turn_end.store(true, Ordering::Release);
+        self.notify_reap_if_idle();
+    }
+
+    fn notify_reap_if_idle(&self) {
+        if self.reap_on_turn_end.load(Ordering::Acquire) && self.reap_ready() {
+            self.reap_ready_notify.notify_waiters();
+            let callback = self
+                .identity_reap_callback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+
     fn touch(&self) {
         self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
     }
     fn set_live_background_tasks(&self, count: usize) {
-        self.live_background_tasks.store(count, Ordering::Relaxed);
+        if count == 0
+            && self.idle_gate.live_background_tasks() > 0
+            && matches!(self.status(), None | Some(ConversationStatus::Finished))
+        {
+            self.refresh_provider_identity_reap();
+        }
+        self.idle_gate.set_live_background_tasks(count);
     }
     fn set_status(&self, s: ConversationStatus) {
+        if s == ConversationStatus::Finished {
+            self.refresh_provider_identity_reap();
+        }
         if let Ok(mut g) = self.status.lock() {
             *g = Some(s);
         }
-    }
-    fn set_session_id(&self, id: String) {
-        if let Ok(mut g) = self.session_id.lock() {
-            *g = Some(id);
+        if s == ConversationStatus::Finished {
+            self.turn_settled_notify.notify_waiters();
         }
     }
+    fn status(&self) -> Option<ConversationStatus> {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn arm_pending_noturn_rearm(&self, stream_gen: u64) -> (u64, u64) {
+        let mut guard = self.pending_noturn_rearm.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_term_seq = self.terminal_seq();
+        let rearm_id = self.next_noturn_rearm_id.fetch_add(1, Ordering::SeqCst) + 1;
+        *guard = Some((rearm_id, pre_term_seq, stream_gen));
+        (rearm_id, pre_term_seq)
+    }
+    fn disarm_pending_noturn_rearm(&self, rearm_id: u64) {
+        let mut guard = self.pending_noturn_rearm.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, Some((armed_id, _, _)) if armed_id == rearm_id) {
+            *guard = None;
+        }
+    }
+    fn current_stream_gen(&self) -> u64 {
+        self.stream_gen.load(Ordering::SeqCst)
+    }
+    fn next_stream_gen_floor(&self) -> u64 {
+        self.stream_gen.load(Ordering::SeqCst).saturating_add(1)
+    }
+    fn mint_stream_gen(&self) -> u64 {
+        self.stream_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    fn bind_turn_stream_gen(&self, turn_gen: u64, stream_gen: u64) {
+        if turn_gen == 0 || stream_gen == 0 {
+            return;
+        }
+        let mut map = self.turn_stream_gens.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(turn_gen, stream_gen);
+        while map.len() > 64 {
+            let Some(&oldest) = map.keys().min() else { break };
+            if oldest >= turn_gen {
+                break;
+            }
+            map.remove(&oldest);
+        }
+    }
+    fn stream_gen_for_turn_gen(&self, turn_gen: u64) -> u64 {
+        if turn_gen == 0 {
+            return 0;
+        }
+        self.turn_stream_gens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&turn_gen)
+            .copied()
+            .unwrap_or(0)
+    }
+    fn stamp_event_stream_gen(event: &mut AgentStreamEvent, stream_gen: u64) {
+        if stream_gen == 0 {
+            return;
+        }
+        match event {
+            AgentStreamEvent::Start(data) => data.runtime_stream_gen = stream_gen,
+            AgentStreamEvent::Finish(data) => data.runtime_stream_gen = stream_gen,
+            AgentStreamEvent::Error(data) => data.runtime_stream_gen = stream_gen,
+            _ => {}
+        }
+    }
+    fn event_matches_min_stream_gen(event: &AgentStreamEvent, min_stream_gen: u64) -> bool {
+        if min_stream_gen == 0 {
+            return true;
+        }
+        let stream_gen = match event {
+            AgentStreamEvent::Finish(data) => data.runtime_stream_gen,
+            AgentStreamEvent::Error(data) => data.runtime_stream_gen,
+            _ => 0,
+        };
+        stream_gen == 0 || stream_gen >= min_stream_gen
+    }
+    fn terminal_seq(&self) -> u64 {
+        self.terminal_seq.load(Ordering::SeqCst)
+    }
+    fn send_terminal(&self, mut event: AgentStreamEvent) {
+        debug_assert!(matches!(
+            event,
+            AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)
+        ));
+        let mut last = self.last_terminal.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.terminal_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        match &mut event {
+            AgentStreamEvent::Finish(data) => data.runtime_terminal_seq = seq,
+            AgentStreamEvent::Error(data) => data.runtime_terminal_seq = seq,
+            _ => {}
+        }
+        *last = Some((seq, event.clone()));
+        drop(last);
+        let _ = self.tx.send(event);
+        self.turn_settled_notify.notify_waiters();
+    }
     fn session_id(&self) -> Option<String> {
-        self.session_id.lock().ok().and_then(|g| g.clone())
+        self.binding.session_id()
     }
     fn set_mode_override(&self, mode: String) {
         if let Ok(mut g) = self.mode_override.lock() {
@@ -213,6 +773,7 @@ impl SessionRuntime {
     /// It is emitted for a `UserCancelTimeout` kill BEFORE the process is torn
     /// down, so the relay returns clean (a "cancelled", not a red crash card).
     fn emit_finish_once(&self) {
+        self.refresh_provider_identity_reap();
         let already = {
             let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
             let was = matches!(*g, Some(ConversationStatus::Finished));
@@ -224,8 +785,10 @@ impl SessionRuntime {
         if already {
             return;
         }
-        let _ = self.tx.send(AgentStreamEvent::Finish(FinishEventData {
+        self.send_terminal(AgentStreamEvent::Finish(FinishEventData {
             session_id: self.session_id(),
+            runtime_stream_gen: self.current_stream_gen(),
+            runtime_terminal_seq: 0,
         }));
     }
 }
@@ -376,12 +939,14 @@ fn session_content_blocks_to_json(content: &[ContentBlock]) -> Vec<serde_json::V
 /// One claude/codex session, presented as an `IAgentTask`.
 pub struct SessionAgentTask {
     agent_type: AgentType,
+    provider_label: Option<&'static str>,
     conversation_id: String,
     /// Owner Core user — every acp_session persistence write and catalog
     /// writeback is scoped to this user (multi-account boundary).
     user_id: String,
     workspace: String,
     backend: Arc<dyn SessionBackend>,
+    model_dispatch_gate: tokio::sync::Mutex<()>,
     runtime: Arc<SessionRuntime>,
     /// The `acp_session` persistence sink, retained so `set_config_option` can persist
     /// the chosen EFFORT level into `config_selections` — claude does NOT emit a
@@ -404,9 +969,91 @@ pub struct SessionAgentTask {
     /// Resolved prompt-dump target (see [`SessionPromptDump`]). `None` when
     /// `--dump-prompts` is off. Read only by `send_message`.
     prompt_dump: Option<SessionPromptDump>,
+    /// Shutdown signal + join handle for the background event-translation & DB
+    /// persistence pump (`🔴 #11`) so `kill_and_wait` drains any in-flight SQLite
+    /// `acp_sessions` write before releasing `WorkerTaskManager`'s `terminating` barrier.
+    pump_shutdown_tx: tokio::sync::watch::Sender<bool>,
+    pump_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    anchor_guard: Arc<SessionAnchorGuard>,
+    binding_requires_first_turn: bool,
+    config_write_gate: tokio::sync::Mutex<()>,
 }
 
 impl SessionAgentTask {
+    pub(crate) fn is_idle_detached(&self) -> bool {
+        self.runtime.is_idle_detached()
+    }
+
+    pub(crate) fn provider_identity_mismatched(&self) -> bool {
+        self.runtime.provider_identity_mismatched()
+    }
+
+    pub(crate) fn refresh_provider_identity_reap(&self) -> bool {
+        self.runtime.refresh_provider_identity_reap()
+    }
+
+    pub(crate) fn observe_identity_reap(&self, callback: impl FnOnce() + Send + 'static) {
+        *self
+            .runtime
+            .identity_reap_callback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(callback));
+        self.runtime.notify_reap_if_idle();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_antigravity_with_identity_probe_for_test(
+        conversation_id: String,
+        backend: Arc<dyn SessionBackend>,
+        probe: AntigravityIdentityProbe,
+    ) -> Arc<Self> {
+        let anchor = PreparedAnchor::new(&conversation_id, SessionAnchorOrigin::LegacySnapshot);
+        Self::build_with_anchor_and_provider(
+            AgentType::Antigravity,
+            None,
+            conversation_id,
+            "user-1".into(),
+            "/test".into(),
+            backend,
+            None,
+            CatalogPreload::default(),
+            None,
+            None,
+            anchor,
+            Some((probe(), probe)),
+        )
+    }
+
+    fn identity_reap_send_error(&self) -> Option<AgentSendError> {
+        (self.provider_label == Some("antigravity") && self.refresh_provider_identity_reap()).then(|| {
+            AgentSendError::from_agent_error(AgentError::timeout(
+                "Antigravity session is being recycled after an account change",
+            ))
+        })
+    }
+
+    fn idle_detached_send_error(&self) -> Option<AgentSendError> {
+        self.is_idle_detached().then(|| {
+            AgentSendError::new(
+                "Agent process disconnected",
+                AgentErrorCode::UserAgentDisconnected,
+                AgentErrorOwnership::UserAgent,
+                Some("Agent process exited while idle before turn started".into()),
+                true,
+                false,
+                None,
+            )
+        })
+    }
+
+    pub(crate) fn idle_gate(&self) -> &crate::agent_runtime::IdleAdmissionGate {
+        &self.runtime.idle_gate
+    }
+
+    pub(crate) fn idle_reap_work_pending(&self) -> bool {
+        self.runtime.idle_reap_work_pending()
+    }
+
     /// Build a task around an already-opened `SessionBackend` and start the
     /// event-translation pump. `agent_type` is `AgentType::Acp` for claude/codex
     /// (they present as the ACP family to the rest of the app).
@@ -457,7 +1104,35 @@ impl SessionAgentTask {
         prompt_dump: Option<SessionPromptDump>,
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
     ) -> Arc<Self> {
-        Self::build(
+        Self::new_with_preload_and_origin(
+            agent_type,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            session_repo,
+            handshake,
+            prompt_dump,
+            broadcaster,
+            SessionAnchorOrigin::LegacySnapshot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_preload_and_origin(
+        agent_type: AgentType,
+        conversation_id: String,
+        user_id: String,
+        workspace: String,
+        backend: Arc<dyn SessionBackend>,
+        session_repo: Option<Arc<dyn IAcpSessionRepository>>,
+        handshake: &aionui_api_types::AgentHandshake,
+        prompt_dump: Option<SessionPromptDump>,
+        broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        anchor_origin: SessionAnchorOrigin,
+    ) -> Arc<Self> {
+        let anchor = PreparedAnchor::new(&conversation_id, anchor_origin);
+        Self::build_with_anchor(
             agent_type,
             conversation_id,
             user_id,
@@ -467,6 +1142,7 @@ impl SessionAgentTask {
             CatalogPreload::from_handshake(handshake),
             prompt_dump,
             broadcaster,
+            anchor,
         )
     }
 
@@ -482,43 +1158,260 @@ impl SessionAgentTask {
         prompt_dump: Option<SessionPromptDump>,
         broadcaster: Option<Arc<dyn EventBroadcaster>>,
     ) -> Arc<Self> {
-        let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let runtime = Arc::new(SessionRuntime {
-            tx,
-            last_activity_ms: AtomicI64::new(now_ms()),
-            live_background_tasks: std::sync::atomic::AtomicUsize::new(0),
-            status: std::sync::Mutex::new(None),
-            session_id: std::sync::Mutex::new(None),
-            mode_override: std::sync::Mutex::new(None),
-            model_override: std::sync::Mutex::new(None),
-            effort_override: std::sync::Mutex::new(None),
-            last_catalog: std::sync::Mutex::new(None),
-            caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
-        });
-        // Subscribe to the backend's event stream HERE (sync), then hand ONLY the
-        // stream to the pump — never a backend Arc (see `spawn_event_pump` for why
-        // capturing a backend Arc there would leak the child process).
-        let events = backend.events();
-        spawn_event_pump(
-            events,
-            runtime.clone(),
-            conversation_id.clone(),
-            user_id.clone(),
-            session_repo.clone(),
-            broadcaster,
-        );
-        Arc::new(Self {
+        let anchor = PreparedAnchor::new(&conversation_id, SessionAnchorOrigin::LegacySnapshot);
+        Self::build_with_anchor(
             agent_type,
             conversation_id,
             user_id,
             workspace,
             backend,
+            session_repo,
+            catalog_preload,
+            prompt_dump,
+            broadcaster,
+            anchor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_anchor(
+        agent_type: AgentType,
+        conversation_id: String,
+        user_id: String,
+        workspace: String,
+        backend: Arc<dyn SessionBackend>,
+        session_repo: Option<Arc<dyn IAcpSessionRepository>>,
+        catalog_preload: CatalogPreload,
+        prompt_dump: Option<SessionPromptDump>,
+        broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        anchor: PreparedAnchor,
+    ) -> Arc<Self> {
+        Self::build_with_anchor_and_provider(
+            agent_type,
+            None,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            session_repo,
+            catalog_preload,
+            prompt_dump,
+            broadcaster,
+            anchor,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_anchor_and_provider(
+        agent_type: AgentType,
+        provider_label: Option<&'static str>,
+        conversation_id: String,
+        user_id: String,
+        workspace: String,
+        backend: Arc<dyn SessionBackend>,
+        session_repo: Option<Arc<dyn IAcpSessionRepository>>,
+        catalog_preload: CatalogPreload,
+        prompt_dump: Option<SessionPromptDump>,
+        broadcaster: Option<Arc<dyn EventBroadcaster>>,
+        anchor: PreparedAnchor,
+        identity_at_birth: Option<(Option<String>, AntigravityIdentityProbe)>,
+    ) -> Arc<Self> {
+        let provider_label = provider_label.or((agent_type == AgentType::Antigravity).then_some("antigravity"));
+        let (provider_identity_fingerprint, identity_probe) = match identity_at_birth {
+            Some((fingerprint, probe)) => (fingerprint, Some(probe)),
+            None if provider_label == Some("antigravity") => {
+                let probe: AntigravityIdentityProbe = Arc::new(probe_antigravity_identity_fingerprint);
+                (probe(), Some(probe))
+            }
+            None => (None, None),
+        };
+        let PreparedAnchor {
+            guard: anchor_guard,
+            binding,
+            requires_first_turn: binding_requires_first_turn,
+        } = anchor;
+        let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let runtime = Arc::new(SessionRuntime {
+            tx,
+            last_activity_ms: AtomicI64::new(now_ms()),
+            status: std::sync::Mutex::new(None),
+            binding,
+            mode_override: std::sync::Mutex::new(None),
+            model_override: std::sync::Mutex::new(None),
+            effort_override: std::sync::Mutex::new(None),
+            last_catalog: std::sync::Mutex::new(None),
+            caps_fallback: std::sync::Mutex::new(CapsFallback::default()),
+            revoked: std::sync::atomic::AtomicBool::new(false),
+            idle_detached: AtomicBool::new(false),
+            reap_on_turn_end: std::sync::atomic::AtomicBool::new(false),
+            reap_ready_notify: tokio::sync::Notify::new(),
+            provider_identity_fingerprint,
+            identity_probe,
+            identity_reap_callback: std::sync::Mutex::new(None),
+            idle_reap_work: AtomicU64::new(0),
+            idle_gate: crate::agent_runtime::IdleAdmissionGate::new(),
+            any_turn_completed: std::sync::atomic::AtomicBool::new(false),
+            turn_finished_normally: std::sync::atomic::AtomicBool::new(false),
+            next_noturn_rearm_id: AtomicU64::new(0),
+            pending_noturn_rearm: std::sync::Mutex::new(None),
+            stream_gen: AtomicU64::new(0),
+            turn_stream_gens: std::sync::Mutex::new(std::collections::HashMap::new()),
+            midturn_settle_wait_ms: AtomicU64::new(5_000),
+            terminal_flush_pending: std::sync::atomic::AtomicBool::new(false),
+            turn_settled_notify: tokio::sync::Notify::new(),
+            terminal_seq: AtomicU64::new(0),
+            last_terminal: std::sync::Mutex::new(None),
+        });
+        // Subscribe to the backend's event stream HERE (sync), then snapshot any
+        // `sessionId` the backend ALREADY bound during `open_session` (`🔴 #11`)
+        // so `acp_sessions.session_id` is 100% persisted even if `session/new`
+        // responded before `backend.events()` subscribed!
+        let events = backend.events();
+        let initial_bound_sid = backend.current_backend_session_id();
+        let (pump_shutdown_tx, pump_shutdown_rx) = tokio::sync::watch::channel(false);
+        let pump_join = spawn_event_pump(
+            events,
+            initial_bound_sid,
+            pump_shutdown_rx,
+            runtime.clone(),
+            anchor_guard.clone(),
+            conversation_id.clone(),
+            user_id.clone(),
+            session_repo.clone(),
+            broadcaster,
+            agent_type,
+            Arc::downgrade(&backend),
+        );
+        Arc::new(Self {
+            agent_type,
+            provider_label,
+            conversation_id,
+            user_id,
+            workspace,
+            backend,
+            model_dispatch_gate: tokio::sync::Mutex::new(()),
             runtime,
             session_repo,
             catalog_preload,
             command_seq: AtomicI64::new(0),
             prompt_dump,
+            pump_shutdown_tx,
+            pump_handle: Arc::new(tokio::sync::Mutex::new(Some(pump_join))),
+            anchor_guard,
+            binding_requires_first_turn,
+            config_write_gate: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Subscribe to `runtime.tx` while snapshotting `baseline_seq = runtime.terminal_seq()`
+    /// BEFORE `tx.subscribe()`, returning a weak-runtime lag probe that recovers a dropped
+    /// terminal (`Finish` or `Error`) iff `last_terminal` carries `seq > baseline_seq`.
+    pub fn subscribe_with_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        Option<crate::agent_task::LagTerminalProbe>,
+    ) {
+        let baseline_seq = self.runtime.terminal_seq();
+        let rx = self.runtime.tx.subscribe();
+        let weak_runtime = Arc::downgrade(&self.runtime);
+        let probe: crate::agent_task::LagTerminalProbe = Arc::new(move || {
+            let rt = weak_runtime.upgrade()?;
+            rt.last_terminal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|(seq, ev)| (*seq > baseline_seq).then(|| ev.clone()))
+        });
+        (rx, Some(probe))
+    }
+
+    /// Snapshot the next `runtime_stream_gen` floor (`stream_gen + 1`) that the
+    /// upcoming `send_message` will mint on this session runtime.
+    pub fn next_stream_gen_floor(&self) -> u64 {
+        self.runtime.next_stream_gen_floor()
+    }
+
+    /// Subscribe to `runtime.tx` for a per-turn `StreamRelay` right before spawning
+    /// `send_message`, snapshotting both `min_stream_gen = runtime.next_stream_gen_floor()`
+    /// and `baseline_seq = runtime.terminal_seq()` BEFORE `tx.subscribe()`.
+    pub fn subscribe_for_turn_relay(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        u64,
+        Option<crate::agent_task::LagTerminalProbe>,
+    ) {
+        let min_stream_gen = self.runtime.next_stream_gen_floor();
+        let baseline_seq = self.runtime.terminal_seq();
+        let rx = self.runtime.tx.subscribe();
+        let weak_runtime = Arc::downgrade(&self.runtime);
+        let probe: crate::agent_task::LagTerminalProbe = Arc::new(move || {
+            let rt = weak_runtime.upgrade()?;
+            rt.last_terminal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|(seq, ev)| {
+                    (*seq > baseline_seq && SessionRuntime::event_matches_min_stream_gen(ev, min_stream_gen))
+                        .then(|| ev.clone())
+                })
+        });
+        (rx, min_stream_gen, Some(probe))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_midturn_settle_wait_ms_for_test(&self, ms: u64) {
+        self.runtime.midturn_settle_wait_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Subscribe to `runtime.tx` while snapshotting `baseline_seq = runtime.terminal_seq()`
+    /// BEFORE `tx.subscribe()`, returning `(rx, baseline_seq, Some(probe))` where `probe`
+    /// holds only a `Weak<SessionRuntime>` and recovers `(seq, event)` iff `seq > min_exclusive_seq`.
+    pub fn subscribe_with_sequenced_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        u64,
+        Option<crate::agent_task::SequencedLagTerminalProbe>,
+    ) {
+        let baseline_seq = self.runtime.terminal_seq();
+        let rx = self.runtime.tx.subscribe();
+        let weak_runtime = Arc::downgrade(&self.runtime);
+        let probe: crate::agent_task::SequencedLagTerminalProbe = Arc::new(move |min_exclusive_seq| {
+            let rt = weak_runtime.upgrade()?;
+            rt.last_terminal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|(seq, ev)| (*seq > min_exclusive_seq).then(|| (*seq, ev.clone())))
+        });
+        (rx, baseline_seq, Some(probe))
+    }
+
+    pub(crate) async fn send_with_stable_model(
+        &self,
+        data: SendMessageData,
+        turn_model: &std::sync::OnceLock<Option<String>>,
+    ) -> Result<(), AgentSendError> {
+        let _gate = self.model_dispatch_gate.lock().await;
+        let current_model = self.backend.selected_model();
+        let expected = turn_model.get_or_init(|| current_model.clone()).clone();
+        if expected != current_model {
+            return Err(AgentSendError::from_agent_error(AgentError::bad_request(
+                "Invalid parameters: the selected model changed. Send a new message to use it.",
+            )));
+        }
+        struct ExpectedModelGuard<'a>(&'a dyn aionui_session::SessionBackend);
+        impl Drop for ExpectedModelGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_expected_turn_model(None);
+            }
+        }
+        self.backend.set_expected_turn_model(Some(expected));
+        let _expected_guard = ExpectedModelGuard(self.backend.as_ref());
+        self.send_message(data).await
     }
 
     fn next_command_id(&self) -> u64 {
@@ -621,6 +1514,18 @@ impl SessionAgentTask {
     /// status are already live (a stray Start would open a phantom turn
     /// boundary mid-stream).
     pub async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        let _reap_work = self.runtime.begin_idle_reap_work();
+        let Some(_send_guard) = self.runtime.idle_gate.enter_send() else {
+            return Err(AgentSendError::from_agent_error(AgentError::timeout(
+                "Agent session was recycled right before mid-turn send; retrying on fresh runtime",
+            )));
+        };
+        if self.runtime.revoked.load(Ordering::SeqCst) || self.anchor_guard.is_revoked() || self.backend.is_terminated()
+        {
+            return Err(AgentSendError::from_agent_error(AgentError::timeout(
+                "Agent session was recycled right before mid-turn send; retrying on fresh runtime",
+            )));
+        }
         self.runtime.touch();
         let content = self.build_prompt_blocks(&data).await;
         self.dump_session_cli_final_input(&content, Some(data.msg_id.as_str()));
@@ -628,14 +1533,36 @@ impl SessionAgentTask {
             content,
             client_msg_id: Some(data.msg_id),
         };
-        self.backend
-            .dispatch(cmd)
-            .await
-            .map(|_| ())
-            // Preserve the backend's message text: the conversation layer
-            // classifies codex's "no active turn to steer" rejection to fall
-            // back to the normal new-turn path.
-            .map_err(|e| AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string())))
+        match self.backend.dispatch(cmd).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let err_msg = e.to_string();
+                if err_msg.to_ascii_lowercase().contains("no active turn to steer")
+                    && !self.backend.has_active_turn().await
+                {
+                    let wait_ms = self.runtime.midturn_settle_wait_ms.load(Ordering::SeqCst);
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(wait_ms), async {
+                        loop {
+                            let notified = self.runtime.turn_settled_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if (self.runtime.status() != Some(ConversationStatus::Running)
+                                && !self.runtime.terminal_flush_pending.load(Ordering::SeqCst))
+                                || self.runtime.revoked.load(Ordering::SeqCst)
+                            {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await;
+                }
+                // Preserve the backend's message text: the conversation layer
+                // classifies codex's "no active turn to steer" rejection to fall
+                // back to the normal new-turn path.
+                Err(AgentSendError::from_agent_error(AgentError::bad_gateway(err_msg)))
+            }
+        }
     }
 
     /// DEV (`--dump-prompts`): dump this turn's final input blocks as a
@@ -1009,7 +1936,7 @@ impl SessionAgentTask {
                     .collect(),
             });
         }
-        if !models.is_empty() {
+        if !models.is_empty() || (self.agent_type == AgentType::Antigravity && effective_model.is_some()) {
             config_options.push(aionui_api_types::AcpConfigOptionDto {
                 id: "model".into(),
                 name: Some("Model".into()),
@@ -1061,12 +1988,95 @@ impl SessionAgentTask {
         Ok(aionui_api_types::GetConfigOptionsResponse { config_options })
     }
 
+    fn has_live_resume_failure_proof(&self) -> bool {
+        !self.runtime.revoked.load(Ordering::SeqCst)
+            && !self.anchor_guard.is_revoked()
+            && !self.backend.is_terminated()
+            && !self.runtime.any_turn_completed.load(Ordering::Relaxed)
+            && self.backend.has_positive_resume_failure_proof()
+    }
+
+    fn has_eager_resume_failure_proof(&self) -> bool {
+        // The ACP-family direct CLI task that binds without a first turn is
+        // Codex. First-turn binding backends need a matching error as well as
+        // the stage proof before a caller can conclude the anchor is dead.
+        self.agent_type == AgentType::Acp && !self.binding_requires_first_turn && self.has_live_resume_failure_proof()
+    }
+
+    pub async fn has_unrecovered_resume_failure_proof(&self) -> bool {
+        if !self.has_eager_resume_failure_proof() {
+            return false;
+        }
+        let state = self.anchor_guard.state.lock().await;
+        self.has_eager_resume_failure_proof()
+            && state.origin.resume_session_id().is_some()
+            && state.resume_anchor_to_clear.is_some()
+    }
+
+    pub async fn clear_dead_resume_anchor_if_proven(&self) -> Result<bool, AgentError> {
+        if !self.has_unrecovered_resume_failure_proof().await {
+            return Ok(false);
+        }
+        self.clear_proven_resume_anchor().await
+    }
+
+    async fn clear_proven_resume_anchor(&self) -> Result<bool, AgentError> {
+        let Some(repo) = self
+            .session_repo
+            .as_deref()
+            .filter(|_| self.has_live_resume_failure_proof())
+        else {
+            return Ok(false);
+        };
+        match self
+            .anchor_guard
+            .try_clear_dead_anchor(repo, &self.user_id, &self.conversation_id, Some(&self.runtime.binding))
+            .await
+        {
+            Ok(true) => {
+                let _ = self
+                    .runtime
+                    .tx
+                    .send(AgentStreamEvent::Tips(dead_resume_anchor_cleared_tip()));
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(AnchorBindingError::AnchorCasConflict) => {
+                self.anchor_guard.mark_revoked_sync();
+                self.runtime.binding.reject(AnchorBindingError::AnchorCasConflict);
+                Err(AgentError::AnchorCasConflict)
+            }
+            Err(other) => Err(AgentError::internal(other.to_string())),
+        }
+    }
+
     /// Apply a config option (mode/model/other) via dispatch.
     pub async fn set_config_option(
         &self,
         option_id: &str,
         value: &str,
     ) -> Result<aionui_api_types::SetConfigOptionResponse, AgentError> {
+        self.set_config_option_inner(option_id, value, false).await
+    }
+
+    pub(crate) async fn set_config_option_inner(
+        &self,
+        option_id: &str,
+        value: &str,
+        required: bool,
+    ) -> Result<aionui_api_types::SetConfigOptionResponse, AgentError> {
+        let antigravity_model = self.agent_type == AgentType::Antigravity && option_id == "model";
+        let _gate = if antigravity_model {
+            Some(self.model_dispatch_gate.lock().await)
+        } else {
+            None
+        };
+        let value = if antigravity_model {
+            ModelSelectionKind::explicit(Some(value))
+                .ok_or_else(|| AgentError::bad_request("Select a concrete Antigravity model"))?
+        } else {
+            value
+        };
         // Validate a runtime mode/model switch against the advertised catalog BEFORE
         // dispatch — the ACP `clear_invalid_desired_*` semantic, but as REJECT+report
         // (not silent-drop) since this is an explicit user action at the single runtime
@@ -1076,6 +2086,12 @@ impl SessionAgentTask {
         // catalog that omits `value` rejects. Other option ids (effort/thought_level)
         // are validated by the backend itself (claude effort catalog check).
         let caps = self.backend.capabilities();
+        let model_catalog_state = match caps.model_catalog_state {
+            aionui_session::ModelCatalogState::Unknown if !self.catalog_preload.available_models.is_empty() => {
+                aionui_session::ModelCatalogState::Stale
+            }
+            live_state => live_state,
+        };
         // A NON-empty catalog that omits `value` is the only rejection case (empty
         // catalog = permissive, per the comment above). `known` = catalog carries value.
         let invalid = |catalog_has_value: bool, catalog_empty: bool| !catalog_empty && !catalog_has_value;
@@ -1091,14 +2107,18 @@ impl SessionAgentTask {
                 )));
             }
             "model"
-                if invalid(
-                    caps.available_models.iter().any(|m| m.id == value),
-                    caps.available_models.is_empty(),
-                ) =>
+                if (!antigravity_model || model_catalog_state == aionui_session::ModelCatalogState::Refreshed)
+                    && invalid(
+                        caps.available_models.iter().any(|m| m.id == value),
+                        caps.available_models.is_empty(),
+                    ) =>
             {
-                return Err(AgentError::bad_request(format!(
-                    "model '{value}' is not one of the available models"
-                )));
+                let message = format!("model '{value}' is not one of the available models");
+                return Err(if antigravity_model {
+                    AgentError::model_not_found(message)
+                } else {
+                    AgentError::bad_request(message)
+                });
             }
             _ => {}
         }
@@ -1114,18 +2134,34 @@ impl SessionAgentTask {
                 value: value.to_string(),
             },
         };
-        self.backend
-            .dispatch(cmd)
-            .await
-            .map_err(|e| AgentError::bad_request(e.to_string()))?;
+        let _config = self.config_write_gate.lock().await;
+        if self.anchor_guard.is_revoked() {
+            return Err(AgentError::AnchorCasConflict);
+        }
+        let receipt = if required {
+            self.backend.dispatch_required_config(cmd).await
+        } else {
+            self.backend.dispatch(cmd).await
+        }
+        .map_err(|e| match e {
+            BackendError::SessionNotFound(detail) if self.has_eager_resume_failure_proof() => {
+                AgentError::not_found(format!("Session not found: {detail}"))
+            }
+            aionui_session::BackendError::ModelRejected(detail) => AgentError::model_not_found(detail),
+            other => AgentError::bad_request(other.to_string()),
+        })?;
+        if !receipt.accepted {
+            return Err(AgentError::bad_request("The backend rejected the configuration change"));
+        }
         // Where does this switch actually land? Asked of the LIVE backend rather than
         // assumed, because the answer moves: claude queues a control frame raised
         // mid-turn but writes an idle one straight out, so the same backend answers
         // differently second to second. Read right after dispatch, the closest we can get
         // to the instant the backend decided (the alternative, threading the verdict back
         // through `CommandReceipt`, would touch ~58 construction sites for one bit).
-        let deferred = option_id == "mode"
-            && self.backend.capabilities().mode_switch_effect == aionui_session::ModeSwitchEffect::NextTurn;
+        let caps = self.backend.capabilities();
+        let deferred = (option_id == "mode" && caps.mode_switch_effect == aionui_session::ModeSwitchEffect::NextTurn)
+            || (antigravity_model && caps.model_switch_effect == aionui_session::ModeSwitchEffect::NextTurn);
         // Cache the requested value as an optimistic override for mode/model, then
         // re-read the config-options snapshot so the response satisfies the frontend's
         // `hasObservedValue` contract (confirmation == Observed AND the option's
@@ -1139,6 +2175,9 @@ impl SessionAgentTask {
         // category `thought_level`), so it also caches an override + falls through to the
         // observed re-read — the frontend's `hasObservedValue` requires Observed AND the
         // option's current_value == requested, same as mode/model.
+        if !deferred || antigravity_model {
+            self.persist_confirmed_config(option_id, value).await?;
+        }
         match option_id {
             // Adopt the value as the picker highlight ONLY when it is really in force.
             // Writing the override for a deferred switch is exactly what made the old
@@ -1156,13 +2195,6 @@ impl SessionAgentTask {
                 // Optimistic highlight: claude emits no effort echo, so the streaming
                 // catalog push reads the current level from this override.
                 self.runtime.set_effort_override(value.to_string());
-                // Persist the chosen effort into `config_selections` so it survives a
-                // respawn/resume. Unlike mode/model (persisted by the pump on
-                // ConfigChanged), claude emits no ConfigChanged for effort, so this is
-                // the ONLY place the choice is durably recorded. Backend already accepted
-                // + validated it (dispatch above); best-effort persist (a DB failure must
-                // not fail the switch the CLI already applied).
-                self.persist_effort(value).await;
             }
             _ => {
                 return Ok(aionui_api_types::SetConfigOptionResponse {
@@ -1194,7 +2226,7 @@ impl SessionAgentTask {
             // downgraded to the ambiguous `CommandAck`.
             confirmation: if deferred {
                 aionui_api_types::ConfigOptionConfirmation::PendingNextTurn
-            } else if observed {
+            } else if observed || antigravity_model || required {
                 aionui_api_types::ConfigOptionConfirmation::Observed
             } else {
                 aionui_api_types::ConfigOptionConfirmation::CommandAck
@@ -1203,50 +2235,33 @@ impl SessionAgentTask {
         })
     }
 
-    /// Persist the chosen effort level into `acp_session.config_selections` (under
-    /// [`EFFORT_CONFIG_KEY`]) so it survives a respawn/resume. Reads the existing
-    /// selections first and MERGES (rather than overwriting the whole map) so any other
-    /// future config key is preserved. Best-effort: a repo miss/failure is logged, not
-    /// propagated — the backend already applied the effort, and losing only the
-    /// persistence (not the live switch) is the safe degradation. No-op without a repo.
-    async fn persist_effort(&self, value: &str) {
-        let Some(repo) = self.session_repo.as_ref() else {
-            return;
+    async fn persist_confirmed_config(&self, option_id: &str, value: &str) -> Result<(), AgentError> {
+        let Some(repo) = self.session_repo.as_deref() else {
+            return Ok(());
         };
-        // Merge into the existing selection map (preserve unrelated keys).
-        let mut selections: std::collections::HashMap<String, String> = match repo
-            .load_runtime_state_for_user(&self.user_id, &self.conversation_id)
-            .await
-        {
-            Ok(Some(state)) => state
-                .config_selections_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default(),
-            Ok(None) => std::collections::HashMap::new(),
-            Err(err) => {
-                tracing::warn!(conversation_id = %self.conversation_id, error = %err, "persist_effort: load_runtime_state failed; skipping effort persist");
-                return;
-            }
-        };
-        selections.insert(EFFORT_CONFIG_KEY.to_owned(), value.to_owned());
-        let json = match serde_json::to_string(&selections) {
-            Ok(j) => j,
-            Err(err) => {
-                tracing::warn!(conversation_id = %self.conversation_id, error = %err, "persist_effort: encode config_selections failed");
-                return;
-            }
+        let key = if is_effort_option(option_id) {
+            EFFORT_CONFIG_KEY
+        } else {
+            option_id
         };
         let params = SaveRuntimeStateParams {
-            config_selections_json: Some(Some(&json)),
+            current_mode_id: (key == "mode").then_some(Some(value)),
+            current_model_id: (key == "model").then_some(Some(value)),
+            config_selection: Some((key, value)),
             ..Default::default()
         };
-        if let Err(err) = repo
-            .save_runtime_state_for_user(&self.user_id, &self.conversation_id, &params)
+        self.anchor_guard
+            .save_runtime_state(repo, &self.user_id, &self.conversation_id, params)
             .await
-        {
-            tracing::warn!(conversation_id = %self.conversation_id, error = %err, "persist_effort: save_runtime_state failed");
-        }
+            .map_err(|error| {
+                if error == AnchorBindingError::AnchorCasConflict {
+                    self.anchor_guard.mark_revoked_sync();
+                    self.runtime.binding.reject(error);
+                    AgentError::AnchorCasConflict
+                } else {
+                    AgentError::internal(error.to_string())
+                }
+            })
     }
 
     /// Session usage snapshot, served from the persisted `context_usage` runtime
@@ -1310,11 +2325,104 @@ impl IAgentTask for SessionAgentTask {
     }
 
     fn live_background_tasks(&self) -> usize {
-        self.runtime.live_background_tasks.load(Ordering::Relaxed)
+        self.runtime.idle_gate.live_background_tasks()
+    }
+
+    fn runtime_provider_label(&self) -> Option<&str> {
+        self.provider_label
+    }
+
+    fn provider_identity_fingerprint(&self) -> Option<String> {
+        self.runtime.provider_identity_fingerprint.clone()
+    }
+
+    fn reap_on_turn_end(&self) -> bool {
+        self.runtime.reap_on_turn_end.load(Ordering::Acquire)
+    }
+
+    fn mark_reap_on_turn_end(&self) {
+        self.runtime.mark_reap_on_turn_end();
+    }
+
+    fn wait_reap_ready(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        let runtime = Arc::clone(&self.runtime);
+        Some(Box::pin(async move {
+            loop {
+                let notified = runtime.reap_ready_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if runtime.reap_ready() {
+                    return;
+                }
+                notified.await;
+            }
+        }))
+    }
+
+    fn has_positive_resume_failure_proof(&self, expected_session_id: &str) -> bool {
+        !self.runtime.any_turn_completed.load(Ordering::Relaxed)
+            && self.backend.has_positive_resume_failure_proof()
+            && self
+                .anchor_guard
+                .state
+                .try_lock()
+                .is_ok_and(|state| state.origin.resume_session_id() == Some(expected_session_id))
     }
 
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.tx.subscribe()
+    }
+
+    fn subscribe_with_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        Option<crate::agent_task::LagTerminalProbe>,
+    ) {
+        SessionAgentTask::subscribe_with_lag_probe(self)
+    }
+
+    fn subscribe_with_sequenced_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        u64,
+        Option<crate::agent_task::SequencedLagTerminalProbe>,
+    ) {
+        SessionAgentTask::subscribe_with_sequenced_lag_probe(self)
+    }
+
+    fn bound_session_watch(&self) -> tokio::sync::watch::Receiver<Option<BoundSessionInfo>> {
+        self.runtime.binding.bound_watch()
+    }
+
+    fn binding_result_watch(&self) -> tokio::sync::watch::Receiver<Option<AnchorBindingResult>> {
+        self.runtime.binding.result_watch()
+    }
+
+    async fn matches_anchor_attempt(&self, ticket: &AcpAnchorTicket) -> bool {
+        self.anchor_guard
+            .matches_attempt_with_repo(
+                self.session_repo.as_deref(),
+                &self.user_id,
+                &self.conversation_id,
+                ticket,
+            )
+            .await
+    }
+
+    async fn acp_anchor_ticket(&self) -> Option<AcpAnchorTicket> {
+        self.anchor_guard
+            .initialized_ticket(self.session_repo.as_deref(), &self.user_id, &self.conversation_id)
+            .await
+    }
+
+    fn binding_requires_first_turn(&self) -> bool {
+        self.binding_requires_first_turn
+    }
+
+    fn turn_finished_normally(&self) -> bool {
+        self.runtime.turn_finished_normally.load(Ordering::SeqCst)
     }
 
     fn supports_midturn_delivery(&self) -> bool {
@@ -1330,7 +2438,44 @@ impl IAgentTask for SessionAgentTask {
     }
 
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        // `B11` + `🔴 #9`: acquire the idle-admission send lease FIRST so any
+        // concurrent `kill_if_still_idle` / team idle reaper is guaranteed to
+        // either see `active_sends > 0` (and abort idle stop) or have already
+        // claimed stop (causing `enter_send()` to return `None` for clean retry).
+        // Drop the reap guard after the send gate, including on dispatch errors.
+        let _reap_work = self.runtime.begin_idle_reap_work();
+        let send_guard = self.runtime.idle_gate.enter_send();
+        // A stale reference can outlive teardown of an already detached session.
+        if let Some(error) = self.idle_detached_send_error() {
+            return Err(error);
+        }
+        let Some(_send_guard) = send_guard else {
+            return Err(AgentSendError::from_agent_error(AgentError::timeout(
+                "Agent session was recycled right before send; retrying on fresh runtime",
+            )));
+        };
         self.runtime.touch();
+        if self.runtime.revoked.load(Ordering::SeqCst) || self.anchor_guard.is_revoked() || self.backend.is_terminated()
+        {
+            return Err(AgentSendError::from_agent_error(AgentError::timeout(
+                "Agent session was recycled right before send; retrying on fresh runtime",
+            )));
+        }
+        if self
+            .clear_dead_resume_anchor_if_proven()
+            .await
+            .map_err(AgentSendError::from_agent_error)?
+        {
+            return Err(AgentSendError::from_agent_error(AgentError::not_found(
+                "Session not found: the backend rejected the persisted resume anchor",
+            )));
+        }
+        if let Some(error) = self.identity_reap_send_error() {
+            return Err(error);
+        }
+        self.runtime.turn_finished_normally.store(false, Ordering::SeqCst);
+        self.runtime.set_status(ConversationStatus::Running);
+
         let content = self.build_prompt_blocks(&data).await;
         // DEV (`--dump-prompts`): borrow the final blocks BEFORE they move into
         // Command::Send. No-op / best-effort — never affects the dispatch.
@@ -1345,50 +2490,170 @@ impl IAgentTask for SessionAgentTask {
                 client_msg_id: Some(data.msg_id),
             },
         };
-        // Emit the turn-start lifecycle frame BEFORE dispatch, exactly like the ACP
-        // path (agent_session_flow.rs emits Start{session_id} right before prompt()).
-        // The backend's own turn-start signal (claude/codex PromptAccepted) arrives
-        // AFTER the first text delta, so it cannot drive an at-the-front Start — the
-        // send call is the correct, ordering-stable anchor. session_id is None on the
-        // very first turn (backend not yet bound) and filled on every subsequent turn.
+        let my_stream_gen = self.runtime.mint_stream_gen();
         let _ = self.runtime.tx.send(AgentStreamEvent::Start(StartEventData {
             session_id: self.runtime.session_id(),
+            runtime_stream_gen: my_stream_gen,
         }));
-        self.runtime.set_status(ConversationStatus::Running);
-        match self.backend.dispatch(cmd).await {
-            Ok(_receipt) => Ok(()),
-            // Dead resume anchor surfaced at DISPATCH time (codex rejected the
-            // thread/resume → bound-thread poison, ELECTRON-3Q0): the stored anchor
-            // can never resume again — clear it NOW so the auto-replay (and any
-            // later send) rebuilds Fresh. The stream-side self-heal
-            // (`is_dead_resume_anchor`) cannot cover this path: a dispatch error
-            // never becomes a `TurnResult` on the event pump.
-            Err(BackendError::SessionNotFound(detail)) => {
-                if let Some(repo) = self.session_repo.as_ref() {
-                    match repo
-                        .clear_session_id_for_user(&self.user_id, &self.conversation_id)
-                        .await
-                    {
-                        Ok(_) => tracing::info!(
-                            conversation_id = %self.conversation_id,
-                            "send: cleared dead resume anchor (backend session not found) — next attempt opens Fresh"
-                        ),
-                        Err(err) => tracing::warn!(
-                            conversation_id = %self.conversation_id,
-                            error = %err,
-                            "send: clear_session_id failed"
-                        ),
-                    }
+
+        struct PendingNoTurnRearmGuard<'a> {
+            runtime: &'a SessionRuntime,
+            rearm_id: u64,
+            pre_term_seq: u64,
+            committed: bool,
+        }
+        impl<'a> PendingNoTurnRearmGuard<'a> {
+            fn arm(runtime: &'a SessionRuntime, stream_gen: u64) -> Self {
+                let (rearm_id, pre_term_seq) = runtime.arm_pending_noturn_rearm(stream_gen);
+                Self {
+                    runtime,
+                    rearm_id,
+                    pre_term_seq,
+                    committed: false,
                 }
-                // The "Session not found" prefix classifies as
-                // `UserAgentSessionNotFound` (retryable) so `TurnRecoveryPolicy`
-                // auto-replays once — with the anchor cleared above, the replay
-                // opens Fresh and recovers transparently.
+            }
+            fn commit(&mut self) -> (u64, u64) {
+                self.committed = true;
+                (self.rearm_id, self.pre_term_seq)
+            }
+            fn disarm(&mut self) {
+                if !self.committed {
+                    self.committed = true;
+                    self.runtime.disarm_pending_noturn_rearm(self.rearm_id);
+                }
+            }
+        }
+        impl Drop for PendingNoTurnRearmGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    self.runtime.disarm_pending_noturn_rearm(self.rearm_id);
+                }
+            }
+        }
+
+        let mut noturn_rearm_guard =
+            if self.backend.can_fold_send_into_active_turn() && self.backend.has_active_turn().await {
+                Some(PendingNoTurnRearmGuard::arm(&self.runtime, my_stream_gen))
+            } else {
+                None
+            };
+        let disarm_noturn_guard = |guard: &mut Option<PendingNoTurnRearmGuard<'_>>| {
+            if let Some(g) = guard.as_mut() {
+                g.disarm();
+            }
+        };
+        // Attachment preparation and backend admission checks can yield.
+        if let Some(error) = self
+            .idle_detached_send_error()
+            .or_else(|| self.identity_reap_send_error())
+        {
+            disarm_noturn_guard(&mut noturn_rearm_guard);
+            if !self.backend.has_active_turn().await && self.runtime.current_stream_gen() == my_stream_gen {
+                self.runtime.set_status(ConversationStatus::Finished);
+            }
+            return Err(error);
+        }
+        match self.backend.dispatch(cmd).await {
+            Ok(receipt) => {
+                if receipt.accepted && receipt.admission == aionui_session::Admission::Started && receipt.turn_gen > 0 {
+                    self.runtime.bind_turn_stream_gen(receipt.turn_gen, my_stream_gen);
+                }
+                if receipt.accepted && receipt.admission == aionui_session::Admission::NoTurn {
+                    if receipt.turn_gen > 0 {
+                        self.runtime.bind_turn_stream_gen(receipt.turn_gen, my_stream_gen);
+                    }
+                    if let Some(guard) = noturn_rearm_guard.as_mut() {
+                        let (rearm_id, pre_term_seq) = guard.commit();
+                        let reemit = self
+                            .runtime
+                            .last_terminal
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .and_then(|(seq, ev)| {
+                                let stream_gen = match ev {
+                                    AgentStreamEvent::Finish(d) => d.runtime_stream_gen,
+                                    AgentStreamEvent::Error(d) => d.runtime_stream_gen,
+                                    _ => 0,
+                                };
+                                (*seq > pre_term_seq && stream_gen > 0 && stream_gen < my_stream_gen)
+                                    .then(|| ev.clone())
+                            });
+                        if let Some(mut restamped) = reemit {
+                            SessionRuntime::stamp_event_stream_gen(&mut restamped, my_stream_gen);
+                            self.runtime.send_terminal(restamped);
+                        }
+                        tracing::info!(
+                            conversation_id = %self.conversation_id,
+                            turn_gen = receipt.turn_gen,
+                            stream_gen = my_stream_gen,
+                            rearm_id,
+                            pre_term_seq,
+                            "session send_message: folded into active turn_gen (NoTurn); committed pre-dispatch terminal guard"
+                        );
+                    }
+                } else {
+                    disarm_noturn_guard(&mut noturn_rearm_guard);
+                }
+                Ok(())
+            }
+            Err(BackendError::SessionNotFound(detail)) => {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                self.clear_proven_resume_anchor()
+                    .await
+                    .map_err(AgentSendError::from_agent_error)?;
                 Err(AgentSendError::from_agent_error(AgentError::not_found(format!(
                     "Session not found: {detail}"
                 ))))
             }
-            Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
+            Err(BackendError::HandshakeTimeout(detail)) => {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                let err = if crate::protocol::send_error::is_startup_handshake_timeout_detail(&detail) {
+                    crate::protocol::send_error::agent_handshake_timeout("send", detail)
+                } else {
+                    AgentError::timeout(detail)
+                };
+                Err(AgentSendError::from_agent_error(err))
+            }
+            Err(BackendError::ModelRejected(detail)) => {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                Err(AgentSendError::model_rejected(detail))
+            }
+            Err(BackendError::UpstreamUnavailable {
+                message,
+                inner_attempts,
+            }) => {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                Err(AgentSendError::antigravity_503(message, inner_attempts))
+            }
+            Err(BackendError::SetupRejected(detail))
+                if detail.starts_with("Invalid parameters: the selected model changed.") =>
+            {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                Err(AgentSendError::from_agent_error(AgentError::bad_request(detail)))
+            }
+            Err(e) => {
+                disarm_noturn_guard(&mut noturn_rearm_guard);
+                if self.runtime.current_stream_gen() == my_stream_gen {
+                    self.runtime.set_status(ConversationStatus::Finished);
+                }
+                Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string())))
+            }
         }
     }
 
@@ -1399,78 +2664,117 @@ impl IAgentTask for SessionAgentTask {
                 target: aionui_session::CancelTarget::Turn,
             })
             .await
-            .map(|_| ())
-            .map_err(|e| AgentError::internal(e.to_string()))
+            .map_err(|e| AgentError::internal(e.to_string()))?;
+        if self.runtime.status() == Some(ConversationStatus::Running)
+            && !self.backend.has_active_turn().await
+            && self.runtime.status() == Some(ConversationStatus::Running)
+        {
+            tracing::info!(
+                conversation_id = %self.conversation_id,
+                "session cancel: backend has no active turn; converging orphaned running turn immediately"
+            );
+            let _reap_work = self.runtime.begin_idle_reap_work();
+            self.runtime.emit_finish_once();
+        }
+        Ok(())
     }
 
     fn kill(&self, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
-        // For the `UserCancelTimeout` force-kill path, Drop-driven teardown is NOT
-        // enough: during an in-flight turn the orchestrator legitimately holds an
-        // `Arc<SessionAgentTask>` clone, so `tasks.remove()` does not drop the last
-        // reference, `Drop` never fires, and the CLI + its workflow keep running
-        // until the workflow ends naturally (~minutes) — the user is gated the whole
-        // time (ELECTRON-3RW). So we (1) emit a clean `Finish` FIRST to converge the
-        // turn (gate recovers in seconds, no crash card), then (2) delegate real
-        // process teardown to the backend, which kills the process tree WITHOUT
-        // waiting for the last Arc to drop.
-        if matches!(
-            reason,
-            Some(AgentKillReason::UserCancelTimeout | AgentKillReason::RuntimeRestart)
-        ) {
-            tracing::info!(
-                conversation_id = %self.conversation_id,
-                ?reason,
-                "session kill: emitted clean Finish and delegated backend termination"
-            );
-            // 1) clean converge FIRST: relay breaks → orchestrator releases the turn
-            //    claim → `cancelling` cleared → gate recovers (no red crash card).
+        self.runtime.idle_gate.revoke();
+        self.runtime.revoked.store(true, Ordering::SeqCst);
+        self.runtime.turn_settled_notify.notify_waiters();
+        self.anchor_guard.mark_revoked_sync();
+        if self.should_converge_turn_on_kill(reason) {
             self.runtime.emit_finish_once();
-            // 2) then real process teardown, fire-and-forget on this sync entry
-            //    (the awaitable variant is `kill_and_wait`).
-            let backend = self.backend.clone();
-            tokio::spawn(async move {
-                backend.terminate().await;
-            });
-            return Ok(());
         }
-        // Non-`UserCancelTimeout` (idle cleanup): unchanged Drop-driven teardown. The
-        // `SessionBackend` trait exposes no close/shutdown command; the sole reaper is
-        // `Drop for ClaudeSessionBackend` / `CodexSessionBackend`, which aborts the
-        // reader and `kill_on_drop`s the child once the last `Arc` is released. An idle
-        // kill has no in-flight orchestrator Arc, so that removal drops the last Arc and
-        // fires the backend's `Drop`. Nothing synchronous to do here.
+        self.runtime.notify_reap_if_idle();
+        tracing::info!(
+            conversation_id = %self.conversation_id,
+            ?reason,
+            "session kill: delegated explicit backend termination"
+        );
+        let backend = self.backend.clone();
+        let pump_shutdown_tx = self.pump_shutdown_tx.clone();
+        let pump_handle = self.pump_handle.clone();
+        let anchor_guard = self.anchor_guard.clone();
+        tokio::spawn(async move {
+            backend.terminate().await;
+            let _ = pump_shutdown_tx.send(true);
+            if let Some(handle) = pump_handle.lock().await.take() {
+                let _ = handle.await;
+            }
+            anchor_guard.drain_and_revoke().await;
+        });
         Ok(())
     }
 }
 
 impl SessionAgentTask {
-    /// Awaitable force-kill (aligns with `AcpAgentManager::kill_and_wait`): the
-    /// awaitable teardown entry the `UserCancel` watchdog uses. For a
-    /// `UserCancelTimeout` kill it emits the clean `Finish` synchronously FIRST
-    /// (so the gate recovers before the returned future is even polled), then
-    /// returns a future that awaits the backend's real process teardown. Any
-    /// other reason keeps the pre-existing Drop-driven semantics (nothing to
-    /// await). The strict order — clean converge, THEN terminate — is what keeps
-    /// the kill from surfacing as a crash (see `SuspendController::terminate`).
+    fn should_converge_turn_on_kill(&self, reason: Option<AgentKillReason>) -> bool {
+        matches!(
+            reason,
+            Some(
+                AgentKillReason::UserCancelTimeout
+                    | AgentKillReason::RuntimeRestart
+                    | AgentKillReason::TeamContextReset
+                    | AgentKillReason::ConversationContextReset
+            )
+        ) || matches!(
+            self.runtime.status.lock().ok().and_then(|g| *g),
+            Some(ConversationStatus::Running)
+        )
+    }
+
+    /// Awaitable force-kill (aligns with `AcpAgentManager::kill_and_wait`):
+    /// converges any active turn / reset gate synchronously FIRST, then returns a
+    /// future that awaits BOTH the backend's explicit process + JobObject teardown
+    /// AND the event pump's in-flight DB persistence drain (`🔴 #11` / `B13`) across ALL
+    /// `AgentKillReason`s and shutdown `None` (closed-loop R6 / 23 `P-2`).
     pub fn kill_and_wait(
         &self,
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        if matches!(
-            reason,
-            Some(AgentKillReason::UserCancelTimeout | AgentKillReason::RuntimeRestart)
-        ) {
-            tracing::info!(
-                conversation_id = %self.conversation_id,
-                ?reason,
-                "session kill_and_wait: emitted clean Finish and awaiting backend termination"
-            );
+        let checked = self.kill_and_wait_checked(reason);
+        Box::pin(async move {
+            let _ = checked.await;
+        })
+    }
+
+    /// Checked variant (`B07`): propagates teardown errors when the underlying
+    /// OS process / JobObject termination could not be confirmed, retaining the
+    /// backend's process handle for subsequent retry while blocking `G2` creation.
+    pub fn kill_and_wait_checked(
+        &self,
+        reason: Option<AgentKillReason>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        self.runtime.idle_gate.revoke();
+        self.runtime.revoked.store(true, Ordering::SeqCst);
+        self.runtime.turn_settled_notify.notify_waiters();
+        self.anchor_guard.mark_revoked_sync();
+        if self.should_converge_turn_on_kill(reason) {
             self.runtime.emit_finish_once(); // clean converge FIRST (sync)
-            let backend = self.backend.clone();
-            Box::pin(async move { backend.terminate().await }) // then terminate
-        } else {
-            Box::pin(std::future::ready(())) // unchanged (Drop-driven)
         }
+        self.runtime.notify_reap_if_idle();
+        tracing::info!(
+            conversation_id = %self.conversation_id,
+            ?reason,
+            "session kill_and_wait_checked: awaiting explicit backend termination and pump drain"
+        );
+        let backend = self.backend.clone();
+        let pump_shutdown_tx = self.pump_shutdown_tx.clone();
+        let pump_handle = self.pump_handle.clone();
+        let anchor_guard = self.anchor_guard.clone();
+        Box::pin(async move {
+            let term_res = backend.terminate_checked().await.map_err(|e| e.to_string());
+            if term_res.is_ok() {
+                let _ = pump_shutdown_tx.send(true);
+                if let Some(handle) = pump_handle.lock().await.take() {
+                    let _ = handle.await;
+                }
+                anchor_guard.drain_and_revoke().await;
+            }
+            term_res
+        })
     }
 }
 
@@ -1486,6 +2790,7 @@ impl SessionAgentTask {
 /// resolve_session_init + the per-backend spawn_env/sandbox/approval seams). Every
 /// field here has a 1:1 counterpart in that path.
 pub struct SessionBuildInputs<'a> {
+    pub dynamic_mcp_server: Option<aionui_session::DynamicMcpServer>,
     /// The conversation this session belongs to (the clean-slate `session_id`).
     pub conversation_id: String,
     /// Owner Core user. Scopes every acp_session persistence write, the MCP
@@ -1515,6 +2820,7 @@ pub struct SessionBuildInputs<'a> {
     /// The CLI-assigned backend session id anchor. `Some` ⇒ `SessionSpec::Resume`
     /// (the same signal clean-slate's `spec_and_config` uses); `None` ⇒ `Fresh`.
     pub backend_session_id: Option<String>,
+    pub anchor_ticket: Option<AcpAnchorTicket>,
     /// User-configured MCP server repository (feature ELECTRON-1JG). `None` on
     /// paths that never inject MCP (tests) ⇒ no injection.
     pub mcp_server_repo: Option<&'a Arc<dyn IMcpServerRepository>>,
@@ -1547,6 +2853,9 @@ pub struct SessionBuildInputs<'a> {
     /// Antigravity only: the prepared `.agents/hooks.json` body, so a session
     /// switched out of full auto can restore its approval gate.
     pub permission_hook_body: Option<String>,
+    /// Antigravity legacy direct-CLI only: ownership-scoped `.agents/hooks.json`
+    /// registration handle (`R7`).
+    pub antigravity_hook: Option<aionui_api_types::AntigravityHookRegistration>,
 }
 
 /// The mode a session actually starts on.
@@ -1569,16 +2878,26 @@ pub struct SessionBuildInputs<'a> {
 /// `SetConfigOption{effort|reasoning_effort|thought_level}` and writes
 /// `thread/settings/update {"effort":…}`. The gate meant a codex conversation
 /// persisted its effort and lost it on every rebuild.
+fn is_effort_option(key: &str) -> bool {
+    matches!(key, "effort" | "thought_level" | "reasoning_effort")
+}
+
 pub(crate) fn resolved_effort(
     config: &aionui_api_types::AcpBuildExtra,
     session_snapshot: Option<&PersistedSessionState>,
 ) -> Option<String> {
     session_snapshot
-        .and_then(|s| {
-            s.config_selections
-                .iter()
-                .find(|(k, _)| k.as_str() == EFFORT_CONFIG_KEY)
-                .map(|(_, v)| v.as_str().to_owned())
+        .and_then(|snapshot| {
+            [EFFORT_CONFIG_KEY, "thought_level", "reasoning_effort"]
+                .into_iter()
+                .find_map(|key| {
+                    snapshot
+                        .config_selections
+                        .get(&crate::shared_kernel::ConfigKey::new(key))
+                        .map(|value| value.as_str())
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                })
         })
         .or_else(|| config.thought_level.clone())
         .filter(|value| !value.is_empty())
@@ -1616,15 +2935,13 @@ pub(crate) fn resolved_session_mode(
 ///   safe-defaults).
 /// - `model`: symmetric — `snapshot.current_model_id` wins over `config.current_model_id`.
 ///   A BARE runtime model id (never the JSON `ProviderWithModel` blob — clean-slate #7).
-fn spec_mode_model(
+fn session_spec(
     conversation_id: &str,
     backend_session_id: Option<String>,
     config: &AcpBuildExtra,
-    session_snapshot: Option<&PersistedSessionState>,
-    metadata: &aionui_api_types::AgentMetadata,
-) -> (aionui_session::SessionSpec, Option<String>, Option<String>) {
+) -> aionui_session::SessionSpec {
     use aionui_session::SessionSpec;
-    let spec = match &backend_session_id {
+    match &backend_session_id {
         // A bound session ALWAYS resumes — even on a forked conversation
         // (its fork completed; the spec is now pure lineage data).
         Some(_) => SessionSpec::Resume {
@@ -1646,7 +2963,17 @@ fn spec_mode_model(
                 session_id: conversation_id.to_owned(),
             },
         },
-    };
+    }
+}
+
+fn spec_mode_model(
+    conversation_id: &str,
+    backend_session_id: Option<String>,
+    config: &AcpBuildExtra,
+    session_snapshot: Option<&PersistedSessionState>,
+    metadata: &aionui_api_types::AgentMetadata,
+) -> (aionui_session::SessionSpec, Option<String>, Option<String>) {
+    let spec = session_spec(conversation_id, backend_session_id, config);
     // Normalize the resolved mode alias into the backend-native id — the SAME
     // transform the ACP path applies in `initial_mode_from_params`. AionUi persists
     // generic aliases (`yolo`/`yoloNoSandbox`; codex `default`/`autoEdit`); handing
@@ -1717,7 +3044,52 @@ fn clear_stale_model(
 /// assembly (`crates/aionui-app/src/session_runtime/mod.rs`): it resolves the
 /// resume spec, the mode/model precedence, the MCP + preset + skills init surface,
 /// the claude cc-switch provider env, and the codex sandbox/approval policy — so a
-/// Build an Antigravity (`agy` CLI) `SessionAgentTask`.
+/// Ticket 19/20/21 pure assembly helper for Antigravity:
+/// 1. Preserves explicit model selections for both transports. A bare runtime
+///    observation never overrides the conversation's configured seed.
+/// 2. Filters the reserved `aionui-team` name from user/persisted MCP snapshots;
+///    trusted Team MCP injection is owned exclusively by the runtime seat provider.
+///
+/// Resolve the effective Antigravity explicit model across both `agy acp` and
+/// direct CLI transports:
+/// 1. `config_selections["model"]` (explicit runtime switch on `v2.2.3+`)
+/// 2. `config.legacy_snapshot_model_id` (`conversation_assistant_snapshots.resolved_model_id`
+///    populated ONLY for standalone non-team conversations so `v2.2.2` / `15A`
+///    mid-conversation switches survive upgrade without letting stale snapshots
+///    override team member slots)
+/// 3. `config.current_model_id` (`conversations.extra.current_model_id` seed)
+pub fn resolve_antigravity_model_selection(
+    config: &AcpBuildExtra,
+    session_snapshot: Option<&PersistedSessionState>,
+) -> Option<String> {
+    session_snapshot
+        .and_then(|state| {
+            state
+                .config_selections
+                .get(&crate::shared_kernel::ConfigKey::new("model"))
+        })
+        .and_then(|value| ModelSelectionKind::explicit(Some(value.as_str())))
+        .or_else(|| ModelSelectionKind::explicit(config.legacy_snapshot_model_id.as_deref()))
+        .or_else(|| ModelSelectionKind::explicit(config.current_model_id.as_deref()))
+        .map(str::to_owned)
+}
+fn resolve_antigravity_model_and_mcp_specs(
+    config: &AcpBuildExtra,
+    session_snapshot: Option<&PersistedSessionState>,
+    mut repo_servers: Vec<aionui_api_types::SessionMcpServer>,
+) -> (Option<String>, Vec<aionui_session::McpServerSpec>) {
+    let model = resolve_antigravity_model_selection(config, session_snapshot);
+    repo_servers.retain(|server| server.name != TEAM_MCP_SERVER_NAME);
+    repo_servers.extend(
+        config
+            .session_mcp_servers
+            .iter()
+            .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
+            .cloned(),
+    );
+    let mcp_servers = repo_servers.iter().map(session_server_to_spec).collect();
+    (model, mcp_servers)
+}
 ///
 /// Deliberately SEPARATE from [`build_session_instance`]: that function carries
 /// claude/codex-private assembly — cc-switch provider env, the codex
@@ -1730,9 +3102,22 @@ pub async fn build_antigravity_instance(
     inputs: SessionBuildInputs<'_>,
     spawner: Arc<dyn aionui_process::Spawner>,
 ) -> Result<crate::agent_task::AgentInstance, AgentError> {
-    use aionui_session::{AntigravityConnection, BackendConnection, McpServerSpec, SessionConfig, SessionInit};
+    build_antigravity_instance_with_transport(inputs, spawner, false, false).await
+}
+
+/// Build an Antigravity (`agy` CLI) `SessionAgentTask` using either the native
+/// persistent `agy acp` stdio server (`use_acp = true`, `agy >= 1.5.1`) or the
+/// legacy direct-CLI `AntigravityConnection` fallback (`use_acp = false`).
+pub async fn build_antigravity_instance_with_transport(
+    inputs: SessionBuildInputs<'_>,
+    spawner: Arc<dyn aionui_process::Spawner>,
+    use_acp: bool,
+    full_auto: bool,
+) -> Result<crate::agent_task::AgentInstance, AgentError> {
+    use aionui_session::{AntigravityConnection, BackendConnection, SessionConfig, SessionInit};
 
     let SessionBuildInputs {
+        dynamic_mcp_server,
         conversation_id,
         user_id,
         workspace,
@@ -1741,6 +3126,7 @@ pub async fn build_antigravity_instance(
         skill_delivery,
         session_snapshot,
         backend_session_id,
+        anchor_ticket,
         mcp_server_repo,
         runtime_env,
         broadcaster,
@@ -1750,14 +3136,31 @@ pub async fn build_antigravity_instance(
         // claude/codex label); skip it rather than mislabel the dump.
         prompt_dump_dir: _,
         permission_hook_body,
+        antigravity_hook,
     } = inputs;
 
-    let (spec, mode, model) = spec_mode_model(&conversation_id, backend_session_id, config, session_snapshot, metadata);
+    let spec = session_spec(&conversation_id, backend_session_id, config);
+    let mode = resolved_session_mode(config, session_snapshot, metadata);
+    let persisted_effort = resolved_effort(config, session_snapshot);
+    let is_post_reset_reattach = matches!(spec, aionui_session::SessionSpec::Fresh { .. })
+        && anchor_ticket.as_ref().is_some_and(|ticket| ticket.request_id.is_some());
+    if !use_acp
+        && is_post_reset_reattach
+        && session_snapshot.is_some_and(|snapshot| {
+            has_legacy_unsupported_config(
+                snapshot
+                    .config_selections
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+        })
+    {
+        return Err(AgentError::bad_request(
+            aionui_api_types::ContextResetDiagnostic::LegacyFallbackUnsupportedConfig.as_str(),
+        ));
+    }
 
-    // Same MCP init surface and ordering as the claude/codex path: user servers
-    // resolved from the repo, plus the inline snapshot, with the team
-    // coordination server PREPENDED.
-    let mut neutral = match mcp_server_repo {
+    let repo_servers = match mcp_server_repo {
         Some(repo) => {
             crate::mcp_resolve::resolve_session_mcp_servers(
                 repo.as_ref(),
@@ -1770,13 +3173,7 @@ pub async fn build_antigravity_instance(
         }
         None => Vec::new(),
     };
-    neutral.extend(config.session_mcp_servers.iter().cloned());
-    let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
-    if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
-        let mut coordination = vec![team_mcp_server_spec(cfg)];
-        coordination.append(&mut mcp_servers);
-        mcp_servers = coordination;
-    }
+    let (model, mcp_servers) = resolve_antigravity_model_and_mcp_specs(config, session_snapshot, repo_servers);
 
     let init = SessionInit {
         mcp_servers,
@@ -1798,49 +3195,154 @@ pub async fn build_antigravity_instance(
         resume: matches!(spec, aionui_session::SessionSpec::Resume { .. }),
     };
 
+    let cli_program = resolve_session_cli_program("agy", metadata);
     let mut session_config = SessionConfig {
+        dynamic_mcp_server: dynamic_mcp_server.filter(|_| use_acp).map(|provider| {
+            aionui_session::DynamicMcpServer::new(move || {
+                let legacy = std::env::var(aionui_session::ENV_ANTIGRAVITY_LEGACY_CLI).ok();
+                if aionui_session::antigravity_team_mcp_enabled()
+                    && !aionui_session::antigravity_legacy_override_enabled(legacy.as_deref())
+                {
+                    provider.resolve()
+                } else {
+                    None
+                }
+            })
+        }),
         cwd: Some(workspace.clone()),
         model,
         mode,
+        // Closed-loop R10: pass persisted `thought_level` directly on `SessionConfig`
+        // so `AcpSessionBackend`'s `calibration_gate` calibrates mode, model, AND
+        // effort before the first `session/prompt` (both on open and idle-wake).
+        effort: persisted_effort,
         init,
         permission_hook_body,
-        // agy is NOT shipped with the app: it is a large native binary the user
-        // installs themselves, so there is no bundled path to resolve and the
-        // backend always spawns the `agy` on PATH.
-        cli_program: None,
+        antigravity_hook,
+        cli_program: cli_program.clone(),
         // agy is layer 2, so this carries only the allow-list entries (one
         // `--add-dir` per enabled skill) and never a plugin flag.
         extra_args: skill_delivery.plan.extra_args.clone(),
         ..Default::default()
     };
     session_config.spawn_env = assemble_spawn_env(&metadata.env, runtime_env);
+    aionui_session::prepare_antigravity_spawn_env(&mut session_config.spawn_env, session_config.cwd.as_deref());
 
-    let backend = AntigravityConnection::new(spawner)
+    let connection: Box<dyn BackendConnection> = if use_acp {
+        Box::new(aionui_session::antigravity_acp_connection(
+            spawner,
+            cli_program,
+            Some(&workspace),
+            full_auto,
+        ))
+    } else {
+        Box::new(AntigravityConnection::new(spawner))
+    };
+
+    let requires_first_turn = !use_acp && matches!(spec, aionui_session::SessionSpec::Fresh { .. });
+    let anchor_origin = SessionAnchorOrigin::captured(&spec, anchor_ticket, requires_first_turn);
+    let anchor = PreparedAnchor::new(&conversation_id, anchor_origin.clone());
+    // Sample before opening the backend so a switch during startup cannot
+    // overwrite the identity of the process being opened.
+    let probe: AntigravityIdentityProbe = Arc::new(probe_antigravity_identity_fingerprint);
+    let identity_at_birth = (probe(), probe);
+    let backend = connection
         .open_session(spec, session_config)
         .await
         .map_err(|e| match e {
             aionui_session::BackendError::WorkspaceUnavailable(path) => {
                 AgentError::workspace_path_runtime_unavailable(path)
             }
+            aionui_session::BackendError::SessionNotFound(detail) => match anchor_origin.resume_session_id() {
+                Some(sid) => crate::AcpError::SessionNotFound {
+                    session_id: sid.to_owned(),
+                }
+                .into(),
+                _ => AgentError::not_found(format!("Session not found: {detail}")),
+            },
+            aionui_session::BackendError::HandshakeTimeout(detail) => {
+                crate::protocol::send_error::agent_handshake_timeout("open antigravity session", detail)
+            }
+            aionui_session::BackendError::ModelRejected(detail) => AgentError::model_not_found(detail),
+            BackendError::UpstreamUnavailable {
+                message,
+                inner_attempts,
+            } => AgentError::AntigravityUnavailable {
+                message,
+                inner_attempts,
+            },
             e => AgentError::bad_gateway(format!("open antigravity session: {e}")),
         })?;
 
-    if let Some((agent_id, catalog_tx)) = catalog_writeback {
-        spawn_catalog_writeback(agent_id, user_id.clone(), backend.clone(), catalog_tx);
+    if use_acp {
+        restore_acp_config_options(backend.as_ref(), session_snapshot).await?;
     }
 
-    let task = SessionAgentTask::new_with_preload(
+    if let Some((agent_id, catalog_tx)) = catalog_writeback {
+        spawn_catalog_writeback_for_conversation(
+            agent_id,
+            user_id.clone(),
+            Some(conversation_id.clone()),
+            backend.clone(),
+            catalog_tx,
+        );
+    }
+
+    let task = SessionAgentTask::build_with_anchor_and_provider(
         AgentType::Antigravity,
+        Some("antigravity"),
         conversation_id,
         user_id,
         workspace,
         backend,
         acp_session_repo,
-        &metadata.handshake,
+        CatalogPreload::from_handshake(&metadata.handshake),
         None,
         Some(broadcaster),
+        anchor,
+        Some(identity_at_birth),
     );
     Ok(crate::agent_task::AgentInstance::Session(task))
+}
+
+pub fn has_legacy_unsupported_config<'a>(choices: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    choices
+        .into_iter()
+        .any(|(key, value)| !matches!(key, "model" | "mode") && !value.trim().is_empty())
+}
+
+async fn restore_acp_config_options(
+    backend: &dyn SessionBackend,
+    snapshot: Option<&PersistedSessionState>,
+) -> Result<(), AgentError> {
+    let Some(snapshot) = snapshot else {
+        return Ok(());
+    };
+    let mut options: Vec<_> = snapshot
+        .config_selections
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "model" | "mode") && !is_effort_option(key.as_str()))
+        .collect();
+    options.sort_unstable_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+    for (key, value) in options {
+        let result = backend
+            .dispatch(Command::SetConfigOption {
+                option_id: key.as_str().to_owned(),
+                value: value.as_str().to_owned(),
+            })
+            .await;
+        if !matches!(result, Ok(receipt) if receipt.accepted) {
+            backend.terminate().await;
+            tracing::warn!(
+                option_id = key.as_str(),
+                "Could not restore a confirmed ACP configuration option"
+            );
+            return Err(AgentError::bad_gateway(
+                "Could not restore a confirmed ACP configuration option",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// claude/codex session started through the ACP factory is byte-equivalent to one
@@ -1861,6 +3363,7 @@ pub async fn build_session_instance(
     };
 
     let SessionBuildInputs {
+        dynamic_mcp_server,
         conversation_id,
         user_id,
         workspace,
@@ -1869,6 +3372,7 @@ pub async fn build_session_instance(
         skill_delivery,
         session_snapshot,
         backend_session_id,
+        anchor_ticket,
         mcp_server_repo,
         runtime_env,
         broadcaster,
@@ -1877,6 +3381,7 @@ pub async fn build_session_instance(
         prompt_dump_dir,
         // claude/codex gate through CLI flags, not an installed hook file.
         permission_hook_body: _,
+        antigravity_hook: _,
     } = inputs;
 
     // GAP #1/#2 — the pure spec + mode/model mapping (resume anchor → Resume/Fresh,
@@ -1910,16 +3415,12 @@ pub async fn build_session_instance(
             .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
             .cloned(),
     );
-    let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
-    if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
-        // Team-MCP is PREPENDED before the user's servers (clean-slate + legacy
-        // acp_assembler ordering).
-        let mut coordination = vec![team_mcp_server_spec(cfg)];
-        coordination.append(&mut mcp_servers);
-        mcp_servers = coordination;
-    }
+    let mcp_servers: Vec<McpServerSpec> = neutral
+        .iter()
+        .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
+        .map(session_server_to_spec)
+        .collect();
 
-    // GAP #4 — preset_context + skills carried into the init surface.
     let init = SessionInit {
         mcp_servers,
         skills: config.skills.clone(),
@@ -1935,6 +3436,7 @@ pub async fn build_session_instance(
     };
 
     let mut session_config = SessionConfig {
+        dynamic_mcp_server,
         cwd: Some(workspace.clone()),
         model,
         mode,
@@ -2092,6 +3594,10 @@ pub async fn build_session_instance(
         }
     }
 
+    // The Claude adapter publishes the verified ID from system/init on
+    // the prompt stream. A caller arranging that first turn cannot wait here.
+    let anchor_origin = SessionAnchorOrigin::captured(&spec, anchor_ticket, backend_label == "claude");
+    let anchor = PreparedAnchor::new(&conversation_id, anchor_origin.clone());
     let backend = connection
         .open_session(spec, session_config)
         .await
@@ -2103,6 +3609,19 @@ pub async fn build_session_instance(
             // path — not an opaque 502.
             aionui_session::BackendError::WorkspaceUnavailable(path) => {
                 AgentError::workspace_path_runtime_unavailable(path)
+            }
+            aionui_session::BackendError::SessionNotFound(detail) => match anchor_origin.resume_session_id() {
+                Some(sid) => crate::AcpError::SessionNotFound {
+                    session_id: sid.to_owned(),
+                }
+                .into(),
+                _ => AgentError::not_found(format!("Session not found: {detail}")),
+            },
+            aionui_session::BackendError::HandshakeTimeout(detail) => {
+                crate::protocol::send_error::agent_handshake_timeout(
+                    format_args!("open {backend_label} session"),
+                    detail,
+                )
             }
             e => AgentError::bad_gateway(format!("open {backend_label} session: {e}")),
         })?;
@@ -2129,7 +3648,13 @@ pub async fn build_session_instance(
     // GAP #7 (G5): project the backend's discovered catalog back into agent_metadata
     // so the cold-start picker stays fresh. Best-effort, detached, off the open path.
     if let Some((agent_id, catalog_tx)) = catalog_writeback {
-        spawn_catalog_writeback(agent_id, user_id.clone(), backend.clone(), catalog_tx);
+        spawn_catalog_writeback_for_conversation(
+            agent_id,
+            user_id.clone(),
+            Some(conversation_id.clone()),
+            backend.clone(),
+            catalog_tx,
+        );
     }
 
     let prompt_dump = prompt_dump_dir.map(|dir| SessionPromptDump {
@@ -2139,23 +3664,26 @@ pub async fn build_session_instance(
         backend: if backend_label == "claude" { "claude" } else { "codex" },
     });
 
-    let task = SessionAgentTask::new_with_preload(
+    let task = SessionAgentTask::build_with_anchor_and_provider(
         AgentType::Acp,
+        Some(if backend_label == "claude" { "claude" } else { "codex" }),
         conversation_id,
         user_id,
         workspace,
         backend,
         acp_session_repo,
-        &metadata.handshake,
+        CatalogPreload::from_handshake(&metadata.handshake),
         prompt_dump,
         // Lets the pump push a usage frame that arrives after the turn's relay has
         // already stopped listening — the claude case (usage rides `result`).
         Some(broadcaster),
+        anchor,
+        None,
     );
     Ok(Some(crate::agent_task::AgentInstance::Session(task)))
 }
 
-fn resolve_session_cli_program(
+pub(crate) fn resolve_session_cli_program(
     backend_label: &str,
     metadata: &aionui_api_types::AgentMetadata,
 ) -> Option<std::path::PathBuf> {
@@ -2177,6 +3705,35 @@ fn resolve_session_cli_program(
     // the user's own install is the one that runs, and a drift from the version
     // this integration was verified against is reported rather than hidden.
     aionui_runtime::resolve_command_path(backend_label)
+}
+
+/// Resolve the effective `agy` CLI executable path from persisted `agent_metadata`
+/// rows (honouring `command_override` on the matching row, else resolving `"agy"`
+/// on `PATH`), shared by cold-start `ConversationService` and `TeamCapabilityResolver`
+/// so every layer probes the exact same binary as `factory::antigravity` (`R5`).
+pub fn resolve_antigravity_cli_program_from_rows(
+    rows: &[aionui_db::models::AgentMetadataRow],
+    agent_id: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let matched_row = agent_id
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|id| {
+            rows.iter()
+                .find(|r| r.id == id && (r.backend.as_deref() == Some("antigravity") || r.agent_type == "antigravity"))
+        })
+        .or_else(|| {
+            aionui_db::resolve_agent_binding_from_rows(rows, "antigravity")
+                .and_then(|b| rows.iter().find(|r| r.id == b.agent_id))
+        });
+    let override_cmd = matched_row
+        .and_then(|r| r.command_override.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cmd) = override_cmd {
+        return aionui_runtime::resolve_command_path(cmd).or_else(|| Some(std::path::PathBuf::from(cmd)));
+    }
+    aionui_runtime::resolve_command_path("agy")
 }
 
 /// Assemble the direct-CLI spawn env (legacy spawn-surface parity; order
@@ -2211,8 +3768,61 @@ fn assemble_spawn_env(
 /// captured just before `open_session`. Symmetric with the ACP path's
 /// `build_acp_final_input_dump_value`: returns `{ "input", "resolved_context" }`.
 /// `SessionConfig` has no `Serialize`, so fields are mapped by hand. Contents
-/// are RAW (dev-only, `--dump-prompts`): secrets in `spawn_env` / MCP env are
-/// not redacted, matching the existing acp dump.
+/// Build the `--dump-prompts` JSON payload for a CLI session, preserving key and
+/// header names while redacting replayable credentials (`AIONUI_RUNTIME_TOKEN`,
+/// `TEAM_MCP_*` secrets/tickets, auth tokens, API keys, and `Authorization` headers).
+fn is_sensitive_dump_entry(name: &str, value: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "aionui_runtime_token"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-aionui-runtime-token"
+    ) {
+        return true;
+    }
+    if [
+        "token",
+        "ticket",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "api-key",
+        "private_key",
+        "access_key",
+        "credential",
+        "auth",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    let trimmed = value.trim_start().as_bytes();
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"bearer "))
+        || trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"basic "))
+        || trimmed.starts_with(b"sk-")
+}
+
+fn redact_dump_kv(name: &str, value: &str) -> serde_json::Value {
+    let rendered = if is_sensitive_dump_entry(name, value) {
+        "[REDACTED]"
+    } else {
+        value
+    };
+    serde_json::json!({ "name": name, "value": rendered })
+}
+
 fn build_session_cli_config_dump_value(backend: &str, cfg: &aionui_session::SessionConfig) -> serde_json::Value {
     use aionui_session::McpTransport;
     let mcp_servers: Vec<serde_json::Value> = cfg
@@ -2225,17 +3835,17 @@ fn build_session_cli_config_dump_value(backend: &str, cfg: &aionui_session::Sess
                     "type": "stdio",
                     "command": command,
                     "args": args,
-                    "env": env.iter().map(|(k, v)| serde_json::json!({ "name": k, "value": v })).collect::<Vec<_>>(),
+                    "env": env.iter().map(|(k, v)| redact_dump_kv(k, v)).collect::<Vec<_>>(),
                 }),
                 McpTransport::Http { url, headers } => serde_json::json!({
                     "type": "http",
                     "url": url,
-                    "headers": headers.iter().map(|(k, v)| serde_json::json!({ "name": k, "value": v })).collect::<Vec<_>>(),
+                    "headers": headers.iter().map(|(k, v)| redact_dump_kv(k, v)).collect::<Vec<_>>(),
                 }),
                 McpTransport::Sse { url, headers } => serde_json::json!({
                     "type": "sse",
                     "url": url,
-                    "headers": headers.iter().map(|(k, v)| serde_json::json!({ "name": k, "value": v })).collect::<Vec<_>>(),
+                    "headers": headers.iter().map(|(k, v)| redact_dump_kv(k, v)).collect::<Vec<_>>(),
                 }),
             };
             serde_json::json!({ "name": s.name, "transport": transport })
@@ -2245,7 +3855,7 @@ fn build_session_cli_config_dump_value(backend: &str, cfg: &aionui_session::Sess
     let spawn_env: Vec<serde_json::Value> = cfg
         .spawn_env
         .iter()
-        .map(|e| serde_json::json!({ "name": e.name, "value": e.value }))
+        .map(|e| redact_dump_kv(&e.name, &e.value))
         .collect();
 
     serde_json::json!({
@@ -2304,7 +3914,10 @@ fn session_server_to_spec(server: &aionui_api_types::SessionMcpServer) -> aionui
 /// clean-slate `session_runtime::team_mcp_server_spec` (name = TEAM_MCP_SERVER_NAME,
 /// arg `mcp-team-stdio`, env PORT/TOKEN/SLOT_ID) so a session-model teammate joins
 /// the SAME per-team TCP bridge the ACP path used.
-fn team_mcp_server_spec(cfg: &aionui_api_types::TeamMcpStdioConfig) -> aionui_session::McpServerSpec {
+pub(crate) fn team_mcp_server_spec(
+    cfg: &aionui_api_types::TeamMcpStdioConfig,
+    private_claim: bool,
+) -> aionui_session::McpServerSpec {
     use aionui_api_types::TeamMcpStdioConfig as C;
     aionui_session::McpServerSpec {
         name: aionui_api_types::TEAM_MCP_SERVER_NAME.to_owned(),
@@ -2313,7 +3926,15 @@ fn team_mcp_server_spec(cfg: &aionui_api_types::TeamMcpStdioConfig) -> aionui_se
             args: vec!["mcp-team-stdio".to_owned()],
             env: vec![
                 (C::ENV_PORT.to_owned(), cfg.port.to_string()),
-                (C::ENV_TOKEN.to_owned(), cfg.token.clone()),
+                (
+                    if private_claim {
+                        C::ENV_CLAIM_TICKET
+                    } else {
+                        C::ENV_TOKEN
+                    }
+                    .to_owned(),
+                    cfg.token.clone(),
+                ),
                 (C::ENV_SLOT_ID.to_owned(), cfg.slot_id.clone()),
             ],
         },
@@ -2349,15 +3970,38 @@ pub fn spawn_catalog_writeback(
     backend: Arc<dyn aionui_session::SessionBackend>,
     catalog_tx: crate::registry::CatalogSender,
 ) {
+    spawn_catalog_writeback_for_conversation(agent_id, user_id, None, backend, catalog_tx);
+}
+
+pub fn spawn_catalog_writeback_for_conversation(
+    agent_id: String,
+    user_id: String,
+    conversation_id: Option<String>,
+    backend: Arc<dyn aionui_session::SessionBackend>,
+    catalog_tx: crate::registry::CatalogSender,
+) {
+    let source_epoch = crate::registry::next_catalog_source_epoch();
     tokio::spawn(async move {
+        let make_source = || {
+            let b = backend.clone();
+            crate::registry::CatalogSource::session(
+                conversation_id.clone(),
+                source_epoch,
+                Arc::new(move || b.is_terminated()),
+            )
+        };
         let mut best_partial = None;
         let mut interim_sent = false;
         for tick in 0..MODEL_WINDOW_TICKS {
+            if backend.is_terminated() {
+                return;
+            }
             let caps = backend.capabilities();
             if let Some(partial) = catalog_partial_from_caps(&caps) {
                 if !caps.available_models.is_empty() {
-                    // Complete enough — models present → commit the full catalog.
-                    catalog_tx.send_partial(user_id.clone(), agent_id, partial);
+                    if !backend.is_terminated() {
+                        catalog_tx.send_partial_with_source(user_id.clone(), agent_id, partial, make_source());
+                    }
                     return;
                 }
                 // Modes/commands only so far — remember it, keep waiting for models.
@@ -2367,15 +4011,19 @@ pub fn spawn_catalog_writeback(
             // legitimately has no model list (claude/codex fill capabilities
             // from the handshake) is not held back by the longer model window.
             if tick + 1 == INTERIM_PUBLISH_TICKS
+                && !backend.is_terminated()
                 && let Some(partial) = best_partial.clone()
             {
-                catalog_tx.send_partial(user_id.clone(), agent_id.clone(), partial);
+                catalog_tx.send_partial_with_source(user_id.clone(), agent_id.clone(), partial, make_source());
                 interim_sent = true;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        if !interim_sent && let Some(partial) = best_partial {
-            catalog_tx.send_partial(user_id, agent_id, partial);
+        if !interim_sent
+            && !backend.is_terminated()
+            && let Some(partial) = best_partial
+        {
+            catalog_tx.send_partial_with_source(user_id, agent_id, partial, make_source());
         }
     });
 }
@@ -2386,7 +4034,9 @@ pub fn spawn_catalog_writeback(
 /// `config_options[]` wire shape AND the top-level `available_modes`/`available_models`
 /// columns directly (the shape-stable path that keeps the codex model picker from
 /// going empty).
-fn catalog_partial_from_caps(caps: &aionui_session::Capabilities) -> Option<aionui_api_types::AgentHandshake> {
+pub(crate) fn catalog_partial_from_caps(
+    caps: &aionui_session::Capabilities,
+) -> Option<aionui_api_types::AgentHandshake> {
     let mut config_options = Vec::new();
     if !caps.available_modes.is_empty() {
         config_options.push(serde_json::json!({
@@ -2570,6 +4220,8 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
         SessionEvent::Ask { .. } => "Ask",
         SessionEvent::AskResolved { .. } => "AskResolved",
         SessionEvent::UsageDelta { .. } => "UsageDelta",
+        SessionEvent::ContextCompacted { .. } => "ContextCompacted",
+        SessionEvent::SessionInfo { .. } => "SessionInfo",
         SessionEvent::ConfigChanged { .. } => "ConfigChanged",
         SessionEvent::BackendBound { .. } => "BackendBound",
         SessionEvent::PromptAccepted { .. } => "PromptAccepted",
@@ -2687,26 +4339,39 @@ fn emit_config_options_snapshot(modes: &[ModeInfo], models: &[ModelInfo], runtim
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_event_pump(
     mut events: BoxStream<'static, SessionEnvelope>,
+    initial_bound_sid: Option<String>,
+    mut pump_shutdown_rx: tokio::sync::watch::Receiver<bool>,
     runtime: Arc<SessionRuntime>,
+    anchor_guard: Arc<SessionAnchorGuard>,
     conversation_id: String,
     user_id: String,
     session_repo: Option<Arc<dyn IAcpSessionRepository>>,
     broadcaster: Option<Arc<dyn EventBroadcaster>>,
-) {
+    agent_type: AgentType,
+    backend: std::sync::Weak<dyn SessionBackend>,
+) -> tokio::task::JoinHandle<()> {
     use futures_util::StreamExt as _;
-    // The pump owns ONLY the event stream (a broadcast `Receiver` handle — see
-    // `ClaudeSessionBackend::events`), NEVER an `Arc<dyn SessionBackend>`. Holding a
-    // backend Arc here would be self-referential: the backend struct owns the
-    // `event_tx` this stream subscribes to, so a backend Arc in this task would keep
-    // `event_tx` alive, the stream would never see `Closed`, this loop would never
-    // exit, and the backend's `Drop` (the sole process reaper) would never run —
-    // leaking the child CLI. By capturing only the stream, the sole long-lived
-    // backend Arc is `SessionAgentTask.backend`; dropping the task (e.g. idle-kill
-    // removing it from the manager map) drops that Arc → backend `Drop` → reader
-    // abort + `kill_on_drop` → `event_tx` drops → this stream Closes → the loop ends.
     tokio::spawn(async move {
+        // `🔴 #11` + `B13`: if the backend already bound its `sessionId` during `open_session`
+        // before `backend.events()` subscribed, seed `runtime.session_id` and persist
+        // `acp_sessions.session_id` via CAS so stale generations never clobber newer ones!
+        if let Some(bid) = initial_bound_sid
+            && !*pump_shutdown_rx.borrow()
+            && !runtime.revoked.load(Ordering::SeqCst)
+        {
+            let _ = anchor_guard
+                .try_bind_session_id(
+                    session_repo.as_deref(),
+                    &user_id,
+                    &conversation_id,
+                    &bid,
+                    Some(&runtime.binding),
+                )
+                .await;
+        }
         // Per-tool accumulated live output for codex `ToolOutputDelta` (streamed
         // command stdout). The frontend merges `tool_call` frames by call_id with a
         // shallow REPLACE of `output` (hooks.ts: `{...existing, ...new}`), so we must
@@ -2803,6 +4468,9 @@ fn spawn_event_pump(
         // window precisely: a trailing result rides the OLD gen (FIFO stdout), the
         // next turn's frames ride the new gen.
         let mut last_seen_turn_gen: u64 = 0;
+        // A zero-generation runtime can still have processed a server-initiated turn.
+        let mut any_turn_activity = false;
+        let mut settled_turn_gens: std::collections::HashSet<u64> = std::collections::HashSet::new();
         // 1s heartbeat for live progress cards. A background task has NO frames
         // between task_started and its terminal notification (verified: the
         // 2.1.220 bg capture goes 27 task_started → 41 task_updated with nothing
@@ -2813,7 +4481,16 @@ fn spawn_event_pump(
         let mut progress_tick = tokio::time::interval(std::time::Duration::from_secs(1));
         progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if *pump_shutdown_rx.borrow() {
+                break;
+            }
             let env = tokio::select! {
+                _ = pump_shutdown_rx.changed() => {
+                    if *pump_shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
                 maybe_env = events.next() => match maybe_env {
                     Some(env) => env,
                     None => break,
@@ -2838,11 +4515,93 @@ fn spawn_event_pump(
                     continue;
                 }
             };
+            // A frame may expose Finished or zero background tasks before its final
+            // output. The guard wakes reapers only after publication, including
+            // branches that leave this iteration early.
+            let _reap_work = runtime.begin_idle_reap_work();
             runtime.touch();
             tracing::debug!(conv_id = %conversation_id, event = session_event_name(&env.event), "session-pump: backend event");
 
+            if env.turn_gen > 0 && env.turn_gen < last_seen_turn_gen {
+                if matches!(
+                    env.event,
+                    SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. }
+                ) {
+                    if settled_turn_gens.contains(&env.turn_gen) {
+                        tracing::debug!(
+                            conv_id = %conversation_id,
+                            turn_gen = env.turn_gen,
+                            last_seen_turn_gen,
+                            "session-pump: swallowing duplicate terminal for already-settled prior turn_gen"
+                        );
+                        continue;
+                    }
+                    settled_turn_gens.insert(env.turn_gen);
+                    settled_turn_gens.retain(|&g| g + 64 >= last_seen_turn_gen);
+                    runtime.terminal_flush_pending.store(true, Ordering::SeqCst);
+                    if !*pump_shutdown_rx.borrow()
+                        && !runtime.revoked.load(Ordering::SeqCst)
+                        && let Some(repo) = session_repo.as_deref()
+                    {
+                        let _ = persist_side_effects_scoped(
+                            repo,
+                            &user_id,
+                            &conversation_id,
+                            &env.event,
+                            false,
+                            &anchor_guard,
+                            Some(&runtime.binding),
+                        )
+                        .await;
+                    }
+                    if let (Some(bus), Some(_)) = (broadcaster.as_ref(), informative_usage(&env.event)) {
+                        broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, &env.event);
+                    }
+                    runtime.refresh_provider_identity_reap();
+                    let prior_stream_gen = runtime.stream_gen_for_turn_gen(env.turn_gen);
+                    for mut ev in translate_event(env.event, &conversation_id, false) {
+                        if let AgentStreamEvent::Finish(data) = &mut ev
+                            && data.session_id.is_none()
+                        {
+                            data.session_id = runtime.session_id();
+                        }
+                        if matches!(ev, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
+                            SessionRuntime::stamp_event_stream_gen(&mut ev, prior_stream_gen);
+                            runtime.send_terminal(ev);
+                        }
+                    }
+                    runtime.terminal_flush_pending.store(false, Ordering::SeqCst);
+                    runtime.turn_settled_notify.notify_waiters();
+                } else if informative_usage(&env.event).is_some() {
+                    if !*pump_shutdown_rx.borrow()
+                        && !runtime.revoked.load(Ordering::SeqCst)
+                        && let Some(repo) = session_repo.as_deref()
+                    {
+                        let _ = persist_side_effects_scoped(
+                            repo,
+                            &user_id,
+                            &conversation_id,
+                            &env.event,
+                            false,
+                            &anchor_guard,
+                            Some(&runtime.binding),
+                        )
+                        .await;
+                    }
+                    if let Some(bus) = broadcaster.as_ref() {
+                        broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, &env.event);
+                    }
+                }
+                continue;
+            }
+
             if env.turn_gen > last_seen_turn_gen {
+                any_turn_activity = true;
                 if last_seen_turn_gen > 0 {
+                    if terminal_result_seen {
+                        settled_turn_gens.insert(last_seen_turn_gen);
+                        settled_turn_gens.retain(|&g| g + 64 >= env.turn_gen);
+                    }
                     tracing::debug!(
                         conv_id = %conversation_id,
                         from = last_seen_turn_gen,
@@ -2859,6 +4618,87 @@ fn spawn_event_pump(
                 workflow_inflight.clear();
                 finish_suppressed_pending = false;
                 synthetic_finish_emitted = false;
+            } else if env.turn_gen == last_seen_turn_gen {
+                enum NoTurnRearmAction {
+                    None,
+                    Expired {
+                        rearm_id: u64,
+                        pre_term_seq: u64,
+                        curr_term_seq: u64,
+                    },
+                    Rearm {
+                        rearm_id: u64,
+                        pre_term_seq: u64,
+                        stream_gen: u64,
+                    },
+                }
+                let action = {
+                    let mut guard = runtime.pending_noturn_rearm.lock().unwrap_or_else(|e| e.into_inner());
+                    match *guard {
+                        Some((rearm_id, pre_term_seq, stream_gen)) => {
+                            let curr_term_seq = runtime.terminal_seq();
+                            if curr_term_seq > pre_term_seq {
+                                *guard = None;
+                                NoTurnRearmAction::Expired {
+                                    rearm_id,
+                                    pre_term_seq,
+                                    curr_term_seq,
+                                }
+                            } else if terminal_result_seen {
+                                *guard = None;
+                                NoTurnRearmAction::Rearm {
+                                    rearm_id,
+                                    pre_term_seq,
+                                    stream_gen,
+                                }
+                            } else {
+                                NoTurnRearmAction::None
+                            }
+                        }
+                        None => NoTurnRearmAction::None,
+                    }
+                };
+                match action {
+                    NoTurnRearmAction::Expired {
+                        rearm_id,
+                        pre_term_seq,
+                        curr_term_seq,
+                    } => {
+                        tracing::debug!(
+                            conv_id = %conversation_id,
+                            turn_gen = env.turn_gen,
+                            rearm_id,
+                            pre_term_seq,
+                            curr_term_seq,
+                            "session-pump: expiring NoTurn re-arm guard as no-op because terminal already fired"
+                        );
+                    }
+                    NoTurnRearmAction::Rearm {
+                        rearm_id,
+                        pre_term_seq,
+                        stream_gen,
+                    } => {
+                        any_turn_activity = true;
+                        tracing::debug!(
+                            conv_id = %conversation_id,
+                            turn_gen = env.turn_gen,
+                            stream_gen,
+                            rearm_id,
+                            pre_term_seq,
+                            "session-pump: NoTurn send merged into current turn_gen; re-arming terminal guard"
+                        );
+                        if env.turn_gen > 0 && stream_gen > 0 {
+                            runtime.bind_turn_stream_gen(env.turn_gen, stream_gen);
+                            settled_turn_gens.remove(&env.turn_gen);
+                        }
+                        if !runtime.revoked.load(Ordering::SeqCst) {
+                            runtime.set_status(ConversationStatus::Running);
+                        }
+                        terminal_result_seen = false;
+                        synthetic_finish_emitted = false;
+                    }
+                    NoTurnRearmAction::None => {}
+                }
             }
 
             // The deferred DUPLICATE terminal: claude ends a turn twice — the
@@ -2875,10 +4715,10 @@ fn spawn_event_pump(
             // confused with a duplicate of the old one.
             if terminal_result_seen {
                 match &env.event {
-                    SessionEvent::TurnResult { .. } => {
-                        tracing::info!(
+                    SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. } => {
+                        tracing::debug!(
                             conv_id = %conversation_id,
-                            "session-pump: swallowing deferred duplicate terminal (turn already settled)"
+                            "session-pump: swallowing duplicate terminal (turn already settled)"
                         );
                         continue;
                     }
@@ -2901,6 +4741,7 @@ fn spawn_event_pump(
                             "session-pump: content after settled terminal — CLI-initiated turn begins"
                         );
                         terminal_result_seen = false;
+                        any_turn_activity = true;
                     }
                     _ => {}
                 }
@@ -2917,11 +4758,14 @@ fn spawn_event_pump(
             // ToolOutputDelta needs pump-local accumulation (see above), so it is
             // handled here rather than in the stateless translate_event.
             if let SessionEvent::ToolOutputDelta { item_id, text } = &env.event {
+                any_turn_activity = true;
                 // Streamed tool stdout is user-visible output — this turn is not blank.
                 saw_visible_output = true;
                 let acc = tool_output.entry(item_id.clone()).or_default();
                 acc.push_str(text);
                 let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                    started_at: None,
+                    completed_at: None,
                     call_id: item_id.clone(),
                     // The wire delta carries no name; use the remembered one so this
                     // live-output frame doesn't overwrite the persisted row's name to "".
@@ -2952,6 +4796,18 @@ fn spawn_event_pump(
                 slash_commands,
             } = &env.event
             {
+                let _commit = lock_acp_session_anchor(&conversation_id).await;
+                if anchor_guard.is_revoked() || runtime.revoked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Some(repo) = session_repo.as_deref()
+                    && let Err(error) = anchor_guard
+                        .check_current_attempt_locked(repo, &user_id, &conversation_id)
+                        .await
+                {
+                    anchor_guard.reject_config_conflict(&runtime.binding, error);
+                    continue;
+                }
                 // Retain the raw catalog so a later `ConfigChanged` can re-project the
                 // WHOLE snapshot (the pump cannot rebuild it — it holds no backend Arc).
                 runtime.set_last_catalog(modes.clone(), models.clone());
@@ -2992,21 +4848,35 @@ fn spawn_event_pump(
             // snapshot, so the picker stops showing a mode the agent has not applied (codex
             // applies a settings update only from the NEXT turn; verified:
             // samples/codex-cli/0.146.0/schema/v2/ThreadSettingsUpdateParams.json).
-            //
-            // Deliberately NO `continue`: the event must still reach `persist_side_effects`
-            // below, which is what writes `current_mode_id` for the next respawn/resume.
             if let SessionEvent::ConfigChanged { mode, model } = &env.event {
+                // Hold the same barrier through publication so takeover cannot
+                // happen between the successful CAS and the picker update.
+                let _commit = lock_acp_session_anchor(&conversation_id).await;
+                if anchor_guard.is_revoked() || runtime.revoked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let persisted_model = model.as_deref().filter(|_| agent_type != AgentType::Antigravity);
+                if let Some(repo) = session_repo.as_deref()
+                    && let Some(params) = confirmed_config_params(mode.as_deref(), persisted_model)
+                    && let Err(error) = anchor_guard
+                        .save_runtime_state_locked(repo, &user_id, &conversation_id, params)
+                        .await
+                {
+                    anchor_guard.reject_config_conflict(&runtime.binding, error);
+                    continue;
+                }
                 if let Some(mode) = mode {
                     runtime.set_mode_override(mode.clone());
                 }
-                if let Some(model) = model {
-                    runtime.set_model_override(model.clone());
+                if let Some(model) = persisted_model {
+                    runtime.set_model_override(model.to_owned());
                 }
                 // Nothing to re-project until a catalog has landed. The override is still
                 // updated, so the next REST read reports the confirmed value.
                 if let Some((modes, models)) = runtime.last_catalog() {
                     emit_config_options_snapshot(&modes, &models, &runtime);
                 }
+                continue;
             }
 
             // Project a running workflow's roster to the UI. Everything a workflow
@@ -3025,7 +4895,7 @@ fn spawn_event_pump(
                 // turns (forward + persist), so no pump-side broadcast bypass.
                 let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
             }
-            runtime.set_live_background_tasks(workflow_cards.len());
+            runtime.set_live_background_tasks(workflow_cards.len() + open_tools.len());
 
             // Track in-flight workflow/subagent refs so a non-blocking Workflow's
             // intermediate `result` frame does not prematurely terminate the turn.
@@ -3133,6 +5003,8 @@ fn spawn_event_pump(
                             // Finish (the relay stops forwarding the turn at Finish).
                             for (call_id, name) in open_tools.drain() {
                                 let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                                    started_at: None,
+                                    completed_at: None,
                                     call_id,
                                     name,
                                     args: serde_json::Value::Null,
@@ -3172,10 +5044,27 @@ fn spawn_event_pump(
                 );
             }
 
+            struct TerminalFlushGuard<'a>(&'a SessionRuntime);
+            impl<'a> TerminalFlushGuard<'a> {
+                fn arm(runtime: &'a SessionRuntime) -> Self {
+                    runtime.terminal_flush_pending.store(true, Ordering::SeqCst);
+                    Self(runtime)
+                }
+            }
+            impl Drop for TerminalFlushGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.terminal_flush_pending.store(false, Ordering::SeqCst);
+                    self.0.turn_settled_notify.notify_waiters();
+                }
+            }
+            let mut _terminal_flush_guard: Option<TerminalFlushGuard<'_>> = None;
+
+            let saw_visible_output_before_event = saw_visible_output;
             // Drive the coarse status off the turn-boundary events so `status()`
             // reflects running/finished (the app gates the sidebar spinner on it).
             match &env.event {
                 SessionEvent::TurnStarted { .. } => {
+                    any_turn_activity = true;
                     runtime.set_status(ConversationStatus::Running);
                     // New turn: the prior turn's terminal no longer applies.
                     terminal_result_seen = false;
@@ -3200,32 +5089,42 @@ fn spawn_event_pump(
                     open_tools.insert(tool_use_id.clone(), name.clone());
                     // Kept for a workflow progress frame to re-send (see `tool_args`).
                     tool_args.insert(tool_use_id.clone(), input.clone());
+                    runtime.set_live_background_tasks(workflow_cards.len() + open_tools.len());
                 }
                 SessionEvent::ToolResult { tool_use_id, .. } => {
                     open_tools.remove(tool_use_id);
+                    runtime.set_live_background_tasks(workflow_cards.len() + open_tools.len());
+                }
+                SessionEvent::Ask { .. } => {
+                    // A question marks activity independently of blank-turn output accounting.
+                    any_turn_activity = true;
                 }
                 SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. } if !suppress_intermediate_finish => {
+                    _terminal_flush_guard = Some(TerminalFlushGuard::arm(&runtime));
                     // A real (unsuppressed) terminal settles any owed launch Finish —
                     // its own Finish/Error closes the turn.
                     finish_suppressed_pending = false;
-                    runtime.set_status(ConversationStatus::Finished);
-                    // Close every tool call the turn left open (cancel/crash/dropped
-                    // result): emit a terminal `Canceled` frame per call so the
-                    // persisted row leaves "work" and the frontend spinner stops.
-                    // Must precede the Finish emitted by the translate loop below.
-                    // Same reasoning as the cancel-drain above: a workflow still
-                    // running when the turn ends (crash, dropped result) would
-                    // otherwise spin forever, since its call left `open_tools` at
-                    // launch. Background-task cards are DIFFERENT: outliving a
-                    // CLEAN turn end is their normal life (they settle on their own
-                    // task_notification, possibly during a later turn) — but a
-                    // cancelled/errored turn or a dead process takes them down too,
-                    // since no notification will ever follow those.
                     let keep_background = matches!(
                         &env.event,
                         SessionEvent::TurnResult { is_error: false, outcome, .. }
                             if !matches!(outcome, aionui_session::TurnOutcome::Cancelled { .. })
                     );
+                    if keep_background {
+                        runtime.any_turn_completed.store(true, Ordering::Relaxed);
+                    }
+                    if let SessionEvent::TurnResult { is_error, outcome, .. } = &env.event {
+                        let finished_normally = !is_error
+                            && matches!(
+                                outcome,
+                                aionui_session::TurnOutcome::EndTurn
+                                    | aionui_session::TurnOutcome::Completed {
+                                        stop_reason: aionui_session::StopReason::EndTurn,
+                                    }
+                            );
+                        runtime
+                            .turn_finished_normally
+                            .store(finished_normally, Ordering::SeqCst);
+                    }
                     for data in settle_workflow_cards(
                         &mut workflow_cards,
                         crate::workflow_progress::CardStatus::Cancelled,
@@ -3235,20 +5134,10 @@ fn spawn_event_pump(
                     ) {
                         let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
                     }
-                    runtime.set_live_background_tasks(workflow_cards.len());
                     // Calls deliberately left running past this turn end (see below);
                     // re-registered after the drain so their late frames still resolve.
                     let mut kept_open: Vec<(String, String)> = Vec::new();
                     for (call_id, name) in open_tools.drain() {
-                        // codex's unified exec starts the command in a background PTY
-                        // and lets the model END ITS TURN while the process runs; the
-                        // completion item arrives later (verified live 0.145.0: every
-                        // commandExecution item carries `source: "unifiedExecStartup"`).
-                        // Cancelling such a card on a CLEAN turn end is a lie — the
-                        // command is still running and its own terminal will settle the
-                        // card — and it is exactly what users read as "the AI stopped by
-                        // itself". Same rule as background-task cards above: keep them on
-                        // a clean end, take them down on cancel/error/crash.
                         if keep_background && is_detached_exec_call(tool_args.get(&call_id)) {
                             tracing::info!(
                                 conv_id = %conversation_id,
@@ -3266,6 +5155,8 @@ fn spawn_event_pump(
                             "session-pump: closing tool call left open at turn end as canceled"
                         );
                         let _ = runtime.tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                            started_at: None,
+                            completed_at: None,
                             call_id,
                             name,
                             args: serde_json::Value::Null,
@@ -3279,10 +5170,27 @@ fn spawn_event_pump(
                     for (call_id, name) in kept_open {
                         open_tools.insert(call_id, name);
                     }
+                    // `🔴 #9`: publish the updated background-task + detached-exec count
+                    // BEFORE flipping `status` to `Finished` so `collect_idle` / team idle
+                    // recheck can NEVER observe `(Finished, live_background_tasks == 0)`
+                    // while background work is still running!
+                    runtime.set_live_background_tasks(workflow_cards.len() + open_tools.len());
+                    let event_stream_gen = runtime.stream_gen_for_turn_gen(env.turn_gen);
+                    let newer_stream_started = event_stream_gen > 0 && runtime.current_stream_gen() > event_stream_gen;
+                    if !newer_stream_started {
+                        runtime.set_status(ConversationStatus::Finished);
+                    } else {
+                        runtime.refresh_provider_identity_reap();
+                        runtime.turn_settled_notify.notify_waiters();
+                    }
                     // A terminal TurnResult decided this turn; a later Detached is then
                     // an absorbed teardown, not a mid-turn crash (see `crash_outcome`).
                     if matches!(env.event, SessionEvent::TurnResult { .. }) {
                         terminal_result_seen = true;
+                        if env.turn_gen > 0 {
+                            settled_turn_gens.insert(env.turn_gen);
+                            settled_turn_gens.retain(|&g| g + 64 >= env.turn_gen);
+                        }
                     }
                     // Empty-turn (blank-reply) diagnostic, mirroring the ACP path
                     // (agent_session_flow.rs `prompt_outcome_from_stop_reason`): a turn
@@ -3313,27 +5221,119 @@ fn spawn_event_pump(
                     // Reset the per-turn visibility flag for the next turn.
                     saw_visible_output = false;
                 }
-                // Learn the CLI-assigned session id so send_message (Start) and the
-                // Finish stamping below carry it, matching the ACP path.
-                SessionEvent::BackendBound {
-                    backend_session_id: Some(bid),
-                } => runtime.set_session_id(bid.clone()),
                 _ => {}
             }
-            // Persist the Tier-2 side-effects the legacy ACP path wrote via
-            // AcpSessionSyncService (which this direct-CLI path bypasses). Best-effort:
-            // a repo error is warn-logged, never fatal to the stream.
-            if let Some(repo) = session_repo.as_ref() {
-                persist_side_effects(repo.as_ref(), &user_id, &conversation_id, &env.event).await;
+            if !*pump_shutdown_rx.borrow() && !runtime.revoked.load(Ordering::SeqCst) {
+                if let SessionEvent::BackendBound {
+                    backend_session_id: Some(bid),
+                } = &env.event
+                {
+                    if anchor_guard
+                        .try_bind_session_id(
+                            session_repo.as_deref(),
+                            &user_id,
+                            &conversation_id,
+                            bid,
+                            Some(&runtime.binding),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                } else if let Some(repo) = session_repo.as_deref() {
+                    let allow_dead_anchor_clear = !saw_visible_output_before_event
+                        && !runtime.any_turn_completed.load(Ordering::Relaxed)
+                        && matches!(
+                            env.event,
+                            SessionEvent::TurnResult {
+                                outcome: aionui_session::TurnOutcome::ResumeFailed,
+                                ..
+                            }
+                        );
+                    let result = persist_side_effects_scoped(
+                        repo,
+                        &user_id,
+                        &conversation_id,
+                        &env.event,
+                        allow_dead_anchor_clear,
+                        &anchor_guard,
+                        Some(&runtime.binding),
+                    )
+                    .await;
+                    match result {
+                        Ok(true) => {
+                            let _ = runtime
+                                .tx
+                                .send(AgentStreamEvent::Tips(dead_resume_anchor_cleared_tip()));
+                        }
+                        Ok(false) => {}
+                        Err(AnchorBindingError::AnchorCasConflict) => {
+                            anchor_guard.mark_revoked_sync();
+                            runtime.binding.reject(AnchorBindingError::AnchorCasConflict);
+                            if informative_usage(&env.event).is_some() {
+                                continue;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            // Post-compaction occupancy refresh: claude emits `compact_boundary`
+            // whose `post_tokens` omits system prompt + tools (~13x undercount),
+            // and the compaction turn's `result` carries zero usage. Dispatch a
+            // read-only `QuerySessionInfo { ContextUsage }` (`get_context_usage`)
+            // asynchronously so the indicator drops to the true post-compaction
+            // level immediately without waiting for the next user turn.
+            if matches!(&env.event, SessionEvent::ContextCompacted { .. })
+                && !*pump_shutdown_rx.borrow()
+                && !runtime.revoked.load(Ordering::SeqCst)
+                && let Some(backend) = backend.upgrade()
+                && backend.capabilities().supported_commands.query_session_info
+            {
+                let conv_id = conversation_id.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = backend
+                        .dispatch(Command::QuerySessionInfo {
+                            kind: aionui_session::SessionInfoKind::ContextUsage,
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            conv_id = %conv_id,
+                            error = %err,
+                            "session-pump: post-compaction ContextUsage query failed"
+                        );
+                    }
+                });
             }
             // Usage must ALSO reach the live view directly. claude reports it on the
             // `result` frame, which lands after the relay has already broken on
             // Finish, so the translated frame below would be shouted into an empty
             // room. Broadcasting straight from the pump (session-scoped, still alive)
             // is what turns claude's indicator on without waiting for a reload.
-            if let (Some(bus), Some(_)) = (broadcaster.as_ref(), informative_usage(&env.event)) {
-                broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, &env.event);
+            if let (Some(bus), Some(usage)) = (broadcaster.as_ref(), informative_usage(&env.event)) {
+                broadcast_usage_frame(bus.as_ref(), &conversation_id, &user_id, usage.as_ref());
             }
+            if let SessionEvent::Detached { exit, redacted_summary } = &env.event {
+                let idle_detach = env.turn_gen == 0
+                    && last_seen_turn_gen == 0
+                    && !any_turn_activity
+                    && runtime.current_stream_gen() == 0;
+                if idle_detach {
+                    tracing::warn!(
+                        conv_id = %conversation_id,
+                        ?exit,
+                        summary = ?redacted_summary,
+                        "session-pump: backend detached before any turn; absorbed without terminal"
+                    );
+                    drop(_terminal_flush_guard);
+                    runtime.idle_detached.store(true, Ordering::SeqCst);
+                    runtime.mark_reap_on_turn_end();
+                    continue;
+                }
+            }
+            let event_stream_gen = runtime.stream_gen_for_turn_gen(env.turn_gen);
             for mut ev in translate_event(env.event, &conversation_id, terminal_result_seen) {
                 // Keep the tool name alive across a call's multi-frame lifecycle (see
                 // `stamp_tool_name`): the terminal ToolResult frame leaves the name
@@ -3355,6 +5355,7 @@ fn spawn_event_pump(
                 // match arm above). Checked against the translated frame so the
                 // definition matches the relay's own notion of visible output.
                 if event_is_user_visible_output(&ev) {
+                    any_turn_activity = true;
                     saw_visible_output = true;
                 }
                 // The pump already closed this turn with a synthetic Finish (cancel
@@ -3417,7 +5418,12 @@ fn spawn_event_pump(
                     data.session_id = runtime.session_id();
                 }
                 // A send error only means no live subscribers — harmless.
-                let _ = runtime.tx.send(ev);
+                if matches!(ev, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
+                    SessionRuntime::stamp_event_stream_gen(&mut ev, event_stream_gen);
+                    runtime.send_terminal(ev);
+                } else {
+                    let _ = runtime.tx.send(ev);
+                }
             }
         }
 
@@ -3438,7 +5444,9 @@ fn spawn_event_pump(
             let _ = runtime.tx.send(AgentStreamEvent::WorkflowProgress(data));
         }
         runtime.set_live_background_tasks(workflow_cards.len());
-    });
+        runtime.refresh_provider_identity_reap();
+        runtime.notify_reap_if_idle();
+    })
 }
 
 /// Pure decision (FCIS core): does this terminal `TurnResult` prove the stored
@@ -3456,6 +5464,7 @@ fn is_dead_resume_anchor(event: &SessionEvent) -> bool {
     use aionui_session::{TurnOutcome, is_unrecoverable_resume_error};
     let SessionEvent::TurnResult {
         is_error,
+        api_error_status,
         result_text,
         outcome,
         ..
@@ -3467,7 +5476,7 @@ fn is_dead_resume_anchor(event: &SessionEvent) -> bool {
         return false;
     }
     let reason = aionui_session::ErrorReason::Backend {
-        api_error_status: None,
+        api_error_status: *api_error_status,
         message: result_text.clone(),
     };
     is_unrecoverable_resume_error(&reason)
@@ -3478,105 +5487,111 @@ fn is_dead_resume_anchor(event: &SessionEvent) -> bool {
 /// for the ACP-manager path. Without this the resume anchor
 /// (`build_session_instance` GAP #1) and the mode/model precedence source (GAP #2)
 /// are never written, so a restart always loses continuity.
+#[cfg(test)]
 async fn persist_side_effects(
     repo: &dyn IAcpSessionRepository,
     user_id: &str,
     conversation_id: &str,
     event: &SessionEvent,
 ) {
-    // Self-heal a dead resume anchor: a turn that failed *because* the stored
-    // backend session id no longer resolves must null that id, or every subsequent
-    // send re-resumes the same dead session and the conversation wedges forever.
-    // Nulling (not deleting) keeps config/runtime state; the next open reads a
-    // `None` anchor → Fresh → rebinds a live id. This restores the self-heal the
-    // direct-CLI path dropped: clean-slate `Orchestrator` emits `BackendBound{None}`
-    // and legacy ACP does `rebuild_after_session_not_found` → `clear_session_id`.
-    if is_dead_resume_anchor(event) {
-        match repo.clear_session_id_for_user(user_id, conversation_id).await {
-            Ok(_) => tracing::info!(
-                conversation_id,
-                "session-sync: cleared dead resume anchor (unrecoverable resume error) — next turn opens Fresh"
-            ),
-            Err(err) => {
-                tracing::warn!(conversation_id, error = %err, "session-sync: clear_session_id failed")
-            }
-        }
-    }
-    match event {
-        // The CLI-echoed backend session id — written immediately (no debounce) so
-        // the next turn takes the resume path even if the process crashes. `None`
-        // (lost-backend self-heal) leaves the stored anchor as-is; a fresh rebind
-        // happens on the next open.
-        SessionEvent::BackendBound {
-            backend_session_id: Some(bid),
-        } => {
-            if let Err(err) = repo.update_session_id_for_user(user_id, conversation_id, bid).await {
-                tracing::warn!(conversation_id, error = %err, "session-sync: update_session_id failed");
-            }
-        }
-        // A confirmed mode/model switch → persist so the next respawn/resume seeds
-        // the user's selection (mirrors ObservedModeSynced / ObservedModelSynced).
-        SessionEvent::ConfigChanged { mode, model } if mode.is_some() || model.is_some() => {
-            let params = SaveRuntimeStateParams {
-                current_mode_id: mode.as_ref().map(|m| Some(m.as_str())),
-                current_model_id: model.as_ref().map(|m| Some(m.as_str())),
-                config_selections_json: None,
-                context_usage_json: None,
-            };
-            if let Err(err) = repo
-                .save_runtime_state_for_user(user_id, conversation_id, &params)
+    let guard = SessionAnchorGuard::new(SessionAnchorOrigin::LegacySnapshot);
+    if let SessionEvent::BackendBound {
+        backend_session_id: Some(sid),
+    } = event
+    {
+        guard
+            .try_bind_session_id(Some(repo), user_id, conversation_id, sid, None)
+            .await
+            .unwrap();
+    } else if let SessionEvent::ConfigChanged { mode, model } = event {
+        if let Some(params) = confirmed_config_params(mode.as_deref(), model.as_deref()) {
+            guard
+                .save_runtime_state(repo, user_id, conversation_id, params)
                 .await
-            {
-                tracing::warn!(conversation_id, error = %err, "session-sync: save_runtime_state failed");
-            }
+                .unwrap();
         }
-        // Token usage → the `context_usage` runtime snapshot the usage indicator
-        // reads back. This is the ONLY durable sink for direct-CLI usage: the pump
-        // is session-scoped and outlives the per-turn `StreamRelay`, so it still
-        // sees claude's `UsageDelta` — which rides the `result` frame that lands
-        // AFTER the relay has already broken on Finish.
-        _ => {}
-    }
-    if let Some(usage) = informative_usage(event) {
-        persist_context_usage(repo, user_id, conversation_id, usage).await;
+    } else {
+        persist_side_effects_scoped(repo, user_id, conversation_id, event, true, &guard, None)
+            .await
+            .unwrap();
     }
 }
 
-/// The single gate on whether a usage report says anything about context
-/// occupancy. Both consumers — the durable snapshot and the live broadcast — ask
-/// this, so a report can never be broadcast without being stored, or vice versa.
+fn confirmed_config_params<'a>(mode: Option<&'a str>, model: Option<&'a str>) -> Option<SaveRuntimeStateParams<'a>> {
+    (mode.is_some() || model.is_some()).then_some(SaveRuntimeStateParams {
+        current_mode_id: mode.map(Some),
+        current_model_id: model.map(Some),
+        config_selection: model
+            .map(|value| ("model", value))
+            .or_else(|| mode.map(|value| ("mode", value))),
+        ..Default::default()
+    })
+}
+
+async fn persist_side_effects_scoped(
+    repo: &dyn IAcpSessionRepository,
+    user_id: &str,
+    conversation_id: &str,
+    event: &SessionEvent,
+    allow_dead_anchor_clear: bool,
+    anchor_guard: &SessionAnchorGuard,
+    binding: Option<&BindingPublication>,
+) -> Result<bool, AnchorBindingError> {
+    if allow_dead_anchor_clear && is_dead_resume_anchor(event) {
+        return anchor_guard
+            .try_clear_dead_anchor(repo, user_id, conversation_id, binding)
+            .await;
+    }
+    if let Some(usage) = informative_usage(event) {
+        persist_context_usage(repo, user_id, conversation_id, usage.as_ref(), anchor_guard).await?;
+    }
+    Ok(false)
+}
+
+/// The single gate on whether an event carries usable context occupancy or
+/// usage metadata. Both consumers — the durable snapshot and the live broadcast —
+/// consult this so a report is persisted and broadcast consistently.
 ///
-/// A zero-token report is DISCARDED. claude ends a no-op turn with an all-zero
-/// `usage` object — live-captured (2.1.220) on all three variants:
-///
-/// | turn                | `usage`  | `total_cost_usd`      | `modelUsage` |
-/// |---------------------|----------|-----------------------|--------------|
-/// | `/compact` success  | all zero | 0.0131 (its own cost) | real numbers |
-/// | `/compact` rejected | all zero | 0                     | `{}`         |
-/// | `/clear`            | all zero | 0                     | `{}`         |
-///
-/// Note the successful compaction contradicts itself: `usage` reads zero while
-/// `modelUsage` reports what the compaction actually spent. Recording the zero
-/// overwrites a real occupancy figure — not merely stale but wrong, since a
-/// compaction leaves the context SMALLER, never empty. Dropping it keeps the last
-/// true reading until the next real turn reports the post-compaction size.
-///
-/// DO NOT be tempted by `system{subtype:"compact_boundary"}`, which carries
-/// `compact_metadata{pre_tokens, post_tokens, cumulative_dropped_tokens}`. Its
-/// `pre_tokens` matches our pre-compaction figure exactly (28_049 measured), which
-/// makes `post_tokens` look like the answer — but the next real turn reported
-/// 27_238, not `post_tokens`' 2_065. `post_tokens` counts only the compacted
-/// transcript while `usage` also carries the system prompt and tool definitions
-/// (~25k here). Different baselines; mixing them would understate occupancy ~13x.
-fn informative_usage(event: &SessionEvent) -> Option<&SessionEvent> {
+/// - A `UsageDelta` with `total_tokens > 0` updates current context occupancy.
+/// - A `UsageDelta` with `total_tokens == 0` is STILL accepted when it carries
+///   positive `cost_usd`, positive `context_window`, or non-empty `breakdown`
+///   (e.g. ACP `result.usage` after an authoritative `usage_update`, or Turn 1
+///   `{ used: 0, size: 1048576 }`, or a multi-tool claude fallback). Downstream
+///   merges ONLY the metadata without overwriting an existing non-zero `used`.
+/// - All-zero reports with no positive metadata (rejected `/compact`, `/clear`)
+///   are dropped so real occupancy survives.
+/// - A `SessionInfo { context_usage: Some(cu) }` with `cu.used > 0` (claude
+///   post-compaction `get_context_usage` reply) is converted into a `UsageDelta`
+///   so the indicator drops immediately to the true system+tools+transcript level.
+fn informative_usage(event: &SessionEvent) -> Option<std::borrow::Cow<'_, SessionEvent>> {
     match event {
-        SessionEvent::UsageDelta { total_tokens, .. } if *total_tokens > 0 => Some(event),
-        // Discarding is silent otherwise, which makes "the indicator is stuck on an
-        // old number" undiagnosable from logs. One line per no-op turn is cheap.
-        SessionEvent::UsageDelta { .. } => {
-            tracing::debug!("usage report carries zero tokens; keeping the previous reading");
-            None
+        SessionEvent::UsageDelta {
+            total_tokens,
+            cost_usd,
+            context_window,
+            breakdown,
+            ..
+        } => {
+            let has_cost = cost_usd.is_some_and(|c| c > 0.0);
+            let has_window = context_window.is_some_and(|w| w > 0);
+            if *total_tokens > 0 || has_cost || has_window || !breakdown.is_empty() {
+                Some(std::borrow::Cow::Borrowed(event))
+            } else {
+                tracing::debug!("usage report carries zero tokens and no metadata; keeping the previous reading");
+                None
+            }
         }
+        SessionEvent::SessionInfo {
+            context_usage: Some(cu),
+            ..
+        } if cu.used > 0 => Some(std::borrow::Cow::Owned(SessionEvent::UsageDelta {
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: cu.used,
+            cost_usd: None,
+            context_window: (cu.max > 0).then_some(cu.max),
+            breakdown: Default::default(),
+        })),
         _ => None,
     }
 }
@@ -3638,7 +5653,8 @@ async fn persist_context_usage(
     user_id: &str,
     conversation_id: &str,
     event: &SessionEvent,
-) {
+    anchor_guard: &SessionAnchorGuard,
+) -> Result<(), AnchorBindingError> {
     let SessionEvent::UsageDelta {
         input_tokens,
         output_tokens,
@@ -3648,32 +5664,39 @@ async fn persist_context_usage(
         breakdown,
     } = event
     else {
-        return;
+        return Ok(());
     };
     let (used, cost_usd, context_window) = (*used, *cost_usd, *context_window);
-    let mut usage = match repo.load_runtime_state_for_user(user_id, conversation_id).await {
-        Ok(Some(state)) => state
-            .context_usage_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default(),
-        Ok(None) => serde_json::Map::new(),
-        Err(err) => {
-            tracing::warn!(conversation_id, error = %err, "session-sync: load_runtime_state failed; skipping usage persist");
-            return;
-        }
-    };
-    usage.insert("used".into(), serde_json::json!(used));
-    if let Some(size) = context_window {
+    let _commit = lock_acp_session_anchor(conversation_id).await;
+    let guard = anchor_guard
+        .lock_initialized(Some(repo), user_id, conversation_id)
+        .await?;
+    let ticket = guard.ticket.as_ref().expect("initialized anchor ticket");
+    let persisted = repo
+        .load_runtime_state_for_user(user_id, conversation_id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(conversation_id, error = %error, "Failed to load context usage");
+            AnchorBindingError::Persistence
+        })?;
+    let mut usage = persisted
+        .and_then(|state| state.context_usage_json)
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+        .unwrap_or_default();
+    if used > 0 {
+        usage.insert("used".into(), serde_json::json!(used));
+    }
+    if let Some(size) = context_window.filter(|&w| w > 0) {
         usage.insert("size".into(), serde_json::json!(size));
     }
-    if let Some(cost) = cost_usd {
+    if let Some(cost) = cost_usd.filter(|&c| c > 0.0) {
         usage.insert("cost".into(), serde_json::json!({ "amount": cost, "currency": "USD" }));
     }
     // The detail line must survive a reload too — the renderer reads `_meta` off
-    // the GET /usage snapshot exactly as it does off a live frame. Merged like
-    // `size`/`cost`: only replaced when the incoming turn actually reported one.
+    // the GET /usage snapshot exactly as it does off a live frame. When a new
+    // occupancy reading arrives without a breakdown (e.g. post-compaction
+    // ContextUsage or an ACP usage_update prior to result.usage), clear stale
+    // per-turn breakdown so old cache/thinking counters never stick across turns.
     if !breakdown.is_empty() {
         usage.insert(
             "_meta".into(),
@@ -3685,24 +5708,22 @@ async fn persist_context_usage(
                 "thought_tokens": breakdown.thought_tokens,
             }),
         );
+    } else if used > 0 {
+        usage.remove("_meta");
     }
-    let json = match serde_json::to_string(&usage) {
-        Ok(j) => j,
-        Err(err) => {
-            tracing::warn!(conversation_id, error = %err, "session-sync: encode context_usage failed");
-            return;
-        }
-    };
+    let json = serde_json::Value::Object(usage).to_string();
     let params = SaveRuntimeStateParams {
         context_usage_json: Some(Some(&json)),
         ..Default::default()
     };
-    if let Err(err) = repo
-        .save_runtime_state_for_user(user_id, conversation_id, &params)
-        .await
-    {
-        tracing::warn!(conversation_id, error = %err, "session-sync: save context_usage failed");
-    }
+    commit_anchor_write(
+        repo,
+        user_id,
+        conversation_id,
+        ticket,
+        AcpAnchorWrite::SaveRuntime(params),
+    )
+    .await
 }
 
 /// Extract the picked option id from the confirm `data` payload. The frontend sends
@@ -3958,6 +5979,8 @@ fn update_workflow_cards(
                         );
                         out.push(WorkflowProgressData {
                             card: crate::protocol::events::ToolCallEventData {
+                                started_at: None,
+                                completed_at: None,
                                 call_id,
                                 // Empty name / null args are SKIPPED at
                                 // serialization, so the stored row keeps its own.
@@ -4191,7 +6214,12 @@ fn empty_turn_tip(outcome: &aionui_session::TurnOutcome) -> Option<TipsEventData
         // Other truncation kinds (context window / budget / bare wire-end) and a
         // clean `Failed` have no dedicated ACP code — surface the generic warning
         // so the user still sees "the turn ended without a reply" with a hint.
-        TurnOutcome::Completed { .. } | TurnOutcome::Failed => (TipType::Warning, "ACP_EMPTY_TURN"),
+        TurnOutcome::Completed { .. }
+        | TurnOutcome::Failed
+        | TurnOutcome::CountedFailure { .. }
+        | TurnOutcome::ModelRejected
+        | TurnOutcome::ResumeFailed
+        | TurnOutcome::Disconnected { .. } => (TipType::Warning, "ACP_EMPTY_TURN"),
         TurnOutcome::Cancelled { .. } => return None,
     };
     Some(TipsEventData {
@@ -4201,6 +6229,22 @@ fn empty_turn_tip(outcome: &aionui_session::TurnOutcome) -> Option<TipsEventData
         params: None,
         supersedes_key: None,
     })
+}
+
+fn disconnected_stream_error(
+    exit: Option<aionui_session::ExitStatusLite>,
+    summary: Option<String>,
+) -> aionui_api_types::AgentStreamErrorData {
+    let error = crate::protocol::error::AcpError::Disconnected {
+        exit_code: exit.and_then(|status| status.code),
+        signal: exit.and_then(|status| status.signal).map(|signal| signal.to_string()),
+        stderr: summary.clone().unwrap_or_default(),
+    };
+    let mut frame = AgentSendError::from_agent_error(AgentError::Acp(error)).into_stream_error();
+    if let Some(summary) = summary.filter(|summary| !summary.trim().is_empty()) {
+        frame.message = format!("{}: {summary}", frame.message);
+    }
+    frame
 }
 
 /// `terminal_result_seen`: did the current turn already reach a terminal
@@ -4222,6 +6266,20 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
         SessionEvent::BackendTurnBound { backend_turn_id } => {
             vec![AgentStreamEvent::BackendTurnBound(backend_turn_id)]
         }
+        // Context compaction milestone: forward as an internal-only relay frame
+        // so StreamRelay / team governance count real compactions without
+        // injecting noise into the chat WebSocket stream.
+        SessionEvent::ContextCompacted {
+            trigger,
+            pre_tokens,
+            post_tokens,
+        } => {
+            vec![AgentStreamEvent::ContextCompacted(ContextCompactedEventData {
+                trigger,
+                pre_tokens,
+                post_tokens,
+            })]
+        }
         SessionEvent::MessageDelta { text, .. } => {
             vec![AgentStreamEvent::Text(TextEventData { content: text })]
         }
@@ -4241,6 +6299,8 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             ..
         } => {
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
+                started_at: None,
+                completed_at: None,
                 call_id: tool_use_id,
                 name,
                 args: input.clone(),
@@ -4261,7 +6321,21 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             ..
         } => {
             let output = tool_result_text(&content);
+            let locations: Vec<_> = content
+                .iter()
+                .filter_map(|item| match item {
+                    ToolResultContent::FilePath {
+                        path,
+                        old_text: None,
+                        new_text: None,
+                        ..
+                    } => Some(path),
+                    _ => None,
+                })
+                .collect();
             vec![AgentStreamEvent::ToolCall(ToolCallEventData {
+                started_at: None,
+                completed_at: None,
                 call_id: tool_use_id,
                 name: String::new(),
                 args: serde_json::Value::Null,
@@ -4270,7 +6344,7 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
                 } else {
                     ToolCallStatus::Completed
                 },
-                input: None,
+                input: (!locations.is_empty()).then(|| serde_json::json!({ "locations": locations })),
                 output,
                 description: None,
                 parent_call_id: parent_tool_use_id,
@@ -4278,6 +6352,7 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
         }
         SessionEvent::TurnResult {
             is_error,
+            api_error_status,
             result_text,
             outcome,
             ..
@@ -4287,6 +6362,31 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             // diagnostic), but the user asked for it — so a cancel ends with a plain
             // Finish, no error (the origin frontend lacks the clean-slate cancel-noise
             // suppression, so we suppress at the source).
+            if let aionui_session::TurnOutcome::Disconnected { exit } = outcome {
+                let mut error = disconnected_stream_error(exit, (!result_text.is_empty()).then_some(result_text));
+                error.antigravity_attempt = Some(AntigravityAttemptFailure {
+                    inner_attempts: InnerAttemptCount::Unknown,
+                    transient_503: false,
+                });
+                return vec![AgentStreamEvent::Error(error)];
+            }
+            if outcome == aionui_session::TurnOutcome::ModelRejected {
+                return vec![AgentStreamEvent::Error(
+                    AgentSendError::model_rejected(result_text).into_stream_error(),
+                )];
+            }
+            if let aionui_session::TurnOutcome::CountedFailure { inner_attempts } = outcome {
+                let mut error = if api_error_status == Some(503) {
+                    AgentSendError::antigravity_503(result_text, inner_attempts).into_stream_error()
+                } else {
+                    AgentSendError::from_agent_error(AgentError::bad_gateway(result_text)).into_stream_error()
+                };
+                error.antigravity_attempt = Some(AntigravityAttemptFailure {
+                    inner_attempts,
+                    transient_503: api_error_status == Some(503),
+                });
+                return vec![AgentStreamEvent::Error(error)];
+            }
             let is_cancel = matches!(outcome, aionui_session::TurnOutcome::Cancelled { .. });
             if is_error && !is_cancel && !result_text.trim().is_empty() {
                 // A genuine turn error terminates as AgentStreamEvent::Error carrying the
@@ -4328,17 +6428,10 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
                     // the backend boundary) rides the error message as the user-facing
                     // reason — mirroring `CloseReason::ProcessExited: {summary}`;
                     // without it the card shows only a bare exit code.
-                    let acp_err = crate::protocol::error::AcpError::Disconnected {
-                        exit_code: exit.and_then(|e| e.code),
-                        signal: exit.and_then(|e| e.signal).map(|s| s.to_string()),
-                        stderr: redacted_summary.clone().unwrap_or_default(),
-                    };
-                    let mut stream_error =
-                        AgentSendError::from_agent_error(AgentError::Acp(acp_err)).into_stream_error();
-                    if let Some(summary) = redacted_summary.filter(|s| !s.trim().is_empty()) {
-                        stream_error.message = format!("{}: {summary}", stream_error.message);
-                    }
-                    vec![AgentStreamEvent::Error(stream_error)]
+                    vec![AgentStreamEvent::Error(disconnected_stream_error(
+                        exit,
+                        redacted_summary,
+                    ))]
                 }
                 aionui_session::Outcome::CleanNoResult | aionui_session::Outcome::FollowResult => {
                     vec![AgentStreamEvent::Finish(FinishEventData::default())]
@@ -4442,9 +6535,12 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             //
             // `size` is emitted only when the backend reported a window; the frontend
             // guards `if size>0`, so `None` degrades to a counter with no percentage.
-            let mut usage = serde_json::json!({ "used": total_tokens });
-            if let Some(size) = context_window {
-                usage["size"] = serde_json::json!(size);
+            let mut usage = serde_json::Map::new();
+            if total_tokens > 0 {
+                usage.insert("used".into(), serde_json::json!(total_tokens));
+            }
+            if let Some(size) = context_window.filter(|&w| w > 0) {
+                usage.insert("size".into(), serde_json::json!(size));
             }
             // Per-turn detail line ("input · output · cache read · thinking").
             // The renderer reads these five keys out of `_meta` (AionUi
@@ -4452,21 +6548,38 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
             // present — so a backend that reports nothing simply has no line,
             // rather than a row of zeros.
             if !breakdown.is_empty() {
-                usage["_meta"] = serde_json::json!({
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_read_tokens": breakdown.cached_read_tokens,
-                    "cached_write_tokens": breakdown.cached_write_tokens,
-                    "thought_tokens": breakdown.thought_tokens,
-                });
+                usage.insert(
+                    "_meta".into(),
+                    serde_json::json!({
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "cached_read_tokens": breakdown.cached_read_tokens,
+                        "cached_write_tokens": breakdown.cached_write_tokens,
+                        "thought_tokens": breakdown.thought_tokens,
+                    }),
+                );
             }
-            if let Some(cost) = cost_usd {
-                usage["cost"] = serde_json::json!({ "amount": cost, "currency": "USD" });
+            if let Some(cost) = cost_usd.filter(|&c| c > 0.0) {
+                usage.insert("cost".into(), serde_json::json!({ "amount": cost, "currency": "USD" }));
+            }
+            if usage.is_empty() {
+                return Vec::new();
             }
             // Keep the raw counters too (harmless extra keys) for any richer consumer.
-            usage["input_tokens"] = serde_json::json!(input_tokens);
-            usage["output_tokens"] = serde_json::json!(output_tokens);
-            vec![AgentStreamEvent::AcpContextUsage(usage)]
+            usage.insert("input_tokens".into(), serde_json::json!(input_tokens));
+            usage.insert("output_tokens".into(), serde_json::json!(output_tokens));
+            vec![AgentStreamEvent::AcpContextUsage(serde_json::Value::Object(usage))]
+        }
+        SessionEvent::SessionInfo {
+            context_usage: Some(cu),
+            ..
+        } if cu.used > 0 => {
+            let mut usage = serde_json::Map::new();
+            usage.insert("used".into(), serde_json::json!(cu.used));
+            if cu.max > 0 {
+                usage.insert("size".into(), serde_json::json!(cu.max));
+            }
+            vec![AgentStreamEvent::AcpContextUsage(serde_json::Value::Object(usage))]
         }
         // Nothing HERE, because this function is stateless: the current-value highlight
         // lives in the runtime's overrides, so all `translate_event` could build is a
@@ -4562,6 +6675,13 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
         SessionEvent::MessageLifecycle { client_msg_id, phase } => {
             vec![AgentStreamEvent::MessageLifecycle(
                 crate::protocol::events::MessageLifecycleData { client_msg_id, phase },
+            )]
+        }
+        SessionEvent::AdapterSpecific { ref tag, .. } if tag == "acp_permission:auto_approved" => {
+            vec![AgentStreamEvent::AcpDialectSignal(
+                crate::protocol::events::AcpDialectSignalData {
+                    kind: crate::protocol::events::AcpDialectSignalKind::AutoApprovedPermission,
+                },
             )]
         }
         // Events with no origin-side counterpart (or purely internal) are dropped.
@@ -4741,21 +6861,48 @@ mod build_mapping_tests {
             sandbox_mode: Some("danger-full-access".into()),
             approval_policy: Some("never".into()),
             cli_program: Some(std::path::PathBuf::from("/opt/claude")),
-            spawn_env: vec![aionui_common::EnvVar {
-                name: "ANTHROPIC_AUTH_TOKEN".into(),
-                value: "raw-token".into(),
-            }],
+            spawn_env: vec![
+                aionui_common::EnvVar {
+                    name: "ANTHROPIC_AUTH_TOKEN".into(),
+                    value: "raw-token".into(),
+                },
+                aionui_common::EnvVar {
+                    name: "AIONUI_RUNTIME_TOKEN".into(),
+                    value: "rt-replayable-secret".into(),
+                },
+                aionui_common::EnvVar {
+                    name: "AIONUI_BASE_URL".into(),
+                    value: "http://127.0.0.1:43123".into(),
+                },
+            ],
             init: SessionInit {
                 preset_context: Some("SYSTEM PROMPT BODY".into()),
                 skills: vec!["writer".into()],
-                mcp_servers: vec![McpServerSpec {
-                    name: "team".into(),
-                    transport: McpTransport::Stdio {
-                        command: "node".into(),
-                        args: vec!["srv.js".into()],
-                        env: vec![("K".into(), "V".into())],
+                mcp_servers: vec![
+                    McpServerSpec {
+                        name: "team".into(),
+                        transport: McpTransport::Stdio {
+                            command: "node".into(),
+                            args: vec!["srv.js".into()],
+                            env: vec![
+                                ("K".into(), "V".into()),
+                                ("TEAM_MCP_TOKEN".into(), "seat-bearer-secret".into()),
+                                ("TEAM_MCP_CLAIM_TICKET".into(), "seat-claim-secret".into()),
+                            ],
+                        },
                     },
-                }],
+                    McpServerSpec {
+                        name: "remote".into(),
+                        transport: McpTransport::Http {
+                            url: "https://mcp.example/rpc".into(),
+                            headers: vec![
+                                ("Authorization".into(), "Bearer remote-secret".into()),
+                                ("X-Workspace".into(), "示例工作区".into()),
+                                ("Api-Key".into(), "synthetic-api-key".into()),
+                            ],
+                        },
+                    },
+                ],
                 resume: true,
                 ..Default::default()
             },
@@ -4763,6 +6910,13 @@ mod build_mapping_tests {
         };
 
         let v = build_session_cli_config_dump_value("claude", &cfg);
+        let serialized = v.to_string();
+        assert!(!serialized.contains("raw-token"));
+        assert!(!serialized.contains("rt-replayable-secret"));
+        assert!(!serialized.contains("seat-bearer-secret"));
+        assert!(!serialized.contains("seat-claim-secret"));
+        assert!(!serialized.contains("remote-secret"));
+        assert!(!serialized.contains("synthetic-api-key"));
         assert_eq!(v["input"]["backend"], "claude");
         assert_eq!(v["input"]["model"], "opus");
         assert_eq!(v["input"]["mode"], "plan");
@@ -4770,18 +6924,45 @@ mod build_mapping_tests {
         assert_eq!(v["input"]["approval_policy"], "never");
         assert_eq!(v["input"]["cli_program"], "/opt/claude");
         assert_eq!(v["input"]["resume"], true);
-        // RAW, no redaction (dev-only), matching the acp dump behavior.
         assert_eq!(v["resolved_context"]["preset_context"], "SYSTEM PROMPT BODY");
         assert_eq!(v["resolved_context"]["skills"][0], "writer");
         assert_eq!(v["resolved_context"]["spawn_env"][0]["name"], "ANTHROPIC_AUTH_TOKEN");
-        assert_eq!(v["resolved_context"]["spawn_env"][0]["value"], "raw-token");
+        assert_eq!(v["resolved_context"]["spawn_env"][0]["value"], "[REDACTED]");
+        assert_eq!(v["resolved_context"]["spawn_env"][1]["name"], "AIONUI_RUNTIME_TOKEN");
+        assert_eq!(v["resolved_context"]["spawn_env"][1]["value"], "[REDACTED]");
+        assert_eq!(v["resolved_context"]["spawn_env"][2]["name"], "AIONUI_BASE_URL");
+        assert_eq!(v["resolved_context"]["spawn_env"][2]["value"], "http://127.0.0.1:43123");
         assert_eq!(v["resolved_context"]["mcp_servers"][0]["name"], "team");
         assert_eq!(v["resolved_context"]["mcp_servers"][0]["transport"]["type"], "stdio");
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][0]["transport"]["env"][0]["value"],
+            "V"
+        );
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][0]["transport"]["env"][1]["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][0]["transport"]["env"][2]["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][1]["transport"]["headers"][0]["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][1]["transport"]["headers"][1]["value"],
+            "示例工作区"
+        );
+        assert_eq!(
+            v["resolved_context"]["mcp_servers"][1]["transport"]["headers"][2]["value"],
+            "[REDACTED]"
+        );
     }
 
     // Minimal catalog row for spec_mode_model's mode-normalize step. `backend` +
     // `yolo_id` drive the alias mapping; everything else is inert here.
-    fn test_metadata(backend: Option<&str>, yolo_id: Option<&str>) -> aionui_api_types::AgentMetadata {
+    pub(super) fn test_metadata(backend: Option<&str>, yolo_id: Option<&str>) -> aionui_api_types::AgentMetadata {
         use aionui_api_types::{AgentHandshake, AgentMetadata, AgentSource, AgentSourceInfo, BehaviorPolicy};
         use aionui_common::AgentType;
         AgentMetadata {
@@ -4828,12 +7009,13 @@ mod build_mapping_tests {
     }
 
     #[derive(Default)]
-    struct RecordingFailSpawner {
+    pub(super) struct RecordingFailSpawner {
         last_command: std::sync::Mutex<Option<aionui_common::CommandSpec>>,
+        mcp_config: std::sync::Mutex<Option<serde_json::Value>>,
     }
 
     impl RecordingFailSpawner {
-        fn last_command(&self) -> Option<aionui_common::CommandSpec> {
+        pub(super) fn last_command(&self) -> Option<aionui_common::CommandSpec> {
             self.last_command.lock().unwrap().clone()
         }
     }
@@ -4846,6 +7028,12 @@ mod build_mapping_tests {
             _extra_env: &[(String, String)],
             _opaque_owner_tag: &str,
         ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
+            let config = spec
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--mcp-config")
+                .map(|args| serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap());
+            *self.mcp_config.lock().unwrap() = config;
             *self.last_command.lock().unwrap() = Some(spec);
             Err(aionui_process::ProcessError::internal(
                 "recording spawner deliberately stops after assembly",
@@ -5004,6 +7192,12 @@ mod build_mapping_tests {
         let result = build_session_instance(
             "claude",
             SessionBuildInputs {
+                dynamic_mcp_server: {
+                    let config = config.team_mcp_stdio_config.clone().unwrap();
+                    Some(aionui_session::DynamicMcpServer::new(move || {
+                        Some(team_mcp_server_spec(&config, true))
+                    }))
+                },
                 conversation_id: "conv-direct-mcp".into(),
                 user_id: "user-1".into(),
                 workspace: std::env::current_dir()
@@ -5017,6 +7211,7 @@ mod build_mapping_tests {
                 skill_delivery: Default::default(),
                 session_snapshot: None,
                 backend_session_id: None,
+                anchor_ticket: None,
                 mcp_server_repo: Some(&repo),
                 runtime_env: &[],
                 broadcaster,
@@ -5024,6 +7219,7 @@ mod build_mapping_tests {
                 acp_session_repo: None,
                 prompt_dump_dir: None,
                 permission_hook_body: None,
+                antigravity_hook: None,
             },
             spawner.clone(),
         )
@@ -5039,8 +7235,9 @@ mod build_mapping_tests {
             .iter()
             .position(|arg| arg == "--mcp-config")
             .expect("direct claude spawn must carry --mcp-config");
-        let config_json: serde_json::Value =
-            serde_json::from_str(&command.args[mcp_flag + 1]).expect("valid inline MCP config");
+        assert!(!command.args[mcp_flag + 1].starts_with('{'));
+        assert!(!std::path::Path::new(&command.args[mcp_flag + 1]).exists());
+        let config_json = spawner.mcp_config.lock().unwrap().take().expect("private MCP config");
         let servers = config_json["mcpServers"].as_object().expect("MCP server map");
 
         assert_eq!(servers.len(), 3);
@@ -5160,6 +7357,28 @@ mod build_mapping_tests {
         // An EMPTY catalog is equally uninformative.
         let (_spec, _mode, model) = spec_mode_model("conv_b", None, &cfg, None, &metadata_with_models(&[]));
         assert_eq!(model.as_deref(), Some("gpt-5.6-terra"), "empty catalog ⇒ pass through");
+    }
+
+    #[test]
+    fn antigravity_model_uses_the_explicit_selection_then_the_seed() {
+        let mut state = snapshot(None, Some("runtime-only-model"));
+        let mut cfg = AcpBuildExtra {
+            current_model_id: Some(" slot-model ".into()),
+            ..Default::default()
+        };
+        let (model, _) = resolve_antigravity_model_and_mcp_specs(&cfg, Some(&state), Vec::new());
+        assert_eq!(model.as_deref(), Some("slot-model"));
+
+        cfg.legacy_snapshot_model_id = Some(" legacy-switched-model ".into());
+        let (model, _) = resolve_antigravity_model_and_mcp_specs(&cfg, Some(&state), Vec::new());
+        assert_eq!(model.as_deref(), Some("legacy-switched-model"));
+
+        state.config_selections.insert(
+            crate::shared_kernel::ConfigKey::new("model"),
+            crate::shared_kernel::ConfigValue::new(" user-model "),
+        );
+        let (model, _) = resolve_antigravity_model_and_mcp_specs(&cfg, Some(&state), Vec::new());
+        assert_eq!(model.as_deref(), Some("user-model"));
     }
 
     /// Fork-spec quadrant matrix (sid x fork): a bound sid ALWAYS resumes (the
@@ -5515,6 +7734,8 @@ mod translate_tests {
 
     fn tool_call(call_id: &str, name: &str, status: ToolCallStatus) -> AgentStreamEvent {
         AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: call_id.into(),
             name: name.into(),
             args: serde_json::Value::Null,
@@ -6072,7 +8293,7 @@ mod persist_tests {
 
     // Returns both the repo and the owning Database — the caller binds the Database
     // for the test's lifetime (the cloned SqlitePool keeps the in-memory DB alive).
-    async fn seeded_repo() -> (Arc<dyn IAcpSessionRepository>, aionui_db::Database) {
+    pub(super) async fn seeded_repo() -> (Arc<dyn IAcpSessionRepository>, aionui_db::Database) {
         let db = init_database_memory().await.unwrap();
         // The scoped repo authorizes through the conversations parent chain, so
         // seed the owning user + conversation the acp_session row hangs off.
@@ -6250,13 +8471,134 @@ mod persist_tests {
 
     /// The gate is shared by the snapshot and the live broadcast, so a report can
     /// never be pushed to the UI without also being stored.
+    ///
+    /// Zero-token reports with NO positive metadata are dropped (rejected `/compact`,
+    /// `/clear`), while zero-token reports carrying positive `cost_usd`, positive
+    /// `context_window`, or non-empty `breakdown` are accepted for metadata-only
+    /// merge (without overwriting an existing non-zero `used`).
     #[test]
     fn informative_usage_gates_zero_reports_only() {
         assert!(
-            informative_usage(&usage(0, Some(1.0), Some(200_000))).is_none(),
-            "a zero-token report says nothing about occupancy"
+            informative_usage(&usage(0, None, None)).is_none(),
+            "a completely empty zero-token report says nothing about occupancy"
+        );
+        assert!(
+            informative_usage(&usage(0, Some(0.0), Some(0))).is_none(),
+            "zero cost and zero window carry no metadata"
+        );
+        assert!(
+            informative_usage(&usage(0, Some(1.0), Some(200_000))).is_some(),
+            "metadata-bearing zero-token report is accepted to merge cost/window without clobbering used"
         );
         assert!(informative_usage(&usage(11_030, None, Some(258_400))).is_some());
+    }
+
+    #[tokio::test]
+    async fn metadata_only_usage_merges_without_overwriting_existing_used() {
+        let (repo, _db) = seeded_repo().await;
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &usage(22_000, None, Some(1_048_576))).await;
+        let meta_only = SessionEvent::UsageDelta {
+            input_tokens: 2_140,
+            output_tokens: 17,
+            total_tokens: 0,
+            cost_usd: Some(0.09),
+            context_window: None,
+            breakdown: aionui_session::UsageBreakdown {
+                cached_read_tokens: 14_805,
+                cached_write_tokens: 0,
+                thought_tokens: 15,
+            },
+        };
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &meta_only).await;
+
+        let stored = stored_usage(repo.as_ref()).await;
+        assert_eq!(
+            stored["used"], 22_000,
+            "existing non-zero occupancy must survive metadata-only merge"
+        );
+        assert_eq!(stored["size"], 1_048_576);
+        assert_eq!(stored["cost"]["amount"], 0.09);
+        assert_eq!(stored["_meta"]["cached_read_tokens"], 14_805);
+
+        let translated = translate_event(meta_only, "conv-1", false);
+        let Some(AgentStreamEvent::AcpContextUsage(frame)) = translated.into_iter().next() else {
+            panic!("expected AcpContextUsage for metadata-only UsageDelta");
+        };
+        assert!(
+            frame.get("used").is_none(),
+            "metadata-only live frame must omit `used` so frontend keeps existing occupancy: {frame}"
+        );
+        assert_eq!(frame["_meta"]["cached_read_tokens"], 14_805);
+    }
+
+    #[tokio::test]
+    async fn zero_usage_update_plus_result_metadata_never_populates_used() {
+        let (repo, _db) = seeded_repo().await;
+        // Turn 1 emits `usage_update { used: 0, size: 1_048_576 }` followed by
+        // metadata-only `result.usage` (`total_tokens: 0`, cost + breakdown).
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &usage(0, None, Some(1_048_576))).await;
+        let result_meta = SessionEvent::UsageDelta {
+            input_tokens: 900,
+            output_tokens: 100,
+            total_tokens: 0,
+            cost_usd: Some(0.015),
+            context_window: None,
+            breakdown: aionui_session::UsageBreakdown {
+                cached_read_tokens: 4_000,
+                cached_write_tokens: 0,
+                thought_tokens: 20,
+            },
+        };
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &result_meta).await;
+
+        let stored = stored_usage(repo.as_ref()).await;
+        assert!(
+            stored.get("used").is_none(),
+            "result.usage after zero usage_update must never fabricate `used`: {stored}"
+        );
+        assert_eq!(stored["size"], 1_048_576);
+        assert_eq!(stored["cost"]["amount"], 0.015);
+        assert_eq!(stored["_meta"]["cached_read_tokens"], 4_000);
+    }
+
+    #[tokio::test]
+    async fn session_info_context_usage_updates_persisted_snapshot_and_clears_stale_breakdown() {
+        let (repo, _db) = seeded_repo().await;
+        let pre_compact = SessionEvent::UsageDelta {
+            input_tokens: 500,
+            output_tokens: 100,
+            total_tokens: 140_000,
+            cost_usd: Some(0.5),
+            context_window: Some(1_000_000),
+            breakdown: aionui_session::UsageBreakdown {
+                cached_read_tokens: 120_000,
+                cached_write_tokens: 1_000,
+                thought_tokens: 80,
+            },
+        };
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &pre_compact).await;
+
+        let post_compact = SessionEvent::SessionInfo {
+            context_usage: Some(aionui_session::ContextUsage {
+                used: 23_779,
+                max: 1_000_000,
+                categories: Vec::new(),
+            }),
+            cost_text: None,
+        };
+        persist_side_effects(repo.as_ref(), "user-1", "conv-1", &post_compact).await;
+
+        let stored = stored_usage(repo.as_ref()).await;
+        assert_eq!(
+            stored["used"], 23_779,
+            "post-compaction SessionInfo must drop occupancy immediately"
+        );
+        assert_eq!(stored["size"], 1_000_000);
+        assert_eq!(stored["cost"]["amount"], 0.5, "session-cumulative cost is preserved");
+        assert!(
+            stored.get("_meta").is_none(),
+            "stale pre-compaction breakdown must be cleared when new occupancy has none: {stored}"
+        );
     }
 
     /// Defect 3: after a conversation switch the task is rebuilt with no in-memory
@@ -6408,6 +8750,10 @@ mod persist_tests {
 
     #[async_trait::async_trait]
     impl SessionBackend for DeadSessionBackend {
+        fn has_positive_resume_failure_proof(&self) -> bool {
+            true
+        }
+
         async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
             Err(BackendError::SessionNotFound(
                 "codex thread/resume failed: no rollout found for thread id th-dead".into(),
@@ -6807,6 +9153,218 @@ mod persist_tests {
             backend_session_id: Some("x".into()),
         }));
     }
+
+    #[tokio::test]
+    async fn event_pump_requires_positive_resume_error_proof_before_clearing_anchor() {
+        use aionui_api_types::AgentHandshake;
+        use aionui_session::{
+            Admission, BackendError, Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope,
+            TurnOutcome,
+        };
+        use futures_util::StreamExt as _;
+        use futures_util::stream::BoxStream;
+
+        struct FlaggedResumeBackend {
+            events: Vec<SessionEnvelope>,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionBackend for FlaggedResumeBackend {
+            async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                futures_util::stream::iter(self.events.clone()).boxed()
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let matching_error = |turn_gen, outcome| SessionEnvelope {
+            session_id: "conv-1".into(),
+            turn_gen,
+            event: SessionEvent::TurnResult {
+                is_error: true,
+                api_error_status: None,
+                result_text: "No conversation found with session ID live-sid".into(),
+                epoch: turn_gen,
+                outcome,
+            },
+        };
+
+        // 1. Legacy / stage-unaware backend (`resume_error_flag == None`) MUST preserve `"live-sid"` (`R12`).
+        let (repo_none, _db_none) = seeded_repo().await;
+        repo_none
+            .update_session_id_for_user("user-1", "conv-1", "live-sid")
+            .await
+            .unwrap();
+        let task_none = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(FlaggedResumeBackend {
+                events: vec![matching_error(1, TurnOutcome::Failed)],
+            }),
+            Some(repo_none.clone()),
+            &AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Resume("live-sid".into()),
+        );
+        if let Some(handle) = task_none.pump_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+        task_none.kill_and_wait(None).await;
+        let row_none = repo_none.get_for_user("user-1", "conv-1").await.unwrap().unwrap();
+        assert_eq!(
+            row_none.session_id.as_deref(),
+            Some("live-sid"),
+            "missing per-turn resume failure proof must fail-safe preserve persisted anchor (R12)"
+        );
+
+        // 2. Backend with positive resume-stage failure proof (`Some(true)`) clears the dead anchor via CAS.
+        let (repo_true, _db_true) = seeded_repo().await;
+        repo_true
+            .update_session_id_for_user("user-1", "conv-1", "live-sid")
+            .await
+            .unwrap();
+        let task_true = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(FlaggedResumeBackend {
+                events: vec![
+                    matching_error(1, TurnOutcome::ResumeFailed),
+                    matching_error(2, TurnOutcome::Failed),
+                ],
+            }),
+            Some(repo_true.clone()),
+            &AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Resume("live-sid".into()),
+        );
+        if let Some(handle) = task_true.pump_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+        task_true.kill_and_wait(None).await;
+        let row_true = repo_true.get_for_user("user-1", "conv-1").await.unwrap().unwrap();
+        assert_eq!(
+            row_true.session_id, None,
+            "positive per-turn resume failure proof must conditionally clear dead resume anchor"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_dispatch_handshake_timeout_reports_agent_startup() {
+        const DETAIL: &str = "acp sessionId not bound (initialize response not received within handshake budget)";
+
+        struct HandshakeTimeoutBackend;
+
+        #[async_trait::async_trait]
+        impl SessionBackend for HandshakeTimeoutBackend {
+            async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+                assert!(matches!(command, Command::Send { .. }));
+                Err(BackendError::HandshakeTimeout(DETAIL.into()))
+            }
+
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                Box::pin(futures_util::stream::empty())
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let task = SessionAgentTask::new(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(HandshakeTimeoutBackend),
+            None,
+        );
+        let err = task
+            .send_message(SendMessageData {
+                content: "hi".into(),
+                msg_id: "m1".into(),
+                turn_id: None,
+                files: Vec::new(),
+                inject_skills: Vec::new(),
+            })
+            .await
+            .expect_err("dispatch fails with HandshakeTimeout");
+
+        assert_eq!(
+            err.code(),
+            Some(aionui_api_types::AgentErrorCode::UserAgentHandshakeTimeout)
+        );
+        let detail = err.stream_error().detail.as_deref().expect("handshake detail");
+        assert!(detail.starts_with("send: "), "{detail}");
+        assert!(detail.ends_with(DETAIL), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn send_dispatch_post_bind_config_or_pipe_timeout_stays_non_startup() {
+        struct FixedHandshakeTimeoutBackend(&'static str);
+
+        #[async_trait::async_trait]
+        impl SessionBackend for FixedHandshakeTimeoutBackend {
+            async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+                assert!(matches!(command, Command::Send { .. }));
+                Err(BackendError::HandshakeTimeout(self.0.into()))
+            }
+
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                Box::pin(futures_util::stream::empty())
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        for detail in [
+            "mode→auto timed out waiting for ACP response",
+            "acp stdin write timed out (child pipe stalled)",
+        ] {
+            let task = SessionAgentTask::new(
+                AgentType::Antigravity,
+                "conv-1".into(),
+                "user-1".into(),
+                "/w".into(),
+                Arc::new(FixedHandshakeTimeoutBackend(detail)),
+                None,
+            );
+            let err = task
+                .send_message(SendMessageData {
+                    content: "hi".into(),
+                    msg_id: "m1".into(),
+                    turn_id: None,
+                    files: Vec::new(),
+                    inject_skills: Vec::new(),
+                })
+                .await
+                .expect_err("dispatch fails with HandshakeTimeout");
+
+            assert_eq!(
+                err.code(),
+                Some(aionui_api_types::AgentErrorCode::UserLlmProviderTimeout),
+                "{detail}"
+            );
+            assert_eq!(err.stream_error().detail.as_deref(), Some(detail), "{detail}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6879,6 +9437,227 @@ mod pump_tests {
                 ..Capabilities::default()
             }
         }
+    }
+
+    async fn run_detach_script(
+        turn_gen: u64,
+        send_in_flight: bool,
+        preceding_events: Vec<SessionEvent>,
+    ) -> (Arc<SessionAgentTask>, Vec<AgentStreamEvent>) {
+        let mut script = preceding_events;
+        script.push(SessionEvent::Detached {
+            exit: Some(aionui_session::ExitStatusLite {
+                code: Some(1),
+                signal: None,
+            }),
+            redacted_summary: None,
+        });
+        let backend = Arc::new(ScriptBackend(
+            script
+                .into_iter()
+                .map(|event| SessionEnvelope {
+                    session_id: "conv-1".into(),
+                    turn_gen,
+                    event,
+                })
+                .collect(),
+        ));
+        let task = SessionAgentTask::new(
+            AgentType::Codex,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut rx = task.subscribe();
+        if send_in_flight {
+            task.runtime.mint_stream_gen();
+        }
+        // On the current-thread runtime, the subscription and generation are set
+        // before the pump first polls the script.
+        task.pump_handle.lock().await.take().unwrap().await.unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (task, events)
+    }
+
+    fn detach_script_terminals(events: &[AgentStreamEvent]) -> Vec<&AgentStreamEvent> {
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentStreamEvent::Error(_) | AgentStreamEvent::Finish(_)))
+            .collect()
+    }
+
+    fn assert_single_disconnect_terminal(events: &[AgentStreamEvent]) {
+        let terminals = detach_script_terminals(events);
+        assert!(
+            matches!(terminals.as_slice(), [AgentStreamEvent::Error(error)]
+                if error.code == Some(aionui_api_types::AgentErrorCode::UserAgentDisconnected)),
+            "expected one disconnect terminal, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warmup_detached_gen0_no_send_absorbed() {
+        let (task, events) = run_detach_script(0, false, vec![]).await;
+
+        assert!(
+            detach_script_terminals(&events).is_empty(),
+            "unexpected terminal in {events:?}"
+        );
+        assert_eq!(task.runtime.terminal_seq(), 0);
+        assert!(task.runtime.last_terminal.lock().unwrap().is_none());
+        assert!(!task.runtime.terminal_flush_pending.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn sending_to_idle_detached_session_returns_retryable_disconnect_before_dispatch() {
+        struct DetachedBackend(ScriptBackend);
+
+        #[async_trait::async_trait]
+        impl SessionBackend for DetachedBackend {
+            async fn dispatch(&self, _: Command) -> Result<CommandReceipt, BackendError> {
+                panic!("a detached session must not dispatch a user prompt");
+            }
+
+            fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+                self.0.events()
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+        }
+
+        let backend = DetachedBackend(ScriptBackend(vec![env_gen(
+            0,
+            SessionEvent::Detached {
+                exit: None,
+                redacted_summary: None,
+            },
+        )]));
+        let task = SessionAgentTask::new(
+            AgentType::Acp,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            Arc::new(backend),
+            None,
+        );
+        task.pump_handle.lock().await.take().unwrap().await.unwrap();
+
+        let message = SendMessageData {
+            content: "First prompt".into(),
+            msg_id: "first-message".into(),
+            turn_id: None,
+            files: Vec::new(),
+            inject_skills: Vec::new(),
+        };
+        for after_teardown in [false, true] {
+            if after_teardown {
+                task.kill_and_wait(Some(AgentKillReason::IdleTimeout)).await;
+            }
+            let error = task.send_message(message.clone()).await.unwrap_err();
+            assert_eq!(error.code(), Some(AgentErrorCode::UserAgentDisconnected));
+            assert_eq!(error.stream_error().retryable, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn first_turn_crash_gen1_without_content_still_errors() {
+        let (_, events) = run_detach_script(1, false, vec![]).await;
+
+        assert_single_disconnect_terminal(&events);
+    }
+
+    #[tokio::test]
+    async fn gen0_detached_with_send_in_flight_still_errors() {
+        let (_, events) = run_detach_script(0, true, vec![]).await;
+
+        assert_single_disconnect_terminal(&events);
+    }
+
+    #[tokio::test]
+    async fn pre_send_server_turn_content_then_detached_errors() {
+        for activity in [
+            SessionEvent::TurnStarted { epoch: 1 },
+            SessionEvent::ThoughtDelta {
+                item_id: "thought-1".into(),
+                text: "thinking".into(),
+            },
+            SessionEvent::ToolOutputDelta {
+                item_id: "tool-1".into(),
+                text: "output".into(),
+            },
+        ] {
+            let (_, events) = run_detach_script(0, false, vec![activity]).await;
+
+            assert_single_disconnect_terminal(&events);
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_send_ask_then_detached_errors() {
+        let ask = SessionEvent::Ask {
+            request_id: "ask-1".into(),
+            questions: serde_json::json!({
+                "questions": [{
+                    "question": "Continue?",
+                    "options": [{"label": "Yes"}, {"label": "No"}]
+                }]
+            }),
+        };
+        let (_, events) = run_detach_script(0, false, vec![ask]).await;
+
+        assert!(events.iter().any(|event| matches!(event, AgentStreamEvent::Ask(_))));
+        assert_single_disconnect_terminal(&events);
+    }
+
+    #[tokio::test]
+    async fn disconnected_result_and_detached_only_emit_one_stream_terminal() {
+        let backend = Arc::new(ScriptBackend(vec![
+            SessionEnvelope {
+                session_id: "conv-1".into(),
+                turn_gen: 1,
+                event: SessionEvent::TurnResult {
+                    is_error: true,
+                    api_error_status: None,
+                    result_text: String::new(),
+                    epoch: 1,
+                    outcome: aionui_session::TurnOutcome::Disconnected { exit: None },
+                },
+            },
+            SessionEnvelope {
+                session_id: "conv-1".into(),
+                turn_gen: 1,
+                event: SessionEvent::Detached {
+                    exit: None,
+                    redacted_summary: None,
+                },
+            },
+        ]));
+        let task = SessionAgentTask::new(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+        );
+        let mut events = task.subscribe();
+        // The current-thread runtime cannot poll the pump before subscription.
+        task.pump_handle.lock().await.take().unwrap().await.unwrap();
+        let mut terminals = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, AgentStreamEvent::Error(_) | AgentStreamEvent::Finish(_)) {
+                terminals.push(event);
+            }
+        }
+        assert!(matches!(&terminals[..], [AgentStreamEvent::Error(error)]
+            if error.code == Some(aionui_api_types::AgentErrorCode::UserAgentDisconnected)));
     }
 
     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
@@ -9826,6 +12605,91 @@ mod pump_tests {
         }
     }
 
+    #[tokio::test]
+    async fn marked_session_reap_ready_waits_for_terminal_and_background_settlement() {
+        use std::time::Duration;
+
+        for keep_background in [false, true] {
+            let (event_tx, _) = broadcast::channel(8);
+            let backend = Arc::new(ReapBackend {
+                event_tx: event_tx.clone(),
+                reap_signal: std::sync::Mutex::new(None),
+            });
+            let task = SessionAgentTask::new(
+                AgentType::Antigravity,
+                "conv-1".into(),
+                "user-1".into(),
+                "/w".into(),
+                backend,
+                None,
+            );
+            let mut events = task.subscribe();
+            task.runtime.set_status(ConversationStatus::Running);
+            task.mark_reap_on_turn_end();
+            assert!(task.reap_on_turn_end());
+            let mut ready = task.wait_reap_ready().unwrap();
+            assert!(futures_util::poll!(ready.as_mut()).is_pending());
+
+            if keep_background {
+                event_tx
+                    .send(env(SessionEvent::ToolCall {
+                        tool_use_id: "call-detached".into(),
+                        name: "commandExecution".into(),
+                        subagent: aionui_session::SubagentKind::Inline,
+                        input: serde_json::json!({ "type": "commandExecution", "source": "unifiedExecStartup" }),
+                        parent_tool_use_id: None,
+                    }))
+                    .unwrap();
+            }
+            event_tx
+                .send(env(SessionEvent::TurnResult {
+                    is_error: false,
+                    api_error_status: None,
+                    result_text: String::new(),
+                    epoch: 0,
+                    outcome: aionui_session::TurnOutcome::EndTurn,
+                }))
+                .unwrap();
+
+            if keep_background {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !matches!(events.recv().await.unwrap(), AgentStreamEvent::Finish(_)) {}
+                })
+                .await
+                .expect("turn terminal must be published while the detached tool is live");
+                assert_eq!(task.status(), Some(ConversationStatus::Finished));
+                assert_eq!(task.live_background_tasks(), 1);
+                assert!(futures_util::poll!(ready.as_mut()).is_pending());
+
+                event_tx
+                    .send(env(SessionEvent::ToolResult {
+                        tool_use_id: "call-detached".into(),
+                        is_error: false,
+                        content: vec![],
+                        parent_tool_use_id: None,
+                    }))
+                    .unwrap();
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), ready)
+                .await
+                .expect("the pump must notify after final settlement");
+            assert_eq!(task.status(), Some(ConversationStatus::Finished));
+            assert_eq!(task.live_background_tasks(), 0);
+            let mut settled_frame_published = false;
+            while let Ok(event) = events.try_recv() {
+                settled_frame_published |= match event {
+                    AgentStreamEvent::Finish(_) => !keep_background,
+                    AgentStreamEvent::ToolCall(data) => {
+                        keep_background && data.call_id == "call-detached" && data.status == ToolCallStatus::Completed
+                    }
+                    _ => false,
+                };
+            }
+            assert!(settled_frame_published);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_task_reaps_backend() {
         let (reaped_tx, reaped_rx) = tokio::sync::oneshot::channel();
@@ -10271,37 +13135,65 @@ mod force_kill_tests {
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
-    /// T6: isolation — non-`UserCancelTimeout` reasons keep the original
-    /// Drop-driven no-op: no injected Finish, no forced terminate, status
-    /// unchanged.
+    /// Closed-loop R6 / 23 `P-2`: every kill reason (including `IdleTimeout`,
+    /// `TeamContextReset`, `ConversationContextReset`, `ConversationDeleted`,
+    /// `TeamMcpRebuild`, and shutdown `None`) explicitly terminates the backend
+    /// even when external `Arc` clones remain alive; warmup-only idle/rebuild
+    /// teardown does not emit a phantom `Finish` frame.
     #[tokio::test]
-    async fn non_user_cancel_reason_keeps_drop_driven_noop() {
-        let (task, counter) = build_task_with_counter();
-        let mut rx = IAgentTask::subscribe(task.as_ref());
-        start_turn(task.as_ref()).await;
+    async fn all_kill_reasons_explicitly_terminate_backend_even_with_external_arc() {
+        let reasons = [
+            Some(AgentKillReason::IdleTimeout),
+            Some(AgentKillReason::TeamContextReset),
+            Some(AgentKillReason::ConversationContextReset),
+            Some(AgentKillReason::ConversationDeleted),
+            Some(AgentKillReason::TeamMcpRebuild),
+            Some(AgentKillReason::TeamDeleted),
+            Some(AgentKillReason::SessionRevoked),
+            Some(AgentKillReason::Archived),
+            None,
+        ];
+        for reason in reasons {
+            let (task, counter) = build_task_with_counter();
+            let mut rx = IAgentTask::subscribe(task.as_ref());
+            start_turn(task.as_ref()).await;
+            let external_hold = Arc::clone(&task);
 
-        let inst = AgentInstance::Session(Arc::clone(&task));
-        inst.kill_and_wait(Some(AgentKillReason::IdleTimeout)).await;
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "idle kill must NOT force backend terminate"
-        );
-        // The explicit `None` kill forwarder is likewise a Drop-driven no-op.
-        assert!(IAgentTask::kill(task.as_ref(), None).is_ok());
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            0,
-            "explicit None kill must NOT force backend terminate"
-        );
+            let inst = AgentInstance::Session(Arc::clone(&task));
+            inst.kill_and_wait(reason).await;
 
-        // Neither non-force-kill broadcast a terminal frame; status stays Running.
-        let terminal = next_terminal(&mut rx).await;
-        assert!(
-            terminal.is_none(),
-            "non-UserCancel kill must not broadcast Finish/Error, got {terminal:?}"
-        );
-        assert_eq!(IAgentTask::status(task.as_ref()), Some(ConversationStatus::Running));
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                1,
+                "reason {reason:?} must explicitly await backend.terminate()"
+            );
+            let terminal = next_terminal(&mut rx).await;
+            assert!(
+                matches!(terminal, Some(AgentStreamEvent::Finish(_))),
+                "running turn killed with {reason:?} must converge cleanly, got {terminal:?}"
+            );
+            drop(external_hold);
+        }
+
+        // Warmup-only (status == None) IdleTimeout / TeamMcpRebuild terminates backend
+        // without broadcasting a spurious Finish event.
+        for reason in [
+            Some(AgentKillReason::IdleTimeout),
+            Some(AgentKillReason::TeamMcpRebuild),
+        ] {
+            let (task, counter) = build_task_with_counter();
+            let mut rx = IAgentTask::subscribe(task.as_ref());
+            let external_hold = Arc::clone(&task);
+            let inst = AgentInstance::Session(Arc::clone(&task));
+            inst.kill_and_wait(reason).await;
+
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            assert!(
+                next_terminal(&mut rx).await.is_none(),
+                "warmup-only {reason:?} must not emit a phantom Finish"
+            );
+            drop(external_hold);
+        }
     }
 }
 
@@ -10586,4 +13478,2181 @@ mod catalog_writeback_tests {
         assert!(!super::is_detached_exec_call(Some(&json!({ "command": "ls" }))));
         assert!(!super::is_detached_exec_call(None));
     }
+
+    #[tokio::test]
+    async fn antigravity_instance_excludes_untrusted_team_mcp_and_preserves_acp_model_past_stale_catalog() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a stale cached `agent_metadata` catalog that lacks `"claude-opus-4-6-thinking"`.
+        let mut meta = super::build_mapping_tests::test_metadata(Some("antigravity"), None);
+        meta.yolo_id = Some("yolo".into());
+        meta.handshake.available_models = Some(json!({
+            "available_models": [{ "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash" }],
+            "current_model_id": "gemini-2.5-flash"
+        }));
+        let config = AcpBuildExtra {
+            backend: Some("antigravity".into()),
+            current_model_id: Some("claude-opus-4-6-thinking".into()),
+            // Simulate a historical/legacy `extra` row carrying `team_mcp_stdio_config`.
+            team_mcp_stdio_config: Some(aionui_api_types::TeamMcpStdioConfig {
+                team_id: "team-1".into(),
+                binary_path: "/opt/aioncore".into(),
+                port: 19999,
+                token: "secret-team-token".into(),
+                slot_id: "slot-1".into(),
+            }),
+            session_mcp_servers: vec![aionui_api_types::SessionMcpServer {
+                id: "mcp-team-collision".into(),
+                name: aionui_api_types::TEAM_MCP_SERVER_NAME.into(),
+                transport: aionui_api_types::SessionMcpTransport::Stdio {
+                    command: "/opt/aioncore".into(),
+                    args: vec!["mcp-team-stdio".into()],
+                    env: Default::default(),
+                },
+            }],
+            ..Default::default()
+        };
+
+        let spawner = Arc::new(super::build_mapping_tests::RecordingFailSpawner::default());
+        let broadcaster: Arc<dyn EventBroadcaster> = Arc::new(aionui_realtime::BroadcastEventBus::new(16));
+
+        let acp_err = build_antigravity_instance_with_transport(
+            SessionBuildInputs {
+                dynamic_mcp_server: None,
+                conversation_id: "conv-r8-r13".into(),
+                user_id: "u1".into(),
+                workspace: dir.path().to_string_lossy().into_owned(),
+                config: &config,
+                metadata: &meta,
+                skill_delivery: crate::factory::ResolvedSkillDelivery::default(),
+                session_snapshot: None,
+                backend_session_id: None,
+                anchor_ticket: None,
+                mcp_server_repo: None,
+                runtime_env: &[],
+                broadcaster: Arc::clone(&broadcaster),
+                catalog_writeback: None,
+                acp_session_repo: None,
+                prompt_dump_dir: None,
+                permission_hook_body: None,
+                antigravity_hook: None,
+            },
+            spawner.clone(),
+            true,
+            false,
+        )
+        .await;
+        assert!(acp_err.is_err());
+        assert!(spawner.last_command().is_some());
+
+        // Directly verify both `🔴 #13` (ACP model preserved past stale cached `agent_metadata`)
+        // AND `🔴 #14` (`team_mcp_stdio_config` + `aionui-team` stripped, user MCP retained)!
+        let mut config_with_user_mcp = config.clone();
+        config_with_user_mcp
+            .session_mcp_servers
+            .push(aionui_api_types::SessionMcpServer {
+                id: "mcp-user-docs".into(),
+                name: "user-docs-mcp".into(),
+                transport: aionui_api_types::SessionMcpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "docs-mcp".into()],
+                    env: Default::default(),
+                },
+            });
+        let (_spec, _mode, generic_filtered) = spec_mode_model("conv-r8-r13", None, &config_with_user_mcp, None, &meta);
+        assert_eq!(
+            generic_filtered, None,
+            "precondition: the generic model resolver filters out this explicit selection"
+        );
+        let (antigravity_model, antigravity_mcp_servers) =
+            resolve_antigravity_model_and_mcp_specs(&config_with_user_mcp, None, Vec::new());
+        assert_eq!(
+            antigravity_model.as_deref(),
+            Some("claude-opus-4-6-thinking"),
+            "both Antigravity transports must preserve the explicit model past a stale catalog"
+        );
+        assert_eq!(antigravity_mcp_servers.len(), 1);
+        assert_eq!(antigravity_mcp_servers[0].name, "user-docs-mcp");
+        assert!(
+            antigravity_mcp_servers
+                .iter()
+                .all(|s| s.name != aionui_api_types::TEAM_MCP_SERVER_NAME),
+            "Antigravity must NEVER inject aionui-team stdio MCP in Ticket 19"
+        );
+
+        // Both transports drop the historical UI placeholder.
+        let mut placeholder_cfg = config.clone();
+        placeholder_cfg.current_model_id = Some("default".into());
+        let (placeholder_model, _) = resolve_antigravity_model_and_mcp_specs(&placeholder_cfg, None, Vec::new());
+        assert_eq!(placeholder_model, None);
+    }
+
+    #[tokio::test]
+    async fn initial_bound_session_id_persists_and_mid_conversation_errors_preserve_anchor() {
+        use aionui_session::{Capabilities, Command, CommandReceipt, SessionBackend, SessionEnvelope, SessionEvent};
+
+        struct PreboundBackend {
+            tx: broadcast::Sender<SessionEnvelope>,
+            terminated: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl SessionBackend for PreboundBackend {
+            async fn dispatch(&self, _cmd: Command) -> Result<CommandReceipt, aionui_session::BackendError> {
+                Ok(CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, SessionEnvelope> {
+                let rx = self.tx.subscribe();
+                Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.ok().map(|e| (e, rx))
+                }))
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+            async fn terminate(&self) {
+                self.terminated.store(true, Ordering::SeqCst);
+            }
+            fn is_terminated(&self) -> bool {
+                self.terminated.load(Ordering::SeqCst)
+            }
+            fn current_backend_session_id(&self) -> Option<String> {
+                Some("prebound-agy-sid-1".into())
+            }
+        }
+
+        let (acp_repo, db) = super::persist_tests::seeded_repo().await;
+
+        let (tx, _) = broadcast::channel(32);
+        let backend = Arc::new(PreboundBackend {
+            tx: tx.clone(),
+            terminated: std::sync::atomic::AtomicBool::new(false),
+        });
+        let task = SessionAgentTask::new(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            Some(Arc::clone(&acp_repo)),
+        );
+
+        // 1) `🔴 #11`: `prebound-agy-sid-1` (bound BEFORE `events()` subscribed) MUST be persisted!
+        for _ in 0..40 {
+            if acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref()
+                == Some("prebound-agy-sid-1")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("prebound-agy-sid-1"),
+            "BackendBound occurring before events() subscription must still persist session_id"
+        );
+
+        // 2) `🔴 #12`: Once Turn 1 completes cleanly, a Turn 2 error whose text happens to mention
+        //    `unknown session` MUST NOT wipe the valid conversation anchor!
+        let _ = tx.send(SessionEnvelope {
+            session_id: "conv-1".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: "ok".into(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::EndTurn,
+            },
+        });
+        let _ = tx.send(SessionEnvelope {
+            session_id: "conv-1".into(),
+            turn_gen: 2,
+            event: SessionEvent::TurnResult {
+                is_error: true,
+                api_error_status: None,
+                result_text: "tool error: external API reported unknown session xyz".into(),
+                epoch: 2,
+                outcome: aionui_session::TurnOutcome::Failed,
+            },
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("prebound-agy-sid-1"),
+            "mid-conversation error after a completed turn must NEVER clear the live resume anchor"
+        );
+
+        // 3) `🔴 #11`: `kill_and_wait` terminates backend AND joins the event pump cleanly!
+        task.kill_and_wait(Some(AgentKillReason::IdleTimeout)).await;
+        assert!(task.pump_handle.lock().await.is_none());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn resume_rejected_during_dispatch_clears_once_and_fork_preserves_parent() {
+        use futures_util::StreamExt as _;
+
+        struct RejectingBackend {
+            resume: bool,
+            proven: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionBackend for RejectingBackend {
+            async fn dispatch(&self, command: Command) -> Result<aionui_session::CommandReceipt, BackendError> {
+                assert!(matches!(command, Command::Send { .. }));
+                self.proven.store(self.resume, Ordering::SeqCst);
+                Err(BackendError::SessionNotFound(
+                    "no rollout found for thread id dead-sid".into(),
+                ))
+            }
+
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                futures_util::stream::pending().boxed()
+            }
+
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+
+            fn has_positive_resume_failure_proof(&self) -> bool {
+                self.proven.load(Ordering::SeqCst)
+            }
+        }
+
+        let (repo, _db) = crate::session_agent::persist_tests::seeded_repo().await;
+        for resume in [true, false] {
+            repo.update_session_id_for_user("user-1", "conv-1", "dead-sid")
+                .await
+                .unwrap();
+            let spec = if resume {
+                aionui_session::SessionSpec::Resume {
+                    session_id: "conv-1".into(),
+                    backend_session_id: Some("dead-sid".into()),
+                }
+            } else {
+                aionui_session::SessionSpec::Fork {
+                    session_id: "conv-1".into(),
+                    parent_backend_session_id: "dead-sid".into(),
+                    at_turn_id: None,
+                }
+            };
+            let task = SessionAgentTask::new_with_preload_and_origin(
+                AgentType::Acp,
+                "conv-1".into(),
+                "user-1".into(),
+                "/w".into(),
+                Arc::new(RejectingBackend {
+                    resume,
+                    proven: std::sync::atomic::AtomicBool::new(false),
+                }),
+                Some(repo.clone()),
+                &aionui_api_types::AgentHandshake::default(),
+                None,
+                None,
+                SessionAnchorOrigin::from_spec(&spec),
+            );
+            let mut events = task.subscribe();
+            let err = task
+                .send_message(SendMessageData {
+                    content: "ping".into(),
+                    msg_id: "msg-1".into(),
+                    turn_id: None,
+                    files: Vec::new(),
+                    inject_skills: Vec::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                Some(aionui_api_types::AgentErrorCode::UserAgentSessionNotFound)
+            );
+            let anchor = repo.get_for_user("user-1", "conv-1").await.unwrap().unwrap().session_id;
+            assert_eq!(anchor.as_deref(), (!resume).then_some("dead-sid"));
+            assert!(!task.clear_dead_resume_anchor_if_proven().await.unwrap());
+            let tips: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentStreamEvent::Tips(tip) => Some(tip.content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tips.len(), usize::from(resume));
+            if resume {
+                assert_eq!(tips[0], DEAD_RESUME_ANCHOR_CLEARED_TIP_CONTENT);
+            }
+            task.kill_and_wait(None).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_session_turn_error_preserves_anchor_and_stale_g1_cas_never_clears_g2_anchor() {
+        let (acp_repo, db) = crate::session_agent::persist_tests::seeded_repo().await;
+
+        // Part A (`B15`): a `Fresh` session binds `fresh-sid-1` and then Turn 1 fails with
+        // `"No conversation found"` (e.g. tool output or transient error) — MUST NOT clear!
+        let fresh_guard = SessionAnchorGuard::new(SessionAnchorOrigin::Fresh);
+        let _ = fresh_guard
+            .try_bind_session_id(Some(acp_repo.as_ref()), "user-1", "conv-1", "fresh-sid-1", None)
+            .await;
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("fresh-sid-1")
+        );
+        let dead_like_turn_err = SessionEvent::TurnResult {
+            is_error: true,
+            api_error_status: None,
+            result_text: "No conversation found with session ID: xyz".into(),
+            epoch: 1,
+            outcome: aionui_session::TurnOutcome::Failed,
+        };
+        persist_side_effects_scoped(
+            acp_repo.as_ref(),
+            "user-1",
+            "conv-1",
+            &dead_like_turn_err,
+            true,
+            &fresh_guard,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("fresh-sid-1"),
+            "Fresh session must NEVER clear its newly bound session_id on a turn-1 error (B15)"
+        );
+
+        // Part B (`B13`): G1 opened as `Resume("sid-g1")`, then G2 rotated DB to `"sid-g2"`.
+        // A late dead-anchor clear or stale bind from G1 MUST leave `"sid-g2"` intact via CAS!
+        acp_repo
+            .update_session_id_for_user("user-1", "conv-1", "sid-g2")
+            .await
+            .unwrap();
+        let g1_guard = SessionAnchorGuard::new(SessionAnchorOrigin::Resume("sid-g1".into()));
+        let _ = g1_guard
+            .try_clear_dead_anchor(acp_repo.as_ref(), "user-1", "conv-1", None)
+            .await;
+        let _ = g1_guard
+            .try_bind_session_id(Some(acp_repo.as_ref()), "user-1", "conv-1", "sid-g1-late", None)
+            .await;
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("sid-g2"),
+            "stale G1 CAS operations must NEVER clear or overwrite G2's session_id (B13)"
+        );
+
+        // Part C (`B15`): Resumed `AcpSessionBackend` whose `session/resume` SUCCEEDED
+        // (`resume_error_flag == false`) and Turn 1 `session/prompt` fails with
+        // `"No conversation found"` before any visible output MUST preserve `"sid-g2"`!
+        struct ResumedAcpBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+            resume_err_flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for ResumedAcpBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            fn current_backend_session_id(&self) -> Option<String> {
+                Some("sid-g2".into())
+            }
+            fn has_positive_resume_failure_proof(&self) -> bool {
+                self.resume_err_flag.load(Ordering::SeqCst)
+            }
+        }
+        let (ev_tx, _) = tokio::sync::broadcast::channel(16);
+        let resume_err_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resumed_backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(ResumedAcpBackend {
+            tx: ev_tx.clone(),
+            resume_err_flag: Arc::clone(&resume_err_flag),
+        });
+        let resumed_task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            resumed_backend,
+            Some(acp_repo.clone()),
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Resume("sid-g2".into()),
+        );
+        // Emit a Turn-1 prompt error with matching text while `resume_err_flag == false`:
+        let _ = ev_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-1".into(),
+            turn_gen: 1,
+            event: dead_like_turn_err.clone(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("sid-g2"),
+            "post-resume Turn-1 prompt error with resume_error_flag=false must NEVER wipe anchor (B15)"
+        );
+        resumed_task.kill_and_wait(None).await;
+
+        // Part C2 (`B13`): after `kill_and_wait` drains and revokes `anchor_guard`,
+        // even a late `try_clear_dead_anchor` on that revoked generation MUST be a no-op
+        // even when SQLite still holds the same `"sid-g2"`.
+        assert_eq!(
+            resumed_task
+                .anchor_guard
+                .try_clear_dead_anchor(acp_repo.as_ref(), "user-1", "conv-1", None)
+                .await,
+            Err(AnchorBindingError::AnchorCasConflict)
+        );
+        assert_eq!(
+            acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .as_deref(),
+            Some("sid-g2"),
+            "revoked generation's late anchor clear must be rejected at persistence boundary (B13)"
+        );
+
+        // Part D (`B15`): on a fresh `Resume("sid-g2")` task whose `session/resume`
+        // handshake genuinely fails (`turn_gen == 0`, `resume_err_flag == true`),
+        // the event pump clears `"sid-g2"` via CAS so the next turn opens Fresh!
+        let (ev_tx2, _) = tokio::sync::broadcast::channel(16);
+        let resume_err_flag2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let failing_resume_backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(ResumedAcpBackend {
+            tx: ev_tx2.clone(),
+            resume_err_flag: Arc::clone(&resume_err_flag2),
+        });
+        let failing_resume_task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Antigravity,
+            "conv-1".into(),
+            "user-1".into(),
+            "/w".into(),
+            failing_resume_backend,
+            Some(acp_repo.clone()),
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Resume("sid-g2".into()),
+        );
+        let mut resume_events = failing_resume_task.subscribe();
+        let mut resume_failure = dead_like_turn_err;
+        if let SessionEvent::TurnResult { outcome, .. } = &mut resume_failure {
+            *outcome = aionui_session::TurnOutcome::ResumeFailed;
+        }
+        let _ = ev_tx2.send(aionui_session::SessionEnvelope {
+            session_id: "conv-1".into(),
+            turn_gen: 0,
+            event: resume_failure,
+        });
+        let mut cleared = false;
+        for _ in 0..40 {
+            if acp_repo
+                .get_for_user("user-1", "conv-1")
+                .await
+                .unwrap()
+                .and_then(|r| r.session_id)
+                .is_none()
+            {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            cleared,
+            "confirmed session/resume failure (resume_error_flag=true) must clear dead anchor via CAS (B15)"
+        );
+        let tips = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut tips = Vec::new();
+            loop {
+                match resume_events.recv().await.unwrap() {
+                    AgentStreamEvent::Tips(tip) => tips.push(tip.content),
+                    AgentStreamEvent::Error(_) => break tips,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the persisted clear must be announced before the terminal");
+        assert_eq!(tips, [DEAD_RESUME_ANCHOR_CLEARED_TIP_CONTENT.to_owned()]);
+        assert_eq!(
+            failing_resume_task
+                .anchor_guard
+                .try_clear_dead_anchor(acp_repo.as_ref(), "user-1", "conv-1", None)
+                .await,
+            Ok(false)
+        );
+        assert!(
+            !std::iter::from_fn(|| resume_events.try_recv().ok())
+                .any(|event| matches!(event, AgentStreamEvent::Tips(tip)
+                if tip.content == DEAD_RESUME_ANCHOR_CLEARED_TIP_CONTENT))
+        );
+        failing_resume_task.kill_and_wait(None).await;
+        db.close().await;
+    }
+
+    /// Ticket 24 guard 4: When the upper conversation layer holds a running
+    /// `StreamRelay` (`status == Running`) and the user clicks Stop (`cancel`),
+    /// if the backend authoritatively reports `has_active_turn() == false` after
+    /// `Command::Cancel` (e.g. Codex `active_turn_id == None && !turn_in_flight`),
+    /// `SessionAgentTask::cancel` must converge immediately by emitting `Finish`
+    /// instead of stranding the relay for the 15s `UserCancelTimeout` force-kill.
+    #[tokio::test]
+    async fn cancel_when_backend_has_no_active_turn_emits_finish_without_watchdog() {
+        struct IdleOnCancelBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for IdleOnCancelBackend {
+            async fn dispatch(
+                &self,
+                cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                let admission = match cmd {
+                    aionui_session::Command::Send { .. } => aionui_session::Admission::NoTurn,
+                    _ => aionui_session::Admission::NoTurn,
+                };
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            async fn has_active_turn(&self) -> bool {
+                false
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(IdleOnCancelBackend { tx });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Acp,
+            "conv-orphan-cancel".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx = task.subscribe();
+        task.send_message(SendMessageData {
+            content: "stuck".into(),
+            msg_id: "m-stuck".into(),
+            turn_id: Some("t-stuck".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("send accepted");
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        task.cancel().await.expect("cancel accepted");
+
+        let saw_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_finish,
+            "cancel with no active backend turn must emit Finish immediately so StreamRelay exits without waiting 15s"
+        );
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+        task.kill_and_wait(None).await;
+    }
+
+    /// Ticket 24 guard 5: When a flight-period `send_message` folds into a live
+    /// backend turn (`Admission::NoTurn`, `turn_gen` unchanged) after an earlier
+    /// `TurnResult` in the same `turn_gen` had already set `terminal_result_seen`,
+    /// `session-pump` must re-arm so the merged turn's `TurnResult` emits `Finish`
+    /// instead of being swallowed as a duplicate terminal.
+    #[tokio::test]
+    async fn noturn_send_rearms_pump_so_merged_turn_terminal_is_not_swallowed() {
+        struct MergedTurnBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for MergedTurnBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::NoTurn,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            fn can_fold_send_into_active_turn(&self) -> bool {
+                true
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(MergedTurnBackend { tx: tx.clone() });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Acp,
+            "conv-noturn-rearm".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx = task.subscribe();
+
+        // Turn 1 settles under turn_gen = 1 (`terminal_result_seen = true`).
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-rearm".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let first_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(first_finish, "precondition: first TurnResult emitted Finish");
+
+        // Now user sends a follow-up that steers/merges as `Admission::NoTurn` (still turn_gen = 1).
+        task.send_message(SendMessageData {
+            content: "follow-up".into(),
+            msg_id: "m-follow".into(),
+            turn_id: Some("t-follow".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("noturn send accepted");
+
+        // Merged turn finishes under the same turn_gen = 1 — must NOT be swallowed!
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-rearm".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let second_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            second_finish,
+            "NoTurn send must re-arm terminal_result_seen so the merged turn's Finish is not swallowed"
+        );
+        task.kill_and_wait(None).await;
+    }
+
+    /// Ticket 03 guard: Back-to-back `TurnResult`s in the same `turn_gen` WITHOUT an
+    /// intervening `Admission::NoTurn` `send_message` must still emit `Finish` only
+    /// once, while an explicit `Admission::NoTurn` `send_message` re-arms the pump for
+    /// one merged terminal (converging task status to `Finished`) and re-enables
+    /// duplicate-terminal deduplication afterwards.
+    #[tokio::test]
+    async fn noturn_send_rearms_pump_once_and_preserves_same_gen_duplicate_terminal_dedup() {
+        struct MergedTurnBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for MergedTurnBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::NoTurn,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            fn can_fold_send_into_active_turn(&self) -> bool {
+                true
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(MergedTurnBackend { tx: tx.clone() });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Acp,
+            "conv-noturn-dedup".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx = task.subscribe();
+
+        let send_turn_result = |tx: &tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>| {
+            let _ = tx.send(aionui_session::SessionEnvelope {
+                session_id: "conv-noturn-dedup".into(),
+                turn_gen: 1,
+                event: SessionEvent::TurnResult {
+                    is_error: false,
+                    api_error_status: None,
+                    result_text: String::new(),
+                    epoch: 1,
+                    outcome: aionui_session::TurnOutcome::default(),
+                },
+            });
+        };
+        let send_catalog_sentinel = |tx: &tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>| {
+            let _ = tx.send(aionui_session::SessionEnvelope {
+                session_id: "conv-noturn-dedup".into(),
+                turn_gen: 1,
+                event: SessionEvent::CatalogUpdated {
+                    modes: vec![ModeInfo {
+                        id: "auto".into(),
+                        name: "Auto".into(),
+                        description: None,
+                    }],
+                    models: vec![ModelInfo {
+                        id: "gpt-5".into(),
+                        name: "GPT-5".into(),
+                        ..Default::default()
+                    }],
+                    slash_commands: vec![],
+                },
+            });
+        };
+
+        // 1. First TurnResult under turn_gen = 1 emits Finish once and converges status.
+        send_turn_result(&tx);
+        let first_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(first_finish, "first TurnResult must emit Finish");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // 2. Back-to-back duplicate TurnResult in turn_gen = 1 WITHOUT NoTurn send_message
+        //    must be swallowed (zero extra Finish / Tips before the FIFO sentinel lands).
+        send_turn_result(&tx);
+        send_catalog_sentinel(&tx);
+        let (saw_sentinel_1, extra_finishes_1, extra_tips_1) =
+            tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                let mut finishes = 0usize;
+                let mut tips = 0usize;
+                while let Ok(ev) = rx.recv().await {
+                    match ev {
+                        AgentStreamEvent::Finish(_) => finishes += 1,
+                        AgentStreamEvent::Tips(_) => tips += 1,
+                        AgentStreamEvent::AcpConfigOption(_) => return (true, finishes, tips),
+                        _ => {}
+                    }
+                }
+                (false, finishes, tips)
+            })
+            .await
+            .expect("catalog sentinel after duplicate TurnResult must arrive");
+        assert!(saw_sentinel_1);
+        assert_eq!(
+            extra_finishes_1, 0,
+            "duplicate same-gen TurnResult without NoTurn send must not emit a second Finish"
+        );
+        assert_eq!(
+            extra_tips_1, 0,
+            "duplicate same-gen TurnResult without NoTurn send must not emit a stray empty-turn Tip"
+        );
+
+        // 3. Admission::NoTurn send_message explicitly re-arms the pump for the merged turn,
+        //    so a zero-content TurnResult under turn_gen = 1 emits Finish and converges status.
+        task.send_message(SendMessageData {
+            content: "merged follow-up".into(),
+            msg_id: "m-merged".into(),
+            turn_id: Some("t-merged".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("NoTurn send_message must succeed");
+
+        send_turn_result(&tx);
+        let merged_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(merged_finish, "merged NoTurn turn must emit Finish");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // 4. Another duplicate TurnResult in turn_gen = 1 after the merged turn settled
+        //    must STILL be deduplicated (re-arm is consumed once per NoTurn send).
+        send_turn_result(&tx);
+        send_catalog_sentinel(&tx);
+        let (saw_sentinel_2, extra_finishes_2) = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            let mut finishes = 0usize;
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    AgentStreamEvent::Finish(_) => finishes += 1,
+                    AgentStreamEvent::AcpConfigOption(_) => return (true, finishes),
+                    _ => {}
+                }
+            }
+            (false, finishes)
+        })
+        .await
+        .expect("second catalog sentinel must arrive");
+        assert!(saw_sentinel_2);
+        assert_eq!(
+            extra_finishes_2, 0,
+            "duplicate TurnResult after merged turn settled must remain deduplicated"
+        );
+
+        task.kill_and_wait(None).await;
+    }
+
+    /// Ticket 04 companion guard: When `backend.has_active_turn()` returns `true`
+    /// (default `SessionBackend` contract used by `ClaudeSessionBackend`, or an ACP/Codex
+    /// backend with a live wire turn still draining its cancelled response),
+    /// `SessionAgentTask::cancel` must NOT emit a premature `Finish`; the running turn
+    /// stays `Running` until the backend's real `TurnResult` arrives.
+    #[tokio::test]
+    async fn cancel_when_backend_has_active_turn_waits_for_real_terminal() {
+        struct ActiveOnCancelBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for ActiveOnCancelBackend {
+            async fn dispatch(
+                &self,
+                cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                let admission = match cmd {
+                    aionui_session::Command::Send { .. } => aionui_session::Admission::Started,
+                    _ => aionui_session::Admission::NoTurn,
+                };
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            fn can_fold_send_into_active_turn(&self) -> bool {
+                true
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(ActiveOnCancelBackend { tx: tx.clone() });
+        assert!(
+            backend.has_active_turn().await,
+            "default SessionBackend::has_active_turn() must remain true (Claude workflow drain contract)"
+        );
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Acp,
+            "conv-active-cancel".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx = task.subscribe();
+        task.send_message(SendMessageData {
+            content: "background workflow".into(),
+            msg_id: "m-active".into(),
+            turn_id: Some("t-active".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("send accepted");
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        task.cancel().await.expect("cancel accepted");
+
+        let saw_premature_finish = tokio::time::timeout(std::time::Duration::from_millis(120), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !saw_premature_finish,
+            "cancel while backend has an active turn must NOT emit premature Finish"
+        );
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-active-cancel".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let saw_real_finish = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_real_finish, "real cancelled TurnResult must emit Finish");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        task.kill_and_wait(None).await;
+    }
+
+    /// Ticket 05 guard: `EVENT_CHANNEL_CAPACITY` is widened to `4_096`, and
+    /// `SessionAgentTask::subscribe_with_lag_probe` snapshots `baseline_seq` before
+    /// subscribing so lagging subscribers recover `Finish` / `Error` from their own
+    /// turn while never replaying an earlier turn's terminal.
+    #[tokio::test]
+    async fn session_runtime_lag_probe_tracks_4096_ring_and_isolates_baseline_seq() {
+        assert_eq!(EVENT_CHANNEL_CAPACITY, 4_096);
+
+        struct PassiveBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for PassiveBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(PassiveBackend { tx: tx.clone() });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Codex,
+            "conv-lag-probe".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+
+        let (mut rx1, probe1) = task.subscribe_with_lag_probe();
+        let probe1 = probe1.expect("SessionAgentTask must return Some(probe)");
+        assert!(probe1().is_none(), "probe must be empty before any turn finishes");
+
+        // Turn 1 finishes cleanly.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-lag-probe".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx1.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn 1 Finish must arrive");
+        assert!(
+            matches!(probe1(), Some(AgentStreamEvent::Finish(_))),
+            "turn 1 probe must recover turn 1 Finish"
+        );
+
+        // Turn 2 subscribes AFTER Turn 1 settled -> baseline_seq == 1.
+        let (mut rx2, probe2) = task.subscribe_with_lag_probe();
+        let probe2 = probe2.expect("SessionAgentTask must return Some(probe)");
+        assert!(
+            probe2().is_none(),
+            "turn 2 probe must NOT replay turn 1 Finish while turn 2 has not terminated"
+        );
+
+        // Turn 2 finishes with an Error -> probe2 recovers AgentStreamEvent::Error.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-lag-probe".into(),
+            turn_gen: 2,
+            event: SessionEvent::TurnResult {
+                is_error: true,
+                api_error_status: Some(500),
+                result_text: "subagent upstream failure".into(),
+                epoch: 2,
+                outcome: aionui_session::TurnOutcome::Failed,
+            },
+        });
+        let observed_err = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx2.recv().await {
+                if let AgentStreamEvent::Error(err) = ev {
+                    return err;
+                }
+            }
+            panic!("rx2 closed before Error");
+        })
+        .await
+        .expect("turn 2 Error must arrive");
+        assert!(
+            matches!(
+                probe2(),
+                Some(AgentStreamEvent::Error(ref recovered))
+                    if recovered.message == observed_err.message && recovered.code == observed_err.code
+            ),
+            "turn 2 probe must recover exact turn 2 Error"
+        );
+
+        task.kill_and_wait(None).await;
+    }
+
+    /// L2 R1 Standards #1 + Spec #4: `LagTerminalProbe` and `SequencedLagTerminalProbe`
+    /// hold only `Weak<SessionRuntime>`, so holding live probes after `kill()` + dropping
+    /// `SessionAgentTask` never keeps `SessionRuntime` or `tx: broadcast::Sender` open.
+    #[tokio::test]
+    async fn session_runtime_lag_probe_weak_ref_closes_tx_on_kill_and_drop() {
+        struct ClosableBackend {
+            tx: std::sync::Mutex<Option<tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>>>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for ClosableBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self
+                    .tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .expect("sender open")
+                    .subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            async fn terminate(&self) {
+                let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(ClosableBackend {
+            tx: std::sync::Mutex::new(Some(tx.clone())),
+        });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Codex,
+            "conv-weak-lag-probe".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+
+        let (mut rx_plain, lag_probe) = task.subscribe_with_lag_probe();
+        let lag_probe = lag_probe.expect("lag_probe present");
+        let agent_instance = crate::agent_task::AgentInstance::Session(Arc::clone(&task));
+        let (mut rx_seq, baseline_seq, seq_probe) = agent_instance.subscribe_with_sequenced_lag_probe();
+        let seq_probe = seq_probe.expect("sequenced lag_probe present");
+        drop(agent_instance);
+        assert_eq!(baseline_seq, 0);
+        assert!(lag_probe().is_none());
+        assert!(seq_probe(0).is_none());
+
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-weak-lag-probe".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        drop(tx);
+
+        for rx in [&mut rx_plain, &mut rx_seq] {
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while let Ok(ev) = rx.recv().await {
+                    if matches!(ev, AgentStreamEvent::Finish(_)) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Finish must arrive before kill");
+        }
+        assert!(matches!(lag_probe(), Some(AgentStreamEvent::Finish(_))));
+        assert!(matches!(seq_probe(0), Some((1, AgentStreamEvent::Finish(_)))));
+        assert!(
+            seq_probe(1).is_none(),
+            "sequenced probe must filter out seq <= min_exclusive_seq"
+        );
+
+        task.kill(None).expect("kill succeeds");
+        drop(task);
+
+        let closed_plain = tokio::time::timeout(std::time::Duration::from_secs(1), rx_plain.recv())
+            .await
+            .expect("rx_plain must resolve promptly after kill + drop");
+        assert!(
+            matches!(closed_plain, Err(broadcast::error::RecvError::Closed)),
+            "holding LagTerminalProbe/SequencedLagTerminalProbe must not keep broadcast::Sender open: {closed_plain:?}"
+        );
+        let closed_seq = tokio::time::timeout(std::time::Duration::from_secs(1), rx_seq.recv())
+            .await
+            .expect("rx_seq must resolve promptly after kill + drop");
+        assert!(matches!(closed_seq, Err(broadcast::error::RecvError::Closed)));
+        assert!(lag_probe().is_none(), "Weak runtime must upgrade to None after drop");
+        assert!(seq_probe(0).is_none(), "Weak runtime must upgrade to None after drop");
+        drop((lag_probe, seq_probe));
+    }
+
+    /// L2 R1 Spec #3: Pre-dispatch baseline-gated `NoTurn` re-arm handles both races:
+    /// (1) `TurnResult` emitted *inside* `backend.dispatch(Send)` before `Ok(NoTurn)` resumes
+    ///     still emits the merged turn's `Finish`;
+    /// (2) mid-turn `NoTurn` `Send` where `TurnResult` precedes a trailing same-`turn_gen`
+    ///     `PromptAccepted` expires the re-arm guard as a no-op and keeps status `Finished`.
+    #[tokio::test]
+    async fn noturn_pre_dispatch_rearm_handles_inline_turn_result_and_trailing_prompt_accepted() {
+        enum DispatchPlan {
+            InlineTurnResultBeforeNoTurn {
+                turn_gen: u64,
+                emitted_notify: Arc<tokio::sync::Notify>,
+                release_rx: tokio::sync::oneshot::Receiver<()>,
+            },
+            Immediate {
+                admission: aionui_session::Admission,
+                turn_gen: u64,
+            },
+        }
+        struct ScriptedNoTurnBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+            plans: tokio::sync::Mutex<std::collections::VecDeque<DispatchPlan>>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for ScriptedNoTurnBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                let plan = self.plans.lock().await.pop_front().expect("scripted dispatch plan");
+                match plan {
+                    DispatchPlan::InlineTurnResultBeforeNoTurn {
+                        turn_gen,
+                        emitted_notify,
+                        release_rx,
+                    } => {
+                        let _ = self.tx.send(aionui_session::SessionEnvelope {
+                            session_id: "conv-noturn-races".into(),
+                            turn_gen,
+                            event: SessionEvent::TurnResult {
+                                is_error: false,
+                                api_error_status: None,
+                                result_text: String::new(),
+                                epoch: turn_gen,
+                                outcome: aionui_session::TurnOutcome::default(),
+                            },
+                        });
+                        emitted_notify.notify_waiters();
+                        let _ = release_rx.await;
+                        Ok(aionui_session::CommandReceipt {
+                            accepted: true,
+                            admission: aionui_session::Admission::NoTurn,
+                            turn_gen,
+                        })
+                    }
+                    DispatchPlan::Immediate { admission, turn_gen } => Ok(aionui_session::CommandReceipt {
+                        accepted: true,
+                        admission,
+                        turn_gen,
+                    }),
+                }
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+            fn can_fold_send_into_active_turn(&self) -> bool {
+                true
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let emitted_notify = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut plans = std::collections::VecDeque::new();
+        plans.push_back(DispatchPlan::InlineTurnResultBeforeNoTurn {
+            turn_gen: 1,
+            emitted_notify: Arc::clone(&emitted_notify),
+            release_rx,
+        });
+        plans.push_back(DispatchPlan::Immediate {
+            admission: aionui_session::Admission::Started,
+            turn_gen: 2,
+        });
+        plans.push_back(DispatchPlan::Immediate {
+            admission: aionui_session::Admission::NoTurn,
+            turn_gen: 2,
+        });
+
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(ScriptedNoTurnBackend {
+            tx: tx.clone(),
+            plans: tokio::sync::Mutex::new(plans),
+        });
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Codex,
+            "conv-noturn-races".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx = task.subscribe();
+
+        // Settle initial turn_gen = 1 so `terminal_result_seen == true`.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-races".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial turn_gen=1 Finish must arrive");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // Race (1): `TurnResult(turn_gen=1)` arrives INSIDE `dispatch(Send)` BEFORE `send_message` resumes.
+        let notified = emitted_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let task_for_send = Arc::clone(&task);
+        let send_handle = tokio::spawn(async move {
+            task_for_send
+                .send_message(SendMessageData {
+                    content: "merged inline".into(),
+                    msg_id: "m-inline".into(),
+                    turn_id: Some("t-inline".into()),
+                    files: vec![],
+                    inject_skills: vec![],
+                })
+                .await
+        });
+        notified.await;
+
+        // Observe the second Finish WHILE `dispatch(Send)` is still suspended on `release_rx`!
+        let inline_finish = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            inline_finish,
+            "pre-dispatch NoTurn guard must re-arm pump even before dispatch().await returns"
+        );
+        assert!(!send_handle.is_finished(), "dispatch(Send) was still in flight");
+
+        let _ = release_tx.send(());
+        send_handle
+            .await
+            .expect("join send task")
+            .expect("NoTurn send succeeds");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // Race (2): Start turn_gen = 2, fold a mid-turn `NoTurn` `Send` into it, then emit
+        // `TurnResult(turn_gen=2)` BEFORE trailing `PromptAccepted(turn_gen=2)`.
+        task.send_message(SendMessageData {
+            content: "start turn 2".into(),
+            msg_id: "m-t2".into(),
+            turn_id: Some("t-2".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("turn 2 Started send succeeds");
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-races".into(),
+            turn_gen: 2,
+            event: SessionEvent::MessageDelta {
+                item_id: "item-t2".into(),
+                text: "working".into(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Text(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn 2 Text must arrive");
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        task.send_message(SendMessageData {
+            content: "midturn steer via send".into(),
+            msg_id: "m-t2-mid".into(),
+            turn_id: Some("t-2-mid".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("turn 2 mid-turn NoTurn send succeeds");
+
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-races".into(),
+            turn_gen: 2,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 2,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn 2 Finish must arrive");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // Trailing `PromptAccepted` at the same `turn_gen = 2` + FIFO catalog sentinel.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-races".into(),
+            turn_gen: 2,
+            event: SessionEvent::PromptAccepted {
+                client_msg_id: "m-t2-mid".into(),
+            },
+        });
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-noturn-races".into(),
+            turn_gen: 2,
+            event: SessionEvent::CatalogUpdated {
+                modes: vec![ModeInfo {
+                    id: "auto".into(),
+                    name: "Auto".into(),
+                    description: None,
+                }],
+                models: vec![ModelInfo {
+                    id: "gpt-5".into(),
+                    name: "GPT-5".into(),
+                    ..Default::default()
+                }],
+                slash_commands: vec![],
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx.recv().await {
+                if matches!(ev, AgentStreamEvent::AcpConfigOption(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("catalog sentinel after trailing PromptAccepted must arrive");
+        assert_eq!(
+            task.status(),
+            Some(ConversationStatus::Finished),
+            "trailing PromptAccepted after TurnResult must NOT flip status back to Running"
+        );
+
+        task.kill_and_wait(None).await;
+    }
+
+    /// L2 R1 Spec #2: When `deliver_midturn` fails with `"no active turn to steer"` and
+    /// `!backend.has_active_turn()`, it awaits Turn 1's `TurnResult` flush through
+    /// `spawn_event_pump` before returning so fallback Turn 2 never observes Turn 1's
+    /// late `Finish`; and once Turn 1 has settled (`settled_turn_gens` contains `1`), any
+    /// duplicate stale `TurnResult(turn_gen = 1)` is swallowed without emitting `Finish`.
+    #[tokio::test]
+    async fn deliver_midturn_flushes_pending_turn_result_and_swallows_stale_turn_gen() {
+        struct MidturnFlushBackend {
+            tx: tokio::sync::broadcast::Sender<aionui_session::SessionEnvelope>,
+            next_turn_gen: AtomicU64,
+            active_turn: std::sync::atomic::AtomicBool,
+            steer_rejected_notify: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for MidturnFlushBackend {
+            async fn dispatch(
+                &self,
+                cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                match cmd {
+                    aionui_session::Command::Send { .. } => {
+                        self.active_turn.store(true, Ordering::SeqCst);
+                        let turn_gen = self.next_turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        Ok(aionui_session::CommandReceipt {
+                            accepted: true,
+                            admission: aionui_session::Admission::Started,
+                            turn_gen,
+                        })
+                    }
+                    aionui_session::Command::Steer { .. } => {
+                        self.steer_rejected_notify.notify_waiters();
+                        Err(aionui_session::BackendError::Transport(
+                            "no active turn to steer".into(),
+                        ))
+                    }
+                    _ => Ok(aionui_session::CommandReceipt {
+                        accepted: true,
+                        admission: aionui_session::Admission::NoTurn,
+                        turn_gen: self.next_turn_gen.load(Ordering::SeqCst),
+                    }),
+                }
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities {
+                    supports_midturn_delivery: true,
+                    ..Default::default()
+                }
+            }
+            async fn has_active_turn(&self) -> bool {
+                self.active_turn.load(Ordering::SeqCst)
+            }
+        }
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let steer_rejected_notify = Arc::new(tokio::sync::Notify::new());
+        let backend_impl = Arc::new(MidturnFlushBackend {
+            tx: tx.clone(),
+            next_turn_gen: AtomicU64::new(0),
+            active_turn: std::sync::atomic::AtomicBool::new(false),
+            steer_rejected_notify: Arc::clone(&steer_rejected_notify),
+        });
+        let backend: Arc<dyn aionui_session::SessionBackend> = backend_impl.clone();
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Codex,
+            "conv-midturn-flush".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx1 = task.subscribe();
+
+        // Start Turn 1 (`turn_gen = 1`).
+        task.send_message(SendMessageData {
+            content: "turn 1".into(),
+            msg_id: "m-1".into(),
+            turn_id: Some("t-1".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("turn 1 send succeeds");
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-midturn-flush".into(),
+            turn_gen: 1,
+            event: SessionEvent::MessageDelta {
+                item_id: "item-1".into(),
+                text: "turn 1 output".into(),
+            },
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx1.recv().await {
+                if matches!(ev, AgentStreamEvent::Text(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn 1 Text arrives");
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        // Backend wire turn ends right before `deliver_midturn`, while Turn 1's `TurnResult`
+        // has not yet reached `spawn_event_pump`.
+        backend_impl.active_turn.store(false, Ordering::SeqCst);
+        let steer_notified = steer_rejected_notify.notified();
+        tokio::pin!(steer_notified);
+        steer_notified.as_mut().enable();
+
+        let task_for_midturn = Arc::clone(&task);
+        let midturn_handle = tokio::spawn(async move {
+            task_for_midturn
+                .deliver_midturn(SendMessageData {
+                    content: "follow-up".into(),
+                    msg_id: "m-2".into(),
+                    turn_id: Some("t-2".into()),
+                    files: vec![],
+                    inject_skills: vec![],
+                })
+                .await
+        });
+
+        steer_notified.await;
+        tokio::task::yield_now().await;
+        assert!(
+            !midturn_handle.is_finished(),
+            "deliver_midturn must wait for pending TurnResult(turn_gen=1) to flush before returning"
+        );
+
+        // Now pump Turn 1's delayed `TurnResult(turn_gen=1)`.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-midturn-flush".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+
+        let midturn_err = tokio::time::timeout(std::time::Duration::from_secs(1), midturn_handle)
+            .await
+            .expect("deliver_midturn must wake as soon as TurnResult flushes")
+            .expect("join midturn task")
+            .expect_err("deliver_midturn must preserve backend rejection");
+        assert!(
+            format!("{midturn_err:?}").contains("no active turn to steer"),
+            "unexpected error: {midturn_err:?}"
+        );
+
+        // Subscribe fallback Turn 2 IMMEDIATELY upon `deliver_midturn` returning: Turn 1's
+        // Finish must ALREADY have flushed onto `runtime.tx` (neither buffered in rx2 nor in probe2).
+        let (mut rx2, probe2) = task.subscribe_with_lag_probe();
+        let probe2 = probe2.expect("probe2 present");
+        assert!(
+            matches!(rx2.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "Turn 1 Finish must have flushed before Turn 2 subscribed"
+        );
+        assert!(probe2().is_none(), "Turn 2 lag probe baseline must exclude Turn 1");
+
+        // Start fallback Turn 2 (`turn_gen = 2`, updating `min_active_turn_gen = 2`),
+        // then inject a stale `TurnResult(turn_gen = 1)` followed by live Turn 2 text.
+        task.send_message(SendMessageData {
+            content: "fallback turn 2".into(),
+            msg_id: "m-2-fallback".into(),
+            turn_id: Some("t-2-fallback".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("turn 2 send succeeds");
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-midturn-flush".into(),
+            turn_gen: 1,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-midturn-flush".into(),
+            turn_gen: 2,
+            event: SessionEvent::MessageDelta {
+                item_id: "item-2".into(),
+                text: "turn 2 alive".into(),
+            },
+        });
+
+        let finishes_before_turn2_text = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut finishes = 0usize;
+            while let Ok(ev) = rx2.recv().await {
+                match ev {
+                    AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => finishes += 1,
+                    AgentStreamEvent::Text(t) if t.content == "turn 2 alive" => return finishes,
+                    _ => {}
+                }
+            }
+            panic!("rx2 closed before turn 2 Text");
+        })
+        .await
+        .expect("turn 2 Text must arrive");
+        assert_eq!(
+            finishes_before_turn2_text, 0,
+            "stale TurnResult(turn_gen=1) below min_active_turn_gen=2 must be swallowed"
+        );
+        assert_eq!(task.status(), Some(ConversationStatus::Running));
+
+        // Real Turn 2 `TurnResult(turn_gen = 2)` settles Turn 2 cleanly.
+        let _ = tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-midturn-flush".into(),
+            turn_gen: 2,
+            event: SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 2,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let saw_turn2_finish = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Ok(ev) = rx2.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_turn2_finish, "Turn 2 real TurnResult must emit Finish");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        task.kill_and_wait(None).await;
+    }
+
+    /// L2 R2 Patch Regression #1: Over a real `ClaudeSessionBackend` replaying the verified
+    /// `claude_2.1.220_background_bash_turn.ndjsonl` frames (line 38 `message_delta(end_turn)`
+    /// followed by deferred duplicate line 40 `result(end_turn)`), if a new `send_message`
+    /// enters `dispatch(Command::Send)` after line 38 settled Turn 1 and BEFORE `Started`
+    /// returns, `!backend.can_fold_send_into_active_turn()` prevents pre-arming
+    /// `PendingNoTurnRearmGuard` so line 40's duplicate `result` is swallowed and NEVER leaks
+    /// an old `Finish` onto Turn 2's subscriber!
+    #[tokio::test]
+    async fn claude_deferred_duplicate_result_during_inflight_send_does_not_leak_finish() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWriteExt as _;
+
+        struct GatedSecondPromptStdin {
+            inner: tokio::io::DuplexStream,
+            completed_newlines: usize,
+            gate_second_write: Arc<std::sync::atomic::AtomicBool>,
+            second_entered: Arc<tokio::sync::Notify>,
+            second_release: Arc<tokio::sync::Notify>,
+            release_fut: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        }
+
+        impl tokio::io::AsyncWrite for GatedSecondPromptStdin {
+            fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                if self.gate_second_write.load(Ordering::SeqCst) && self.completed_newlines >= 1 {
+                    if self.release_fut.is_none() {
+                        self.second_entered.notify_waiters();
+                        let release = Arc::clone(&self.second_release);
+                        self.release_fut = Some(Box::pin(async move {
+                            release.notified().await;
+                        }));
+                    }
+                    if let Some(fut) = self.release_fut.as_mut() {
+                        if fut.as_mut().poll(cx).is_pending() {
+                            return Poll::Pending;
+                        }
+                        self.release_fut = None;
+                        self.gate_second_write.store(false, Ordering::SeqCst);
+                    }
+                }
+                let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = &res {
+                    self.completed_newlines += buf[..*n].iter().filter(|&&b| b == b'\n').count();
+                }
+                res
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        struct ClaudeDuplexIo {
+            stdio: tokio::sync::Mutex<Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl aionui_session::AgentIo for ClaudeDuplexIo {
+            async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+                self.stdio.lock().await.take()
+            }
+            async fn wait_for_exit(&self) -> Option<aionui_session::ExitStatusLite> {
+                std::future::pending().await
+            }
+            async fn terminate_checked(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        const FIXTURE: &str =
+            include_str!("../../aionui-session/tests/fixtures/claude_2.1.220_background_bash_turn.ndjsonl");
+        let lines: Vec<&str> = FIXTURE.lines().collect();
+        assert!(
+            lines[37].contains(r#""stop_reason":"end_turn""#),
+            "line 38 must be message_delta(end_turn)"
+        );
+        assert!(
+            lines[39].contains(r#""type":"result""#),
+            "line 40 must be deferred result(end_turn)"
+        );
+
+        let (stdin_write, _stdin_read) = tokio::io::duplex(64 * 1024);
+        let (mut stdout_write, stdout_read) = tokio::io::duplex(256 * 1024);
+        let gate_second_write = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let second_entered = Arc::new(tokio::sync::Notify::new());
+        let second_release = Arc::new(tokio::sync::Notify::new());
+        let gated_stdin = GatedSecondPromptStdin {
+            inner: stdin_write,
+            completed_newlines: 0,
+            gate_second_write: Arc::clone(&gate_second_write),
+            second_entered: Arc::clone(&second_entered),
+            second_release: Arc::clone(&second_release),
+            release_fut: None,
+        };
+        let io = Box::new(ClaudeDuplexIo {
+            stdio: tokio::sync::Mutex::new(Some((Box::new(gated_stdin), Box::new(stdout_read)))),
+        });
+
+        let claude_backend = Arc::new(aionui_session::ClaudeSessionBackend::build_with_io("claude-r2-reg1", io).await);
+        assert!(
+            !aionui_session::SessionBackend::can_fold_send_into_active_turn(claude_backend.as_ref()),
+            "ClaudeSessionBackend must NOT opt into can_fold_send_into_active_turn"
+        );
+        let backend_dyn: Arc<dyn aionui_session::SessionBackend> = claude_backend;
+        let task = SessionAgentTask::new_with_preload_and_origin(
+            AgentType::Acp,
+            "conv-claude-dup-result".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend_dyn,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            SessionAnchorOrigin::Fresh,
+        );
+        let mut rx1 = task.subscribe();
+
+        // 1. Dispatch Turn 1 (`turn_gen = 1`) and stream fixture lines 1..=39 (settling Turn 1 via line 38).
+        task.send_message(SendMessageData {
+            content: "launch bg bash".into(),
+            msg_id: "m-claude-1".into(),
+            turn_id: Some("t-claude-1".into()),
+            files: vec![],
+            inject_skills: vec![],
+        })
+        .await
+        .expect("Turn 1 send succeeds");
+
+        for line in &lines[..39] {
+            stdout_write.write_all(line.as_bytes()).await.unwrap();
+            stdout_write.write_all(b"\n").await.unwrap();
+        }
+        stdout_write.flush().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Ok(ev) = rx1.recv().await {
+                if matches!(ev, AgentStreamEvent::Finish(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Turn 1 must settle on line 38 message_delta(end_turn)");
+        assert_eq!(task.status(), Some(ConversationStatus::Finished));
+
+        // 2. Subscribe Turn 2 (`subscribe_for_turn_relay`) and start Turn 2 `send_message`, pausing
+        //    deterministically inside `ClaudeSessionBackend::dispatch(Send)` BEFORE `Started` returns!
+        let (mut rx2, min_gen2, _probe2) = task.subscribe_for_turn_relay();
+        assert_eq!(min_gen2, 2);
+        let entered_notified = second_entered.notified();
+        tokio::pin!(entered_notified);
+        entered_notified.as_mut().enable();
+
+        let task_for_t2 = Arc::clone(&task);
+        let send2_handle = tokio::spawn(async move {
+            task_for_t2
+                .send_message(SendMessageData {
+                    content: "turn 2 question".into(),
+                    msg_id: "m-claude-2".into(),
+                    turn_id: Some("t-claude-2".into()),
+                    files: vec![],
+                    inject_skills: vec![],
+                })
+                .await
+        });
+        entered_notified.await;
+        assert!(
+            !send2_handle.is_finished(),
+            "Turn 2 send_message must still be suspended before Started receipt"
+        );
+
+        // 3. Inject line 40 (`type: result, stop_reason: end_turn`) at `turn_gen = 1` right inside
+        //    this pre-Started window!
+        stdout_write.write_all(lines[39].as_bytes()).await.unwrap();
+        stdout_write.write_all(b"\n").await.unwrap();
+        stdout_write.flush().await.unwrap();
+        // Give reader + pump scheduler turns while Turn 2 is still gated, then release Turn 2 and
+        // stream Turn 2's real reply so FIFO ordering proves zero Finish preceded Turn 2's reply!
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        second_release.notify_waiters();
+        send2_handle
+            .await
+            .expect("join Turn 2 send")
+            .expect("Turn 2 send succeeds");
+
+        let turn2_frames = [
+            r#"{"type":"system","subtype":"init","session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-fable-5","id":"msg_turn_2_real","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1,"output_tokens":1}}},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"TURN_2_REAL_REPLY"}},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"input_tokens":1,"output_tokens":5}},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"a8311996-f5bb-4032-8de1-398fb5e8132b","parent_tool_use_id":null}"#,
+        ];
+        for frame in turn2_frames {
+            stdout_write.write_all(frame.as_bytes()).await.unwrap();
+            stdout_write.write_all(b"\n").await.unwrap();
+        }
+        stdout_write.flush().await.unwrap();
+
+        let (finishes_before_text, saw_turn2_finish) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut finishes_before = 0usize;
+            let mut saw_text = false;
+            while let Ok(ev) = rx2.recv().await {
+                match ev {
+                    AgentStreamEvent::Text(t) if t.content.contains("TURN_2_REAL_REPLY") => {
+                        saw_text = true;
+                    }
+                    AgentStreamEvent::Finish(f) => {
+                        if !saw_text {
+                            finishes_before += 1;
+                        } else {
+                            assert_eq!(f.runtime_stream_gen, 2);
+                            return (finishes_before, true);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (finishes_before, false)
+        })
+        .await
+        .expect("Turn 2 text and Finish must arrive");
+
+        assert_eq!(
+            finishes_before_text, 0,
+            "Regression #1: Claude line 40 duplicate result during in-flight Send must NOT emit Finish before Turn 2 reply"
+        );
+        assert!(saw_turn2_finish, "Turn 2 real end_turn must settle Turn 2");
+        task.kill_and_wait(None).await;
+    }
+
+    #[test]
+    fn translate_context_compacted_is_internal_and_non_visible_output() {
+        let translated = translate_event(
+            SessionEvent::ContextCompacted {
+                trigger: Some("auto".into()),
+                pre_tokens: Some(150_000),
+                post_tokens: Some(18_000),
+            },
+            "conv-compact-1",
+            false,
+        );
+        assert_eq!(translated.len(), 1);
+        match &translated[0] {
+            AgentStreamEvent::ContextCompacted(data) => {
+                assert_eq!(data.trigger.as_deref(), Some("auto"));
+                assert_eq!(data.pre_tokens, Some(150_000));
+                assert_eq!(data.post_tokens, Some(18_000));
+            }
+            other => panic!("expected AgentStreamEvent::ContextCompacted, got {other:?}"),
+        }
+        assert!(
+            !event_is_user_visible_output(&translated[0]),
+            "ContextCompacted must not count as user-visible reply output"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "session_agent/context_reset_tests.rs"]
+mod context_reset_tests;

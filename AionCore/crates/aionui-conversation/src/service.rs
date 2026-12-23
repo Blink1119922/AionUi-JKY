@@ -1,3 +1,11 @@
+mod assistant_rules_refresh;
+pub(crate) mod context_reset;
+mod driver_rebind;
+mod single_chat_context_reset;
+
+pub use context_reset::{AcpAnchorResetOutcome, AcpAnchorResetRequest, AcpContextResetSupport};
+pub use driver_rebind::TeamDriverRebindOutcome;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -7,7 +15,7 @@ use aionui_ai_agent::session_context::{AgentSessionContext, AgentSessionKind};
 use aionui_ai_agent::types::BuildTaskOptions;
 use aionui_ai_agent::{
     ActiveLeaseRegistry, AgentAvailabilityFeedbackPort, AgentError, AgentInstance, AgentSendError, IWorkerTaskManager,
-    RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+    RuntimeTokenService,
 };
 
 use crate::message_cursor::{decode_message_cursor, encode_message_cursor};
@@ -29,9 +37,9 @@ use aionui_api_types::{
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
-    AgentKillReason, AgentType, ConversationSource, ConversationStatus, ErrorChain, MessageType, OnConversationDelete,
-    OnConversationTurnCancelled, PaginatedResult, TurnCancelCause, WorkspacePathValidationError, generate_short_id,
-    now_ms, validate_workspace_path_availability,
+    AgentKillReason, AgentType, ConversationSource, ConversationStatus, ErrorChain, MessageType, ModelSelectionKind,
+    OnConversationCompactionObserved, OnConversationDelete, OnConversationTurnCancelled, PaginatedResult,
+    TurnCancelCause, WorkspacePathValidationError, generate_short_id, now_ms, validate_workspace_path_availability,
 };
 use aionui_db::models::{
     AssistantDefinitionRow, ConversationAssistantSnapshotRow, ConversationRow, McpServerRow, MessageRow,
@@ -74,6 +82,8 @@ const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer suppor
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub(crate) struct AssistantConversationOverrides {
     #[serde(default)]
+    backend_override: Option<String>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     permission: Option<String>,
@@ -90,6 +100,7 @@ pub(crate) struct AssistantConversationOverrides {
 impl From<AssistantConversationOverridesRequest> for AssistantConversationOverrides {
     fn from(value: AssistantConversationOverridesRequest) -> Self {
         Self {
+            backend_override: value.backend_override,
             model: value.model,
             permission: value.permission,
             thought_level: value.thought_level,
@@ -137,6 +148,8 @@ struct AssistantSnapshotRules {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AssistantSnapshot {
+    #[serde(skip)]
+    cross_driver: bool,
     assistant_definition_id: String,
     assistant_id: String,
     assistant_source: String,
@@ -313,6 +326,8 @@ fn reject_deprecated_runtime_row(row: &ConversationRow) -> Result<(), Conversati
 #[derive(Clone)]
 pub struct ConversationService {
     workspace_root: PathBuf,
+    data_dir: Option<PathBuf>,
+    local_context_routes: bool,
     broadcaster: Arc<dyn EventBroadcaster>,
     skill_resolver: Arc<dyn SkillResolver>,
     task_manager: Arc<dyn IWorkerTaskManager>,
@@ -325,6 +340,9 @@ pub struct ConversationService {
     /// services can drop work aimed at this conversation. See
     /// `OnConversationTurnCancelled` for why only some branches fire.
     turn_cancelled_hooks: Arc<RwLock<Vec<Arc<dyn OnConversationTurnCancelled>>>>,
+    /// Hooks invoked when a non-team-scheduled turn completes or an out-of-turn
+    /// compaction milestone is observed on a conversation's background stream.
+    compaction_observed_hooks: Arc<RwLock<Vec<Arc<dyn OnConversationCompactionObserved>>>>,
     mcp_server_repo: Arc<RwLock<Option<Arc<dyn IMcpServerRepository>>>>,
     assistant_definition_repo: Arc<RwLock<Option<Arc<dyn IAssistantDefinitionRepository>>>>,
     assistant_state_repo: Arc<RwLock<Option<Arc<dyn IAssistantOverlayRepository>>>>,
@@ -341,6 +359,11 @@ pub struct ConversationService {
     runtime_helper_bin: Option<String>,
     runtime_base_url: Option<String>,
     runtime_token_service: Option<Arc<RuntimeTokenService>>,
+    /// Subprocess spawner shared with the session layer so cold-start
+    /// `runtime_summary_for` probes the exact same Antigravity CLI binary and
+    /// transport gate (`agy >= 1.5.1` + `AIONUI_ANTIGRAVITY_LEGACY_CLI`) as
+    /// `factory::antigravity` (`R5`).
+    session_spawner: Option<Arc<dyn aionui_process::Spawner>>,
 
     /// One background-stream watcher per LIVE Session instance (keyed by
     /// conversation id; value remembers the instance pointer so a rebuilt
@@ -364,9 +387,12 @@ pub struct ConversationAgentTurnRequest {
     pub files: Vec<String>,
     pub inject_skills: Vec<String>,
     pub required_runtime_mode: Option<String>,
+    pub required_runtime_model: Option<String>,
+    pub required_runtime_thought_level: Option<String>,
     pub persist_user_message: bool,
     pub user_message_hidden: bool,
     pub on_started: Option<ConversationAgentTurnStartedCallback>,
+    pub delivery_budget: aionui_common::DeliveryAttemptBudget,
 }
 
 pub type ConversationAgentTurnStartedCallback =
@@ -386,11 +412,14 @@ pub enum ConversationAgentTurnStatus {
 
 #[derive(Debug, Clone)]
 pub struct ConversationAgentTurnOutcome {
+    pub final_article_ref: Option<crate::stream_relay::FinalArticleRef>,
     pub conversation_id: String,
     pub turn_id: String,
     pub status: ConversationAgentTurnStatus,
     pub error_message: Option<String>,
     pub runtime: ConversationRuntimeSummary,
+    pub delivery_attempts: aionui_common::DeliveryAttemptOutcome,
+    pub compaction_delta: u64,
 }
 
 // ── Construction & Dependency Injection ──────────────────────────────
@@ -408,11 +437,14 @@ impl ConversationService {
     ) -> Self {
         Self {
             workspace_root,
+            data_dir: None,
+            local_context_routes: false,
             broadcaster,
             skill_resolver,
             task_manager,
             delete_hooks: Arc::new(RwLock::new(Vec::new())),
             turn_cancelled_hooks: Arc::new(RwLock::new(Vec::new())),
+            compaction_observed_hooks: Arc::new(RwLock::new(Vec::new())),
             mcp_server_repo: Arc::new(RwLock::new(None)),
             assistant_definition_repo: Arc::new(RwLock::new(None)),
             assistant_state_repo: Arc::new(RwLock::new(None)),
@@ -425,6 +457,7 @@ impl ConversationService {
             runtime_helper_bin: None,
             runtime_base_url: None,
             runtime_token_service: None,
+            session_spawner: None,
             background_watchers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
 
             conversation_repo,
@@ -438,6 +471,20 @@ impl ConversationService {
         self
     }
 
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    pub fn with_local_context_routes(mut self, local_mode: bool) -> Self {
+        self.local_context_routes = local_mode;
+        self
+    }
+
+    pub(crate) fn local_context_routes(&self) -> bool {
+        self.local_context_routes
+    }
+
     pub fn with_runtime_helper_context(mut self, helper_bin: String, base_url: String) -> Self {
         self.runtime_helper_bin = Some(helper_bin);
         self.runtime_base_url = Some(base_url);
@@ -446,6 +493,11 @@ impl ConversationService {
 
     pub fn with_runtime_token_service(mut self, runtime_token_service: Arc<RuntimeTokenService>) -> Self {
         self.runtime_token_service = Some(runtime_token_service);
+        self
+    }
+
+    pub fn with_session_spawner(mut self, session_spawner: Arc<dyn aionui_process::Spawner>) -> Self {
+        self.session_spawner = Some(session_spawner);
         self
     }
 
@@ -648,6 +700,26 @@ impl ConversationService {
         }
     }
 
+    /// Register a hook notified when a non-team-scheduled turn finishes or an
+    /// out-of-turn compaction milestone arrives on a conversation stream.
+    pub fn with_compaction_observed_hook(&self, hook: Arc<dyn OnConversationCompactionObserved>) {
+        if let Ok(mut guard) = self.compaction_observed_hooks.write() {
+            guard.push(hook);
+        }
+    }
+
+    pub(crate) async fn notify_compaction_observed(&self, user_id: &str, conversation_id: &str, compaction_delta: u64) {
+        let hooks: Vec<Arc<dyn OnConversationCompactionObserved>> = self
+            .compaction_observed_hooks
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook.on_compaction_observed(user_id, conversation_id, compaction_delta)
+                .await;
+        }
+    }
+
     /// Snapshot the hook list, then drop the guard before awaiting:
     /// `RwLockReadGuard` is not `Send`, so holding it across `.await` would
     /// make the caller's future non-`Send`. Same pattern as `delete()`.
@@ -707,6 +779,7 @@ impl ConversationService {
         if let Some(stale) = map.remove(conversation_id) {
             stale.join.abort();
         }
+        let (rx, baseline_seq, sequenced_lag_probe) = agent.subscribe_with_sequenced_lag_probe();
         let watcher = crate::background_stream::BackgroundStreamWatcher {
             conversation_id: conversation_id.to_owned(),
             user_id: user_id.to_owned(),
@@ -716,13 +789,24 @@ impl ConversationService {
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
+            consumed_terminal_seq: Arc::new(std::sync::atomic::AtomicU64::new(baseline_seq)),
+            sequenced_lag_probe,
+            compaction_hooks: Arc::clone(&self.compaction_observed_hooks),
         };
-        let rx = agent.subscribe();
         let join = tokio::spawn(watcher.run(rx));
         map.insert(
             conversation_id.to_owned(),
             crate::background_stream::BackgroundWatcherHandle { instance_ptr, join },
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_background_watcher_join(&self, conversation_id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let mut map = match self.background_watchers.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.remove(conversation_id).map(|h| h.join)
     }
 
     pub fn mint_turn_id() -> String {
@@ -739,6 +823,21 @@ impl ConversationService {
 
     pub(crate) fn acp_session_repo(&self) -> &Arc<dyn IAcpSessionRepository> {
         &self.acp_session_repo
+    }
+
+    /// Read the currently persisted `acp_session.session_id` for a user-owned
+    /// conversation without creating or mutating any `acp_session` row.
+    pub async fn acp_session_id(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<String>, ConversationError> {
+        Ok(self
+            .acp_session_repo
+            .get_for_user(user_id, conversation_id)
+            .await?
+            .and_then(|row| row.session_id)
+            .filter(|id| !id.trim().is_empty()))
     }
 
     pub fn runtime_state(&self) -> Arc<ConversationRuntimeStateService> {
@@ -860,11 +959,60 @@ impl ConversationService {
         let Ok(Some(row)) = self.conversation_repo.get(&user_id, conversation_id).await else {
             return false;
         };
-        serde_json::from_str::<serde_json::Value>(&row.extra)
-            .ok()
+        let extra = serde_json::from_str::<serde_json::Value>(&row.extra).ok();
+        let backend = extra
             .as_ref()
             .and_then(|extra| extra.get("backend").and_then(serde_json::Value::as_str))
-            .is_some_and(aionui_ai_agent::backend_supports_midturn_delivery)
+            .filter(|value| !value.is_empty())
+            .or_else(|| (parse_agent_type_from_row(&row) == Some(AgentType::Antigravity)).then_some("antigravity"));
+        let Some(backend) = backend else {
+            return false;
+        };
+        if backend != "antigravity" {
+            return aionui_ai_agent::backend_supports_midturn_delivery(backend);
+        }
+
+        // Closed-loop R5: cold-start / dormant Antigravity conversations resolve
+        // `supports_midturn_delivery` through the exact same runtime transport
+        // resolver (`resolve_antigravity_transport`) as `factory::antigravity` and
+        // `TeamCapabilityResolver`, honouring `command_override`, `< 1.5.1`, probe
+        // failure, and `AIONUI_ANTIGRAVITY_LEGACY_CLI=1`.
+        let Some(spawner) = self.session_spawner.as_ref() else {
+            return aionui_ai_agent::resolve_backend_supports_midturn_delivery(
+                "antigravity",
+                None,
+                None,
+                conversation_id,
+            )
+            .await;
+        };
+        let mut agent_id = extra
+            .and_then(|value| serde_json::from_value::<aionui_api_types::AcpBuildExtra>(value).ok())
+            .and_then(|cfg| cfg.agent_id)
+            .filter(|value| !value.trim().is_empty());
+        if agent_id.is_none() {
+            agent_id = self
+                .acp_session_repo
+                .get_for_user(&user_id, conversation_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|session| session.agent_id)
+                .filter(|value| !value.trim().is_empty());
+        }
+        let rows = self
+            .agent_metadata_repo
+            .list_all_for_user(&user_id)
+            .await
+            .unwrap_or_default();
+        let cli_program = aionui_ai_agent::resolve_antigravity_cli_program_from_rows(&rows, agent_id.as_deref());
+        aionui_ai_agent::resolve_backend_supports_midturn_delivery(
+            "antigravity",
+            Some(spawner),
+            cli_program.as_deref(),
+            conversation_id,
+        )
+        .await
     }
 
     pub async fn active_count_for_user(&self, user_id: &str) -> Result<usize, ConversationError> {
@@ -897,8 +1045,9 @@ impl ConversationService {
             }
 
             self.task_manager
-                .kill_and_wait(&conversation_id, Some(AgentKillReason::SessionRevoked))
-                .await;
+                .kill_and_wait_checked(&conversation_id, Some(AgentKillReason::SessionRevoked))
+                .await
+                .map_err(ConversationError::from)?;
             self.runtime_state.clear_conversation(&conversation_id);
             terminated += 1;
         }
@@ -980,18 +1129,72 @@ impl ConversationService {
         user_id: &str,
         snapshot: &ConversationAssistantSnapshotRow,
     ) -> Result<aionui_api_types::ConversationAssistantIdentityResponse, ConversationError> {
-        let runtime_backend = self
-            .resolve_assistant_agent_binding(user_id, &snapshot.agent_id)
-            .await?
-            .map(|binding| binding.runtime_backend)
-            .unwrap_or_else(|| snapshot.agent_id.clone());
-        let current_definition = self
+        let metadata = self.assistant_metadata(user_id).await?;
+        let definition = self
             .current_assistant_definition(user_id, &snapshot.assistant_id)
             .await?;
+        Ok(Self::project_identity(snapshot, &metadata, definition.as_ref()))
+    }
+
+    async fn attach_page_identities(
+        &self,
+        user_id: &str,
+        items: &mut [ConversationResponse],
+    ) -> Result<(), ConversationError> {
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|item| item.assistant.is_none())
+            .map(|item| item.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let snapshots = self
+            .conversation_repo
+            .get_assistant_snapshots_batch(user_id, &ids)
+            .await?;
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+        let metadata = self.assistant_metadata(user_id).await?;
+        let definitions = if let Some(repo) = self.assistant_definition_repo() {
+            let ids: Vec<_> = snapshots
+                .values()
+                .map(|s| &s.assistant_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .cloned()
+                .collect();
+            repo.get_by_assistant_ids_for_user(user_id, &ids)
+                .await
+                .map_err(|e| ConversationError::internal(format!("assistant definition lookup failed: {e}")))?
+        } else {
+            HashMap::new()
+        };
+        for item in items {
+            if let Some(snapshot) = snapshots.get(&item.id) {
+                item.assistant = Some(Self::project_identity(
+                    snapshot,
+                    &metadata,
+                    definitions.get(&snapshot.assistant_id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn project_identity(
+        snapshot: &ConversationAssistantSnapshotRow,
+        metadata: &[aionui_db::models::AgentMetadataRow],
+        current_definition: Option<&AssistantDefinitionRow>,
+    ) -> aionui_api_types::ConversationAssistantIdentityResponse {
+        let runtime_backend = resolve_agent_binding_from_rows(metadata, &snapshot.agent_id)
+            .map(|binding| binding.runtime_backend)
+            .unwrap_or_else(|| snapshot.agent_id.clone());
         let (source, name, avatar) = match current_definition {
             Some(definition) => (
-                definition.source,
-                definition.name,
+                definition.source.clone(),
+                definition.name.clone(),
                 assistant_avatar_response_value_with_version(
                     definition.avatar_type.as_str(),
                     definition.avatar_value.as_deref(),
@@ -1007,13 +1210,13 @@ impl ConversationService {
             ),
         };
 
-        Ok(aionui_api_types::ConversationAssistantIdentityResponse {
+        aionui_api_types::ConversationAssistantIdentityResponse {
             id: snapshot.assistant_id.clone(),
             source,
             name,
             avatar,
             backend: runtime_backend,
-        })
+        }
     }
 
     async fn current_assistant_definition(
@@ -1040,12 +1243,32 @@ impl ConversationService {
         user_id: &str,
         req: CreateConversationRequest,
     ) -> Result<ConversationResponse, ConversationError> {
+        reject_team_control_fields(&req.extra)?;
+        self.create_with_extra(user_id, req, false).await
+    }
+
+    /// Team provisioning owns the binding written into the new conversation.
+    pub async fn create_team_conversation(
+        &self,
+        user_id: &str,
+        req: CreateConversationRequest,
+    ) -> Result<ConversationResponse, ConversationError> {
+        self.create_with_extra(user_id, req, true).await
+    }
+
+    async fn create_with_extra(
+        &self,
+        user_id: &str,
+        req: CreateConversationRequest,
+        team_provisioning: bool,
+    ) -> Result<ConversationResponse, ConversationError> {
         let id = generate_short_id();
         let now = now_ms();
         let source = req.source.unwrap_or(ConversationSource::Aionui);
 
         let mut extra = req.extra;
         strip_request_owner_user_id(&mut extra);
+        strip_legacy_team_credentials(&mut extra);
         // `extra.fork` is server-minted by the fork API only. A client-supplied
         // value would let anyone fork an arbitrary `parent_session_id` they do
         // not own — strip it unconditionally on the create path.
@@ -1062,6 +1285,11 @@ impl ConversationService {
                     .and_then(|value| value.as_str().map(ToOwned::to_owned))
             });
         let assistant_locale = req.assistant.as_ref().and_then(|assistant| assistant.locale.clone());
+        let skip_preference_persistence = req
+            .assistant
+            .as_ref()
+            .and_then(|assistant| assistant.conversation_overrides.as_ref())
+            .is_some_and(|overrides| overrides.skip_preference_persistence);
         let assistant_overrides = req
             .assistant
             .clone()
@@ -1077,6 +1305,29 @@ impl ConversationService {
         };
         let explicit_type = req.r#type;
         let effective_type = resolve_create_agent_type(explicit_type, assistant_snapshot.as_ref())?;
+        // A slot selection applies only to this team conversation. Keep the
+        // assistant's resolved defaults for the separate recent-preference write.
+        let is_antigravity = effective_type == AgentType::Antigravity
+            || (effective_type == AgentType::Acp
+                && extra["backend"]
+                    .as_str()
+                    .is_some_and(|backend| backend.eq_ignore_ascii_case("antigravity")));
+        let team_model = if team_provisioning && (is_antigravity || assistant_overrides.backend_override.is_some()) {
+            ModelSelectionKind::explicit(
+                extra
+                    .get("current_model_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| req.model.as_ref().map(|m| m.model.as_str())),
+            )
+            .map(str::to_owned)
+        } else {
+            None
+        };
+        let resolved_model_id = team_model.as_deref().or_else(|| {
+            assistant_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.resolved_defaults.model.as_deref())
+        });
 
         if !effective_type.supports_new_conversation() {
             info!(
@@ -1202,10 +1453,10 @@ impl ConversationService {
             } else {
                 obj.remove("agent_source");
             }
-            if let Some(model_id) = snapshot.resolved_defaults.model.as_ref() {
+            if let Some(model_id) = resolved_model_id {
                 obj.insert(
                     "current_model_id".to_owned(),
-                    serde_json::Value::String(model_id.clone()),
+                    serde_json::Value::String(model_id.to_owned()),
                 );
             }
             if let Some(permission) = snapshot.resolved_defaults.permission.as_ref() {
@@ -1268,16 +1519,6 @@ impl ConversationService {
             Vec::new()
         }
 
-        fn merge_string_lists(primary: &[String], secondary: &[String]) -> Vec<String> {
-            let mut merged = primary.to_vec();
-            for value in secondary {
-                if !merged.iter().any(|existing| existing == value) {
-                    merged.push(value.clone());
-                }
-            }
-            merged
-        }
-
         let (preset_enabled, exclude_auto_inject) = match extra.as_object_mut() {
             Some(obj) => {
                 let extra_preset = take_string_array(obj, &["preset_enabled_skills", "enabled_skills"]);
@@ -1286,17 +1527,31 @@ impl ConversationService {
                 obj.remove("loaded_skills");
 
                 match assistant_snapshot.as_ref() {
-                    Some(snapshot) => (
-                        merge_string_lists(&snapshot.resolved_defaults.skill_ids, &extra_preset),
-                        merge_string_lists(&snapshot.resolved_defaults.disabled_builtin_skill_ids, &extra_exclude),
-                    ),
+                    Some(snapshot) => {
+                        let mut preset = snapshot.resolved_defaults.skill_ids.clone();
+                        let mut exclude = snapshot.resolved_defaults.disabled_builtin_skill_ids.clone();
+                        // Cron supplies its saved skill and excludes the scheduler skill from auto-injection.
+                        let is_cron_conversation = ["cron_job_id", "cronJobId"].into_iter().any(|key| {
+                            obj.get(key)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty())
+                        });
+                        if is_cron_conversation {
+                            for (skills, cron_skills) in [(&mut preset, extra_preset), (&mut exclude, extra_exclude)] {
+                                let mut seen = HashSet::new();
+                                skills.extend(cron_skills);
+                                skills.retain(|skill| seen.insert(skill.clone()));
+                            }
+                        }
+                        (preset, exclude)
+                    }
                     None => (extra_preset, extra_exclude),
                 }
             }
             None => (Vec::new(), Vec::new()),
         };
 
-        let auto_inject_names = self.skill_resolver.auto_inject_names().await;
+        let auto_inject_names = self.skill_resolver.auto_inject_names_for_user(user_id).await;
         let initial_skills = compute_initial_skills(&auto_inject_names, &preset_enabled, &exclude_auto_inject);
 
         // Build the per-conversation skill VIEW under AionUi's own data dir.
@@ -1329,19 +1584,22 @@ impl ConversationService {
         }
 
         let is_team_conversation = extra.get("teamId").is_some();
-        let selected_mcp_server_ids = match extra.as_object_mut() {
-            Some(obj) => {
-                if obj.contains_key("selected_mcp_server_ids") {
-                    Some(take_string_array(obj, &["selected_mcp_server_ids"]))
-                } else if is_team_conversation && obj.contains_key("mcp_server_ids") {
-                    Some(take_string_array(obj, &["mcp_server_ids"]))
-                } else {
-                    assistant_snapshot
-                        .as_ref()
-                        .map(|snapshot| snapshot.resolved_defaults.mcp_ids.clone())
-                }
+        let explicit_mcp_server_ids = extra.as_object_mut().and_then(|obj| {
+            if obj.contains_key("selected_mcp_server_ids") {
+                Some(take_string_array(obj, &["selected_mcp_server_ids"]))
+            } else if is_team_conversation && obj.contains_key("mcp_server_ids") {
+                Some(take_string_array(obj, &["mcp_server_ids"]))
+            } else {
+                None
             }
-            None => None,
+        });
+        // Structured assistant requests carry their selection in conversation_overrides.
+        // Older desktop builds also send a legacy array, even when it is empty by default.
+        let mcp_selection = match (explicit_mcp_server_ids.as_deref(), assistant_snapshot.as_ref()) {
+            (Some(ids), Some(_)) if team_provisioning || req.assistant.is_none() => RuntimeMcpSelection::Assistant(ids),
+            (_, Some(snapshot)) => RuntimeMcpSelection::Assistant(&snapshot.resolved_defaults.mcp_ids),
+            (Some(ids), None) => RuntimeMcpSelection::Explicit(ids),
+            (None, None) => RuntimeMcpSelection::Enabled,
         };
         let selected_session_mcp_servers = match extra.as_object_mut() {
             Some(obj) => match obj.remove("selected_session_mcp_servers").or_else(|| {
@@ -1374,7 +1632,7 @@ impl ConversationService {
         let mcp_snapshot = self
             .build_runtime_mcp_snapshot(
                 user_id,
-                selected_mcp_server_ids.as_deref(),
+                mcp_selection,
                 selected_session_mcp_servers.as_deref().unwrap_or(&[]),
                 &selected_mcp_statuses,
                 &effective_type,
@@ -1485,7 +1743,7 @@ impl ConversationService {
                         agent_id: &snapshot.agent_id,
                         rules_content: &snapshot.rules.content,
                         default_model_mode: &snapshot.default_modes.model,
-                        resolved_model_id: snapshot.resolved_defaults.model.as_deref(),
+                        resolved_model_id,
                         default_permission_mode: &snapshot.default_modes.permission,
                         resolved_permission_value: snapshot.resolved_defaults.permission.as_deref(),
                         default_thought_level_mode: &snapshot.default_modes.thought_level,
@@ -1515,7 +1773,8 @@ impl ConversationService {
                 .await?;
         }
 
-        if let Some(snapshot) = assistant_snapshot.as_ref() {
+        if !skip_preference_persistence && let Some(snapshot) = assistant_snapshot.as_ref().filter(|s| !s.cross_driver)
+        {
             self.persist_assistant_preferences_from_snapshot(user_id, snapshot)
                 .await?;
         }
@@ -1625,6 +1884,7 @@ impl ConversationService {
                 current_mode_id: mode.map(Some),
                 current_model_id: model.map(Some),
                 config_selections_json: None,
+                config_selection: None,
                 context_usage_json: None,
             };
             self.acp_session_repo
@@ -1640,12 +1900,18 @@ impl ConversationService {
         user_id: &str,
         value: &str,
     ) -> Result<Option<AgentBindingResolution>, ConversationError> {
-        let rows = self
-            .agent_metadata_repo
+        let rows = self.assistant_metadata(user_id).await?;
+        Ok(resolve_agent_binding_from_rows(&rows, value))
+    }
+
+    async fn assistant_metadata(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<aionui_db::models::AgentMetadataRow>, ConversationError> {
+        self.agent_metadata_repo
             .list_all_for_user(user_id)
             .await
-            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup failed: {e}")))?;
-        Ok(resolve_agent_binding_from_rows(&rows, value))
+            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup failed: {e}")))
     }
 
     pub(crate) async fn resolve_assistant_snapshot(
@@ -1686,11 +1952,11 @@ impl ConversationService {
             None if definition.default_skills_mode == "fixed" => {
                 parse_json_string_list(Some(definition.default_skill_ids.as_str()), "default_skill_ids")?
             }
-            None => preference
-                .as_ref()
-                .map(|row| parse_json_string_list(Some(row.last_skill_ids.as_str()), "last_skill_ids"))
-                .transpose()?
-                .unwrap_or_default(),
+            None => self
+                .skill_resolver
+                .selectable_names_for_user(user_id)
+                .await
+                .map_err(|error| ConversationError::internal(format!("Failed to list selectable skills: {error}")))?,
         };
         let disabled_builtin_skill_ids = match overrides.disabled_builtin_skill_ids.as_ref() {
             Some(value) => value.clone(),
@@ -1698,33 +1964,47 @@ impl ConversationService {
                 Some(definition.default_disabled_builtin_skill_ids.as_str()),
                 "default_disabled_builtin_skill_ids",
             )?,
-            None => preference
-                .as_ref()
-                .map(|row| {
-                    parse_json_string_list(
-                        Some(row.last_disabled_builtin_skill_ids.as_str()),
-                        "last_disabled_builtin_skill_ids",
-                    )
-                })
-                .transpose()?
-                .unwrap_or_default(),
+            None => Vec::new(),
         };
-        let mcp_ids = match overrides.mcp_ids.as_ref() {
-            Some(value) => value.clone(),
-            None if definition.default_mcps_mode == "fixed" => {
-                parse_json_string_list(Some(definition.default_mcp_ids.as_str()), "default_mcp_ids")?
-            }
-            None => preference
-                .as_ref()
-                .map(|row| parse_json_string_list(Some(row.last_mcp_ids.as_str()), "last_mcp_ids"))
-                .transpose()?
-                .unwrap_or_default(),
+        let mcp_repo = self
+            .mcp_server_repo
+            .read()
+            .map_err(|_| ConversationError::internal("MCP server repository lock is poisoned"))?
+            .clone();
+        let mcp_ids = resolve_effective_assistant_mcp_ids(
+            mcp_repo.as_deref(),
+            user_id,
+            &definition.default_mcps_mode,
+            &definition.default_mcp_ids,
+            overrides.mcp_ids.as_deref(),
+        )
+        .await?;
+
+        let effective_agent_id = state
+            .as_ref()
+            .and_then(|row| row.agent_id_override.clone())
+            .unwrap_or_else(|| definition.agent_id.clone());
+        let default_binding = self
+            .resolve_assistant_agent_binding(user_id, &effective_agent_id)
+            .await?
+            .ok_or_else(|| ConversationError::BadRequest {
+                reason: format!("assistant agent `{effective_agent_id}` is not registered in agent_metadata"),
+            })?;
+        let agent_binding = match overrides.backend_override.as_deref() {
+            Some(backend) if backend != default_binding.runtime_backend => self
+                .resolve_assistant_agent_binding(user_id, backend)
+                .await?
+                .ok_or_else(|| ConversationError::bad_request("Team driver is not registered"))?,
+            _ => default_binding.clone(),
         };
+        let cross_driver = agent_binding.runtime_backend != default_binding.runtime_backend;
+        let agent_type = parse_agent_type_from_metadata(&agent_binding.agent_type)?;
 
         let model = overrides
             .model
             .clone()
             .or_else(|| match definition.default_model_mode.as_str() {
+                _ if cross_driver => None,
                 "fixed" => definition.default_model_value.clone(),
                 "auto" => preference.as_ref().and_then(|row| row.last_model_id.clone()),
                 _ => None,
@@ -1733,6 +2013,7 @@ impl ConversationService {
             .permission
             .clone()
             .or_else(|| match definition.default_permission_mode.as_str() {
+                _ if cross_driver => None,
                 "fixed" => definition.default_permission_value.clone(),
                 "auto" => preference.as_ref().and_then(|row| row.last_permission_value.clone()),
                 _ => None,
@@ -1742,16 +2023,22 @@ impl ConversationService {
                 .thought_level
                 .clone()
                 .or_else(|| match definition.default_thought_level_mode.as_str() {
+                    _ if cross_driver => None,
                     "fixed" => definition.default_thought_level_value.clone(),
                     "auto" => preference.as_ref().and_then(|row| row.last_thought_level_value.clone()),
                     _ => None,
                 });
 
         let rules_content = if let Some(dispatcher) = self.assistant_dispatcher() {
-            dispatcher
-                .read_rule(user_id, assistant_id, locale)
-                .await
-                .map_err(|e| ConversationError::internal(format!("assistant rule lookup failed: {e}")))?
+            let rule = if overrides.backend_override.is_some() {
+                dispatcher
+                    .read_effective_rule(user_id, assistant_id, Some(&agent_binding.runtime_backend), None)
+                    .await
+                    .map(|rule| rule.content)
+            } else {
+                dispatcher.read_rule(user_id, assistant_id, locale).await
+            };
+            rule.map_err(|e| ConversationError::internal(format!("assistant rule lookup failed: {e}")))?
         } else {
             String::new()
         };
@@ -1760,19 +2047,8 @@ impl ConversationService {
             .and_then(serde_json::Value::as_str)
             .or_else(|| extra.get("preset_rules").and_then(serde_json::Value::as_str))
             .unwrap_or_default();
-        let effective_agent_id = state
-            .as_ref()
-            .and_then(|row| row.agent_id_override.clone())
-            .unwrap_or_else(|| definition.agent_id.clone());
-        let agent_binding = self
-            .resolve_assistant_agent_binding(user_id, &effective_agent_id)
-            .await?
-            .ok_or_else(|| ConversationError::BadRequest {
-                reason: format!("assistant agent `{effective_agent_id}` is not registered in agent_metadata"),
-            })?;
-        let agent_type = parse_agent_type_from_metadata(&agent_binding.agent_type)?;
-
         Ok(Some(AssistantSnapshot {
+            cross_driver,
             assistant_definition_id: definition.id,
             assistant_id: assistant_id.to_owned(),
             assistant_source: definition.source,
@@ -1868,11 +2144,9 @@ impl ConversationService {
                 .map(|row| row.last_mcp_ids.clone())
                 .unwrap_or_else(|| "[]".to_string())
         };
-        // Computed BEFORE the upsert overwrites the stored value: in `auto` mode
-        // this preference IS the assistant's effective MCP binding (see
-        // `resolve_effective_assistant_mcp_ids`), so changing it here is the same
-        // event a live team session gets from an assistant update. Only an
-        // already-seeded preference counts — first-time seeding is not a change.
+        // Compare with the last snapshot so active teams can refresh from the
+        // current catalog when it changes. The preference itself is never used
+        // to select MCPs in auto mode.
         let mcp_binding_fingerprint = changed_assistant_mcp_fingerprint(
             &snapshot.default_modes.mcps,
             &snapshot.resolved_defaults.mcp_ids,
@@ -1937,6 +2211,33 @@ impl ConversationService {
         conversation_id: &str,
         updates: AssistantRuntimePreferenceUpdate<'_>,
     ) -> Result<(), ConversationError> {
+        self.write_runtime_assistant_snapshot(
+            user_id,
+            conversation_id,
+            updates.model.map(Some),
+            updates.permission,
+            updates.thought_level,
+        )
+        .await
+    }
+
+    pub(crate) async fn clear_runtime_assistant_snapshot_model(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), ConversationError> {
+        self.write_runtime_assistant_snapshot(user_id, conversation_id, Some(None), None, None)
+            .await
+    }
+
+    async fn write_runtime_assistant_snapshot(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        model: Option<Option<&str>>,
+        permission: Option<&str>,
+        thought_level: Option<&str>,
+    ) -> Result<(), ConversationError> {
         let Some(snapshot) = self
             .conversation_repo
             .get_assistant_snapshot(user_id, conversation_id)
@@ -1961,13 +2262,11 @@ impl ConversationService {
                     agent_id: &snapshot.agent_id,
                     rules_content: &snapshot.rules_content,
                     default_model_mode: &snapshot.default_model_mode,
-                    resolved_model_id: updates.model.or(snapshot.resolved_model_id.as_deref()),
+                    resolved_model_id: model.unwrap_or(snapshot.resolved_model_id.as_deref()),
                     default_permission_mode: &snapshot.default_permission_mode,
-                    resolved_permission_value: updates.permission.or(snapshot.resolved_permission_value.as_deref()),
+                    resolved_permission_value: permission.or(snapshot.resolved_permission_value.as_deref()),
                     default_thought_level_mode: &snapshot.default_thought_level_mode,
-                    resolved_thought_level_value: updates
-                        .thought_level
-                        .or(snapshot.resolved_thought_level_value.as_deref()),
+                    resolved_thought_level_value: thought_level.or(snapshot.resolved_thought_level_value.as_deref()),
                     default_skills_mode: &snapshot.default_skills_mode,
                     resolved_skill_ids: &snapshot.resolved_skill_ids,
                     resolved_disabled_builtin_skill_ids: &snapshot.resolved_disabled_builtin_skill_ids,
@@ -2003,19 +2302,37 @@ impl ConversationService {
                 ))
             })?;
 
-        let fallback = if persisted_snapshot.is_none() {
-            let Some(conversation) = self
-                .conversation_repo
-                .get(user_id, conversation_id)
-                .await
-                .map_err(|e| {
-                    ConversationError::internal(format!(
-                        "Failed to load conversation for assistant preference sync: {e}"
-                    ))
-                })?
-            else {
-                return Ok(());
+        let Some(conversation) = self
+            .conversation_repo
+            .get(user_id, conversation_id)
+            .await
+            .map_err(|e| {
+                ConversationError::internal(format!(
+                    "Failed to load conversation for assistant preference sync: {e}"
+                ))
+            })?
+        else {
+            return Ok(());
+        };
+        if let Some(snapshot) = &persisted_snapshot
+            && aionui_api_types::TeamSessionBinding::team_id_marker_from_extra_str(&conversation.extra).is_some()
+            && let Some(definition) = definition_repo
+                .get_by_assistant_id_for_user(user_id, &snapshot.assistant_id)
+                .await?
+        {
+            let overlay = match self.assistant_state_repo() {
+                Some(states) => states.get_for_user(user_id, &definition.id).await?,
+                None => None,
             };
+            let default_id = overlay
+                .and_then(|row| row.agent_id_override)
+                .unwrap_or(definition.agent_id);
+            let default_binding = self.resolve_assistant_agent_binding(user_id, &default_id).await?;
+            if default_binding.is_none_or(|binding| binding.agent_id != snapshot.agent_id) {
+                return Ok(());
+            }
+        }
+        let fallback = if persisted_snapshot.is_none() {
             let extra: serde_json::Value = serde_json::from_str(&conversation.extra).map_err(|e| {
                 ConversationError::internal(format!("Invalid extra JSON for assistant preference sync: {e}"))
             })?;
@@ -2159,9 +2476,10 @@ impl ConversationService {
             .await?
             .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
 
+        self.hydrate_context_handoff(&row).await?;
         let mut extra: serde_json::Value = serde_json::from_str(&row.extra)
             .map_err(|e| ConversationError::internal(format!("Invalid extra JSON: {e}")))?;
-        self.backfill_extra_inplace(user_id, &row.id, &mut extra).await;
+        self.backfill_extra_inplace(user_id, &row, &mut extra, &mut None).await;
         // Project-bind side branch: lazily backfill owner binding on read. The
         // `row` snapshot predates the backfill, so this response still carries
         // the old (null) project_id; on a real None→Some backfill we broadcast
@@ -2229,6 +2547,7 @@ impl ConversationService {
         // (e.g. an abandoned agent_type='gemini' conversation post-migration)
         // must not take down the whole listing. Skip-and-log is the
         // explicit resilience contract from the Gemini→ACP migration spec.
+        let mut auto_inject_cache = None;
         let mut items = Vec::with_capacity(result.items.len());
         for row in result.items {
             let row_id = row.id.clone();
@@ -2243,12 +2562,10 @@ impl ConversationService {
                     continue;
                 }
             };
-            self.backfill_extra_inplace(user_id, &row_id, &mut extra).await;
+            self.backfill_extra_inplace(user_id, &row, &mut extra, &mut auto_inject_cache)
+                .await;
             match row_to_response_with_extra(row, extra, &self.workspace_root) {
-                Ok(mut resp) => {
-                    self.attach_assistant_identity(user_id, &mut resp).await?;
-                    items.push(resp);
-                }
+                Ok(resp) => items.push(resp),
                 Err(err) => warn!(
                     conversation_id = %row_id,
                     error = %ErrorChain(&err),
@@ -2257,6 +2574,7 @@ impl ConversationService {
             }
         }
 
+        self.attach_page_identities(user_id, &mut items).await?;
         Ok(PaginatedResult {
             items,
             total: result.total,
@@ -2277,6 +2595,14 @@ impl ConversationService {
         req: UpdateConversationRequest,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<ConversationResponse, ConversationError> {
+        if let Some(extra) = &req.extra {
+            reject_team_control_fields(extra)?;
+        }
+        let extra_anchor = if req.extra.is_some() {
+            Some(aionui_db::lock_acp_session_anchor(id).await)
+        } else {
+            None
+        };
         let existing = self
             .conversation_repo
             .get(user_id, id)
@@ -2284,6 +2610,11 @@ impl ConversationService {
             .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
 
         let existing_type: AgentType = string_to_enum(&existing.r#type)?;
+        let _config = if existing_type == AgentType::Antigravity && req.extra.is_some() {
+            Some(self.runtime_state.begin_config_update(id)?)
+        } else {
+            None
+        };
 
         // Snapshot invariant: once written at create time, `extra.skills`
         // must not be re-shaped by PATCH. The frontend must clone the
@@ -2337,8 +2668,12 @@ impl ConversationService {
         let merged_extra = if let Some(new_extra) = &req.extra {
             let mut existing_extra: serde_json::Value =
                 serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
+            if existing_extra.get("driver_switch").is_some() {
+                return Err(ConversationError::bad_request("Invalid or busy conversation extra"));
+            }
             merge_json(&mut existing_extra, new_extra);
             strip_request_owner_user_id(&mut existing_extra);
+            strip_legacy_team_credentials(&mut existing_extra);
             if existing_type == AgentType::Aionrs
                 && let Some(obj) = existing_extra.as_object_mut()
                 && obj.remove("model").is_some()
@@ -2398,6 +2733,7 @@ impl ConversationService {
         };
 
         self.conversation_repo.update(user_id, id, &updates).await?;
+        drop(extra_anchor);
 
         if let Some(model) = req.model.as_ref() {
             let selected_model = model.use_model.as_deref().unwrap_or(model.model.as_str());
@@ -2426,9 +2762,7 @@ impl ConversationService {
                 model_changed = true,
                 "Conversation updated, killing agent task due to model change"
             );
-            if let Err(e) = task_manager.kill(id, None) {
-                warn!(error = %ErrorChain(&e), "Failed to kill agent after model change");
-            }
+            task_manager.kill_and_wait(id, None).await;
         }
 
         // Re-fetch to return the updated version
@@ -2458,6 +2792,16 @@ impl ConversationService {
         conversation_id: &str,
         patch: serde_json::Value,
     ) -> Result<(), ConversationError> {
+        let _anchor = aionui_db::lock_acp_session_anchor(conversation_id).await;
+        self.update_extra_locked(user_id, conversation_id, patch).await
+    }
+
+    pub(crate) async fn update_extra_locked(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        patch: serde_json::Value,
+    ) -> Result<(), ConversationError> {
         let existing = self
             .conversation_repo
             .get(user_id, conversation_id)
@@ -2466,9 +2810,11 @@ impl ConversationService {
                 id: conversation_id.to_owned(),
             })?;
 
+        let _config = self.runtime_state.begin_config_update(conversation_id)?;
         let mut merged: serde_json::Value =
             serde_json::from_str(&existing.extra).unwrap_or_else(|_| serde_json::json!({}));
         merge_json(&mut merged, &patch);
+        strip_legacy_team_credentials(&mut merged);
         if patch.get("workspace").is_some() {
             normalize_workspace_extra(&mut merged)?;
         }
@@ -2494,80 +2840,34 @@ impl ConversationService {
         conversation_id: &str,
         mode: &str,
     ) -> Result<(), ConversationError> {
-        self.conversation_repo
-            .get(user_id, conversation_id)
-            .await?
-            .ok_or_else(|| ConversationError::NotFound {
-                id: conversation_id.to_owned(),
-            })?;
-
-        let runtime_state = self
-            .acp_session_repo
-            .load_runtime_state_for_user(user_id, conversation_id)
-            .await
-            .map_err(|e| ConversationError::internal(format!("Failed to load runtime mode state: {e}")))?;
-        let mut config_selections = runtime_state
-            .and_then(|state| state.config_selections_json)
-            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
-            .unwrap_or_default();
-        config_selections.insert("mode".to_owned(), mode.to_owned());
-        let config_selections_json = serde_json::to_string(&config_selections)
-            .map_err(|e| ConversationError::internal(format!("Failed to serialize runtime mode selection: {e}")))?;
-        let params = SaveRuntimeStateParams {
-            current_mode_id: Some(Some(mode)),
-            config_selections_json: Some(Some(config_selections_json.as_str())),
-            ..Default::default()
+        let _config = self.runtime_state.begin_config_update(conversation_id)?;
+        let _commit = aionui_db::lock_acp_session_anchor(conversation_id).await;
+        let ticket = match self.task_manager().get_task(conversation_id) {
+            Some(agent) => agent.configuration_anchor_ticket().await?,
+            None => None,
         };
-        self.acp_session_repo
-            .save_runtime_state_for_user(user_id, conversation_id, &params)
+        self.save_acp_runtime_choice(user_id, conversation_id, "mode", mode, ticket.as_ref())
             .await
-            .map_err(|e| ConversationError::internal(format!("Failed to persist runtime mode: {e}")))?;
-        Ok(())
     }
 
-    /// Whether this owned conversation has the ACP session row required for
-    /// an in-place Fresh-session reset. AionRS conversations intentionally do
-    /// not create `acp_session` state and therefore return `false`.
-    pub async fn supports_acp_context_reset(
+    pub async fn persist_team_runtime_mode(
         &self,
         user_id: &str,
         conversation_id: &str,
-    ) -> Result<bool, ConversationError> {
-        let conversation = self
-            .conversation_repo
-            .get(user_id, conversation_id)
-            .await?
-            .ok_or_else(|| ConversationError::NotFound {
-                id: conversation_id.to_owned(),
-            })?;
-        if conversation.r#type != AgentType::Acp.serde_name() {
-            return Ok(false);
+        mode: &str,
+        expected: Option<&aionui_db::AcpAnchorTicket>,
+    ) -> Result<(), ConversationError> {
+        let _commit = aionui_db::lock_acp_session_anchor(conversation_id).await;
+        if expected.is_none()
+            && let Some(agent) = self.task_manager().get_task(conversation_id)
+            && agent.configuration_anchor_ticket().await?.is_some()
+        {
+            return Err(aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.into());
         }
-        self.acp_session_repo
-            .get_for_user(user_id, conversation_id)
+        self.save_acp_runtime_choice(user_id, conversation_id, "mode", mode, expected)
+            .await?;
+        self.update_extra_locked(user_id, conversation_id, serde_json::json!({ "session_mode": mode }))
             .await
-            .map(|row| row.is_some())
-            .map_err(|error| ConversationError::internal(format!("Failed to inspect ACP session anchor: {error}")))
-    }
-
-    /// Drop only the persisted backend resume anchor. Runtime mode/model and
-    /// the visible conversation history are preserved, so the next rebuilt
-    /// ACP runtime opens `SessionSpec::Fresh` with the same conversation id.
-    pub async fn clear_acp_context_anchor(
-        &self,
-        user_id: &str,
-        conversation_id: &str,
-    ) -> Result<bool, ConversationError> {
-        self.conversation_repo
-            .get(user_id, conversation_id)
-            .await?
-            .ok_or_else(|| ConversationError::NotFound {
-                id: conversation_id.to_owned(),
-            })?;
-        self.acp_session_repo
-            .clear_session_id_for_user(user_id, conversation_id)
-            .await
-            .map_err(|error| ConversationError::internal(format!("Failed to clear ACP session anchor: {error}")))
     }
 
     /// Delete a conversation (messages cascade via FK).
@@ -2634,6 +2934,16 @@ impl ConversationService {
             self.runtime_state.clear_deleting(id);
             return Err(err.into());
         }
+        self.runtime_state.set_pending_handoff(id, false)?;
+        self.release_context_handoff_file(id).await;
+        match self.background_watchers.lock() {
+            Ok(mut map) => {
+                map.remove(id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(id);
+            }
+        }
         if !had_active_turn {
             self.runtime_state.clear_deleting(id);
         }
@@ -2689,8 +2999,9 @@ impl ConversationService {
     pub async fn clone_create(
         &self,
         user_id: &str,
-        req: CloneConversationRequest,
+        mut req: CloneConversationRequest,
     ) -> Result<ConversationResponse, ConversationError> {
+        strip_team_control_fields(&mut req.conversation.extra);
         self.create(user_id, req.conversation).await
     }
 
@@ -2837,6 +3148,7 @@ impl ConversationService {
         let now = now_ms();
         let mut extra: serde_json::Value = serde_json::from_str(&parent.extra)
             .map_err(|e| ConversationError::internal(format!("Invalid parent extra JSON: {e}")))?;
+        strip_team_control_fields(&mut extra);
         if let Some(obj) = extra.as_object_mut() {
             obj.insert(
                 "fork".to_owned(),
@@ -2932,6 +3244,7 @@ impl ConversationService {
                     current_mode_id: state.current_mode_id.as_deref().map(Some),
                     current_model_id: state.current_model_id.as_deref().map(Some),
                     config_selections_json: None,
+                    config_selection: None,
                     context_usage_json: None,
                 };
                 if (seed.current_mode_id.is_some() || seed.current_model_id.is_some())
@@ -3051,10 +3364,12 @@ impl ConversationService {
     #[tracing::instrument(skip_all, fields(user_id = %user_id, conversation_id = %id))]
     pub async fn reset(&self, user_id: &str, id: &str) -> Result<(), ConversationError> {
         // Verify existence and ownership
-        self.conversation_repo
+        let row = self
+            .conversation_repo
             .get(user_id, id)
             .await?
             .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
+        let _reset = self.runtime_state.begin_destructive_reset(id)?;
 
         // Delete all messages
         self.conversation_repo
@@ -3073,6 +3388,7 @@ impl ConversationService {
         };
         self.conversation_repo.update(user_id, id, &updates).await?;
 
+        self.clear_handoff_after_destructive_reset(&row).await?;
         info!("Conversation reset");
         Ok(())
     }
@@ -3846,6 +4162,9 @@ impl ConversationService {
 
         reject_deprecated_runtime_row(&row)?;
 
+        self.hydrate_context_handoff(&row).await?;
+        self.runtime_state.check_context_send(conversation_id)?;
+
         // `@@` references resolve at the same boundary and with the same
         // atomicity as file attachments. Sender workspace comes from the row so
         // the block can state `workspace: same` without the model comparing
@@ -3913,7 +4232,11 @@ impl ConversationService {
                         "mid-turn delivery refused: a confirmation is pending (spec §4.6)"
                     );
                 }
-            } else {
+            } else if let Some(admission) = self
+                .runtime_state
+                .begin_midturn_delivery(conversation_id, &active_turn_id)?
+            {
+                let ended_turn_id = active_turn_id.clone();
                 match self
                     .deliver_midturn_message(
                         user_id,
@@ -3927,9 +4250,16 @@ impl ConversationService {
                     .await?
                 {
                     MidturnOutcome::Delivered(response) => return Ok(response),
-                    // codex rejected the steer because the turn just ended → fall
-                    // through and open a NEW turn for the already-persisted message.
-                    MidturnOutcome::TurnEnded { user_msg_id } => fallback_user_msg = user_msg_id,
+                    // Backend (Codex or `agy acp`) rejected the steer because the
+                    // turn just ended → drop the mid-turn admission guard first,
+                    // release ONLY that ended turn id so `try_claim_turn` does not
+                    // collide with our retiring relay's stale claim, and open a
+                    // NEW turn for the already-persisted message.
+                    MidturnOutcome::TurnEnded { user_msg_id } => {
+                        drop(admission);
+                        self.runtime_state.release_ended_turn(conversation_id, &ended_turn_id);
+                        fallback_user_msg = user_msg_id;
+                    }
                 }
             }
         }
@@ -4037,10 +4367,13 @@ impl ConversationService {
             files: resolved.files,
             inject_skills: req.inject_skills,
             required_runtime_mode: None,
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
             build_options: build_opts,
             stored_workspace,
             turn_id: turn_id.clone(),
             turn_claim,
+            delivery_budget: Default::default(),
         });
 
         info!(
@@ -4079,6 +4412,7 @@ impl ConversationService {
 
         reject_deprecated_runtime_row(&row)?;
 
+        self.hydrate_context_handoff(&row).await?;
         let turn_id = Self::mint_turn_id();
         let turn_claim = self.runtime_state.try_claim_turn(&request.conversation_id, &turn_id)?;
         if request.persist_user_message {
@@ -4137,12 +4471,28 @@ impl ConversationService {
                 let was_deleting = turn_claim.release();
                 self.complete_released_turn(&request.user_id, &request.conversation_id, &turn_id, was_deleting)
                     .await;
+                let stop_delivery_replay = row.r#type == AgentType::Antigravity.serde_name()
+                    || serde_json::from_str::<serde_json::Value>(&row.extra)
+                        .is_ok_and(|extra| extra["backend"] == "antigravity");
                 return Ok(ConversationAgentTurnOutcome {
                     conversation_id: request.conversation_id.clone(),
                     turn_id,
                     status: ConversationAgentTurnStatus::Failed,
-                    error_message: Some(send_error_display_message(&send_error)),
+                    error_message: Some({
+                        let message = send_error_display_message(&send_error);
+                        if let Some(model) = request.required_runtime_model.as_deref() {
+                            format!("{} model '{model}': {message}", row.r#type)
+                        } else {
+                            message
+                        }
+                    }),
                     runtime: self.runtime_summary_for(&request.conversation_id).await,
+                    delivery_attempts: aionui_common::DeliveryAttemptOutcome {
+                        stop_delivery_replay,
+                        ..Default::default()
+                    },
+                    compaction_delta: 0,
+                    final_article_ref: None,
                 });
             }
         };
@@ -4159,10 +4509,13 @@ impl ConversationService {
                 files: request.files,
                 inject_skills: request.inject_skills,
                 required_runtime_mode: request.required_runtime_mode,
+                required_runtime_model: request.required_runtime_model,
+                required_runtime_thought_level: request.required_runtime_thought_level,
                 build_options: build_opts,
                 stored_workspace,
                 turn_id: turn_id.clone(),
                 turn_claim,
+                delivery_budget: request.delivery_budget,
             })
             .await;
 
@@ -4175,7 +4528,14 @@ impl ConversationService {
                 ConversationTurnStatus::Failed => ConversationAgentTurnStatus::Failed,
             },
             error_message: result.error_message,
+            delivery_attempts: result.delivery_attempts,
+            compaction_delta: result.compaction_delta,
+            final_article_ref: result.final_article_ref,
         })
+    }
+
+    pub fn acknowledge_agent_delivery(&self, conversation_id: &str, delivery_keys: &[String]) {
+        self.runtime_state.acknowledge_delivery(conversation_id, delivery_keys);
     }
 
     pub async fn latest_conversation_error_message(
@@ -4503,8 +4863,9 @@ impl ConversationService {
         conversation_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<(), ConversationError> {
+        let _ensure = self.runtime_state.begin_ensure_runtime(conversation_id)?;
         let _ = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "warmup", None, None)
             .await?;
         debug!("Agent warmed up");
         Ok(())
@@ -4535,8 +4896,9 @@ impl ConversationService {
             });
         }
 
+        let _ensure = self.runtime_state.begin_ensure_runtime(conversation_id)?;
         let (agent, recovered) = self
-            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure")
+            .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure", None, None)
             .await?;
         let config_options = agent
             .get_config_options()
@@ -4586,6 +4948,7 @@ impl ConversationService {
         // "not ready to restart" — misleading, and a different code than the one
         // the turn/config gates report for the very same state. `begin_restart`
         // remains the authoritative guard for a genuine race.
+        self.runtime_state.check_context_resetting(conversation_id)?;
         if self.runtime_state.is_restarting(conversation_id) {
             return Err(ConversationError::RuntimeRestarting {
                 conversation_id: conversation_id.to_owned(),
@@ -4618,12 +4981,13 @@ impl ConversationService {
 
             info!(conversation_id, "Restarting conversation runtime");
             task_manager
-                .kill_and_wait(conversation_id, Some(AgentKillReason::RuntimeRestart))
-                .await;
+                .kill_and_wait_checked(conversation_id, Some(AgentKillReason::RuntimeRestart))
+                .await
+                .map_err(ConversationError::from)?;
             self.runtime_state.clear_turn_state_for_restart(conversation_id);
 
             let (agent, recovered) = self
-                .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_restart")
+                .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_restart", None, None)
                 .await?;
             let config_options = agent
                 .get_config_options()
@@ -4643,12 +5007,84 @@ impl ConversationService {
         })
     }
 
+    /// Build only the attachment attempt authorized by the reset coordinator.
+    /// The reset caller owns admission and may wait on the returned task's binding watch.
+    pub async fn warmup_acp_reset_attempt(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        ticket: &aionui_db::AcpAnchorTicket,
+    ) -> Result<AgentInstance, ConversationError> {
+        let (agent, _) = self
+            .ensure_runtime_agent(
+                user_id,
+                conversation_id,
+                task_manager,
+                "context_reset",
+                Some(ticket),
+                None,
+            )
+            .await?;
+        if !agent.as_task().matches_anchor_attempt(ticket).await {
+            return Err(aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.into());
+        }
+        Ok(agent)
+    }
+
+    pub async fn warmup_team_context_reset(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        ticket: &aionui_db::AcpAnchorTicket,
+        rules_sha256: &str,
+    ) -> Result<(), ConversationError> {
+        let _ensure = self.runtime_state.begin_ensure_runtime(conversation_id)?;
+        let (agent, _) = self
+            .ensure_runtime_agent(
+                user_id,
+                conversation_id,
+                task_manager,
+                "context_reset",
+                Some(ticket),
+                Some(rules_sha256),
+            )
+            .await?;
+        if !agent.as_task().matches_anchor_attempt(ticket).await {
+            return Err(aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.into());
+        }
+        if agent.agent_type() != AgentType::Aionrs && matches!(agent, AgentInstance::Session(_) | AgentInstance::Acp(_))
+        {
+            use aionui_ai_agent::ContextBindingProgress;
+            let progress = agent
+                .wait_for_context_binding(std::time::Duration::from_secs(45))
+                .await
+                .map_err(|error| ConversationError::BadGateway {
+                    reason: error.to_string(),
+                })?;
+            match progress {
+                ContextBindingProgress::BackendBound(info)
+                    if info.matches_attempt(ticket)
+                        && ticket
+                            .expected_prev_session_id
+                            .as_ref()
+                            .is_none_or(|id| id == &info.backend_session_id) => {}
+                ContextBindingProgress::AnchorClearedAwaitingFirstTurn => {}
+                _ => return Err(aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.into()),
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_runtime_agent(
         &self,
         user_id: &str,
         conversation_id: &str,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         phase: &'static str,
+        expected_anchor: Option<&aionui_db::AcpAnchorTicket>,
+        expected_rules: Option<&str>,
     ) -> Result<(AgentInstance, bool), ConversationError> {
         let row = self
             .conversation_repo
@@ -4660,6 +5096,12 @@ impl ConversationService {
 
         reject_deprecated_runtime_row(&row)?;
 
+        if let Some(expected) = expected_rules
+            && self.context_rules_fingerprint(&row).await? != expected
+        {
+            return Err(aionui_api_types::ContextResetDiagnostic::GuardFailedRulesChanged.into());
+        }
+
         if let Some(agent) = task_manager.get_task(conversation_id) {
             debug!(conversation_id, phase, "Conversation runtime already active");
             self.ensure_background_watcher(user_id, conversation_id, &agent);
@@ -4667,6 +5109,11 @@ impl ConversationService {
         }
 
         let mut build_opts = self.build_task_options(&row).await?;
+        if let Some(ticket) = expected_anchor
+            && build_opts.context.anchor_ticket() != Some(ticket)
+        {
+            return Err(aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.into());
+        }
         self.apply_conversation_runtime_context(&mut build_opts, user_id, conversation_id);
         self.ensure_session_skill_view(&build_opts.context).await;
         let stored_workspace = build_opts.context.workspace.stored_path.clone();
@@ -4695,11 +5142,18 @@ impl ConversationService {
             }
         };
 
+        if row.r#type == AgentType::Aionrs.serde_name() {
+            self.bind_aionrs_context_reset_if_pending(user_id, conversation_id, expected_anchor)
+                .await?;
+        }
+
         self.ensure_background_watcher(user_id, conversation_id, &agent);
 
         // Persist auto-resolved workspace if factory picked a different path.
-        self.maybe_persist_workspace(user_id, conversation_id, &stored_workspace, agent.workspace())
-            .await?;
+        if phase != "context_reset" || team_id_from_extra(&row.extra).is_some() {
+            self.maybe_persist_workspace(user_id, conversation_id, &stored_workspace, agent.workspace())
+                .await?;
+        }
 
         info!(conversation_id, phase, "Conversation runtime recovered");
         Ok((agent, true))
@@ -4754,11 +5208,12 @@ fn non_empty_json_string(value: &serde_json::Value) -> Option<String> {
 pub(crate) fn agent_error_top_level_code(error: &AgentError) -> &'static str {
     match error {
         AgentError::BadRequest(_) => "BAD_REQUEST",
+        AgentError::ModelNotFound(_) => "USER_LLM_PROVIDER_MODEL_NOT_FOUND",
         AgentError::Unauthorized(_) => "UNAUTHORIZED",
         AgentError::Forbidden(_) => "FORBIDDEN",
         AgentError::NotFound(_) => "NOT_FOUND",
         AgentError::Conflict(_) => "CONFLICT",
-        AgentError::BadGateway(_) | AgentError::Acp(_) => "BAD_GATEWAY",
+        AgentError::BadGateway(_) | AgentError::AntigravityUnavailable { .. } | AgentError::Acp(_) => "BAD_GATEWAY",
         AgentError::Timeout(_) => "TIMEOUT",
         AgentError::RateLimited => "RATE_LIMITED",
         AgentError::ConversationArchived(_) => "CONVERSATION_ARCHIVED",
@@ -4797,6 +5252,44 @@ impl ConversationService {
         }))
     }
 
+    async fn load_standalone_snapshot_model(
+        &self,
+        row: &aionui_db::models::ConversationRow,
+    ) -> Result<Option<String>, ConversationError> {
+        if row.r#type != AgentType::Antigravity.serde_name() && row.r#type != AgentType::Acp.serde_name() {
+            return Ok(None);
+        }
+        if crate::session_mentions::team_id_from_extra_str(&row.extra).is_some() {
+            return Ok(None);
+        }
+        let snapshot = self
+            .conversation_repo
+            .get_assistant_snapshot(&row.user_id, &row.id)
+            .await
+            .map_err(|e| {
+                ConversationError::internal(format!(
+                    "Failed to load assistant snapshot for standalone model fallback: {e}"
+                ))
+            })?;
+        let is_antigravity = crate::service_ops::is_antigravity_conversation_row(row);
+        Ok(snapshot.and_then(|s| {
+            crate::service_ops::normalize_conversation_model(s.resolved_model_id.as_deref(), is_antigravity)
+                .map(str::to_owned)
+        }))
+    }
+
+    fn apply_standalone_snapshot_model(options: &mut BuildTaskOptions, snapshot_model: Option<String>) {
+        match &mut options.context.kind {
+            aionui_ai_agent::AgentSessionKind::Antigravity(ctx) if !ctx.belongs_to_team => {
+                ctx.config.legacy_snapshot_model_id = snapshot_model;
+            }
+            aionui_ai_agent::AgentSessionKind::Acp(ctx) if !ctx.belongs_to_team => {
+                ctx.config.legacy_snapshot_model_id = snapshot_model;
+            }
+            _ => {}
+        }
+    }
+
     /// Build typed agent runtime context from a conversation database row.
     ///
     /// Raw `conversation.extra` parsing lives in [`SessionContextBuilder`]
@@ -4808,9 +5301,14 @@ impl ConversationService {
     ) -> Result<BuildTaskOptions, ConversationError> {
         reject_deprecated_runtime_row(row)?;
         let seed = self.load_aionrs_permission_seed(row).await?;
-        SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
-            .build_options(row, seed)
-            .await
+        let standalone_snapshot_model = self.load_standalone_snapshot_model(row).await?;
+        let mut options =
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .with_standalone_snapshot_model(standalone_snapshot_model.as_deref())
+                .build_options(row, seed)
+                .await?;
+        Self::apply_standalone_snapshot_model(&mut options, standalone_snapshot_model);
+        Ok(options)
     }
 
     pub async fn build_task_options_for_runtime(
@@ -4820,9 +5318,14 @@ impl ConversationService {
     ) -> Result<BuildTaskOptions, ConversationError> {
         reject_deprecated_runtime_row(row)?;
         let seed = self.load_aionrs_permission_seed(row).await?;
-        SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
-            .build_options_with_workspace_override(row, workspace_override, seed)
-            .await
+        let standalone_snapshot_model = self.load_standalone_snapshot_model(row).await?;
+        let mut options =
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .with_standalone_snapshot_model(standalone_snapshot_model.as_deref())
+                .build_options_with_workspace_override(row, workspace_override, seed)
+                .await?;
+        Self::apply_standalone_snapshot_model(&mut options, standalone_snapshot_model);
+        Ok(options)
     }
 
     /// Re-read the persisted resume anchor into a turn's `BuildTaskOptions`
@@ -4830,15 +5333,23 @@ impl ConversationService {
     /// Best-effort: a refresh failure keeps the turn-start snapshot (= the
     /// pre-fix behavior) and warns, so the replay itself still runs.
     pub(crate) async fn refresh_resume_anchor_for_replay(&self, conv_id: &str, options: &mut BuildTaskOptions) {
+        let user_id = options.context.conversation.user_id.clone();
+        let standalone_snapshot_model = match self.conversation_repo.get(&user_id, conv_id).await {
+            Ok(Some(row)) => self.load_standalone_snapshot_model(&row).await.ok().flatten(),
+            _ => None,
+        };
         let builder =
-            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo);
+            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+                .with_standalone_snapshot_model(standalone_snapshot_model.as_deref());
         if let Err(err) = builder.refresh_resume_anchor(conv_id, options).await {
             warn!(
                 conversation_id = %conv_id,
                 error = %err,
                 "replay: resume-anchor refresh failed — replaying with the turn-start snapshot"
             );
+            return;
         }
+        Self::apply_standalone_snapshot_model(options, standalone_snapshot_model);
     }
 
     fn apply_conversation_runtime_context(
@@ -4864,15 +5375,13 @@ impl ConversationService {
         conversation_id: &str,
     ) -> Option<String> {
         let service = self.runtime_token_service.as_ref()?;
-        // Every conversation gets a helper-scoped token so the in-conversation
-        // CLI (`aioncore config` / `diagnose`) can authenticate in AionPro
-        // mode; team-bound conversations additionally get the team-tools scopes.
-        let mut scopes = vec![RuntimeTokenScope::ConversationHelper];
-        if build_opts.context.team.is_some() {
-            scopes.extend([RuntimeTokenScope::TeamContext, RuntimeTokenScope::TeamCall]);
-        }
-        let issue = service.issue(user_id, conversation_id, TEAM_RUNTIME_TOKEN_SESSION_GENERATION, scopes);
-        Some(issue.token)
+        service
+            .issue_for_runtime(
+                user_id,
+                conversation_id,
+                build_opts.context.team.as_ref().map(|team| team.team_id.as_str()),
+            )
+            .map(|issue| issue.token)
     }
 
     /// Rebuild this conversation's skill view directory from its snapshot.
@@ -4975,10 +5484,33 @@ impl ConversationService {
     /// Persists the mutation asynchronously; failures are logged and
     /// swallowed so a read path never 500s because of a backfill write
     /// failure.
-    async fn backfill_extra_inplace(&self, user_id: &str, conversation_id: &str, extra: &mut serde_json::Value) {
-        let auto_inject = self.skill_resolver.auto_inject_names().await;
-        let mut mutated = backfill_skills_if_missing(extra, &auto_inject);
+    async fn backfill_extra_inplace(
+        &self,
+        user_id: &str,
+        row: &ConversationRow,
+        extra: &mut serde_json::Value,
+        catalog: &mut Option<Result<Vec<String>, ()>>,
+    ) {
+        let conversation_id = row.id.as_str();
+        let Some(obj) = extra.as_object() else { return };
+        let mut mutated = if obj.contains_key("skills") {
+            backfill_skills_if_missing(extra, &[])
+        } else {
+            if catalog.is_none() {
+                *catalog = Some(self.skill_resolver.try_auto_inject_names().await.map_err(|err| {
+                    warn!(conversation_id, error = %err, "skill catalog unavailable, deferring skill backfill");
+                }));
+            }
+            // Keep legacy selections for the next request if the catalog failed.
+            match catalog {
+                Some(Ok(names)) => backfill_skills_if_missing(extra, names),
+                _ => extra
+                    .as_object_mut()
+                    .is_some_and(|obj| obj.remove("loaded_skills").is_some()),
+            }
+        };
         mutated |= backfill_cron_job_id_alias(extra);
+        mutated |= strip_legacy_team_credentials(extra);
         if !mutated {
             return;
         }
@@ -4993,16 +5525,16 @@ impl ConversationService {
                 return;
             }
         };
-        let update = ConversationRowUpdate {
-            extra: Some(serialized),
-            ..Default::default()
-        };
-        if let Err(e) = self.conversation_repo.update(user_id, conversation_id, &update).await {
-            warn!(
-                conversation_id,
-                error = %ErrorChain(&e),
-                "backfill persist failed; returning in-memory value"
-            );
+        match self
+            .conversation_repo
+            .update_extra_if_unchanged(user_id, conversation_id, &row.extra, &serialized)
+            .await
+        {
+            Ok(true) => (),
+            Ok(false) => debug!(conversation_id, "skipped stale conversation backfill"),
+            Err(e) => {
+                warn!(conversation_id, error = %ErrorChain(&e), "backfill persist failed; returning in-memory value")
+            }
         }
     }
 }
@@ -5055,6 +5587,49 @@ fn normalize_workspace_extra(extra: &mut serde_json::Value) -> Result<(), Conver
         obj.insert("workspace".to_owned(), serde_json::Value::String(normalized));
     }
     Ok(())
+}
+
+const TEAM_CONTROL_FIELDS: &[&str] = &[
+    "driver_switch",
+    "assistant_rules_meta",
+    "teamId",
+    "slot_id",
+    "role",
+    "team_mcp_stdio_config",
+    "legacy_team_mcp_stdio_config",
+    "teamMcpStdioConfig",
+];
+
+fn reject_team_control_fields(extra: &serde_json::Value) -> Result<(), ConversationError> {
+    if let Some(field) = TEAM_CONTROL_FIELDS.iter().find(|field| extra.get(**field).is_some()) {
+        return Err(ConversationError::BadRequest {
+            reason: format!("extra.{field} is managed by team provisioning"),
+        });
+    }
+    Ok(())
+}
+
+fn strip_team_control_fields(extra: &mut serde_json::Value) {
+    if let Some(object) = extra.as_object_mut() {
+        for field in TEAM_CONTROL_FIELDS {
+            object.remove(*field);
+        }
+    }
+}
+
+fn strip_legacy_team_credentials(extra: &mut serde_json::Value) -> bool {
+    let Some(object) = extra.as_object_mut() else {
+        return false;
+    };
+    let mut changed = object.remove("legacy_team_mcp_stdio_config").is_some();
+    changed |= object.remove("teamMcpStdioConfig").is_some();
+    if let Some(config) = object
+        .get_mut("team_mcp_stdio_config")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        changed |= config.remove("token").is_some();
+    }
+    changed
 }
 
 fn strip_request_owner_user_id(extra: &mut serde_json::Value) {
@@ -5304,15 +5879,14 @@ fn context_skill_names(context: &AgentSessionContext) -> Vec<String> {
 }
 
 impl ConversationService {
-    /// Build the typed four-field runtime MCP snapshot from explicit request
-    /// selections (or the global enabled fallback when `selected_ids` is
-    /// `None`), deduped by name and classified against the agent's transport
+    /// Build the typed four-field runtime MCP snapshot from the selected
+    /// servers, deduped by name and classified against the agent's transport
     /// support. Shared by `create()` and the team refresh path so both persist
     /// the exact same snapshot shape.
     async fn build_runtime_mcp_snapshot(
         &self,
         user_id: &str,
-        selected_ids: Option<&[String]>,
+        selection: RuntimeMcpSelection<'_>,
         session_servers: &[SessionMcpServer],
         additional_statuses: &[ConversationMcpStatus],
         agent_type: &AgentType,
@@ -5324,6 +5898,10 @@ impl ConversationService {
         let mut mcp_statuses: Vec<ConversationMcpStatus> = Vec::new();
         let mut seen_mcp_names = HashSet::new();
         let mut status_index_by_name: HashMap<String, usize> = HashMap::new();
+        let selected_ids = match selection {
+            RuntimeMcpSelection::Assistant(ids) | RuntimeMcpSelection::Explicit(ids) => Some(ids),
+            RuntimeMcpSelection::Enabled => None,
+        };
         let repo = self
             .mcp_server_repo
             .read()
@@ -5340,23 +5918,22 @@ impl ConversationService {
                     .await
                     .map_err(|e| ConversationError::internal(format!("Failed to list MCP servers: {e}")))?,
             };
-            let selected_rows = rows
-                .into_iter()
-                .filter(|row| !row.builtin && row.name != TEAM_MCP_SERVER_NAME)
-                .filter(|row| match selected_ids {
-                    Some(ids) => ids.iter().any(|id| id == &row.id),
-                    None => row.enabled,
-                })
-                .collect::<Vec<_>>();
-            mcp_server_ids = selected_rows.iter().map(|row| row.id.clone()).collect();
-            for row in &selected_rows {
+            for row in rows.into_iter().filter(assistant_mcp_row_is_injectable) {
+                if (row.builtin
+                    && (!matches!(selection, RuntimeMcpSelection::Assistant(_))
+                        || session_servers.iter().any(|server| server.name == row.name)))
+                    || !selected_ids.map_or(row.enabled, |ids| ids.contains(&row.id))
+                {
+                    continue;
+                }
+                mcp_server_ids.push(row.id.clone());
                 if seen_mcp_names.insert(row.name.clone()) {
                     mcp_servers.push(row.name.clone());
                 }
                 upsert_conversation_mcp_status(
                     &mut mcp_statuses,
                     &mut status_index_by_name,
-                    classify_repo_mcp_status(row, mcp_support),
+                    classify_repo_mcp_status(&row, mcp_support),
                 );
             }
         }
@@ -5403,9 +5980,6 @@ impl ConversationService {
         let definition_repo = self
             .assistant_definition_repo()
             .ok_or_else(|| ConversationError::internal("Assistant definition repository is unavailable"))?;
-        let preference_repo = self
-            .assistant_preference_repo()
-            .ok_or_else(|| ConversationError::internal("Assistant preference repository is unavailable"))?;
         let Some(definition) = definition_repo
             .get_by_assistant_id_for_user(user_id, assistant_id)
             .await
@@ -5413,16 +5987,6 @@ impl ConversationService {
         else {
             return Ok(None);
         };
-        let preference = preference_repo
-            .get_for_user(user_id, &definition.id)
-            .await
-            .map_err(|e| ConversationError::internal(format!("Failed to load assistant MCP preference: {e}")))?;
-        let selected_ids = resolve_effective_assistant_mcp_ids(
-            &definition.default_mcps_mode,
-            &definition.default_mcp_ids,
-            preference.as_ref().map(|row| row.last_mcp_ids.as_str()),
-        )?;
-
         let repo = {
             let guard = self
                 .mcp_server_repo
@@ -5433,6 +5997,14 @@ impl ConversationService {
                 .cloned()
                 .ok_or_else(|| ConversationError::internal("MCP server repository is unavailable"))?
         };
+        let selected_ids = resolve_effective_assistant_mcp_ids(
+            Some(repo.as_ref()),
+            user_id,
+            &definition.default_mcps_mode,
+            &definition.default_mcp_ids,
+            None,
+        )
+        .await?;
         let rows = repo
             .list_by_ids_any(user_id, &selected_ids)
             .await
@@ -5451,7 +6023,7 @@ impl ConversationService {
             if !assistant_mcp_row_is_injectable(&row) {
                 continue;
             }
-            if row.builtin {
+            if row.builtin && definition.default_mcps_mode == "fixed" {
                 match aionui_ai_agent::mcp_resolve::row_to_session_mcp_server(&row).await {
                     Ok(server) => session_mcp_servers.push(server),
                     Err(err) => mcp_statuses.push(ConversationMcpStatus {
@@ -5490,7 +6062,7 @@ impl ConversationService {
         let snapshot = self
             .build_runtime_mcp_snapshot(
                 user_id,
-                Some(&selection.mcp_server_ids),
+                RuntimeMcpSelection::Assistant(&selection.mcp_server_ids),
                 &selection.session_mcp_servers,
                 &selection.mcp_statuses,
                 agent_type,
@@ -5837,15 +6409,9 @@ fn parse_json_string_list(raw: Option<&str>, field: &str) -> Result<Vec<String>,
     }
 }
 
-/// The new binding fingerprint when writing `resolved_mcp_ids` changes an
-/// `auto`-mode assistant's effective MCP selection, else `None`.
-///
-/// `fixed` mode is excluded because its effective ids come from the definition
-/// rather than the preference — `persist_assistant_preferences_from_snapshot`
-/// does not rewrite the preference in that mode at all, so it can never be a
-/// binding change. A missing `stored_mcp_ids` is first-time seeding, not a
-/// change: announcing it would restart a member that is already starting with
-/// exactly this selection.
+/// Returns a refresh notification when the latest auto-mode MCP snapshot
+/// differs from the previous one. Fixed bindings change via assistant updates.
+/// First-time seeding has no previous snapshot to compare.
 fn changed_assistant_mcp_fingerprint(
     mode: &str,
     resolved_mcp_ids: &[String],
@@ -5864,23 +6430,50 @@ fn changed_assistant_mcp_fingerprint(
     Ok((assistant_mcp_binding_fingerprint(&previous) != next).then_some(next))
 }
 
-fn resolve_effective_assistant_mcp_ids(
+enum RuntimeMcpSelection<'a> {
+    Enabled,
+    Explicit(&'a [String]),
+    Assistant(&'a [String]),
+}
+
+async fn resolve_effective_assistant_mcp_ids(
+    repo: Option<&dyn IMcpServerRepository>,
+    user_id: &str,
     mode: &str,
     default_mcp_ids: &str,
-    last_mcp_ids: Option<&str>,
+    overrides: Option<&[String]>,
 ) -> Result<Vec<String>, ConversationError> {
-    if mode == "fixed" {
-        parse_json_string_list(Some(default_mcp_ids), "default_mcp_ids")
-    } else {
-        last_mcp_ids
-            .map(|value| parse_json_string_list(Some(value), "last_mcp_ids"))
-            .transpose()
-            .map(Option::unwrap_or_default)
+    let mut selected_ids = match overrides {
+        Some(ids) => ids.to_vec(),
+        None if mode == "fixed" => parse_json_string_list(Some(default_mcp_ids), "default_mcp_ids")?,
+        None => {
+            let Some(repo) = repo else {
+                return Ok(Vec::new());
+            };
+            return Ok(repo
+                .list(user_id)
+                .await
+                .map_err(|e| ConversationError::internal(format!("Failed to list MCP servers: {e}")))?
+                .into_iter()
+                .filter(|row| row.enabled && assistant_mcp_row_is_injectable(row))
+                .map(|row| row.id)
+                .collect());
+        }
+    };
+    if !selected_ids.is_empty()
+        && let Some(repo) = repo
+        && let Some(team) = repo
+            .find_by_name_any(user_id, TEAM_MCP_SERVER_NAME)
+            .await
+            .map_err(|e| ConversationError::internal(format!("Failed to load team MCP server: {e}")))?
+    {
+        selected_ids.retain(|id| id != &team.id);
     }
+    Ok(selected_ids)
 }
 
 fn assistant_mcp_row_is_injectable(row: &McpServerRow) -> bool {
-    row.name != TEAM_MCP_SERVER_NAME
+    row.name != TEAM_MCP_SERVER_NAME && (!row.builtin || row.deleted_at.is_none())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -6236,9 +6829,284 @@ mod tests {
         assert_eq!(status.status, ConversationMcpStatusKind::Failed);
     }
 
-    #[test]
-    fn fixed_empty_mcp_binding_stays_explicitly_empty() {
-        let ids = resolve_effective_assistant_mcp_ids("fixed", "[]", Some(r#"["globally-enabled"]"#)).unwrap();
+    #[tokio::test]
+    async fn create_applies_current_assistant_capability_defaults_and_explicit_selection() {
+        use aionui_ai_agent::WorkerTaskManagerImpl;
+        use aionui_db::{
+            CreateMcpServerParams, ISkillRepository, IUserRepository, SqliteAcpSessionRepository,
+            SqliteAgentMetadataRepository, SqliteAssistantDefinitionRepository, SqliteAssistantOverlayRepository,
+            SqliteAssistantPreferenceRepository, SqliteConversationRepository, SqliteMcpServerRepository,
+            SqliteSkillRepository, SqliteUserRepository, UpsertAssistantDefinitionParams,
+            UpsertAssistantPreferenceParams, UpsertSkillParams,
+        };
+
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let pool = db.pool();
+        let user = SqliteUserRepository::new(pool.clone())
+            .create_user("assistant-defaults-test", "test-hash")
+            .await
+            .unwrap();
+        let user_id = user.id.as_str();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut paths = aionui_extension::resolve_skill_paths(tmp.path(), tmp.path());
+        paths.builtin_skills_dir = tmp.path().join("builtin-skills");
+        let cron_skill_path = paths.builtin_skills_dir.join("auto-inject/cron");
+        let skills = Arc::new(SqliteSkillRepository::new(pool.clone()));
+        for (name, path, source, enabled) in [
+            ("auto-builtin", "auto-inject/auto-builtin", "builtin", true),
+            ("optional-builtin", "optional-builtin", "builtin", true),
+            ("custom-skill", "custom-skill", "user", true),
+            ("disabled-skill", "disabled-skill", "user", false),
+        ] {
+            let path = if source == "builtin" {
+                paths.builtin_skills_dir.join(path)
+            } else {
+                paths.user_skills_dir.join(path)
+            };
+            skills
+                .upsert_for_user(
+                    user_id,
+                    UpsertSkillParams {
+                        name,
+                        description: None,
+                        path: path.to_str().unwrap(),
+                        source,
+                        enabled,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let definitions = Arc::new(SqliteAssistantDefinitionRepository::new(pool.clone()));
+        let preferences = Arc::new(SqliteAssistantPreferenceRepository::new(pool.clone()));
+        let mcps = Arc::new(SqliteMcpServerRepository::new(pool.clone()));
+        let create_mcp = |name, enabled| CreateMcpServerParams {
+            user_id,
+            name,
+            description: None,
+            enabled,
+            transport_type: "stdio",
+            transport_config: r#"{"command":"unused"}"#,
+            tools: None,
+            original_json: None,
+            builtin: false,
+        };
+        let search = mcps.create(create_mcp("search", true)).await.unwrap();
+        let notes = mcps.create(create_mcp("notes", true)).await.unwrap();
+        let disabled = mcps.create(create_mcp("disabled", false)).await.unwrap();
+        let team = mcps.create(create_mcp(TEAM_MCP_SERVER_NAME, true)).await.unwrap();
+        let builtin = mcps
+            .create(CreateMcpServerParams {
+                builtin: true,
+                transport_type: "http",
+                transport_config: r#"{"url":"http://localhost:1/mcp"}"#,
+                ..create_mcp("builtin-tools", true)
+            })
+            .await
+            .unwrap();
+
+        let svc = ConversationService::new(
+            tmp.path().into(),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(8)),
+            Arc::new(crate::skill_resolver::ExtensionSkillResolver::new(
+                Arc::new(paths),
+                skills.clone(),
+            )),
+            Arc::new(WorkerTaskManagerImpl::new(Arc::new(|_| {
+                Box::pin(async { panic!("creating a conversation must not start an agent") })
+            }))),
+            Arc::new(SqliteConversationRepository::new(pool.clone())),
+            Arc::new(SqliteAgentMetadataRepository::new(pool.clone())),
+            Arc::new(SqliteAcpSessionRepository::new(pool.clone())),
+        )
+        .with_data_dir(tmp.path().into());
+        svc.with_assistant_definition_repo(definitions.clone());
+        svc.with_assistant_state_repo(Arc::new(SqliteAssistantOverlayRepository::new(pool.clone())));
+        svc.with_assistant_preference_repo(preferences.clone());
+        svc.with_mcp_server_repo(mcps);
+
+        let auto = UpsertAssistantDefinitionParams {
+            id: "definition-auto",
+            assistant_id: "assistant-auto",
+            source: "builtin",
+            owner_type: "system",
+            source_ref: None,
+            name: "Auto Assistant",
+            name_i18n: "{}",
+            description: None,
+            description_i18n: "{}",
+            avatar_type: "none",
+            avatar_value: None,
+            agent_id: "2d23ff1c",
+            rule_resource_type: "none",
+            rule_resource_ref: None,
+            recommended_prompts: "[]",
+            recommended_prompts_i18n: "{}",
+            default_model_mode: "auto",
+            default_model_value: None,
+            default_permission_mode: "auto",
+            default_permission_value: None,
+            default_thought_level_mode: "auto",
+            default_thought_level_value: None,
+            default_skills_mode: "auto",
+            default_skill_ids: "[]",
+            custom_skill_names: "[]",
+            default_disabled_builtin_skill_ids: "[]",
+            default_mcps_mode: "auto",
+            default_mcp_ids: "[]",
+        };
+        definitions.upsert_global(&auto).await.unwrap();
+        let fixed_mcp_ids = json!([disabled.id, team.id]).to_string();
+        definitions
+            .upsert_global(&UpsertAssistantDefinitionParams {
+                id: "definition-fixed",
+                assistant_id: "assistant-fixed",
+                default_skills_mode: "fixed",
+                default_skill_ids: r#"["custom-skill"]"#,
+                default_disabled_builtin_skill_ids: r#"["auto-builtin"]"#,
+                default_mcps_mode: "fixed",
+                default_mcp_ids: &fixed_mcp_ids,
+                ..auto
+            })
+            .await
+            .unwrap();
+        definitions
+            .upsert_global(&UpsertAssistantDefinitionParams {
+                id: "definition-empty",
+                assistant_id: "assistant-empty",
+                default_skills_mode: "fixed",
+                default_disabled_builtin_skill_ids: r#"["auto-builtin"]"#,
+                default_mcps_mode: "fixed",
+                ..auto
+            })
+            .await
+            .unwrap();
+
+        preferences
+            .upsert_for_user(
+                user_id,
+                &UpsertAssistantPreferenceParams {
+                    assistant_definition_id: "definition-auto",
+                    last_model_id: None,
+                    last_permission_value: None,
+                    last_thought_level_value: None,
+                    last_skill_ids: r#"["stale-skill"]"#,
+                    last_disabled_builtin_skill_ids: r#"["auto-builtin"]"#,
+                    last_mcp_ids: &json!([disabled.id]).to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        for (assistant_id, overrides, expected_skills, expected_mcps) in [
+            (
+                "assistant-auto",
+                json!({}),
+                json!(["auto-builtin", "custom-skill", "optional-builtin"]),
+                json!([search.id, notes.id, builtin.id]),
+            ),
+            (
+                "assistant-fixed",
+                json!({}),
+                json!(["custom-skill"]),
+                json!([disabled.id]),
+            ),
+            ("assistant-empty", json!({}), json!([]), json!([])),
+            (
+                "assistant-auto",
+                json!({ "skill_ids": [], "mcp_ids": [team.id], "disabled_builtin_skill_ids": ["auto-builtin"] }),
+                json!([]),
+                json!([]),
+            ),
+        ] {
+            let uses_auto_defaults = assistant_id == "assistant-auto" && overrides.as_object().unwrap().is_empty();
+            let req = serde_json::from_value(json!({
+                "type": "acp",
+                "assistant": { "id": assistant_id, "conversation_overrides": overrides },
+                "extra": {
+                    "workspace": tmp.path(),
+                    "preset_enabled_skills": ["obsolete-extra-skill"],
+                    "exclude_auto_inject_skills": ["auto-builtin"],
+                    "selected_mcp_server_ids": []
+                }
+            }))
+            .unwrap();
+            let conversation = svc.create(user_id, req).await.unwrap();
+            assert_eq!(conversation.extra["skills"], expected_skills, "{assistant_id}");
+            assert_eq!(conversation.extra["mcp_server_ids"], expected_mcps, "{assistant_id}");
+            let mcp_names = conversation.extra["mcp_servers"].as_array().unwrap();
+            assert_eq!(mcp_names.contains(&json!("builtin-tools")), uses_auto_defaults);
+            assert!(!mcp_names.contains(&json!(TEAM_MCP_SERVER_NAME)));
+            assert!(conversation.extra.get("session_mcp_servers").is_none());
+        }
+
+        let auto_selection = svc
+            .resolve_assistant_mcp_selection(user_id, "assistant-auto")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(auto_selection.selected_ids, [search.id, notes.id, builtin.id]);
+        let fixed_selection = svc
+            .resolve_assistant_mcp_selection(user_id, "assistant-fixed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixed_selection.selected_ids, [disabled.id]);
+
+        skills
+            .upsert_for_user(
+                user_id,
+                UpsertSkillParams {
+                    name: "cron",
+                    description: None,
+                    path: cron_skill_path.to_str().unwrap(),
+                    source: "builtin",
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+        for (assistant_id, cron_id_key, expected_skills) in [
+            (
+                "assistant-auto",
+                "cron_job_id",
+                json!(["auto-builtin", "cron-cron_test1", "custom-skill", "optional-builtin"]),
+            ),
+            (
+                "assistant-fixed",
+                "cron_job_id",
+                json!(["cron-cron_test1", "custom-skill"]),
+            ),
+            (
+                "assistant-fixed",
+                "cronJobId",
+                json!(["cron-cron_test1", "custom-skill"]),
+            ),
+        ] {
+            let req = serde_json::from_value(json!({
+                "assistant": { "id": assistant_id },
+                "extra": {
+                    "workspace": tmp.path(),
+                    (cron_id_key): "cron_test1",
+                    "preset_enabled_skills": ["cron-cron_test1"],
+                    "exclude_auto_inject_skills": ["cron"]
+                }
+            }))
+            .unwrap();
+            let created = svc.create(user_id, req).await.unwrap();
+            let stored = svc.get(user_id, &created.id).await.unwrap();
+            assert_eq!(stored.extra["skills"], expected_skills, "{assistant_id} {cron_id_key}");
+            assert!(stored.extra.get("preset_enabled_skills").is_none());
+            assert!(stored.extra.get("exclude_auto_inject_skills").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_empty_mcp_binding_stays_explicitly_empty() {
+        let ids = resolve_effective_assistant_mcp_ids(None, "user", "fixed", "[]", None)
+            .await
+            .unwrap();
         assert!(ids.is_empty());
     }
 
@@ -6292,7 +7160,7 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_selected_disabled_mcp_row_remains_injectable() {
+    fn assistant_mcp_filters_deleted_builtins_and_keeps_disabled_custom_rows() {
         let row = McpServerRow {
             id: "mcp-disabled".into(),
             user_id: "user-1".into(),
@@ -6311,6 +7179,18 @@ mod tests {
             updated_at: 0,
         };
         assert!(assistant_mcp_row_is_injectable(&row));
+        let builtin = McpServerRow { builtin: true, ..row };
+        assert!(assistant_mcp_row_is_injectable(&builtin));
+        let deleted_builtin = McpServerRow {
+            deleted_at: Some(1),
+            ..builtin
+        };
+        assert!(!assistant_mcp_row_is_injectable(&deleted_builtin));
+        let deleted_custom = McpServerRow {
+            builtin: false,
+            ..deleted_builtin
+        };
+        assert!(assistant_mcp_row_is_injectable(&deleted_custom));
     }
 
     #[tokio::test]

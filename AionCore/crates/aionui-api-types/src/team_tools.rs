@@ -3,6 +3,27 @@ use serde_json::{Value, json};
 
 pub const TEAM_TOOLS_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReviewSpec {
+    #[serde(default, alias = "ofTasks")]
+    pub of_tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "externalRunIds")]
+    pub external_run_ids: Vec<String>,
+}
+
+fn task_review_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Implementation sources for an independent code review",
+        "properties": {
+            "of_tasks": { "type": "array", "items": { "type": "string" } },
+            "external_run_ids": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
 pub const TEAM_SPAWN_AGENT_DESCRIPTION: &str = r#"Create a new teammate agent to join the team.
 
 Use this only when one of the following is true:
@@ -39,10 +60,19 @@ names like claude/codex/gemini — only use assistant_id values returned here.";
 #[serde(rename_all = "snake_case")]
 pub enum TeamToolPermission {
     AnyTeamAgent,
+    LeadOrDeputy,
     LeadOnly,
 }
 
 impl TeamToolPermission {
+    pub fn allows(self, role: TeamToolRole) -> bool {
+        match self {
+            Self::AnyTeamAgent => true,
+            Self::LeadOrDeputy => matches!(role, TeamToolRole::Lead | TeamToolRole::Deputy),
+            Self::LeadOnly => role == TeamToolRole::Lead,
+        }
+    }
+
     pub fn is_lead_only(self) -> bool {
         self == Self::LeadOnly
     }
@@ -52,6 +82,7 @@ impl TeamToolPermission {
 #[serde(rename_all = "snake_case")]
 pub enum TeamToolRole {
     Lead,
+    Deputy,
     Teammate,
 }
 
@@ -77,6 +108,7 @@ pub enum TeamToolName {
     TeamSpawnAgent,
     TeamRenameAgent,
     TeamClearAgentContext,
+    TeamRetryAgentHandoff,
     TeamShutdownAgent,
 }
 
@@ -95,6 +127,7 @@ impl TeamToolName {
             Self::TeamSpawnAgent => "team_spawn_agent",
             Self::TeamRenameAgent => "team_rename_agent",
             Self::TeamClearAgentContext => "team_clear_agent_context",
+            Self::TeamRetryAgentHandoff => "team_retry_agent_handoff",
             Self::TeamShutdownAgent => "team_shutdown_agent",
         }
     }
@@ -113,6 +146,7 @@ impl TeamToolName {
             "team_spawn_agent" => Self::TeamSpawnAgent,
             "team_rename_agent" => Self::TeamRenameAgent,
             "team_clear_agent_context" => Self::TeamClearAgentContext,
+            "team_retry_agent_handoff" => Self::TeamRetryAgentHandoff,
             "team_shutdown_agent" => Self::TeamShutdownAgent,
             _ => return None,
         })
@@ -149,6 +183,8 @@ pub enum TeamToolErrorCode {
     UnknownTool,
     SchemaValidationFailed,
     PermissionDenied,
+    #[serde(rename = "TEAM_TOOL_SELF_TARGET_FORBIDDEN")]
+    SelfTargetForbidden,
     TeamNotFound,
     ConversationNotFound,
     AgentNotFound,
@@ -275,10 +311,9 @@ pub fn team_tool_descriptors() -> Vec<TeamToolDescriptor> {
 }
 
 pub fn team_tool_descriptors_for_role(role: TeamToolRole) -> Vec<TeamToolDescriptor> {
-    let is_lead = role == TeamToolRole::Lead;
     team_tool_descriptors()
         .into_iter()
-        .filter(|descriptor| is_lead || !descriptor.permission.is_lead_only())
+        .filter(|descriptor| descriptor.permission.allows(role))
         .collect()
 }
 
@@ -286,6 +321,18 @@ pub fn team_tool_descriptor(name: &str) -> Option<TeamToolDescriptor> {
     team_tool_descriptors()
         .into_iter()
         .find(|descriptor| descriptor.name == name)
+}
+
+pub fn authorize_team_tool_for_role(role: TeamToolRole, tool_name: &str) -> Result<(), String> {
+    let spec = team_tool_descriptor(tool_name).ok_or_else(|| format!("Unknown tool: {tool_name}"))?;
+    if spec.permission.allows(role) {
+        return Ok(());
+    }
+    let permitted = match spec.permission {
+        TeamToolPermission::LeadOrDeputy => "Lead or Deputy",
+        _ => "Lead",
+    };
+    Err(format!("Only {permitted} can use {tool_name}"))
 }
 
 pub fn cli_command_for_tool(name: &str) -> Option<&'static [&'static str]> {
@@ -370,7 +417,7 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         },
         TeamToolSpec {
             name: TeamToolName::TeamInterruptAgent,
-            permission: TeamToolPermission::LeadOnly,
+            permission: TeamToolPermission::LeadOrDeputy,
             description: "Immediately stop a teammate's active turn and durably deliver a replacement instruction as its next highest-priority message.",
             input_schema: json!({
                 "type": "object",
@@ -398,13 +445,14 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "subject": { "type": "string", "description": "Task subject" },
                     "description": { "type": "string", "description": "Task description" },
                     "owner": { "type": "string", "description": "Owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Task IDs this task depends on" },
+                    "review": task_review_input_schema()
                 },
                 "required": ["subject"]
             }),
             cli_command: &["task", "create"],
             when: "Create task",
-            input_summary: "subject, optional owner/deps",
+            input_summary: "subject, optional owner/deps/review",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskUpdate,
@@ -418,18 +466,19 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                     "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "deleted"], "description": "New status" },
                     "description": { "type": "string", "description": "New description" },
                     "owner": { "type": "string", "description": "New owning agent slotId" },
-                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" }
+                    "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "New dependency list" },
+                    "review": task_review_input_schema()
                 },
                 "required": ["task_id"]
             }),
             cli_command: &["task", "update"],
             when: "Update task",
-            input_summary: "task_id, optional status/owner/deps",
+            input_summary: "task_id, optional status/owner/deps/review",
         },
         TeamToolSpec {
             name: TeamToolName::TeamTaskList,
             permission: TeamToolPermission::AnyTeamAgent,
-            description: "List tasks on the team task board. Pass {} for the full board, or use owner/status/include_deleted/limit for filtered views.",
+            description: "List tasks on the team task board with creation and update timestamps in Unix milliseconds. Pass {} for the full board, use owner/status/include_deleted/limit for filtered views, or set brief to true to omit descriptions.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -463,12 +512,16 @@ fn tool_specs() -> Vec<TeamToolSpec> {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Maximum number of returned tasks. Values above 200 are clamped to 200."
+                    },
+                    "brief": {
+                        "type": "boolean",
+                        "description": "When true, omit task description to keep output compact."
                     }
                 }
             }),
             cli_command: &["task", "list"],
             when: "List tasks",
-            input_summary: "owner, status, include_deleted, limit",
+            input_summary: "optional owner, status, include_deleted, limit, brief",
         },
         TeamToolSpec {
             name: TeamToolName::TeamListAssistants,
@@ -519,8 +572,8 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         },
         TeamToolSpec {
             name: TeamToolName::TeamRenameAgent,
-            permission: TeamToolPermission::LeadOnly,
-            description: "Rename a team member. Lead only.",
+            permission: TeamToolPermission::LeadOrDeputy,
+            description: "Rename a team member. Lead or Deputy.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -536,19 +589,39 @@ fn tool_specs() -> Vec<TeamToolSpec> {
         },
         TeamToolSpec {
             name: TeamToolName::TeamClearAgentContext,
-            permission: TeamToolPermission::LeadOnly,
-            description: "Start a fresh backend context for a teammate while preserving team membership, settings, visible chat history, tasks, files, and unread mailbox messages. Lead only.",
+            permission: TeamToolPermission::LeadOrDeputy,
+            description: "Start a fresh backend context for a teammate while preserving team membership, settings, visible chat history, tasks, files, and unread mailbox messages. Lead or Deputy.",
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "slot_id": { "type": "string", "description": "Agent slot_id whose context should be cleared" }
+                    "slot_id": { "type": "string", "description": "Agent slot_id whose context should be cleared" },
+                    "handoff_path": { "type": "string", "description": "Optional handoff file within the team's authorized workspaces" },
+                    "idempotency_key": { "type": "string", "description": "Optional key to retry the same reset" }
                 },
                 "required": ["slot_id"]
             }),
             cli_command: &["clear-agent-context"],
             when: "Start fresh teammate context",
-            input_summary: "slot_id",
+            input_summary: "slot_id, optional handoff_path and idempotency_key",
+        },
+        TeamToolSpec {
+            name: TeamToolName::TeamRetryAgentHandoff,
+            permission: TeamToolPermission::LeadOrDeputy,
+            description: "Retry a pending teammate handoff on the same new backend session. Lead or Deputy.",
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "slot_id": { "type": "string", "description": "Teammate slot_id" },
+                    "handoff_path": { "type": "string", "description": "Optional replacement file within the team's authorized workspaces" },
+                    "idempotency_key": { "type": "string", "description": "Optional key to retry the same handoff operation" }
+                },
+                "required": ["slot_id"]
+            }),
+            cli_command: &["retry-agent-handoff"],
+            when: "Retry teammate handoff",
+            input_summary: "slot_id, optional handoff_path and idempotency_key",
         },
         TeamToolSpec {
             name: TeamToolName::TeamShutdownAgent,
@@ -576,9 +649,31 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn review_schema_matches_both_task_tools() {
+        for tool in ["team_task_create", "team_task_update"] {
+            let descriptor = team_tool_descriptor(tool).unwrap();
+            let schema = &descriptor.input_schema["properties"]["review"];
+            assert_eq!(descriptor.input_schema["additionalProperties"], false);
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(schema["properties"]["of_tasks"]["items"]["type"], "string");
+            assert_eq!(schema["properties"]["external_run_ids"]["items"]["type"], "string");
+        }
+        let spec: TaskReviewSpec = serde_json::from_value(json!({
+            "ofTasks": ["source"],
+            "externalRunIds": ["run"]
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(spec).unwrap(),
+            json!({"of_tasks": ["source"], "external_run_ids": ["run"]})
+        );
+        assert!(serde_json::from_value::<TaskReviewSpec>(json!({"write_vendors": ["openai"]})).is_err());
+    }
+
+    #[test]
     fn descriptor_count_and_names_are_unique() {
         let descriptors = team_tool_descriptors();
-        assert_eq!(descriptors.len(), 13);
+        assert_eq!(descriptors.len(), 14);
         let names = descriptors
             .iter()
             .map(|descriptor| descriptor.name.as_str())
@@ -613,6 +708,7 @@ mod tests {
             ("team_spawn_agent", vec!["spawn-agent"]),
             ("team_rename_agent", vec!["rename-agent"]),
             ("team_clear_agent_context", vec!["clear-agent-context"]),
+            ("team_retry_agent_handoff", vec!["retry-agent-handoff"]),
             ("team_shutdown_agent", vec!["shutdown-agent"]),
         ];
         for (tool, path) in cases {
@@ -631,6 +727,7 @@ mod tests {
         assert!(!names.contains(&"team_spawn_agent".to_owned()));
         assert!(!names.contains(&"team_rename_agent".to_owned()));
         assert!(!names.contains(&"team_clear_agent_context".to_owned()));
+        assert!(!names.contains(&"team_retry_agent_handoff".to_owned()));
         assert!(!names.contains(&"team_shutdown_agent".to_owned()));
         assert!(!names.contains(&"team_interrupt_agent".to_owned()));
         assert!(names.contains(&"team_read_messages".to_owned()));
@@ -667,9 +764,9 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_schema_is_lead_only_and_requires_exact_target_and_message() {
+    fn interrupt_schema_requires_exact_target_and_message_and_allows_deputy() {
         let descriptor = team_tool_descriptor("team_interrupt_agent").expect("interrupt descriptor");
-        assert_eq!(descriptor.permission, TeamToolPermission::LeadOnly);
+        assert_eq!(descriptor.permission, TeamToolPermission::LeadOrDeputy);
         let required = descriptor.input_schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("slot_id")));
         assert!(required.contains(&json!("message")));

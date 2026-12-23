@@ -5,13 +5,15 @@ use crate::types::TeammateRole;
 pub use aionui_api_types::{
     TEAM_DESCRIBE_ASSISTANT_DESCRIPTION, TEAM_LIST_ASSISTANTS_DESCRIPTION, TEAM_SPAWN_AGENT_DESCRIPTION,
 };
-use aionui_api_types::{TeamToolPermission, TeamToolRole};
+use aionui_api_types::{TaskReviewSpec, TeamToolRole};
 
 // ---------------------------------------------------------------------------
 // Tool descriptors (returned by tools/list)
 // ---------------------------------------------------------------------------
 
 pub type ToolDescriptor = aionui_api_types::TeamToolDescriptor;
+
+pub use aionui_api_types::authorize_team_tool_for_role as authorize_tool;
 
 pub fn all_tool_descriptors_for_role(caller_role: TeammateRole) -> Vec<ToolDescriptor> {
     let role = if caller_role == TeammateRole::Lead {
@@ -26,12 +28,31 @@ pub fn all_tool_descriptors() -> Vec<ToolDescriptor> {
     all_tool_descriptors_for_role(TeammateRole::Lead)
 }
 
-pub fn authorize_tool(caller_role: TeammateRole, tool_name: &str) -> Result<(), String> {
-    let Some(spec) = aionui_api_types::team_tool_descriptor(tool_name) else {
-        return Err(format!("Unknown tool: {tool_name}"));
+pub(crate) fn authorize_tool_target(
+    caller: Option<&crate::tool_executor::TeamToolContext>,
+    tool: aionui_api_types::TeamToolName,
+    target: &crate::types::TeamAgent,
+) -> Result<(), crate::error::TeamError> {
+    use crate::error::TeamError;
+    use aionui_api_types::TeamToolName::*;
+
+    let Some(caller) = caller else {
+        return Ok(());
     };
-    if spec.permission == TeamToolPermission::LeadOnly && caller_role != TeammateRole::Lead {
-        return Err(format!("Only Lead can use {tool_name}"));
+    if target.role == TeammateRole::Lead {
+        return Err(match tool {
+            TeamClearAgentContext | TeamRetryAgentHandoff => TeamError::ContextResetLeaderNotTargetable {
+                team_id: caller.seat.team_id.clone(),
+                slot_id: target.slot_id.clone(),
+                conversation_id: target.conversation_id.clone(),
+            },
+            TeamInterruptAgent => TeamError::InvalidRequest("cannot interrupt the team lead".into()),
+            TeamRenameAgent => TeamError::InvalidRequest("cannot rename the team lead".into()),
+            _ => unreachable!("only management tools have a protected target"),
+        });
+    }
+    if target.slot_id == caller.seat.slot_id {
+        return Err(TeamError::ToolSelfTargetForbidden);
     }
     Ok(())
 }
@@ -87,6 +108,8 @@ pub struct TaskCreateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    pub review: Option<TaskReviewSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +119,8 @@ pub struct TaskUpdateInput {
     pub description: Option<String>,
     pub owner: Option<String>,
     pub blocked_by: Option<Vec<String>>,
+    #[serde(default)]
+    pub review: Option<TaskReviewSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +141,8 @@ pub struct TaskListInput {
     pub include_deleted: Option<bool>,
     #[serde(default)]
     pub limit: Option<i64>,
+    #[serde(default)]
+    pub brief: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,8 +152,11 @@ pub struct RenameAgentInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClearAgentContextInput {
     pub slot_id: String,
+    pub handoff_path: Option<String>,
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,14 +184,40 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn interrupt_agent_is_lead_only() {
-        assert!(authorize_tool(TeammateRole::Lead, "team_interrupt_agent").is_ok());
-        assert!(authorize_tool(TeammateRole::Teammate, "team_interrupt_agent").is_err());
+    fn team_management_tools_follow_lead_and_deputy_permissions() {
+        for (tool, deputy_allowed) in [
+            ("team_clear_agent_context", true),
+            ("team_spawn_agent", false),
+            ("team_rename_agent", true),
+            ("team_shutdown_agent", false),
+            ("team_interrupt_agent", true),
+            ("team_retry_agent_handoff", true),
+        ] {
+            let permitted = if deputy_allowed { "Lead or Deputy" } else { "Lead" };
+            let denial = format!("Only {permitted} can use {tool}");
+            assert!(authorize_tool(TeamToolRole::Lead, tool).is_ok());
+            assert_eq!(authorize_tool(TeamToolRole::Teammate, tool), Err(denial.clone()));
+            assert_eq!(
+                authorize_tool(TeamToolRole::Deputy, tool),
+                if deputy_allowed { Ok(()) } else { Err(denial) },
+            );
+        }
+    }
+
+    #[test]
+    fn context_reset_tool_accepts_the_original_slot_only_call_and_rejects_unknown_fields() {
+        let original = serde_json::from_value::<ClearAgentContextInput>(json!({"slot_id": "worker"})).unwrap();
+        assert_eq!(original.slot_id, "worker");
+        assert!(original.handoff_path.is_none());
+        assert!(original.idempotency_key.is_none());
+        let error =
+            serde_json::from_value::<ClearAgentContextInput>(json!({"slot_id": "worker", "role": "lead"})).unwrap_err();
+        assert!(error.to_string().contains("unknown field `role`"));
     }
 
     #[test]
     fn all_descriptors_count() {
-        assert_eq!(all_tool_descriptors().len(), 13);
+        assert_eq!(all_tool_descriptors().len(), 14);
     }
 
     #[test]
@@ -170,7 +226,7 @@ mod tests {
         let mut names: Vec<&str> = descs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 13);
+        assert_eq!(names.len(), descs.len());
     }
 
     #[test]

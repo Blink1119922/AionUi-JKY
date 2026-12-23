@@ -55,5 +55,42 @@
     "failed": "Aracı yeniden bağlanamadı",
     "initializingTooltip": "Aracı başlatılıyor. Hazır olduğunda yeniden bağlanın",
     "processingTooltip": "Yeniden bağlanmadan önce mevcut yanıtın bitmesini bekleyin"
+  },
+  "contextReset": {
+    "button": "Yeni bağlam başlat",
+    "tooltip": "Yeni bağlam başlat (sohbet geçmişi, çıktılar ve çalışma alanı korunur)",
+    "busyTooltip": "Yeni bağlam başlatmadan önce mevcut yanıtın bitmesini bekleyin",
+    "confirmTitle": "Yeni bağlam başlatılsın mı?",
+    "confirmContent": "Bu sohbet için yeni bir bağlam bağlantısı başlatır. Sohbet geçmişi, çıktılar, ekler, seçili model, izin modu, düşünme düzeyi ve çalışma alanı korunur; önceki oturumun belleği temizlenir.",
+    "confirmOk": "Yeni bağlam başlat",
+    "handoffLabel": "Devir dosyası yolu (isteğe bağlı)",
+    "handoffPlaceholder": "örn. .scratch/handoff.md (devirsiz başlatmak için boş bırakın)",
+    "handoffHint": "Belirtildiğinde yeni bağlam, bekleyen mesajları bırakmadan önce bu devir belgesini okur.",
+    "toastBound": "Yeni bağlam bağlandı (ID: {{sessionId}})",
+    "toastAwaitingFirstTurn": "Önceki bağlam temizlendi — ilk mesajda yeni ID bağlanacak",
+    "failed": "Yeni bağlam başlatılamadı. Mevcut bağlam korundu.",
+    "outcomeUncertain": "Yeni bağlamın etkinleşip etkinleşmediği doğrulanamadı. Son durum eşitleniyor…",
+    "status": {
+      "boundWithId": "Yeni bağlam bağlandı (ID: {{sessionId}})",
+      "awaitingFirstTurn": "Önceki bağlam temizlendi — yeni ID için ilk mesaj bekleniyor",
+      "dormantCleared": "Önceki bağlam sessizce temizlendi — üye bir sonraki uyanmaya kadar uyku durumunda kalır",
+      "preservedUnread": "{{count}} okunmamış mesaj korundu",
+      "handoffDispatched": "Devir mesajı iletildi — devir belgesi okunuyor…",
+      "handoffVersionRead": "Belirtilen devir belgesi sürümü okundu",
+      "handoffPendingProbe": "Devir turu tamamlandı — okuma onayı bekleniyor (kuyruk bekletiliyor)",
+      "handoffFailed": "Devir tamamlanamadı: {{reason}}",
+      "handoffFailedNoReason": "Devir tamamlanamadı. Mevcut bağlamda yeniden deneyin veya atlayın.",
+      "handoffSkipped": "Devir atlandı — bekleyen mesajlar serbest bırakıldı",
+      "retryHandoff": "Mevcut bağlamda devri yeniden dene",
+      "retryPathPlaceholder": "Yeniden denemeden önce dosya yolunu düzenleyin (isteğe bağlı)",
+      "skipHandoff": "Devri atla ve mesajları serbest bırak",
+      "startupFailed": "Önceki bağlam temizlendi. Asistan başlatılamadı ({{reason}}). “{{retryAction}}” seçeneğine tıklayın.",
+      "resumeHandoff": "Devri sürdür",
+      "resumeHandoffHint": "Devir belgesi değiştirildiyse önce özgün sürümü geri yükleyin.",
+      "resumeHandoffFailed": "Devir sürdürülemedi. Nedeni kontrol edip tekrar deneyin.",
+      "retryFailed": "Devir yeniden denenemedi. Dosya yolunu kontrol edin.",
+      "skipSuccess": "Devir atlandı ve mesajlar serbest bırakıldı",
+      "skipFailed": "Devir atlanamadı. Lütfen tekrar deneyin."
+    }
   }
 }

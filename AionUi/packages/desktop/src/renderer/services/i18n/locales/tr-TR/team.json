@@ -1,4 +1,6 @@
 {
+  "notFound": "Takım bulunamadı veya erişim reddedildi.",
+  "loadError": "Takım yüklenemedi.",
   "sider": {
     "title": "Teams",
     "createTeam": "New Team",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Takım silindi",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Tümünü görüntülendi olarak işaretle",
+    "unreadCompleted": "Tamamlandı, görüntülenmedi",
+    "unreadFailed": "Başarısız, görüntülenmedi",
+    "unreadCancelled": "Kesintiye uğradı, görüntülenmedi"
   },
   "newAgent": "Yeni Asistan",
   "noMessages": "No messages yet.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "Çalışma sürücüsü",
+    "modelLabel": "Model",
+    "modelAuto": "Otomatik (varsayılan)",
+    "driverAssistantDefault": "Asistan varsayılanı ({{driver}})",
+    "driverAssistantDefaultPlain": "Asistan varsayılanı"
   },
   "removeAgent": {
     "confirmTitle": "Takım Üyesini Kaldır",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "Ekibe ekle"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "Yardımcı lider {{name}} başlatılamadı",
+    "deputySuffix": " (Yardımcı)"
   },
   "reorderMember": "Üye sırasını değiştirmek için sürükleyin",
   "interruptAndSend": "Kes ve gönder",
@@ -143,15 +157,23 @@
       "confirmContent": "Mevcut aracı oturumu durdurulacak ve sonraki mesajla yeni bir arka uç oturumu oluşturulacak. Sohbet geçmişi, görevler, dosyalar, model ve üye ayarları korunur; ancak aracı önceki oturumun akıl yürütme bağlamını kaybeder.",
       "confirm": "Yeni bağlam başlat",
       "success": "{{memberName}} için yeni bağlam başlatıldı.",
+      "dormantSuccess": "{{memberName}} için önceki bağlam temizlendi. Bir sonraki uyanmada yeni bağlamla başlayacak.",
       "partialSuccess": "{{memberName}} bağlamı sıfırlandı ancak aracı yeniden başlatılamadı. “Başlatmayı yeniden dene”yi kullanın.",
       "notApplied": "Yeni bağlam başlatılamadı. Mevcut bağlam korundu.",
-      "failed": "Yeni bağlam başlatılamadı. Lütfen tekrar deneyin."
-    }
+      "failed": "Yeni bağlam başlatılamadı. Lütfen tekrar deneyin.",
+      "leaderConfirmTitle": "Lider {{memberName}} için yeni bağlam başlatılsın mı?",
+      "leaderConfirmContent": "Takım lideri için yeni bir bağlam bağlantısı başlatır. Sohbet geçmişi, görevler, üye ayarları, seçili model ve çalışma alanı korunur; önceki oturumun akıl yürütme belleği temizlenir."
+    },
+    "leaderResetTitle": "Lider için yeni bağlam başlat",
+    "leaderResetTooltip": "Takım lideri için yeni bağlam başlatır (sohbet geçmişi, görevler ve ayarlar korunur)",
+    "leaderUnsupportedTooltip": "Bu takım lideri için yeni bağlam başlatma desteklenmiyor (yalnızca Antigravity, Codex ve Claude liderleri)."
   },
   "systemNotice": {
     "sender": "Takım",
     "contextResetSuccess": "{{memberName}} için yeni bağlam başlatıldı.",
-    "contextResetRuntimeFailed": "{{memberName}} bağlamı sıfırlandı ancak aracı yeniden başlatılamadı."
+    "contextResetDormant": "{{memberName}} için önceki bağlam sessizce temizlendi (uykuda; bir sonraki uyanmada yeniden başlayacak).",
+    "contextResetRuntimeFailed": "{{memberName}} bağlamı sıfırlandı ancak aracı yeniden başlatılamadı.",
+    "contextResetAutoIdle": "{{memberName}} için önceki bağlam {{hours}} sa boşta kalma sonrası {{time}} saatinde otomatik temizlendi (uykuda; bir sonraki uyanışta sıfırdan başlar)."
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "Mesaj",
       "idle_notification": "Boşta bildirimi",
       "shutdown_request": "Kapatma isteği"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Önceki modül \"{{subject}}\" tamamlandı. Sonraki modülü devralmadan önce yeni bağlam başlatın.",
+    "awaitingResetGeneric": "Önceki modül görevi tamamlandı. Sonraki modülü devralmadan önce yeni bağlam başlatın.",
+    "startNewContext": "Yeni bağlam başlat",
+    "tabAwaitingResetTooltip": "Önceki modül tamamlandı — yeni bağlam başlatmanız önerilir",
+    "compactionYellowBanner": "Bağlam sıkıştırma toplam {{count}} kez tetiklendi. Mevcut modülü tamamlayıp birleştirmeye odaklanın, kapattıktan sonra yeni bağlam başlatın (mevcut modül iş birliği kesintiye uğramaz).",
+    "tabCompactionYellowTooltip": "Toplam {{count}} kez sıkıştırıldı — mevcut modülü tamamlamaya odaklanın, kapattıktan sonra yeni bağlam başlatın",
+    "compactionYellowBannerDeputy": "Bağlam sıkıştırma toplam {{count}} kez tetiklendi (Yardımcı Lider tek bir modül sonunda otomatik olarak yeni bağlama geçmez). Mevcut dalga kapanışında devir belgesini kaydedin ve ardından yeni bağlam başlatın.",
+    "tabCompactionYellowTooltipDeputy": "Toplam {{count}} kez sıkıştırıldı — mevcut dalga kapanışında devir belgesini kaydedip yeni bağlam başlatın",
+    "compactionYellowBannerLeader": "Bağlam sıkıştırma toplam {{count}} kez tetiklendi. Aşama sınırında devir belgesini kaydedin ve ardından yeni bağlam başlatın.",
+    "tabCompactionYellowTooltipLeader": "Toplam {{count}} kez sıkıştırıldı — aşama sınırında devir belgesini kaydedip yeni bağlam başlatın",
+    "autoResetBlockedMissingPath": "Geçerli bir .md dosya yolu olmadan devir işareti algılandı; mevcut bağlam korundu. Yeni bağlam başlatmak için yolu belirtin.",
+    "autoResetBlockedAmbiguousPaths": "Birden fazla çelişkili devir dosya yolu algılandı; mevcut bağlam korundu. Yeni bağlam başlatmak için yolu doğrulayın.",
+    "autoResetBlockedUnreadableFile": "Belirtilen devir dosyası bulunamadı veya okunamıyor; mevcut bağlam korundu. Yeni bağlam başlatmak için yolu kontrol edin.",
+    "autoResetBlockedAction": "Devir yolunu ayarla ve yeni bağlam başlat",
+    "leaderAutoIdleResetBanner": "{{hours}} sa boşta kalma sonrası {{time}} saatinde otomatik olarak yeni bağlam başlatıldı"
+  },
+  "driver": {
+    "customRuleBadge": "Kural"
+  },
+  "switchDriver": {
+    "actionTitle": "Sürücüyü değiştir…",
+    "actionDescription": "Yuvayı ve sohbet geçmişini koruyarak sürücüyü yerinde değiştirin.",
+    "unsupportedTooltip": "Yerinde sürücü değiştirme yalnızca Codex, Antigravity ve Claude yuvalarında desteklenir.",
+    "modalTitle": "{{memberName}} için sürücüyü değiştir",
+    "preservedHint": "Korunanlar: yuva kimliği, görev sahipliği ve görünür tüm sohbet geçmişi.",
+    "freshSessionHint": "Değişenler: hedef sürücü yeni bir model oturumu başlatır. İsteğe bağlı olarak aşağıya handoff dosyası ekleyin.",
+    "targetDriverLabel": "Hedef sürücü",
+    "currentDriverLabel": "Mevcut: {{driver}}",
+    "currentBadge": "Mevcut",
+    "handoffLabel": "Handoff dosya yolu (isteğe bağlı)",
+    "handoffPlaceholder": "örn. .scratch/handoff.md",
+    "handoffHint": "Yeni sürücü oturumunun ilk turda okuyacağı isteğe bağlı Markdown devir dosyası.",
+    "confirm": "Sürücüyü değiştir",
+    "interruptAndSwitch": "Turu kes ve değiştir",
+    "busyConfirmMessage": "Bu yuva şu anda bir tur çalıştırıyor. Mevcut tur kesilip sürücü değiştirilsin mi?",
+    "rolledBackMessage": "Sürücü değiştirme başarısız oldu ve yuva otomatik olarak {{driver}} sürücüsüne geri alındı. Geçmiş ve görevler güvende.",
+    "unsupportedMessage": "Seçilen sürücü yerinde değiştirmeyi desteklemiyor.",
+    "failedMessage": "Sürücü değiştirilemedi. Yapılandırmayı kontrol edip tekrar deneyin.",
+    "unchangedNotice": "{{memberName}} zaten {{driver}} üzerinde çalışıyor.",
+    "switchedNotice": "{{memberName}}, {{fromDriver}} sürücüsünden {{toDriver}} sürücüsüne yerinde geçirildi.",
+    "switchedWithConflictsNotice": "{{memberName}}, {{fromDriver}} sürücüsünden {{toDriver}} sürücüsüne geçirildi. İnceleme çakışmaları: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "En güncel kuralları uygula",
+    "applyLatestShort": "Kuralları uygula",
+    "applyDescription": "Bağlamı sıfırlamadan sonraki turda en güncel asistan kurallarını uygula.",
+    "staleMenuDescription": "Asistan kurallarında güncelleme var. Bağlamı sıfırlamadan uygula.",
+    "staleTooltip": "Asistan kurallarında güncelleme var",
+    "pendingDeliveryDescription": "En güncel kurallar sırada ve sonraki turda uygulanacak.",
+    "syncAll": "Ekip kurallarını eşitle",
+    "syncAllTooltip": "Bağlamı kesmeden tüm ekip yuvalarına en güncel asistan kurallarını uygula.",
+    "slotApplied": "{{memberName}} için en güncel kurallar uygulandı (sonraki turda geçerli).",
+    "slotUnchanged": "{{memberName}} zaten en güncel kuralları kullanıyor.",
+    "slotSkippedNoAssistant": "{{memberName}} atlandı: bağlı asistan yok.",
+    "slotSkippedAssistantDeleted": "{{memberName}} atlandı: bağlı asistan silinmiş.",
+    "teamSummary": "Ekip kuralları eşitlendi: {{applied}} uygulandı (sonraki tur), {{unchanged}} değişmedi, {{skipped}} atlandı.",
+    "applyFailed": "En güncel asistan kuralları uygulanamadı."
+  },
+  "deputy": {
+    "badge": "Yardımcı",
+    "badgeShort": "Y",
+    "badgeTooltip": "Yardımcı Lider",
+    "setAction": "Yardımcı lider yap",
+    "setDescription": "Günlük görevleri koordine eder ve önemli kilometre taşlarını takım liderine raporlar.",
+    "unsetAction": "Yardımcı liderliği kaldır",
+    "unsetDescription": "Normal üye rolüne döner; günlük raporlar tekrar takım liderine iletilir.",
+    "replaceConfirmTitle": "Yardımcı lideri değiştir",
+    "replaceConfirmContent": "Şu anki yardımcı lider {{currentName}}. Yardımcı liderliği {{nextName}} üyesine devretmek istiyor musunuz? {{currentName}} normal üye olarak devam edecek.",
+    "replaceConfirmOk": "Değiştir",
+    "setSuccess": "{{memberName}} yardımcı lider olarak atandı.",
+    "replaceSuccess": "Yardımcı lider {{memberName}} olarak değiştirildi ({{previousName}} normal üye oldu).",
+    "unsetSuccess": "{{memberName}} üyesinin yardımcı lider rolü kaldırıldı.",
+    "errorAwaitingReset": "{{memberName}} bir modülü tamamladıktan sonra yeni bağlam bekliyor. Yardımcı lider yapmadan önce yeni bağlam başlatın.",
+    "errorTargetInvalid": "Bu üye yardımcı lider yapılamaz (takım lideri olabilir, bulunamadı veya kaldırılıyor olabilir).",
+    "errorFailed": "Yardımcı lider güncellenemedi. Lütfen tekrar deneyin."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Ekip otomatik sıfırlama ayarları",
+    "menuDescription": "Bu ekibin lideri için boşta kalma otomatik bağlam sıfırlama politikasını yapılandırın.",
+    "modalTitle": "Ekip lideri otomatik sıfırlama ayarları",
+    "modalHint": "Tüm ekip boşta ve uyandıracak okunmamış mesaj yokken uyku durumundaki liderin yalnızca önceki bağlamını sessizce temizler (sıfır LLM tokenı). Sohbet geçmişi ve görevler korunur.",
+    "unsupportedNotice": "Bu ekip lideri sürücüsü (Aion CLI veya desteklenmeyen sürücü) boşta kalma otomatik sıfırlamayı desteklemiyor. Yalnızca Antigravity, Codex ve Claude liderleri desteklenir.",
+    "modeLabel": "Politika modu",
+    "modeInherit": "Genel ayarı devral",
+    "modeInheritDesc": "Sistem Ayarları'nda yapılandırılan varsayılan politikayı izler.",
+    "globalEnabledSummary": "Genel: Açık · {{hours}} sa",
+    "globalDisabledSummary": "Genel: Kapalı",
+    "modeDisabled": "Bu ekip için kapat",
+    "modeDisabledDesc": "Bu ekip liderinin bağlamını boşta kaldığında asla otomatik temizleme.",
+    "modeCustom": "Bu ekip için özel",
+    "modeCustomDesc": "Özel saat eşiği ve görev korumasıyla bu ekip için boşta kalma otomatik sıfırlamayı etkinleştir.",
+    "idleHours": "Boşta kalma eşiği",
+    "idleHoursHint": "1 ile 720 saat arasında bir tam sayı girin.",
+    "hoursSuffix": "sa",
+    "requireNoActiveTasks": "Yalnızca aktif görev yokken sıfırla",
+    "requireNoActiveTasksDesc": "Görev panosunda bekleyen veya devam eden görevler varken otomatik sıfırlamayı atla.",
+    "save": "Kaydet",
+    "saveSuccess": "Ekip lideri otomatik sıfırlama ayarları kaydedildi.",
+    "saveFailed": "Ekip lideri otomatik sıfırlama ayarları kaydedilemedi.",
+    "loadFailed": "Ekip lideri otomatik sıfırlama ayarları yüklenemedi."
+  },
+  "notification": {
+    "runCompleted": "Ekip görevini tamamladı",
+    "runCompletedNamed": "\"{{name}}\" görevini tamamladı",
+    "runFailed": "Ekip çalıştırması başarısız oldu",
+    "runFailedNamed": "\"{{name}}\" çalıştırması başarısız oldu",
+    "runCancelled": "Ekip çalıştırması kesintiye uğradı",
+    "runCancelledNamed": "\"{{name}}\" kesintiye uğradı"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Ekipler arası bildirimler",
+    "siderTooltip": "Ekipler arası bildirimler: {{unread}} okunmamış · {{pending}} beklemede · {{failed}} başarısız",
+    "siderTooltipStale": "Ekipler arası bildirimler (eski): {{unread}} okunmamış · {{pending}} beklemede · {{failed}} başarısız",
+    "siderStaleTooltip": "Ekipler arası bildirimler yenilenemedi. Önbellek gösteriliyor; yeniden denemek için tıklayın.",
+    "countUnread": "{{count}} okunmamış",
+    "countPending": "{{count}} beklemede",
+    "countFailed": "{{count}} başarısız",
+    "persisted": "Kaydedildi",
+    "markRead": "Okundu olarak işaretle",
+    "markReadFailed": "Ekipler arası bildirim okundu olarak işaretlenemedi. Lütfen tekrar deneyin.",
+    "read": "Okundu",
+    "unread": "Okunmamış",
+    "fromTeam": "Gönderen: {{source}}",
+    "resource": "Kaynak: {{resource}}",
+    "coordRef": "Kayıt #{{id}}",
+    "acceptedAt": "Alındı {{time}}",
+    "startedAt": "Başlatıldı {{time}}",
+    "readAt": "Okundu {{time}}",
+    "staleBanner": "Ekipler arası bildirimler yenilenemedi. Önbellekteki veriler gösteriliyor (eski).",
+    "staleBannerWithCode": "Ekipler arası bildirimler yenilenemedi ({{code}}). Önbellekteki veriler gösteriliyor (eski).",
+    "staleTag": "Eski",
+    "retry": "Yeniden dene",
+    "expand": "Genişlet",
+    "collapse": "Daralt",
+    "executionError": "Uyandırma sonrası yürütme hatası: {{detail}}",
+    "reason": {
+      "exception": "İstisna",
+      "urgent": "Acil"
+    },
+    "status": {
+      "queued_busy": "Kuyrukta · Hedef ekip meşgul",
+      "queued_dormant": "Kuyrukta · Ekip uyku modunda",
+      "queued_resetting": "Kuyrukta · Bağlam sıfırlanıyor",
+      "woken": "Uyandırıldı",
+      "failed": "İletim başarısız"
+    },
+    "errorCode": {
+      "TARGET_GONE": "Hedef ekip silindi veya kullanılamıyor",
+      "REVOKED": "Gönderen yetkisi iptal edildi",
+      "LEAD_CHANGED": "Hedef ekip lideri değişti",
+      "REVIEW_BLOCKED": "İnceleme kapısı tarafından engellendi",
+      "ATTACH_FAILED": "Hedef ekip liderine bağlanılamadı",
+      "DISPATCH_UNKNOWN": "Gönderim sonucu belirsiz; manuel kontrol gerekli",
+      "STORE_UNAVAILABLE": "Ekipler arası gelen kutusu geçici olarak kullanılamıyor",
+      "STORE_CORRUPT": "Ekipler arası gelen kutusu verileri bozuk",
+      "NETWORK_ERROR": "Arka uç hizmetine ulaşılamadı",
+      "UNKNOWN": "Hata kodu: {{code}}"
+    },
+    "notification": {
+      "pending": "Teslim bekleyen yeni bir ekipler arası bildirim var",
+      "failed": "Bir ekipler arası bildirim iletilemedi"
     }
   }
 }

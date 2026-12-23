@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::protocol::events::{ErrorEventData, TipType, TipsEventData};
-use aionui_ai_agent::{AgentSendError, AgentStreamEvent, protocol::events::ThinkingEventData};
+use aionui_ai_agent::{AgentSendError, AgentStreamEvent};
 
 use crate::response_middleware::{ISkillLoadService, MessageMiddleware, MiddlewareResult};
 use crate::skill_resolver::{LoadedAgentSkill, SkillResolver};
@@ -17,6 +17,7 @@ use crate::stream_persistence::{
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, info, warn};
@@ -83,10 +84,31 @@ fn humanize_ms(ms: i64) -> String {
     }
 }
 
+/// Identifies the visible answer without retaining its text. The digest
+/// covers the exact UTF-8 content, excluding the message JSON envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalArticleRef {
+    pub conversation_id: String,
+    pub message_id: String,
+    pub content_sha256: String,
+}
+
+impl FinalArticleRef {
+    fn digest(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+
+    pub fn matches_content(&self, text: &str) -> bool {
+        self.content_sha256 == Self::digest(text)
+    }
+}
+
 /// Conservative summary of what happened during one agent send attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnAttemptSummary {
+    pub final_article_ref: Option<FinalArticleRef>,
     pub saw_visible_output: bool,
+    pub saw_visible_plan: bool,
     pub saw_tool_or_side_effect: bool,
     pub persisted_assistant_output: bool,
     pub terminal_error: Option<ErrorEventData>,
@@ -96,6 +118,9 @@ pub struct TurnAttemptSummary {
     /// orchestrator reflect "needs auth" into the agent's availability even
     /// though the turn itself is not an error.
     pub needs_auth: bool,
+    /// Number of internal [`AgentStreamEvent::ContextCompacted`] frames observed
+    /// during this attempt (consumed internally; never forwarded to chat WS).
+    pub compaction_count: u64,
 }
 
 impl TurnAttemptSummary {
@@ -104,10 +129,13 @@ impl TurnAttemptSummary {
     }
 
     pub fn merge(&mut self, other: &TurnAttemptSummary) {
+        self.final_article_ref.clone_from(&other.final_article_ref);
         self.saw_visible_output |= other.saw_visible_output;
+        self.saw_visible_plan |= other.saw_visible_plan;
         self.saw_tool_or_side_effect |= other.saw_tool_or_side_effect;
         self.persisted_assistant_output |= other.persisted_assistant_output;
         self.needs_auth |= other.needs_auth;
+        self.compaction_count = self.compaction_count.saturating_add(other.compaction_count);
         if other.terminal_error.is_some() {
             self.terminal_error = other.terminal_error.clone();
         }
@@ -173,6 +201,22 @@ pub struct StreamRelay {
     complete_turn: bool,
     defer_clean_terminal_errors: bool,
     superseding_tips: SupersedingTipTotals,
+    min_runtime_stream_gen: u64,
+    lag_terminal_probe: Option<Arc<dyn Fn() -> Option<AgentStreamEvent> + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct RelayRunState {
+    started_at: i64,
+    full_text_buffer: String,
+    text_segments: Vec<PersistedTextSegment>,
+    active_text: Option<TextSegmentState>,
+    segment_lagged: bool,
+    active_thinking: Option<ThinkingSegmentState>,
+    used_primary_segment_msg_id: bool,
+    first_agent_event_logged: bool,
+    first_visible_output_logged: bool,
+    attempt: TurnAttemptSummary,
 }
 
 impl StreamRelay {
@@ -206,6 +250,8 @@ impl StreamRelay {
             complete_turn: true,
             defer_clean_terminal_errors: false,
             superseding_tips: SupersedingTipTotals::default(),
+            min_runtime_stream_gen: 0,
+            lag_terminal_probe: None,
         }
     }
 
@@ -248,6 +294,33 @@ impl StreamRelay {
         self
     }
 
+    pub fn with_min_runtime_stream_gen(mut self, min_stream_gen: u64) -> Self {
+        self.min_runtime_stream_gen = min_stream_gen;
+        self
+    }
+
+    pub fn with_lag_terminal_probe(mut self, probe: Arc<dyn Fn() -> Option<AgentStreamEvent> + Send + Sync>) -> Self {
+        self.lag_terminal_probe = Some(probe);
+        self
+    }
+
+    fn is_stale_runtime_event(&self, event: &AgentStreamEvent) -> bool {
+        if self.min_runtime_stream_gen == 0 {
+            return false;
+        }
+        let stream_gen = match event {
+            AgentStreamEvent::Start(data) => data.runtime_stream_gen,
+            AgentStreamEvent::Finish(data) => data.runtime_stream_gen,
+            AgentStreamEvent::Error(data) => data.runtime_stream_gen,
+            _ => 0,
+        };
+        stream_gen > 0 && stream_gen < self.min_runtime_stream_gen
+    }
+
+    fn is_effective_terminal(&self, event: &AgentStreamEvent) -> bool {
+        matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) && !self.is_stale_runtime_event(event)
+    }
+
     /// Run the relay loop. Consumes `self` and runs until the agent stream ends.
     #[tracing::instrument(
         skip_all,
@@ -258,7 +331,7 @@ impl StreamRelay {
         )
     )]
     pub async fn consume(self, rx: broadcast::Receiver<AgentStreamEvent>) -> RelayOutcome {
-        self.consume_inner(rx, None).await
+        self.consume_inner(rx, None, None).await
     }
 
     /// Run the relay loop while also accepting a typed send failure from the
@@ -276,13 +349,23 @@ impl StreamRelay {
         rx: broadcast::Receiver<AgentStreamEvent>,
         send_error_rx: oneshot::Receiver<AgentSendError>,
     ) -> RelayOutcome {
-        self.consume_inner(rx, Some(send_error_rx)).await
+        self.consume_inner(rx, Some(send_error_rx), None).await
+    }
+
+    pub(crate) async fn consume_with_observer(
+        self,
+        rx: broadcast::Receiver<AgentStreamEvent>,
+        send_error_rx: oneshot::Receiver<AgentSendError>,
+        observer: &mut (dyn FnMut(&AgentStreamEvent) + Send),
+    ) -> RelayOutcome {
+        self.consume_inner(rx, Some(send_error_rx), Some(observer)).await
     }
 
     async fn consume_inner(
-        self,
+        mut self,
         mut rx: broadcast::Receiver<AgentStreamEvent>,
         mut send_error_rx: Option<oneshot::Receiver<AgentSendError>>,
+        mut observer: Option<&mut (dyn FnMut(&AgentStreamEvent) + Send)>,
     ) -> RelayOutcome {
         let started_at = now_ms();
         info!(
@@ -294,23 +377,19 @@ impl StreamRelay {
             "feedback.runtime.turn_start"
         );
 
-        let mut full_text_buffer = String::new();
-        let mut text_segments: Vec<PersistedTextSegment> = Vec::new();
-        let mut active_text: Option<TextSegmentState> = None;
-        let mut active_thinking: Option<ThinkingSegmentState> = None;
-        let mut used_primary_segment_msg_id = false;
-        let mut first_agent_event_logged = false;
-        let mut first_visible_output_logged = false;
+        let mut state = RelayRunState {
+            started_at,
+            ..Default::default()
+        };
         let mut send_error_done = send_error_rx.is_none();
         let mut pending_send_error: Option<AgentSendError> = None;
-        let mut attempt = TurnAttemptSummary::default();
 
         loop {
             let recv_result = if send_error_done {
                 if let Some(send_error) = pending_send_error.take() {
                     match rx.try_recv() {
                         Ok(event) => {
-                            if !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
+                            if !self.is_effective_terminal(&event) {
                                 pending_send_error = Some(send_error);
                             } else {
                                 debug!("Runtime terminal event won race with fallback send error");
@@ -325,7 +404,10 @@ impl StreamRelay {
                             );
                             Ok(AgentStreamEvent::Error(send_error.into_stream_error()))
                         }
-                        Err(TryRecvError::Lagged(n)) => Err(broadcast::error::RecvError::Lagged(n)),
+                        Err(TryRecvError::Lagged(n)) => {
+                            pending_send_error = Some(send_error);
+                            Err(broadcast::error::RecvError::Lagged(n))
+                        }
                     }
                 } else {
                     rx.recv().await
@@ -348,380 +430,14 @@ impl StreamRelay {
 
             match recv_result {
                 Ok(event) => {
-                    let deleting = self.is_deleting();
-                    if deleting && !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
-                        debug!(
-                            event_type = Self::event_kind(&event),
-                            "Skipping non-terminal stream event because conversation is deleting"
-                        );
-                        continue;
-                    }
-
-                    if !first_agent_event_logged {
-                        first_agent_event_logged = true;
-                        info!(
-                            target: "aionui_feedback_diagnostics",
-                            diagnostic_event = "feedback.runtime.turn_first_agent_event",
-                            conversation_id = %self.conversation_id,
-                            turn_id = %self.turn_id,
-                            msg_id = %self.msg_id,
-                            event_type = %Self::event_kind(&event),
-                            elapsed_ms = now_ms().saturating_sub(started_at),
-                            "feedback.runtime.turn_first_agent_event"
-                        );
-                    }
-
-                    match &event {
-                        AgentStreamEvent::SegmentBreak => {
-                            // Intra-turn soft boundary (see AgentStreamEvent::SegmentBreak):
-                            // close the current text/thinking segment so the next batch of
-                            // text starts a fresh bubble, but do NOT terminate the relay and
-                            // do NOT forward this event to the WebSocket.
-                            self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                                .await;
-                        }
-                        AgentStreamEvent::AcpDialectSignal(_) => {
-                            // Internal-only turn/near-window signal (see
-                            // AgentStreamEvent::AcpDialectSignal): consumed by the ACP
-                            // empty-turn judgment, never rendered. Explicitly dropped here so
-                            // the catch-all below does not forward it to the WebSocket, and
-                            // it is never persisted.
-                        }
-                        AgentStreamEvent::BackendTurnBound(backend_turn_id) => {
-                            // Internal-only fork anchor (codex Turn.id): stamp it on the
-                            // adapter so every message row persisted for this turn carries
-                            // `messages.backend_turn_id` — the `thread/fork` lastTurnId
-                            // lookup key. Never forwarded to the WS, never persisted as an
-                            // event itself.
-                            self.adapter.set_backend_turn_id(backend_turn_id.clone());
-                        }
-                        AgentStreamEvent::Thinking(data) => {
-                            if data.status.as_deref() == Some("done") {
-                                self.complete_active_thinking(&mut active_thinking).await;
-                                continue;
-                            }
-
-                            // POLICY — one place, every backend: a thinking chunk with no
-                            // text carries nothing to render, so it must never open a
-                            // segment. Letting it through mints a "thinking done · 0s" card
-                            // that expands to nothing, and once that segment is persisted the
-                            // user gets one such card per chunk on every reload.
-                            //
-                            // Backends manufacture empty thoughts from several INDEPENDENT
-                            // places — claude's consolidated `thinking` block, the ACP
-                            // `agent_thought_chunk` translate path, codex's `unwrap_or("")`
-                            // delta, aionrs `emit_thinking` — so guarding them one by one is
-                            // whack-a-mole. They all converge here.
-                            //
-                            // This also delivers the live/reload parity that
-                            // `persist_thinking_segment` used to chase by STORING the empty
-                            // row: both sides now agree, with no blank card on either.
-                            if data.content.is_empty() && data.subject.is_none() {
-                                continue;
-                            }
-
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                                .await;
-                            if !first_visible_output_logged && !data.content.is_empty() {
-                                first_visible_output_logged = true;
-                                info!(
-                                    target: "aionui_feedback_diagnostics",
-                                    diagnostic_event = "feedback.runtime.turn_first_visible_output",
-                                    conversation_id = %self.conversation_id,
-                                    turn_id = %self.turn_id,
-                                    msg_id = %self.msg_id,
-                                    event_type = "Thinking",
-                                    elapsed_ms = now_ms().saturating_sub(started_at),
-                                    "feedback.runtime.turn_first_visible_output"
-                                );
-                            }
-                            if !data.content.is_empty() {
-                                attempt.saw_visible_output = true;
-                            }
-
-                            let segment = active_thinking.get_or_insert_with(|| ThinkingSegmentState {
-                                id: Self::mint_segment_msg_id(&mut used_primary_segment_msg_id, &self.msg_id),
-                                buffer: String::new(),
-                                started_at: now_ms(),
-                            });
-                            segment.buffer.push_str(&data.content);
-                            self.forward_to_websocket_with_msg_id(&segment.id, &event);
-                        }
-                        AgentStreamEvent::Text(data) => {
-                            self.complete_active_thinking(&mut active_thinking).await;
-                            if !first_visible_output_logged && !data.content.is_empty() {
-                                first_visible_output_logged = true;
-                                info!(
-                                    target: "aionui_feedback_diagnostics",
-                                    diagnostic_event = "feedback.runtime.turn_first_visible_output",
-                                    conversation_id = %self.conversation_id,
-                                    turn_id = %self.turn_id,
-                                    msg_id = %self.msg_id,
-                                    event_type = "Text",
-                                    elapsed_ms = now_ms().saturating_sub(started_at),
-                                    "feedback.runtime.turn_first_visible_output"
-                                );
-                            }
-                            if !data.content.is_empty() {
-                                attempt.saw_visible_output = true;
-                            }
-
-                            let segment = active_text.get_or_insert_with(|| TextSegmentState {
-                                id: Self::mint_segment_msg_id(&mut used_primary_segment_msg_id, &self.msg_id),
-                                buffer: String::new(),
-                                created_at: now_ms(),
-                                record_created: false,
-                                flush_counter: 0,
-                            });
-                            self.forward_to_websocket_with_msg_id(&segment.id, &event);
-                            segment.buffer.push_str(&data.content);
-                            full_text_buffer.push_str(&data.content);
-                            segment.flush_counter += 1;
-                            if segment.flush_counter >= FLUSH_INTERVAL {
-                                self.adapter.flush_text_segment(segment).await;
-                                segment.flush_counter = 0;
-                            }
-                        }
-                        AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => {
-                            let elapsed_ms = now_ms() - started_at;
-                            let event_type = if matches!(event, AgentStreamEvent::Finish(_)) {
-                                "Finish"
-                            } else {
-                                "Error"
-                            };
-                            let terminal = Self::terminal_from_event(&event);
-                            info!(
-                                target: "aionui_feedback_diagnostics",
-                                diagnostic_event = "feedback.runtime.turn_terminal",
-                                conversation_id = %self.conversation_id,
-                                turn_id = %self.turn_id,
-                                msg_id = %self.msg_id,
-                                event_type = %event_type,
-                                elapsed_ms,
-                                text_len = full_text_buffer.len(),
-                                error_code = ?terminal.code(),
-                                retryable = ?terminal.retryable(),
-                                saw_visible_output = attempt.saw_visible_output,
-                                saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
-                                persisted_assistant_output = !full_text_buffer.is_empty(),
-                                "feedback.runtime.turn_terminal"
-                            );
-
-                            let defer_clean_error = self.defer_clean_terminal_errors
-                                && matches!(
-                                    terminal,
-                                    RelayTerminal::Error {
-                                        retryable: Some(true),
-                                        ..
-                                    }
-                                )
-                                && terminal.code() != Some(AgentErrorCode::UserLlmProviderModelNotFound)
-                                && attempt.safe_to_auto_replay();
-
-                            if defer_clean_error {
-                                if let AgentStreamEvent::Error(data) = &event {
-                                    attempt.terminal_error = Some(data.clone());
-                                    attempt.terminal_error_deferred = true;
-                                }
-                                info!(
-                                    event_type,
-                                    elapsed_ms, "StreamRelay deferred clean terminal error for possible auto replay"
-                                );
-                                break RelayOutcome {
-                                    system_responses: Vec::new(),
-                                    terminal,
-                                    attempt,
-                                };
-                            }
-
-                            if deleting {
-                                debug!("Skipping terminal DB finalization because conversation is deleting");
-                            } else {
-                                self.complete_active_thinking(&mut active_thinking).await;
-                                self.close_active_text_segment(
-                                    &mut active_text,
-                                    &mut text_segments,
-                                    if matches!(event, AgentStreamEvent::Error(_)) {
-                                        "error"
-                                    } else {
-                                        "finish"
-                                    },
-                                )
-                                .await;
-                            }
-                            self.forward_to_websocket(&event);
-                            if let AgentStreamEvent::Error(data) = &event {
-                                attempt.terminal_error = Some(data.clone());
-                            }
-                            let mut outcome = if deleting {
-                                RelayOutcome {
-                                    system_responses: Vec::new(),
-                                    terminal,
-                                    attempt: attempt.clone(),
-                                }
-                            } else {
-                                self.finalize(&full_text_buffer, &text_segments, &event, terminal).await
-                            };
-                            outcome.attempt = attempt.clone();
-                            if !full_text_buffer.is_empty() {
-                                outcome.attempt.persisted_assistant_output = true;
-                            }
-                            if self.complete_turn && !deleting {
-                                self.adapter
-                                    .complete_conversation(&self.broadcaster, &self.turn_id, None)
-                                    .await;
-                            }
-                            break outcome;
-                        }
-                        AgentStreamEvent::ToolCall(data) => {
-                            attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                                .await;
-                            self.forward_to_websocket(&event);
-                            self.adapter.persist_tool_call(data).await;
-                        }
-                        AgentStreamEvent::AcpToolCall(data) => {
-                            attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                                .await;
-                            self.forward_to_websocket(&event);
-                            self.adapter.persist_acp_tool_call(data).await;
-                        }
-                        AgentStreamEvent::ToolGroup(entries) => {
-                            attempt.saw_tool_or_side_effect = true;
-                            self.complete_active_thinking(&mut active_thinking).await;
-                            self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
-                                .await;
-                            self.forward_to_websocket(&event);
-                            self.adapter.persist_tool_group(entries).await;
-                        }
-                        AgentStreamEvent::WorkflowProgress(data) if data.settle_only => {
-                            // Update-only settle for a card this pump never
-                            // opened (post-resume terminal). Forward ONLY if the
-                            // stored row existed — otherwise the frontend would
-                            // append a junk nameless card for a workflow-internal
-                            // ref that never had one.
-                            if self.adapter.settle_tool_call_if_present(&data.card).await {
-                                self.forward_workflow_progress(data);
-                            }
-                        }
-                        AgentStreamEvent::WorkflowProgress(data) => {
-                            // A running workflow refreshes its progress roughly once a
-                            // second, WHILE the assistant is still streaming its "workflow
-                            // started" reply (claude runs with --include-partial-messages,
-                            // so that reply arrives as deltas). Every other tool-ish arm
-                            // above closes the active text segment first — doing that here
-                            // would shatter that one reply into a fresh bubble per refresh.
-                            //
-                            // So this arm deliberately does NOT touch `active_text` /
-                            // `active_thinking`. It projects the snapshot into the two
-                            // frames the frontend already renders and persists them, and
-                            // is otherwise invisible to the turn: no `saw_tool_or_side_effect`
-                            // either, since a progress refresh is not the turn doing work.
-                            self.forward_workflow_progress(data);
-                            self.adapter.persist_tool_call(&data.card).await;
-                            if !data.agents.is_empty() {
-                                self.adapter.persist_tool_group(&data.agents).await;
-                            }
-                        }
-                        AgentStreamEvent::Tips(data) => {
-                            // Only a Success tip blocks auto-replay: it can represent
-                            // completed work product. Warning/Info tips are system
-                            // diagnostics (e.g. codex rejecting a mode seed against a
-                            // dead thread, ELECTRON-3Q0) — counting them as visible
-                            // output made every such failed attempt "unsafe to
-                            // replay", so the transparent dead-anchor recovery never
-                            // fired on cron turns.
-                            if matches!(data.tip_type, TipType::Success) {
-                                attempt.saw_visible_output = true;
-                            }
-                            if data.code.as_deref() == Some("ACP_EMPTY_TURN_NEEDS_AUTH") {
-                                attempt.needs_auth = true;
-                            }
-                            // A card that supersedes itself gets this turn's
-                            // running totals before it goes anywhere, so the
-                            // live frame and the persisted row agree.
-                            let annotated = self.superseding_tips.annotate(data, now_ms());
-                            let forwarded = match &annotated {
-                                Some(data) => std::borrow::Cow::Owned(AgentStreamEvent::Tips(data.clone())),
-                                None => std::borrow::Cow::Borrowed(&event),
-                            };
-                            self.forward_to_websocket(&forwarded);
-                            if matches!(data.tip_type, TipType::Success | TipType::Warning | TipType::Info) {
-                                self.adapter.persist_tip(annotated.as_ref().unwrap_or(data)).await;
-                            }
-                        }
-                        AgentStreamEvent::CronTrigger(_)
-                        | AgentStreamEvent::Permission(_)
-                        | AgentStreamEvent::AcpPermission(_)
-                        // Ask rides the permission lane: a raised question is a
-                        // side-effect (blocks auto-replay) and must reach the ws
-                        // live for the card to pop mid-turn.
-                        | AgentStreamEvent::Ask(_) => {
-                            attempt.saw_tool_or_side_effect = true;
-                            self.forward_to_websocket(&event);
-                        }
-                        AgentStreamEvent::MessageLifecycle(_) => {
-                            // Internal-only correlation frame (mid-turn interjection
-                            // Task 3): consumed by the BackgroundStreamWatcher between
-                            // turns; inside a turn it is pure bookkeeping. Never
-                            // forwarded to the WebSocket.
-                        }
-                        // Agent session titles. The BackgroundStreamWatcher is the
-                        // between-turns consumer, but while it lends its receiver to
-                        // an orphan-turn relay THIS relay is the only consumer — live
-                        // 2026-08-19 (conv a7f2838a): claude's generate_session_title
-                        // reply landed 0.6s after a CLI-initiated turn opened, the
-                        // frame was dropped here, and the one-shot latch was already
-                        // completed (no retry) — the placeholder name stuck forever.
-                        // apply_agent_title is idempotent (same-title no-op) and
-                        // name_source-guarded, so watcher+relay double-apply is safe.
-                        AgentStreamEvent::AcpSessionInfo(payload) => {
-                            if let Some(title) = payload
-                                .get("title")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                && let Err(e) = crate::service::apply_agent_title(
-                                    &self.repo,
-                                    &self.broadcaster,
-                                    &self.user_id,
-                                    &self.conversation_id,
-                                    title,
-                                    "relay",
-                                )
-                                .await
-                            {
-                                warn!(
-                                    conversation_id = %self.conversation_id,
-                                    error = %e,
-                                    "agent session title apply failed (relay)"
-                                );
-                            }
-                            // The raw frame still reaches the frontend via message.stream.
-                            self.forward_to_websocket(&event);
-                        }
-                        AgentStreamEvent::Plan(data) => {
-                            // A plan is a side-channel SNAPSHOT, not turn work. It
-                            // deliberately does NOT set `saw_tool_or_side_effect` (that
-                            // would make an otherwise-replayable turn look unsafe to
-                            // retry) and does NOT close the active text segment — a plan
-                            // refresh lands mid-reply and would otherwise shatter that
-                            // reply into a fresh bubble, the same reasoning as the
-                            // WorkflowProgress arm above.
-                            self.forward_to_websocket(&event);
-                            self.adapter.persist_plan(data, &self.turn_id).await;
-                        }
-                        _ => {
-                            self.forward_to_websocket(&event);
-                        }
+                    if let std::ops::ControlFlow::Break(outcome) =
+                        self.process_event(event, &mut state, &mut observer).await
+                    {
+                        break outcome;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    let elapsed_ms = now_ms() - started_at;
+                    let elapsed_ms = now_ms() - state.started_at;
                     warn!(
                         target: "aionui_feedback_diagnostics",
                         diagnostic_event = "feedback.runtime.turn_terminal",
@@ -730,12 +446,12 @@ impl StreamRelay {
                         msg_id = %self.msg_id,
                         event_type = "ChannelClosed",
                         elapsed_ms,
-                        text_len = full_text_buffer.len(),
+                        text_len = state.full_text_buffer.len(),
                         error_code = ?RelayTerminal::ChannelClosed.code(),
                         retryable = ?RelayTerminal::ChannelClosed.retryable(),
-                        saw_visible_output = attempt.saw_visible_output,
-                        saw_tool_or_side_effect = attempt.saw_tool_or_side_effect,
-                        persisted_assistant_output = !full_text_buffer.is_empty(),
+                        saw_visible_output = state.attempt.saw_visible_output,
+                        saw_tool_or_side_effect = state.attempt.saw_tool_or_side_effect,
+                        persisted_assistant_output = !state.full_text_buffer.is_empty(),
                         "feedback.runtime.turn_terminal"
                     );
 
@@ -743,8 +459,8 @@ impl StreamRelay {
                     if deleting {
                         debug!("Skipping channel-closed DB finalization because conversation is deleting");
                     } else {
-                        self.complete_active_thinking(&mut active_thinking).await;
-                        self.close_active_text_segment(&mut active_text, &mut text_segments, "finish")
+                        self.complete_active_thinking(&mut state.active_thinking).await;
+                        self.close_active_text_segment(&mut state.active_text, &mut state.text_segments, "finish")
                             .await;
                     }
                     // Channel closed without finish/error — still finalize
@@ -752,19 +468,18 @@ impl StreamRelay {
                         RelayOutcome {
                             system_responses: Vec::new(),
                             terminal: RelayTerminal::ChannelClosed,
-                            attempt: attempt.clone(),
+                            attempt: state.attempt.clone(),
                         }
                     } else {
                         self.finalize(
-                            &full_text_buffer,
-                            &text_segments,
+                            &state,
+                            None,
                             &AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData::default()),
                             RelayTerminal::ChannelClosed,
                         )
                         .await
                     };
-                    outcome.attempt = attempt.clone();
-                    if !full_text_buffer.is_empty() {
+                    if !state.full_text_buffer.is_empty() {
                         outcome.attempt.persisted_assistant_output = true;
                     }
                     if self.complete_turn && !deleting {
@@ -775,10 +490,487 @@ impl StreamRelay {
                     break outcome;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
+                    state.attempt.saw_tool_or_side_effect = true;
+                    state.segment_lagged = true;
                     warn!(lagged = n, "Stream relay lagged, some events dropped");
+                    loop {
+                        match rx.try_recv() {
+                            Ok(drained_event) => {
+                                if pending_send_error.is_some() && self.is_effective_terminal(&drained_event) {
+                                    pending_send_error = None;
+                                    debug!("Runtime terminal event won race with fallback send error");
+                                }
+                                if let std::ops::ControlFlow::Break(outcome) =
+                                    self.process_event(drained_event, &mut state, &mut observer).await
+                                {
+                                    return outcome;
+                                }
+                            }
+                            Err(TryRecvError::Lagged(more)) => {
+                                state.segment_lagged = true;
+                                warn!(
+                                    lagged = more,
+                                    "Stream relay lagged again while draining buffered events"
+                                );
+                            }
+                            Err(TryRecvError::Empty) => {
+                                if let Some(probe) = self.lag_terminal_probe.as_ref()
+                                    && let Some(recovered) = probe()
+                                    && self.is_effective_terminal(&recovered)
+                                {
+                                    let event_type = Self::event_kind(&recovered);
+                                    info!(
+                                        conversation_id = %self.conversation_id,
+                                        turn_id = %self.turn_id,
+                                        msg_id = %self.msg_id,
+                                        recovered_event = %event_type,
+                                        "Stream relay recovered terminal event dropped during broadcast lag"
+                                    );
+                                    pending_send_error = None;
+                                    if let std::ops::ControlFlow::Break(outcome) =
+                                        self.process_event(recovered, &mut state, &mut observer).await
+                                    {
+                                        return outcome;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(TryRecvError::Closed) => {
+                                if let Some(probe) = self.lag_terminal_probe.as_ref()
+                                    && let Some(recovered) = probe()
+                                    && self.is_effective_terminal(&recovered)
+                                {
+                                    let event_type = Self::event_kind(&recovered);
+                                    info!(
+                                        conversation_id = %self.conversation_id,
+                                        turn_id = %self.turn_id,
+                                        msg_id = %self.msg_id,
+                                        recovered_event = %event_type,
+                                        "Stream relay recovered terminal event on closed channel after lag"
+                                    );
+                                    pending_send_error = None;
+                                    if let std::ops::ControlFlow::Break(outcome) =
+                                        self.process_event(recovered, &mut state, &mut observer).await
+                                    {
+                                        return outcome;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    async fn process_event(
+        &mut self,
+        mut event: AgentStreamEvent,
+        state: &mut RelayRunState,
+        observer: &mut Option<&mut (dyn FnMut(&AgentStreamEvent) + Send)>,
+    ) -> std::ops::ControlFlow<RelayOutcome> {
+        if self.is_stale_runtime_event(&event) {
+            debug!(
+                conversation_id = %self.conversation_id,
+                turn_id = %self.turn_id,
+                msg_id = %self.msg_id,
+                min_runtime_stream_gen = self.min_runtime_stream_gen,
+                event_type = Self::event_kind(&event),
+                "Ignoring stale prior-turn runtime lifecycle event below min_runtime_stream_gen"
+            );
+            return std::ops::ControlFlow::Continue(());
+        }
+        if let Some(observer) = observer.as_mut() {
+            observer(&event);
+        }
+        let deleting = self.is_deleting();
+        if deleting && !matches!(event, AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)) {
+            debug!(
+                event_type = Self::event_kind(&event),
+                "Skipping non-terminal stream event because conversation is deleting"
+            );
+            return std::ops::ControlFlow::Continue(());
+        }
+
+        if !state.first_agent_event_logged {
+            state.first_agent_event_logged = true;
+            info!(
+                target: "aionui_feedback_diagnostics",
+                diagnostic_event = "feedback.runtime.turn_first_agent_event",
+                conversation_id = %self.conversation_id,
+                turn_id = %self.turn_id,
+                msg_id = %self.msg_id,
+                event_type = %Self::event_kind(&event),
+                elapsed_ms = now_ms().saturating_sub(state.started_at),
+                "feedback.runtime.turn_first_agent_event"
+            );
+        }
+
+        match &mut event {
+            AgentStreamEvent::SegmentBreak => {
+                // Intra-turn soft boundary (see AgentStreamEvent::SegmentBreak):
+                // close the current text/thinking segment so the next batch of
+                // text starts a fresh bubble, but do NOT terminate the relay and
+                // do NOT forward this event to the WebSocket.
+                self.complete_active_thinking(&mut state.active_thinking).await;
+                self.split_text_segment(state).await;
+            }
+            AgentStreamEvent::AcpDialectSignal(signal) => {
+                if signal.kind
+                    == aionui_ai_agent::protocol::events::AcpDialectSignalKind::AutoApprovedPermission
+                {
+                    state.attempt.saw_tool_or_side_effect = true;
+                }
+                // Internal-only turn/near-window signal (see
+                // AgentStreamEvent::AcpDialectSignal): consumed by the ACP
+                // empty-turn judgment and retry side-effect guard, never rendered.
+                // Explicitly dropped here so the catch-all below does not forward
+                // it to the WebSocket, and it is never persisted.
+            }
+            AgentStreamEvent::BackendTurnBound(backend_turn_id) => {
+                // Internal-only fork anchor (codex Turn.id): stamp it on the
+                // adapter so every message row persisted for this turn carries
+                // `messages.backend_turn_id` — the `thread/fork` lastTurnId
+                // lookup key. Never forwarded to the WS, never persisted as an
+                // event itself.
+                self.adapter.set_backend_turn_id(backend_turn_id.clone());
+            }
+            AgentStreamEvent::ContextCompacted(_) => {
+                // Internal-only compaction milestone: accumulate into turn
+                // summary for team context governance; never forwarded to the
+                // chat WebSocket stream and never persisted as a message.
+                state.attempt.compaction_count = state.attempt.compaction_count.saturating_add(1);
+            }
+            AgentStreamEvent::Thinking(data) => {
+                if data.status.as_deref() == Some("done") {
+                    self.complete_active_thinking(&mut state.active_thinking).await;
+                    return std::ops::ControlFlow::Continue(());
+                }
+
+                // POLICY — one place, every backend: a thinking chunk with no
+                // text carries nothing to render, so it must never open a
+                // segment. Letting it through mints a "thinking done · 0s" card
+                // that expands to nothing, and once that segment is persisted the
+                // user gets one such card per chunk on every reload.
+                //
+                // Backends manufacture empty thoughts from several INDEPENDENT
+                // places — claude's consolidated `thinking` block, the ACP
+                // `agent_thought_chunk` translate path, codex's `unwrap_or("")`
+                // delta, aionrs `emit_thinking` — so guarding them one by one is
+                // whack-a-mole. They all converge here.
+                //
+                // This also delivers the live/reload parity that
+                // `persist_thinking_segment` used to chase by STORING the empty
+                // row: both sides now agree, with no blank card on either.
+                if data.content.is_empty() && data.subject.is_none() {
+                    return std::ops::ControlFlow::Continue(());
+                }
+
+                self.split_text_segment(state).await;
+                if !state.first_visible_output_logged && !data.content.is_empty() {
+                    state.first_visible_output_logged = true;
+                    info!(
+                        target: "aionui_feedback_diagnostics",
+                        diagnostic_event = "feedback.runtime.turn_first_visible_output",
+                        conversation_id = %self.conversation_id,
+                        turn_id = %self.turn_id,
+                        msg_id = %self.msg_id,
+                        event_type = "Thinking",
+                        elapsed_ms = now_ms().saturating_sub(state.started_at),
+                        "feedback.runtime.turn_first_visible_output"
+                    );
+                }
+                if !data.content.is_empty() {
+                    state.attempt.saw_visible_output = true;
+                }
+
+                let segment = state.active_thinking.get_or_insert_with(|| ThinkingSegmentState {
+                    id: Self::mint_segment_msg_id(&mut state.used_primary_segment_msg_id, &self.msg_id),
+                    buffer: String::new(),
+                    started_at: now_ms(),
+                });
+                segment.buffer.push_str(&data.content);
+                self.forward_to_websocket_with_msg_id(&segment.id, &event, Some(segment.started_at));
+            }
+            AgentStreamEvent::Text(data) => {
+                self.complete_active_thinking(&mut state.active_thinking).await;
+                if !state.first_visible_output_logged && !data.content.is_empty() {
+                    state.first_visible_output_logged = true;
+                    info!(
+                        target: "aionui_feedback_diagnostics",
+                        diagnostic_event = "feedback.runtime.turn_first_visible_output",
+                        conversation_id = %self.conversation_id,
+                        turn_id = %self.turn_id,
+                        msg_id = %self.msg_id,
+                        event_type = "Text",
+                        elapsed_ms = now_ms().saturating_sub(state.started_at),
+                        "feedback.runtime.turn_first_visible_output"
+                    );
+                }
+                if !data.content.is_empty() {
+                    state.attempt.saw_visible_output = true;
+                }
+
+                let segment = state.active_text.get_or_insert_with(|| TextSegmentState {
+                    id: Self::mint_segment_msg_id(&mut state.used_primary_segment_msg_id, &self.msg_id),
+                    buffer: String::new(),
+                    created_at: now_ms(),
+                    record_created: false,
+                    flush_counter: 0,
+                });
+                segment.buffer.push_str(&data.content);
+                state.full_text_buffer.push_str(&data.content);
+                self.forward_to_websocket_with_msg_id(&segment.id, &event, Some(segment.created_at));
+                segment.flush_counter += 1;
+                if segment.flush_counter >= FLUSH_INTERVAL {
+                    self.adapter.flush_text_segment(segment).await;
+                    segment.flush_counter = 0;
+                }
+            }
+            AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_) => {
+                let elapsed_ms = now_ms() - state.started_at;
+                let event_type = if matches!(event, AgentStreamEvent::Finish(_)) {
+                    "Finish"
+                } else {
+                    "Error"
+                };
+                let terminal = Self::terminal_from_event(&event);
+                info!(
+                    target: "aionui_feedback_diagnostics",
+                    diagnostic_event = "feedback.runtime.turn_terminal",
+                    conversation_id = %self.conversation_id,
+                    turn_id = %self.turn_id,
+                    msg_id = %self.msg_id,
+                    event_type = %event_type,
+                    elapsed_ms,
+                    text_len = state.full_text_buffer.len(),
+                    error_code = ?terminal.code(),
+                    retryable = ?terminal.retryable(),
+                    saw_visible_output = state.attempt.saw_visible_output,
+                    saw_tool_or_side_effect = state.attempt.saw_tool_or_side_effect,
+                    persisted_assistant_output = !state.full_text_buffer.is_empty(),
+                    "feedback.runtime.turn_terminal"
+                );
+
+                let defer_clean_error = self.defer_clean_terminal_errors
+                    && matches!(
+                        terminal,
+                        RelayTerminal::Error {
+                            retryable: Some(true),
+                            ..
+                        }
+                    )
+                    && terminal.code() != Some(AgentErrorCode::UserLlmProviderModelNotFound)
+                    && state.attempt.safe_to_auto_replay();
+
+                if defer_clean_error {
+                    if let AgentStreamEvent::Error(data) = &event {
+                        state.attempt.terminal_error = Some(data.clone());
+                        state.attempt.terminal_error_deferred = true;
+                    }
+                    info!(
+                        event_type,
+                        elapsed_ms, "StreamRelay deferred clean terminal error for possible auto replay"
+                    );
+                    return std::ops::ControlFlow::Break(RelayOutcome {
+                        system_responses: Vec::new(),
+                        terminal,
+                        attempt: state.attempt.clone(),
+                    });
+                }
+
+                let final_segment = if deleting {
+                    debug!("Skipping terminal DB finalization because conversation is deleting");
+                    None
+                } else {
+                    self.complete_active_thinking(&mut state.active_thinking).await;
+                    self.close_active_text_segment(
+                        &mut state.active_text,
+                        &mut state.text_segments,
+                        if matches!(event, AgentStreamEvent::Error(_)) {
+                            "error"
+                        } else {
+                            "finish"
+                        },
+                    )
+                    .await
+                };
+                self.forward_to_websocket(&event);
+                if let AgentStreamEvent::Error(data) = &event {
+                    state.attempt.terminal_error = Some(data.clone());
+                }
+                let mut outcome = if deleting {
+                    RelayOutcome {
+                        system_responses: Vec::new(),
+                        terminal,
+                        attempt: state.attempt.clone(),
+                    }
+                } else {
+                    self.finalize(state, final_segment.as_ref(), &event, terminal)
+                        .await
+                };
+                if !state.full_text_buffer.is_empty() {
+                    outcome.attempt.persisted_assistant_output = true;
+                }
+                if self.complete_turn && !deleting {
+                    self.adapter
+                        .complete_conversation(&self.broadcaster, &self.turn_id, None)
+                        .await;
+                }
+                return std::ops::ControlFlow::Break(outcome);
+            }
+            AgentStreamEvent::ToolCall(data) => {
+                state.attempt.saw_tool_or_side_effect = true;
+                self.complete_active_thinking(&mut state.active_thinking).await;
+                self.split_text_segment(state).await;
+                self.adapter.persist_tool_call(data).await;
+                self.forward_to_websocket(&event);
+            }
+            AgentStreamEvent::AcpToolCall(data) => {
+                state.attempt.saw_tool_or_side_effect = true;
+                self.complete_active_thinking(&mut state.active_thinking).await;
+                self.split_text_segment(state).await;
+                self.adapter.persist_acp_tool_call(data).await;
+                self.forward_to_websocket(&event);
+            }
+            AgentStreamEvent::ToolGroup(entries) => {
+                state.attempt.saw_tool_or_side_effect = true;
+                self.complete_active_thinking(&mut state.active_thinking).await;
+                self.split_text_segment(state).await;
+                self.adapter.persist_tool_group(entries).await;
+                self.forward_to_websocket(&event);
+            }
+            AgentStreamEvent::WorkflowProgress(data) if data.settle_only => {
+                // Update-only settle for a card this pump never
+                // opened (post-resume terminal). Forward ONLY if the
+                // stored row existed — otherwise the frontend would
+                // append a junk nameless card for a workflow-internal
+                // ref that never had one.
+                if self.adapter.settle_tool_call_if_present(&mut data.card).await {
+                    self.forward_workflow_progress(data);
+                }
+            }
+            AgentStreamEvent::WorkflowProgress(data) => {
+                // A running workflow refreshes its progress roughly once a
+                // second, WHILE the assistant is still streaming its "workflow
+                // started" reply (claude runs with --include-partial-messages,
+                // so that reply arrives as deltas). Every other tool-ish arm
+                // above closes the active text segment first — doing that here
+                // would shatter that one reply into a fresh bubble per refresh.
+                //
+                // So this arm deliberately does NOT touch `active_text` /
+                // `active_thinking`. It projects the snapshot into the two
+                // frames the frontend already renders and persists them, and
+                // is otherwise invisible to the turn: no `saw_tool_or_side_effect`
+                // either, since a progress refresh is not the turn doing work.
+                self.adapter.persist_tool_call(&mut data.card).await;
+                if !data.agents.is_empty() {
+                    self.adapter.persist_tool_group(&mut data.agents).await;
+                }
+                self.forward_workflow_progress(data);
+            }
+            AgentStreamEvent::Tips(data) => {
+                // Only a Success tip blocks auto-replay: it can represent
+                // completed work product. Warning/Info tips are system
+                // diagnostics (e.g. codex rejecting a mode seed against a
+                // dead thread, ELECTRON-3Q0) — counting them as visible
+                // output made every such failed attempt "unsafe to
+                // replay", so the transparent dead-anchor recovery never
+                // fired on cron turns.
+                if matches!(data.tip_type, TipType::Success) {
+                    state.attempt.saw_visible_output = true;
+                }
+                if data.code.as_deref() == Some("ACP_EMPTY_TURN_NEEDS_AUTH") {
+                    state.attempt.needs_auth = true;
+                }
+                // A card that supersedes itself gets this turn's
+                // running totals before it goes anywhere, so the
+                // live frame and the persisted row agree.
+                let annotated = self.superseding_tips.annotate(data, now_ms());
+                if matches!(data.tip_type, TipType::Success | TipType::Warning | TipType::Info) {
+                    self.adapter.persist_tip(annotated.as_ref().unwrap_or(data)).await;
+                }
+                let forwarded = match &annotated {
+                    Some(data) => std::borrow::Cow::Owned(AgentStreamEvent::Tips(data.clone())),
+                    None => std::borrow::Cow::Borrowed(&event),
+                };
+                self.forward_to_websocket(&forwarded);
+            }
+            AgentStreamEvent::CronTrigger(_)
+            | AgentStreamEvent::Permission(_)
+            | AgentStreamEvent::AcpPermission(_)
+            // Ask rides the permission lane: a raised question is a
+            // side-effect (blocks auto-replay) and must reach the ws
+            // live for the card to pop mid-turn.
+            | AgentStreamEvent::Ask(_) => {
+                state.attempt.saw_tool_or_side_effect = true;
+                self.forward_to_websocket(&event);
+            }
+            AgentStreamEvent::MessageLifecycle(_) => {
+                // Internal-only correlation frame (mid-turn interjection
+                // Task 3): consumed by the BackgroundStreamWatcher between
+                // turns; inside a turn it is pure bookkeeping. Never
+                // forwarded to the WebSocket.
+            }
+            // Agent session titles. The BackgroundStreamWatcher is the
+            // between-turns consumer, but while it lends its receiver to
+            // an orphan-turn relay THIS relay is the only consumer — live
+            // 2026-08-19 (conv a7f2838a): claude's generate_session_title
+            // reply landed 0.6s after a CLI-initiated turn opened, the
+            // frame was dropped here, and the one-shot latch was already
+            // completed (no retry) — the placeholder name stuck forever.
+            // apply_agent_title is idempotent (same-title no-op) and
+            // name_source-guarded, so watcher+relay double-apply is safe.
+            AgentStreamEvent::AcpSessionInfo(payload) => {
+                if self
+                    .runtime_state
+                    .as_ref()
+                    .is_some_and(|rs| rs.is_context_resetting(&self.conversation_id))
+                {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                if let Some(title) = payload
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    && let Err(e) = crate::service::apply_agent_title(
+                        &self.repo,
+                        &self.broadcaster,
+                        &self.user_id,
+                        &self.conversation_id,
+                        title,
+                        "relay",
+                    )
+                    .await
+                {
+                    warn!(
+                        conversation_id = %self.conversation_id,
+                        error = %e,
+                        "agent session title apply failed (relay)"
+                    );
+                }
+                // The raw frame still reaches the frontend via message.stream.
+                self.forward_to_websocket(&event);
+            }
+            AgentStreamEvent::Plan(data) => {
+                // A plan is a side-channel SNAPSHOT, not turn work. It
+                // deliberately does NOT set `saw_tool_or_side_effect` (that
+                // would make an otherwise-replayable turn look unsafe to
+                // retry) and does NOT close the active text segment — a plan
+                // refresh lands mid-reply and would otherwise shatter that
+                // reply into a fresh bubble, the same reasoning as the
+                // WorkflowProgress arm above.
+                state.attempt.saw_visible_plan = true;
+                self.adapter.persist_plan(data, &self.turn_id).await;
+                self.forward_to_websocket(&event);
+            }
+            _ => {
+                self.forward_to_websocket(&event);
+            }
+        }
+        std::ops::ControlFlow::Continue(())
     }
 
     fn is_deleting(&self) -> bool {
@@ -822,6 +1014,7 @@ impl StreamRelay {
             AgentStreamEvent::WorkflowProgress(_) => "WorkflowProgress",
             AgentStreamEvent::AcpDialectSignal(_) => "AcpDialectSignal",
             AgentStreamEvent::MessageLifecycle(_) => "MessageLifecycle",
+            AgentStreamEvent::ContextCompacted(_) => "ContextCompacted",
         }
     }
 
@@ -848,11 +1041,11 @@ impl StreamRelay {
     /// Forward an agent event to connected WebSocket clients.
     #[tracing::instrument(skip_all)]
     fn forward_to_websocket(&self, event: &AgentStreamEvent) {
-        self.forward_to_websocket_with_msg_id(&self.msg_id, event);
+        self.forward_to_websocket_with_msg_id(&self.msg_id, event, None);
     }
 
     #[tracing::instrument(skip_all)]
-    fn forward_to_websocket_with_msg_id(&self, msg_id: &str, event: &AgentStreamEvent) {
+    fn forward_to_websocket_with_msg_id(&self, msg_id: &str, event: &AgentStreamEvent, segment_start: Option<i64>) {
         let mut event_data = match serde_json::to_value(event) {
             Ok(v) => v,
             Err(e) => {
@@ -864,6 +1057,9 @@ impl StreamRelay {
         // force every object key down the tree to snake_case so the
         // wire contract stays uniform.
         normalize_keys_to_snake_case(&mut event_data);
+        if let Some(start) = segment_start {
+            event_data["data"]["started_at"] = json!(start);
+        }
 
         let payload = json!({
             "conversation_id": self.conversation_id,
@@ -881,15 +1077,16 @@ impl StreamRelay {
     #[tracing::instrument(skip_all)]
     async fn finalize(
         &self,
-        text: &str,
-        text_segments: &[PersistedTextSegment],
+        state: &RelayRunState,
+        final_segment: Option<&TextSegmentState>,
         event: &AgentStreamEvent,
         terminal: RelayTerminal,
     ) -> RelayOutcome {
+        let text = state.full_text_buffer.as_str();
         let mut outcome = RelayOutcome {
             system_responses: Vec::new(),
             terminal,
-            attempt: TurnAttemptSummary::default(),
+            attempt: state.attempt.clone(),
         };
         let status = match event {
             AgentStreamEvent::Error(_) => "error",
@@ -902,12 +1099,29 @@ impl StreamRelay {
             let hidden = final_text.is_empty();
 
             let rewrite_segments = processed.message != text || hidden;
-            let overrides = self
+            let write = self
                 .adapter
-                .persist_final_text(text_segments, status, &final_text, hidden, rewrite_segments)
+                .persist_final_text(&state.text_segments, status, &final_text, hidden, rewrite_segments)
                 .await;
-            for override_event in overrides {
-                self.send_final_text_override(&override_event.msg_id, &override_event.text, override_event.hidden);
+            // Only the segment closed by this Finish is eligible. Earlier
+            // failed inserts still contributed to the middleware's input.
+            if outcome.terminal == RelayTerminal::Finish
+                && !state.segment_lagged
+                && processed.system_responses.is_empty()
+                && let Some(segment) = final_segment
+                && write.visible_id == Some(segment.id.as_str())
+                && !segment.buffer.trim().is_empty()
+                && (!rewrite_segments || segment.buffer == text)
+            {
+                let content = if rewrite_segments { &final_text } else { &segment.buffer };
+                outcome.attempt.final_article_ref = Some(FinalArticleRef {
+                    conversation_id: self.conversation_id.clone(),
+                    message_id: segment.id.clone(),
+                    content_sha256: FinalArticleRef::digest(content),
+                });
+            }
+            for override_event in write.overrides {
+                self.send_final_text_override(&override_event.segment, &override_event.text, override_event.hidden);
             }
 
             self.send_system_responses(&processed.system_responses);
@@ -924,9 +1138,30 @@ impl StreamRelay {
         let Some(segment) = active_thinking.take() else {
             return;
         };
-        let duration_ms = (now_ms() - segment.started_at).max(0);
-        self.send_thinking_done(&segment.id, duration_ms as u64);
-        self.adapter.persist_thinking_segment(segment, duration_ms as u64).await;
+        let completed_at = now_ms().max(segment.started_at);
+        let duration = completed_at - segment.started_at;
+        self.broadcast_stream_payload(json!({
+            "conversation_id": self.conversation_id,
+            "msg_id": segment.id,
+            "type": "thinking",
+            "data": {
+                "content": "",
+                "status": "done",
+                "subject": null,
+                "duration": duration,
+                "duration_ms": duration,
+                "started_at": segment.started_at,
+                "completed_at": completed_at,
+            },
+            "hidden": false,
+        }));
+        self.adapter.persist_thinking_segment(segment, completed_at).await;
+    }
+
+    async fn split_text_segment(&self, state: &mut RelayRunState) {
+        self.close_active_text_segment(&mut state.active_text, &mut state.text_segments, "finish")
+            .await;
+        state.segment_lagged = false;
     }
 
     #[tracing::instrument(skip_all)]
@@ -935,24 +1170,20 @@ impl StreamRelay {
         active_text: &mut Option<TextSegmentState>,
         text_segments: &mut Vec<PersistedTextSegment>,
         status: &str,
-    ) {
-        let Some(text_segment) = active_text.take() else {
-            return;
-        };
-        if let Some(segment) = self.adapter.finalize_text_segment(text_segment, status).await {
-            text_segments.push(segment);
-        }
-    }
-
-    /// Send a `thinking` event with `status: "done"` to close the thinking UI.
-    fn send_thinking_done(&self, msg_id: &str, duration: u64) {
-        let thinking_done = AgentStreamEvent::Thinking(ThinkingEventData {
-            content: String::new(),
-            subject: None,
-            duration: Some(duration),
-            status: Some("done".into()),
-        });
-        self.forward_to_websocket_with_msg_id(msg_id, &thinking_done);
+    ) -> Option<TextSegmentState> {
+        let text_segment = active_text.take()?;
+        let segment = self.adapter.finalize_text_segment(&text_segment, status).await?;
+        // An empty delta closes this segment without appending its text twice.
+        self.broadcast_stream_payload(json!({
+            "conversation_id": self.conversation_id,
+            "msg_id": segment.id,
+            "type": "content",
+            "data": segment.content(""),
+            "status": status,
+            "hidden": false,
+        }));
+        text_segments.push(segment);
+        Some(text_segment)
     }
 
     async fn process_final_text(&self, text: &str) -> MiddlewareResult {
@@ -967,13 +1198,13 @@ impl StreamRelay {
         middleware.process(text, &self.user_id, &self.conversation_id).await
     }
 
-    fn send_final_text_override(&self, msg_id: &str, text: &str, hidden: bool) {
+    fn send_final_text_override(&self, segment: &PersistedTextSegment, text: &str, hidden: bool) {
         self.broadcast_stream_payload(json!({
             "conversation_id": self.conversation_id,
-            "msg_id": msg_id,
+            "msg_id": segment.id,
             "turn_id": self.turn_id,
             "type": "content",
-            "data": { "content": text },
+            "data": segment.content(text),
             "hidden": hidden,
             "replace": true,
         }));
@@ -1032,7 +1263,10 @@ impl StreamRelay {
     }
 
     fn broadcast_stream_payload(&self, mut payload: serde_json::Value) {
+        let created_at =
+            crate::stream_persistence::frame_created_at(payload["type"].as_str().unwrap_or_default(), &payload["data"]);
         if let Some(obj) = payload.as_object_mut() {
+            obj.entry("created_at").or_insert(json!(created_at));
             obj.entry("user_id")
                 .or_insert_with(|| serde_json::Value::String(self.user_id.clone()));
             obj.entry("turn_id")
@@ -1211,6 +1445,163 @@ mod tests {
 
         let content: serde_json::Value = serde_json::from_str(&msg.content).unwrap();
         assert_eq!(content["content"], "Hello World");
+        let article = outcome.attempt.final_article_ref.expect("persisted final answer");
+        assert_eq!(article.conversation_id, msg.conversation_id);
+        assert_eq!(article.message_id, msg.id);
+        assert_eq!(
+            article.content_sha256,
+            "a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e"
+        );
+    }
+
+    fn article_text(text: &str) -> AgentStreamEvent {
+        AgentStreamEvent::Text(TextEventData { content: text.into() })
+    }
+
+    async fn finish_article(capacity: usize, events: Vec<AgentStreamEvent>) -> RelayOutcome {
+        let (tx, rx) = broadcast::channel(capacity);
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        StreamRelay::new(
+            "conv".into(),
+            "msg".into(),
+            "turn".into(),
+            "user".into(),
+            Arc::new(RecordingRepo::new()),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(32)),
+        )
+        .with_skill_resolver(Arc::new(RecordingSkillResolverForRelay::default()))
+        .with_allowed_skill_names(vec!["cron".into()])
+        .consume(rx)
+        .await
+    }
+
+    #[tokio::test]
+    async fn article_lag_is_scoped_to_the_final_segment() {
+        let partial = finish_article(2, vec![article_text("lost"), article_text("tail")]).await;
+        assert!(partial.attempt.saw_tool_or_side_effect);
+        assert!(partial.attempt.final_article_ref.is_none());
+
+        let answer = "  原文 λ < 1\n";
+        let thinking = AgentStreamEvent::Thinking(ThinkingEventData {
+            content: "research".into(),
+            subject: None,
+            duration: None,
+            status: Some("thinking".into()),
+        });
+        let complete = finish_article(
+            4,
+            vec![
+                article_text("lost"),
+                article_text("research"),
+                thinking,
+                article_text(answer),
+            ],
+        )
+        .await;
+        assert!(complete.attempt.saw_tool_or_side_effect);
+        let article = complete.attempt.final_article_ref.unwrap();
+        assert!(article.matches_content(answer));
+        assert!(!article.matches_content(answer.trim()));
+    }
+
+    #[tokio::test]
+    async fn article_requires_visible_text_at_finish() {
+        for events in [
+            vec![],
+            vec![article_text("  ")],
+            vec![article_text("<think>private</think>")],
+            vec![article_text("research"), AgentStreamEvent::SegmentBreak],
+            vec![
+                article_text("research"),
+                AgentStreamEvent::SegmentBreak,
+                article_text("  "),
+            ],
+        ] {
+            assert!(finish_article(8, events).await.attempt.final_article_ref.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn article_never_falls_back_when_final_insert_fails() {
+        let repo = Arc::new(RecordingRepo::new());
+        let relay = StreamRelay::new(
+            "conv".into(),
+            "msg".into(),
+            "turn".into(),
+            "user".into(),
+            repo.clone(),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(32)),
+        );
+        let (tx, rx) = broadcast::channel(8);
+        tx.send(article_text("research")).unwrap();
+        tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+        tx.send(article_text("answer")).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        let (_send, errors) = oneshot::channel();
+        let outcome = relay
+            .consume_with_observer(rx, errors, &mut |event| {
+                if matches!(event, AgentStreamEvent::Finish(_)) {
+                    repo.set_foreign_key_failure(true);
+                }
+            })
+            .await;
+        assert_eq!(repo.take_inserts().len(), 1);
+        assert_eq!(repo.take_updates()[0].0, "msg");
+        assert!(outcome.attempt.final_article_ref.is_none());
+    }
+
+    #[tokio::test]
+    async fn article_requires_a_confirmed_status_or_rewrite_update() {
+        for text in ["answer", "<think>private</think>answer"] {
+            let repo = Arc::new(RecordingRepo {
+                reject_updates: true,
+                ..RecordingRepo::new()
+            });
+            let relay = StreamRelay::new(
+                "conv".into(),
+                "msg".into(),
+                "turn".into(),
+                "user".into(),
+                repo.clone(),
+                Arc::new(aionui_realtime::BroadcastEventBus::new(32)),
+            );
+            let (tx, rx) = broadcast::channel(8);
+            tx.send(article_text(text)).unwrap();
+            tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+            let outcome = relay.consume(rx).await;
+            assert_eq!(repo.take_inserts().len(), 1);
+            assert!(outcome.attempt.final_article_ref.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn article_accepts_only_a_single_segment_rewrite() {
+        let text = article_text("<think>private</think> Hello World ");
+        let single = finish_article(8, vec![text.clone()]).await;
+        assert!(single.attempt.final_article_ref.unwrap().matches_content("Hello World"));
+        let multi = finish_article(8, vec![article_text("research"), AgentStreamEvent::SegmentBreak, text]).await;
+        assert!(multi.attempt.final_article_ref.is_none());
+    }
+
+    #[tokio::test]
+    async fn article_cannot_escape_at_the_skill_continuation_limit() {
+        use crate::runtime_state::RuntimeLifecycleState;
+        use crate::service::MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN as LIMIT;
+        use crate::turn_continuation_policy::{ContinuationDecision, ContinuationStopReason, TurnContinuationPolicy};
+        let outcome = finish_article(8, vec![article_text("draft [LOAD_SKILL: cron]")]).await;
+        assert_eq!(outcome.system_responses.len(), 1);
+        assert_eq!(
+            TurnContinuationPolicy::new(LIMIT).decide("conv", LIMIT, &outcome, RuntimeLifecycleState::Active),
+            ContinuationDecision::Stop(ContinuationStopReason::LimitReached)
+        );
+        assert!(outcome.attempt.final_article_ref.is_none());
+        let mut summary = finish_article(8, vec![article_text("older")]).await.attempt;
+        assert!(summary.final_article_ref.is_some());
+        summary.merge(&outcome.attempt);
+        assert!(summary.final_article_ref.is_none());
     }
 
     fn agent_title_test_row(name: &str, name_source: Option<&str>) -> aionui_db::models::ConversationRow {
@@ -1532,6 +1923,8 @@ mod tests {
         fn progress_event() -> AgentStreamEvent {
             AgentStreamEvent::WorkflowProgress(WorkflowProgressData {
                 card: ToolCallEventData {
+                    started_at: None,
+                    completed_at: None,
                     call_id: "toolu_wf".into(),
                     name: "Workflow".into(),
                     args: serde_json::json!({"script": "phase('Run')"}),
@@ -1542,6 +1935,8 @@ mod tests {
                     parent_call_id: None,
                 },
                 agents: vec![ToolGroupEntry {
+                    started_at: None,
+                    completed_at: None,
                     call_id: "1".into(),
                     name: "run:A".into(),
                     status: ToolGroupStatus::Executing,
@@ -1585,6 +1980,8 @@ mod tests {
         // Control: a plain ToolCall DOES split the reply. Without this, the
         // assertion above could pass simply because nothing ever splits.
         let (control_inserts, _) = run_with(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "toolu_other".into(),
             name: "Bash".into(),
             args: serde_json::Value::Null,
@@ -1668,6 +2065,8 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -1682,11 +2081,15 @@ mod tests {
             .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
 
-        relay.consume(rx).await;
+        let outcome = relay.consume(rx).await;
 
         let inserts = repo.take_inserts();
         let text_msgs: Vec<_> = inserts.iter().filter(|msg| msg.r#type == "text").collect();
         assert_eq!(text_msgs.len(), 2, "text should split across tool boundaries");
+        let article = outcome.attempt.final_article_ref.unwrap();
+        assert_eq!(article.message_id, text_msgs[1].id);
+        assert!(article.matches_content("Beta"));
+        assert!(!article.matches_content("AlphaBeta"));
         assert_eq!(text_msgs[0].id, "asst-1");
         assert_ne!(text_msgs[0].id, text_msgs[1].id);
 
@@ -1696,9 +2099,11 @@ mod tests {
                 text_event_msg_ids.push(evt.data["msg_id"].as_str().unwrap_or_default().to_owned());
             }
         }
-        assert_eq!(text_event_msg_ids.len(), 2);
+        assert_eq!(text_event_msg_ids.len(), 4);
         assert_eq!(text_event_msg_ids[0], "asst-1");
-        assert_ne!(text_event_msg_ids[0], text_event_msg_ids[1]);
+        assert_eq!(text_event_msg_ids[0], text_event_msg_ids[1]);
+        assert_ne!(text_event_msg_ids[0], text_event_msg_ids[2]);
+        assert_eq!(text_event_msg_ids[2], text_event_msg_ids[3]);
     }
 
     // A SegmentBreak (emitted by the direct-CLI pump when it suppresses a
@@ -1762,9 +2167,11 @@ mod tests {
             !saw_segment_break_frame,
             "SegmentBreak must never be forwarded to the WS"
         );
-        assert_eq!(text_event_msg_ids.len(), 2);
+        assert_eq!(text_event_msg_ids.len(), 4);
         assert_eq!(text_event_msg_ids[0], "asst-1");
-        assert_ne!(text_event_msg_ids[0], text_event_msg_ids[1]);
+        assert_eq!(text_event_msg_ids[0], text_event_msg_ids[1]);
+        assert_ne!(text_event_msg_ids[0], text_event_msg_ids[2]);
+        assert_eq!(text_event_msg_ids[2], text_event_msg_ids[3]);
     }
 
     #[tokio::test]
@@ -1871,6 +2278,7 @@ mod tests {
         .with_defer_clean_terminal_errors(true);
 
         tx.send(AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -1879,6 +2287,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         }))
         .unwrap();
         drop(tx);
@@ -1926,6 +2335,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -1934,6 +2344,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         }))
         .unwrap();
         drop(tx);
@@ -1942,6 +2353,7 @@ mod tests {
 
         assert!(outcome.attempt.saw_visible_output);
         assert!(!outcome.attempt.safe_to_auto_replay());
+        assert!(outcome.attempt.final_article_ref.is_none());
         let mut saw_error = false;
         while let Ok(event) = ws_rx.try_recv() {
             saw_error |= event.data["type"] == "error";
@@ -1981,6 +2393,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "codex rejected the turn request: thread not found: 0199-dead".into(),
             code: Some(AgentErrorCode::UserAgentSessionNotFound),
             ownership: None,
@@ -1989,6 +2402,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         }))
         .unwrap();
         drop(tx);
@@ -2025,6 +2439,8 @@ mod tests {
         .with_defer_clean_terminal_errors(true);
 
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "call-1".into(),
             name: "write_file".into(),
             args: serde_json::json!({}),
@@ -2036,6 +2452,7 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
             message: "temporary provider failure".into(),
             code: Some(AgentErrorCode::UnknownUpstreamError),
             ownership: None,
@@ -2044,6 +2461,7 @@ mod tests {
             retryable: Some(true),
             feedback_recommended: None,
             resolution: None,
+            ..Default::default()
         }))
         .unwrap();
         drop(tx);
@@ -2286,6 +2704,8 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -2353,6 +2773,8 @@ mod tests {
         }))
         .unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "tc-001".into(),
             name: "read_file".into(),
             args: json!({"path": "a.ts"}),
@@ -2448,7 +2870,8 @@ mod tests {
         }
 
         assert_eq!(thinking_done_ids, vec!["asst-1".to_string()]);
-        assert_eq!(text_msg_ids.len(), 1);
+        assert_eq!(text_msg_ids.len(), 2);
+        assert_eq!(text_msg_ids[0], text_msg_ids[1]);
         assert_ne!(text_msg_ids[0], "asst-1");
     }
 
@@ -2479,6 +2902,7 @@ mod tests {
         let outcome = relay.consume(rx).await;
         assert!(outcome.system_responses.is_empty());
         assert_eq!(outcome.terminal, RelayTerminal::ChannelClosed);
+        assert!(outcome.attempt.final_article_ref.is_none());
 
         // Should still persist the partial text
         let inserts = repo.take_inserts();
@@ -2619,6 +3043,8 @@ mod tests {
 
         // First event: Running with input but no output
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "tc-001".into(),
             name: "image_gen".into(),
             args: json!({"prompt": "a cat"}),
@@ -2631,6 +3057,8 @@ mod tests {
         .unwrap();
         // Second event: Completed with output but no input
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "tc-001".into(),
             name: "image_gen".into(),
             args: json!({"prompt": "a cat"}),
@@ -2695,6 +3123,8 @@ mod tests {
         tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
             session_id: "sess-1".into(),
             update: AcpToolCallUpdateData {
+                started_at: None,
+                completed_at: None,
                 session_update: AcpToolCallSessionUpdateKind::ToolCall,
                 tool_call_id: "atc-001".into(),
                 status: Some(AcpToolCallStatus::InProgress),
@@ -2712,6 +3142,8 @@ mod tests {
         tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
             session_id: "sess-1".into(),
             update: AcpToolCallUpdateData {
+                started_at: None,
+                completed_at: None,
                 session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
                 tool_call_id: "atc-001".into(),
                 status: Some(AcpToolCallStatus::Completed),
@@ -2791,6 +3223,8 @@ mod tests {
         tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
             session_id: "sess-1".into(),
             update: AcpToolCallUpdateData {
+                started_at: None,
+                completed_at: None,
                 session_update: AcpToolCallSessionUpdateKind::ToolCall,
                 tool_call_id: "ig_test_image".into(),
                 status: Some(AcpToolCallStatus::InProgress),
@@ -2808,6 +3242,8 @@ mod tests {
         tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
             session_id: "sess-1".into(),
             update: AcpToolCallUpdateData {
+                started_at: None,
+                completed_at: None,
                 session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
                 tool_call_id: "ig_test_image".into(),
                 status: Some(AcpToolCallStatus::Completed),
@@ -2874,12 +3310,16 @@ mod tests {
 
         tx.send(AgentStreamEvent::ToolGroup(vec![
             ToolGroupEntry {
+                started_at: None,
+                completed_at: None,
                 call_id: "tg-001".into(),
                 name: "search".into(),
                 status: ToolGroupStatus::Success,
                 description: Some("Web search".into()),
             },
             ToolGroupEntry {
+                started_at: None,
+                completed_at: None,
                 call_id: "tg-002".into(),
                 name: "read_file".into(),
                 status: ToolGroupStatus::Success,
@@ -2997,14 +3437,18 @@ mod tests {
 
         let outcome = relay
             .finalize(
-                "partial answer",
-                &[],
+                &RelayRunState {
+                    full_text_buffer: "partial answer".into(),
+                    ..Default::default()
+                },
+                None,
                 &AgentStreamEvent::Finish(FinishEventData::default()),
                 RelayTerminal::Finish,
             )
             .await;
 
         assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        assert!(outcome.attempt.final_article_ref.is_none());
         assert!(
             repo.take_inserts().is_empty(),
             "failed fallback writes must not be recorded as persisted messages"
@@ -3039,6 +3483,359 @@ mod tests {
         );
     }
 
+    /// Ticket 24 guard 6: When a `StreamRelay` subscriber lags behind a burst on the
+    /// broadcast channel and misses `AgentStreamEvent::Finish`, draining the surviving
+    /// ring frames and consulting `with_lag_terminal_probe` must recover `RelayTerminal::Finish`
+    /// instead of leaving `consume()` blocked forever on an open sender.
+    #[tokio::test]
+    async fn stream_relay_recovers_finish_when_receiver_lags_past_terminal() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let sticky_finish = AgentStreamEvent::Finish(aionui_ai_agent::protocol::events::FinishEventData {
+            session_id: Some("sid-lag".into()),
+            ..Default::default()
+        });
+        let probe_event = sticky_finish.clone();
+        let relay = StreamRelay::new(
+            "conv-lag".into(),
+            "msg-lag".into(),
+            "turn-lag".into(),
+            "user-1".into(),
+            repo,
+            bus,
+        )
+        .with_lag_terminal_probe(Arc::new(move || Some(probe_event.clone())));
+
+        let (tx, rx) = broadcast::channel(4);
+        let _ = tx.send(AgentStreamEvent::Start(
+            aionui_ai_agent::protocol::events::StartEventData {
+                session_id: Some("sid-lag".into()),
+                ..Default::default()
+            },
+        ));
+        let _ = tx.send(AgentStreamEvent::Text(
+            aionui_ai_agent::protocol::events::TextEventData {
+                content: "early".into(),
+            },
+        ));
+        let _ = tx.send(sticky_finish);
+        for idx in 0..6 {
+            let _ = tx.send(AgentStreamEvent::AcpSessionInfo(json!({ "seq": idx })));
+        }
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(300), relay.consume(rx))
+            .await
+            .expect("StreamRelay must recover dropped Finish via lag_terminal_probe instead of hanging");
+        assert_eq!(outcome.terminal, RelayTerminal::Finish);
+        drop(tx);
+    }
+
+    /// Ticket 05 guard: When `AgentStreamEvent::Error` falls off the broadcast ring
+    /// during lag, `StreamRelay` drains surviving frames first and recovers
+    /// `RelayTerminal::Error` via `lag_terminal_probe` with full error details intact.
+    #[tokio::test]
+    async fn stream_relay_recovers_error_when_receiver_lags_past_terminal() {
+        let repo = Arc::new(RecordingRepo::new());
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let sticky_error = AgentStreamEvent::Error(ErrorEventData {
+            antigravity_attempt: None,
+            message: "swarm worker transport crashed".into(),
+            code: Some(AgentErrorCode::UnknownUpstreamError),
+            ownership: None,
+            detail: None,
+            workspace_path: None,
+            retryable: Some(false),
+            feedback_recommended: None,
+            resolution: None,
+            ..Default::default()
+        });
+        let probe_event = sticky_error.clone();
+        let relay = StreamRelay::new(
+            "conv-lag-err".into(),
+            "msg-lag-err".into(),
+            "turn-lag-err".into(),
+            "user-1".into(),
+            repo.clone(),
+            bus,
+        )
+        .with_lag_terminal_probe(Arc::new(move || Some(probe_event.clone())));
+
+        let (tx, rx) = broadcast::channel(4);
+        let _ = tx.send(AgentStreamEvent::Start(
+            aionui_ai_agent::protocol::events::StartEventData {
+                session_id: Some("sid-lag-err".into()),
+                ..Default::default()
+            },
+        ));
+        let _ = tx.send(sticky_error);
+        // Push 2 surviving text frames + 2 info frames so `sticky_error` is evicted,
+        // while the surviving text frames MUST still be drained & persisted before Error finalizes!
+        let _ = tx.send(AgentStreamEvent::Text(
+            aionui_ai_agent::protocol::events::TextEventData {
+                content: "surviving-1 ".into(),
+            },
+        ));
+        let _ = tx.send(AgentStreamEvent::Text(
+            aionui_ai_agent::protocol::events::TextEventData {
+                content: "surviving-2".into(),
+            },
+        ));
+        let _ = tx.send(AgentStreamEvent::AcpSessionInfo(json!({ "seq": 1 })));
+        let _ = tx.send(AgentStreamEvent::AcpSessionInfo(json!({ "seq": 2 })));
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_millis(300), relay.consume(rx))
+            .await
+            .expect("StreamRelay must recover dropped Error via lag_terminal_probe");
+        assert_eq!(
+            outcome.terminal,
+            RelayTerminal::Error {
+                code: Some(AgentErrorCode::UnknownUpstreamError),
+                retryable: Some(false),
+            }
+        );
+        assert_eq!(
+            outcome.attempt.terminal_error.as_ref().map(|e| e.message.as_str()),
+            Some("swarm worker transport crashed")
+        );
+        assert!(
+            outcome.attempt.persisted_assistant_output,
+            "surviving buffered text frames must be drained before recovered Error finalizes"
+        );
+        drop(tx);
+    }
+
+    /// Ticket 05 guard: End-to-end `AgentInstance::Session` (`SessionAgentTask`) ->
+    /// `subscribe_with_lag_probe()` -> `StreamRelay::with_lag_terminal_probe(...)`
+    /// proving BOTH:
+    /// 1) Cross-turn `baseline_seq` isolation: Turn 1's `Finish` is NEVER replayed when
+    ///    Turn 2 overflows the `4_096`-slot broadcast channel mid-flight; Turn 2 stays
+    ///    open until Turn 2's own `TurnResult` arrives.
+    /// 2) Real `4_096`-slot ring overflow past `Finish`: Turn 3 recovers its dropped
+    ///    `Finish` through the live `SessionAgentTask` probe.
+    #[tokio::test]
+    async fn stream_relay_session_task_probe_isolates_baseline_seq_and_recovers_end_to_end() {
+        struct BurstBackend {
+            tx: broadcast::Sender<aionui_session::SessionEnvelope>,
+        }
+        #[async_trait::async_trait]
+        impl aionui_session::SessionBackend for BurstBackend {
+            async fn dispatch(
+                &self,
+                _cmd: aionui_session::Command,
+            ) -> Result<aionui_session::CommandReceipt, aionui_session::BackendError> {
+                Ok(aionui_session::CommandReceipt {
+                    accepted: true,
+                    admission: aionui_session::Admission::Started,
+                    turn_gen: 1,
+                })
+            }
+            fn events(&self) -> futures_util::stream::BoxStream<'static, aionui_session::SessionEnvelope> {
+                use futures_util::StreamExt as _;
+                let rx = self.tx.subscribe();
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    loop {
+                        match rx.recv().await {
+                            Ok(env) => return Some((env, rx)),
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                })
+                .boxed()
+            }
+            fn capabilities(&self) -> aionui_session::Capabilities {
+                aionui_session::Capabilities::default()
+            }
+        }
+
+        let (backend_tx, _) = broadcast::channel(8_192);
+        let backend: Arc<dyn aionui_session::SessionBackend> = Arc::new(BurstBackend { tx: backend_tx.clone() });
+        let session_task = aionui_ai_agent::session_agent::SessionAgentTask::new_with_preload_and_origin(
+            aionui_common::AgentType::Codex,
+            "conv-e2e-lag".into(),
+            "user-1".into(),
+            "/w".into(),
+            backend,
+            None,
+            &aionui_api_types::AgentHandshake::default(),
+            None,
+            None,
+            aionui_ai_agent::session_agent::SessionAnchorOrigin::Fresh,
+        );
+        let agent = aionui_ai_agent::AgentInstance::Session(Arc::clone(&session_task));
+
+        // 1. Settle Turn 1 so `SessionRuntime.last_terminal` holds `(1, Finish)`.
+        let (rx1, probe1) = agent.subscribe_with_lag_probe();
+        let mut relay1 = StreamRelay::new(
+            "conv-e2e-lag".into(),
+            "msg-1".into(),
+            "turn-1".into(),
+            "user-1".into(),
+            Arc::new(RecordingRepo::new()),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(64)),
+        );
+        if let Some(probe) = probe1 {
+            relay1 = relay1.with_lag_terminal_probe(probe);
+        }
+        let _ = backend_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-e2e-lag".into(),
+            turn_gen: 1,
+            event: aionui_session::SessionEvent::MessageDelta {
+                item_id: "m1".into(),
+                text: "turn-1".into(),
+            },
+        });
+        let _ = backend_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-e2e-lag".into(),
+            turn_gen: 1,
+            event: aionui_session::SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 1,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let outcome1 = tokio::time::timeout(std::time::Duration::from_secs(1), relay1.consume(rx1))
+            .await
+            .expect("turn 1 must finish");
+        assert_eq!(outcome1.terminal, RelayTerminal::Finish);
+
+        // 2. Turn 2 subscribes AFTER Turn 1 settled (`baseline_seq == 1`), then lags
+        //    mid-turn across > 4,096 frames BEFORE Turn 2 emits `TurnResult`.
+        let (rx2, probe2) = agent.subscribe_with_lag_probe();
+        let mut fast_rx = agent.subscribe();
+        let mut relay2 = StreamRelay::new(
+            "conv-e2e-lag".into(),
+            "msg-2".into(),
+            "turn-2".into(),
+            "user-1".into(),
+            Arc::new(RecordingRepo::new()),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(64)),
+        );
+        if let Some(probe) = probe2 {
+            relay2 = relay2.with_lag_terminal_probe(probe);
+        }
+        for idx in 0..4_500 {
+            let _ = backend_tx.send(aionui_session::SessionEnvelope {
+                session_id: "conv-e2e-lag".into(),
+                turn_gen: 2,
+                event: aionui_session::SessionEvent::MessageDelta {
+                    item_id: "m2".into(),
+                    text: format!("mid2-{idx} "),
+                },
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match fast_rx.recv().await {
+                    Ok(AgentStreamEvent::Text(ref t)) if t.content == "mid2-4499 " => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("stream closed unexpectedly"),
+                }
+            }
+        })
+        .await
+        .expect("pump must publish all 4,500 mid-turn frames");
+
+        let mut relay2_task = tokio::spawn(relay2.consume(rx2));
+        let premature = tokio::time::timeout(std::time::Duration::from_millis(120), &mut relay2_task).await;
+        assert!(
+            premature.is_err(),
+            "Turn 2 relay must NOT prematurely finish by replaying Turn 1's Finish on mid-turn lag"
+        );
+
+        // Now settle Turn 2 -> relay2 finishes cleanly.
+        let _ = backend_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-e2e-lag".into(),
+            turn_gen: 2,
+            event: aionui_session::SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 2,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        let outcome2 = tokio::time::timeout(std::time::Duration::from_secs(1), relay2_task)
+            .await
+            .expect("turn 2 must finish once real TurnResult arrives")
+            .expect("relay2 join");
+        assert_eq!(outcome2.terminal, RelayTerminal::Finish);
+
+        // 3. Turn 3 lags PAST its own `Finish` across the 4,096-slot `SessionRuntime.tx`
+        //    ring -> recovers `RelayTerminal::Finish` end-to-end via `subscribe_with_lag_probe`.
+        let (rx3, probe3) = agent.subscribe_with_lag_probe();
+        let mut relay3 = StreamRelay::new(
+            "conv-e2e-lag".into(),
+            "msg-3".into(),
+            "turn-3".into(),
+            "user-1".into(),
+            Arc::new(RecordingRepo::new()),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(64)),
+        );
+        if let Some(probe) = probe3 {
+            relay3 = relay3.with_lag_terminal_probe(probe);
+        }
+        let _ = backend_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-e2e-lag".into(),
+            turn_gen: 3,
+            event: aionui_session::SessionEvent::MessageDelta {
+                item_id: "m3".into(),
+                text: "turn-3".into(),
+            },
+        });
+        let _ = backend_tx.send(aionui_session::SessionEnvelope {
+            session_id: "conv-e2e-lag".into(),
+            turn_gen: 3,
+            event: aionui_session::SessionEvent::TurnResult {
+                is_error: false,
+                api_error_status: None,
+                result_text: String::new(),
+                epoch: 3,
+                outcome: aionui_session::TurnOutcome::default(),
+            },
+        });
+        // Push 4,500 out-of-turn CatalogUpdated frames (each emits AvailableCommands on runtime.tx)
+        // to evict Turn 3's Finish from the 4,096-slot SessionRuntime ring!
+        for idx in 0..4_500 {
+            let _ = backend_tx.send(aionui_session::SessionEnvelope {
+                session_id: "conv-e2e-lag".into(),
+                turn_gen: 3,
+                event: aionui_session::SessionEvent::CatalogUpdated {
+                    models: vec![],
+                    modes: vec![],
+                    slash_commands: vec![aionui_session::SlashCommandInfo {
+                        name: format!("cmd-{idx}"),
+                        description: None,
+                    }],
+                },
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match fast_rx.recv().await {
+                    Ok(AgentStreamEvent::AvailableCommands(ref d))
+                        if d.commands.first().is_some_and(|c| c.name == "cmd-4499") =>
+                    {
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("stream closed unexpectedly"),
+                }
+            }
+        })
+        .await
+        .expect("pump must publish all 4,500 post-terminal frames");
+
+        let outcome3 = tokio::time::timeout(std::time::Duration::from_millis(500), relay3.consume(rx3))
+            .await
+            .expect("Turn 3 relay must recover dropped Finish via SessionAgentTask lag probe");
+        assert_eq!(outcome3.terminal, RelayTerminal::Finish);
+
+        session_task.kill_and_wait(None).await;
+    }
+
     // ── Helpers ──────────────────────────────────────────────────
 
     /// Recording repo that captures insert/update calls for assertions.
@@ -3051,6 +3848,7 @@ mod tests {
         conversation_updates: Mutex<Vec<(String, aionui_db::ConversationRowUpdate)>>,
         not_found: AtomicBool,
         foreign_key_failure: AtomicBool,
+        reject_updates: bool,
     }
 
     impl RecordingRepo {
@@ -3062,6 +3860,7 @@ mod tests {
                 conversation_updates: Mutex::new(vec![]),
                 not_found: AtomicBool::new(false),
                 foreign_key_failure: AtomicBool::new(false),
+                reject_updates: false,
             }
         }
 
@@ -3268,7 +4067,7 @@ mod tests {
             id: &str,
             updates: &aionui_db::MessageRowUpdate,
         ) -> Result<(), DbError> {
-            if self.not_found.load(Ordering::Acquire) {
+            if self.reject_updates || self.not_found.load(Ordering::Acquire) {
                 return Err(DbError::NotFound(format!("Message '{id}' not found")));
             }
             self.updates.lock().unwrap().push((id.to_owned(), updates.clone()));

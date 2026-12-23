@@ -1,6 +1,9 @@
 use std::fmt;
 
-use aionui_api_types::{TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability, TeamResponse};
+use aionui_api_types::{
+    AutoResetBlockReason, TeamAgentResponse, TeamContextResetAvailability, TeamContextResetCapability,
+    TeamContextWarningLevel, TeamResponse,
+};
 use aionui_common::TimestampMs;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +85,107 @@ impl TeammateStatus {
 }
 
 // ---------------------------------------------------------------------------
+// ContextGovernanceState
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRulesDelivery {
+    pub sha256: String,
+    pub requested_at_ms: i64,
+}
+
+/// Persisted per-agent context governance state stored inside `teams.agents`
+/// JSON (zero SQLx migrations; omitted when default for downgrade safety).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextGovernanceState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_auto_idle_reset: Option<aionui_api_types::LeaderAutoIdleResetReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rules_delivery: Option<PendingRulesDelivery>,
+    #[serde(default)]
+    pub awaiting_context_reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_module_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_module_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_at_ms: Option<i64>,
+    #[serde(default)]
+    pub context_reset_epoch: u64,
+    #[serde(default)]
+    pub compaction_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yellow_reminded_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deputy_yellow_reminded_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deputy_yellow_lead_notified_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deputy_yellow_handoff_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_wake_task_ids: Vec<String>,
+    #[serde(default)]
+    pub fix_pass_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_transcript_baseline_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reset_attempted_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reset_blocked_reason: Option<AutoResetBlockReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_reset_candidate_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reset_turn_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reset_last_assistant_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reset_last_outbound_message_id: Option<String>,
+}
+
+impl ContextGovernanceState {
+    pub(crate) fn clear_auto_reset_attempt(&mut self) {
+        self.auto_reset_attempted_epoch = None;
+        self.auto_reset_blocked_reason = None;
+        self.auto_reset_candidate_paths.clear();
+        self.auto_reset_turn_started_at_ms = None;
+        self.auto_reset_last_assistant_text = None;
+        self.auto_reset_last_outbound_message_id = None;
+    }
+
+    pub(crate) fn unlock_after_context_reset(&mut self, bump_epoch: bool) -> Vec<String> {
+        self.awaiting_context_reset = false;
+        self.completed_module_task_id = None;
+        self.completed_module_subject = None;
+        self.locked_at_ms = None;
+        self.clear_auto_reset_attempt();
+        if bump_epoch {
+            self.last_auto_idle_reset = None;
+            self.pending_rules_delivery = None;
+            self.context_reset_epoch = self.context_reset_epoch.saturating_add(1);
+            self.compaction_count = 0;
+            self.yellow_reminded_epoch = None;
+            self.deputy_yellow_reminded_level = None;
+            self.deputy_yellow_lead_notified_level = None;
+            self.deputy_yellow_handoff_path = None;
+            self.agy_transcript_baseline_count = None;
+        }
+        self.deferred_wake_task_ids.clone()
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn warning_level(&self) -> TeamContextWarningLevel {
+        if self.compaction_count >= 2 {
+            TeamContextWarningLevel::Yellow
+        } else {
+            TeamContextWarningLevel::None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TeamAgent
 // ---------------------------------------------------------------------------
 
@@ -92,10 +196,14 @@ pub struct TeamAgent {
     #[serde(alias = "agentName")]
     pub name: String,
     pub role: TeammateRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deputy: bool,
     #[serde(alias = "conversationId")]
     pub conversation_id: String,
     #[serde(alias = "agentType")]
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_override: Option<String>,
     #[serde(default)]
     pub model: String,
     #[serde(
@@ -113,6 +221,32 @@ pub struct TeamAgent {
     pub conversation_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "cliPath")]
     pub cli_path: Option<String>,
+    #[serde(default, skip_serializing_if = "ContextGovernanceState::is_default")]
+    pub context_governance: ContextGovernanceState,
+}
+
+pub fn deputy_slot(agents: &[TeamAgent]) -> Option<&TeamAgent> {
+    agents
+        .iter()
+        .find(|agent| agent.role == TeammateRole::Teammate && agent.deputy)
+}
+
+pub(crate) fn normalize_deputy_assignment(agents: &mut [TeamAgent]) {
+    let deputy_id = deputy_slot(agents).map(|agent| agent.slot_id.clone());
+    for agent in agents {
+        agent.deputy = deputy_id.as_deref() == Some(agent.slot_id.as_str());
+    }
+}
+
+pub fn report_target_slot_id<'a>(agents: &'a [TeamAgent], slot_id: &str) -> Option<&'a str> {
+    let caller = agents.iter().find(|agent| agent.slot_id == slot_id)?;
+    if caller.role == TeammateRole::Lead {
+        return None;
+    }
+    deputy_slot(agents)
+        .filter(|deputy| deputy.slot_id != slot_id)
+        .or_else(|| agents.iter().find(|agent| agent.role == TeammateRole::Lead))
+        .map(|agent| agent.slot_id.as_str())
 }
 
 impl TeamAgent {
@@ -121,11 +255,13 @@ impl TeamAgent {
     }
 
     pub fn to_response_with_icon(&self, icon: Option<String>) -> TeamAgentResponse {
+        let governance = &self.context_governance;
         TeamAgentResponse {
             slot_id: self.slot_id.clone(),
             assistant_name: self.name.clone(),
             name: self.name.clone(),
             role: self.role.to_string(),
+            deputy: self.deputy,
             conversation_id: self.conversation_id.clone(),
             assistant_backend: self.backend.clone(),
             backend: self.backend.clone(),
@@ -134,6 +270,8 @@ impl TeamAgent {
             assistant_id: self.assistant_id.clone(),
             status: self.status.map(|s| s.to_string()),
             pending_confirmations: 0,
+            leader_context_reset: TeamContextResetCapability::default(),
+            context_reset_state: None,
             context_reset: if self.role == TeammateRole::Lead {
                 TeamContextResetCapability {
                     supported: false,
@@ -145,6 +283,16 @@ impl TeamAgent {
                     availability: TeamContextResetAvailability::Unsupported,
                 }
             },
+            awaiting_context_reset: governance.awaiting_context_reset,
+            compaction_count: governance.compaction_count,
+            context_warning: governance.warning_level(),
+            completed_module_task_id: governance.completed_module_task_id.clone(),
+            completed_module_subject: governance.completed_module_subject.clone(),
+            context_reset_epoch: governance.context_reset_epoch,
+            auto_reset_attempted_epoch: governance.auto_reset_attempted_epoch,
+            auto_reset_blocked_reason: governance.auto_reset_blocked_reason,
+            last_auto_idle_reset: governance.last_auto_idle_reset,
+            auto_reset_candidate_paths: governance.auto_reset_candidate_paths.clone(),
         }
     }
 }
@@ -285,7 +433,8 @@ use aionui_db::models::{MailboxMessageRow, TeamRow, TeamTaskRow};
 
 impl Team {
     pub fn from_row(row: &TeamRow) -> Result<Self, serde_json::Error> {
-        let agents: Vec<TeamAgent> = serde_json::from_str(&row.agents)?;
+        let mut agents: Vec<TeamAgent> = serde_json::from_str(&row.agents)?;
+        normalize_deputy_assignment(&mut agents);
         Ok(Self {
             id: row.id.clone(),
             name: row.name.clone(),
@@ -345,7 +494,12 @@ impl TeamTask {
             subject: row.subject.clone(),
             description: row.description.clone(),
             status,
-            owner: row.owner.clone(),
+            owner: row
+                .owner
+                .as_deref()
+                .map(str::trim)
+                .filter(|owner| !owner.is_empty())
+                .map(str::to_owned),
             blocked_by,
             blocks,
             metadata,
@@ -528,6 +682,7 @@ mod tests {
             slot_id: "s1".into(),
             name: "Lead".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "c1".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -535,6 +690,8 @@ mod tests {
             status: Some(TeammateStatus::Working),
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
         let resp = agent.to_response();
         assert_eq!(resp.slot_id, "s1");
@@ -550,6 +707,7 @@ mod tests {
             slot_id: "s1".into(),
             name: "Lead".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "c1".into(),
             backend: "claude".into(),
             model: "opus".into(),
@@ -557,6 +715,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
 
         let resp = agent.to_response_with_icon(Some("/api/assets/logos/ai-major/claude.svg".into()));
@@ -565,11 +725,48 @@ mod tests {
     }
 
     #[test]
+    fn deputy_roster_round_trips_without_changing_the_v022_role_or_ordinary_member_bytes() {
+        #[derive(Deserialize)]
+        struct V022Agent {
+            slot_id: String,
+            name: String,
+            role: TeammateRole,
+            conversation_id: String,
+            backend: String,
+            model: String,
+        }
+
+        let ordinary = r#"{"slot_id":"worker","name":"Worker","role":"teammate","conversation_id":"c1","backend":"acp","model":"claude"}"#;
+        let agent: TeamAgent = serde_json::from_str(ordinary).unwrap();
+        assert_eq!(serde_json::to_string(&agent).unwrap(), ordinary);
+        assert!(
+            serde_json::to_value(agent.to_response())
+                .unwrap()
+                .get("deputy")
+                .is_none()
+        );
+
+        let appointed = ordinary.replace(r#""role":"teammate""#, r#""role":"teammate","deputy":true"#);
+        let agent: TeamAgent = serde_json::from_str(&appointed).unwrap();
+        assert_eq!(serde_json::to_string(&agent).unwrap(), appointed);
+        assert_eq!(serde_json::to_value(agent.to_response()).unwrap()["deputy"], true);
+
+        let old: V022Agent = serde_json::from_str(&appointed).unwrap();
+        assert_eq!(old.slot_id, agent.slot_id);
+        assert_eq!(old.name, agent.name);
+        assert_eq!(old.role, TeammateRole::Teammate);
+        assert_eq!(old.conversation_id, agent.conversation_id);
+        assert_eq!(old.backend, agent.backend);
+        assert_eq!(old.model, agent.model);
+    }
+
+    #[test]
     fn team_agent_serde_roundtrip() {
         let agent = TeamAgent {
             slot_id: "s1".into(),
             name: "Worker".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "c1".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -577,6 +774,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
         let json = serde_json::to_string(&agent).unwrap();
         let parsed: TeamAgent = serde_json::from_str(&json).unwrap();
@@ -589,6 +788,7 @@ mod tests {
             slot_id: "s1".into(),
             name: "A".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "c1".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -596,6 +796,8 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
         let val = serde_json::to_value(&agent).unwrap();
         assert!(val.get("slot_id").is_some());
@@ -633,6 +835,7 @@ mod tests {
             slot_id: "s1".into(),
             name: "Lead".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "c1".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -640,6 +843,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         }])
         .unwrap();
         let row = TeamRow {
@@ -674,6 +879,7 @@ mod tests {
                 slot_id: "s1".into(),
                 name: "Lead".into(),
                 role: TeammateRole::Lead,
+                deputy: false,
                 conversation_id: "c1".into(),
                 backend: "acp".into(),
                 model: "claude".into(),
@@ -681,6 +887,8 @@ mod tests {
                 status: Some(TeammateStatus::Idle),
                 conversation_type: None,
                 cli_path: None,
+                driver_override: None,
+                context_governance: Default::default(),
             }],
             lead_agent_id: Some("s1".into()),
             created_at: 1000,
@@ -895,5 +1103,98 @@ mod tests {
             updated_at: 0,
         };
         assert!(TeamTask::from_row(&row).is_err());
+    }
+
+    // -- ContextGovernanceState compatibility & mapping -----------------------
+
+    #[test]
+    fn team_agent_legacy_json_without_context_governance_deserializes_to_defaults() {
+        let legacy = serde_json::json!({
+            "slot_id": "worker-legacy",
+            "name": "Legacy Worker",
+            "role": "teammate",
+            "conversation_id": "conv-legacy",
+            "backend": "claude",
+            "model": "sonnet"
+        });
+        let agent: TeamAgent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(agent.context_governance, ContextGovernanceState::default());
+        assert!(!agent.context_governance.awaiting_context_reset);
+        assert_eq!(agent.context_governance.context_reset_epoch, 0);
+        assert_eq!(agent.context_governance.compaction_count, 0);
+        assert_eq!(agent.context_governance.warning_level(), TeamContextWarningLevel::None);
+
+        // Default context_governance must be omitted on serialize for v0.2.2 downgrade safety.
+        let serialized = serde_json::to_value(&agent).unwrap();
+        assert!(serialized.get("context_governance").is_none());
+    }
+
+    #[test]
+    fn team_agent_context_governance_roundtrip_and_response_mapping() {
+        let agent = TeamAgent {
+            slot_id: "worker-1".into(),
+            name: "Worker".into(),
+            role: TeammateRole::Teammate,
+            deputy: false,
+            conversation_id: "conv-1".into(),
+            backend: "claude".into(),
+            model: "sonnet".into(),
+            assistant_id: None,
+            status: Some(TeammateStatus::Idle),
+            conversation_type: None,
+            cli_path: None,
+            driver_override: None,
+            context_governance: ContextGovernanceState {
+                awaiting_context_reset: true,
+                pending_rules_delivery: Some(PendingRulesDelivery {
+                    sha256: "abc".into(),
+                    requested_at_ms: 123,
+                }),
+                completed_module_task_id: Some("tk-42".into()),
+                completed_module_subject: Some("Auth Module".into()),
+                locked_at_ms: Some(1_700_000_000_000),
+                context_reset_epoch: 3,
+                compaction_count: 2,
+                yellow_reminded_epoch: Some(3),
+                deferred_wake_task_ids: vec!["tk-43".into()],
+                fix_pass_count: 1,
+                agy_transcript_baseline_count: Some(5),
+                auto_reset_attempted_epoch: Some(3),
+                auto_reset_blocked_reason: Some(AutoResetBlockReason::UnreadableFile),
+                auto_reset_candidate_paths: vec!["handoff.md".into()],
+                auto_reset_turn_started_at_ms: Some(1_699_999_999_000),
+                auto_reset_last_assistant_text: Some("[handoff] handoff.md".into()),
+                auto_reset_last_outbound_message_id: Some("mail-1".into()),
+                ..Default::default()
+            },
+        };
+
+        let encoded = serde_json::to_value(&agent).unwrap();
+        assert!(encoded.get("context_governance").is_some());
+        let decoded: TeamAgent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, agent);
+
+        let resp = agent.to_response();
+        assert!(resp.awaiting_context_reset);
+        assert_eq!(resp.compaction_count, 2);
+        assert_eq!(resp.context_warning, TeamContextWarningLevel::Yellow);
+        assert_eq!(resp.completed_module_task_id.as_deref(), Some("tk-42"));
+        assert_eq!(resp.completed_module_subject.as_deref(), Some("Auth Module"));
+        assert_eq!(resp.context_reset_epoch, 3);
+        assert_eq!(resp.auto_reset_attempted_epoch, Some(3));
+        assert_eq!(
+            resp.auto_reset_blocked_reason,
+            Some(AutoResetBlockReason::UnreadableFile)
+        );
+        assert_eq!(resp.auto_reset_candidate_paths, ["handoff.md"]);
+        let response_json = serde_json::to_value(&resp).unwrap();
+        assert!(response_json.get("auto_reset_turn_started_at_ms").is_none());
+        assert!(response_json.get("auto_reset_last_assistant_text").is_none());
+        assert!(response_json.get("auto_reset_last_outbound_message_id").is_none());
+        assert!(
+            serde_json::from_str::<ContextGovernanceState>("{}")
+                .unwrap()
+                .is_default()
+        );
     }
 }

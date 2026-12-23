@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use aionui_ai_agent::protocol::events::{
     ErrorEventData, TipType, TipsEventData,
-    tool_call::{AcpToolCallStatus, ToolCallStatus},
+    tool_call::{AcpToolCallStatus, ToolCallStatus, ToolGroupEntry, ToolGroupStatus},
 };
 use aionui_api_types::{ConversationRuntimeSummary, WebSocketMessage};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case, now_ms};
@@ -45,9 +45,17 @@ pub(crate) struct TextSegmentState {
     pub flush_counter: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PersistedTextSegment {
     pub id: String,
+    pub started_at: i64,
+    pub completed_at: i64,
+}
+
+impl PersistedTextSegment {
+    pub fn content(&self, text: &str) -> serde_json::Value {
+        json!({ "content": text, "started_at": self.started_at, "completed_at": self.completed_at })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,9 +67,75 @@ pub(crate) struct ThinkingSegmentState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FinalTextOverride {
-    pub msg_id: String,
+    pub segment: PersistedTextSegment,
     pub text: String,
     pub hidden: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FinalTextWrite<'a> {
+    pub overrides: Vec<FinalTextOverride>,
+    // Overrides are broadcast even on DB errors. Only a confirmed write
+    // can identify the final visible row for a later exact read.
+    pub visible_id: Option<&'a str>,
+}
+
+/// Only the server's own first observation or a persisted timestamp is authoritative.
+/// Keep the terminal status as well so a late delta can enrich a card without
+/// putting it back into the running state on the live stream.
+#[derive(Clone)]
+struct CallTime<S> {
+    // Legacy records can have a physical primary key distinct from the call ID.
+    row_id: Option<String>,
+    start: i64,
+    end: Option<i64>,
+    terminal: Option<S>,
+}
+
+impl<S: Copy> CallTime<S> {
+    fn new(start: i64) -> Self {
+        Self {
+            row_id: None,
+            start,
+            end: None,
+            terminal: None,
+        }
+    }
+
+    fn stamp(&mut self, now: i64, terminal: bool, status: &mut S, start: &mut Option<i64>, end: &mut Option<i64>) {
+        if let Some(frozen) = self.terminal {
+            // A legacy terminal row has no end time. A replay cannot date it.
+            *status = frozen;
+        } else if terminal {
+            self.end.get_or_insert(now.max(self.start));
+            self.terminal = Some(*status);
+        }
+        *start = Some(self.start);
+        *end = self.end;
+    }
+}
+
+impl<S: serde::de::DeserializeOwned> CallTime<S> {
+    fn from_row(row: &MessageRow, path: &str, now: i64) -> Self {
+        let value: serde_json::Value = serde_json::from_str(&row.content).unwrap_or_default();
+        let body = value.pointer(path).unwrap_or(&serde_json::Value::Null);
+        let start = body["started_at"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .unwrap_or(if row.created_at > 0 { row.created_at } else { now });
+        let end = body["completed_at"].as_i64().filter(|n| *n >= start);
+        let terminal = if matches!(row.status.as_deref(), Some("finish" | "error")) {
+            serde_json::from_value(body["status"].clone()).ok()
+        } else {
+            None
+        };
+        Self {
+            row_id: Some(row.id.clone()),
+            start,
+            end,
+            terminal,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -71,12 +145,24 @@ pub(crate) struct StreamPersistenceAdapter {
     msg_id: String,
     repo: Arc<dyn IConversationRepository>,
     persistence: Option<RuntimePersistenceCoordinator>,
+    group_calls: HashMap<String, CallTime<ToolGroupStatus>>,
+    calls: HashMap<String, CallTime<ToolCallStatus>>,
+    acp_calls: HashMap<String, CallTime<Option<AcpToolCallStatus>>>,
     /// The backend's own id for the in-flight turn (codex `Turn.id`), stamped
     /// onto every message row this adapter persists — the lookup key for
     /// `thread/fork`'s `lastTurnId`. Set by the relay on the internal
     /// `BackendTurnBound` frame; `None` for backends without one (claude/ACP).
     /// Shared across clones (the relay and its helpers clone the adapter).
     backend_turn_id: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+pub(crate) fn frame_created_at(kind: &str, data: &serde_json::Value) -> i64 {
+    let body = match kind {
+        "acp_tool_call" => &data["update"],
+        "tool_group" => &data[0],
+        _ => data,
+    };
+    body["started_at"].as_i64().filter(|n| *n > 0).unwrap_or_else(now_ms)
 }
 
 impl StreamPersistenceAdapter {
@@ -93,6 +179,9 @@ impl StreamPersistenceAdapter {
             msg_id,
             repo,
             persistence,
+            group_calls: HashMap::new(),
+            calls: HashMap::new(),
+            acp_calls: HashMap::new(),
             backend_turn_id: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -171,7 +260,7 @@ impl StreamPersistenceAdapter {
             return;
         }
 
-        let content = json!({ "content": segment.buffer }).to_string();
+        let content = json!({ "content": segment.buffer, "started_at": segment.created_at }).to_string();
 
         if segment.record_created {
             let update = MessageRowUpdate {
@@ -199,15 +288,19 @@ impl StreamPersistenceAdapter {
                 created_at: segment.created_at,
                 backend_turn_id: self.current_backend_turn_id(),
             };
-            if let Err(e) = self.repo.insert_message(&self.user_id, &row).await {
-                log_persist_error(&e, "Failed to create streaming text segment");
+            match self.repo.insert_message(&self.user_id, &row).await {
+                Ok(()) => segment.record_created = true,
+                Err(e) => log_persist_error(&e, "Failed to create streaming text segment"),
             }
-            segment.record_created = true;
         }
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn finalize_text_segment(&self, segment: TextSegmentState, status: &str) -> Option<PersistedTextSegment> {
+    pub async fn finalize_text_segment(
+        &self,
+        segment: &TextSegmentState,
+        status: &str,
+    ) -> Option<PersistedTextSegment> {
         if !self.allows_write(RuntimeWriteKind::AssistantTextFinalize) {
             return None;
         }
@@ -215,7 +308,12 @@ impl StreamPersistenceAdapter {
             return None;
         }
 
-        let content = json!({ "content": segment.buffer }).to_string();
+        let closed = PersistedTextSegment {
+            id: segment.id.clone(),
+            started_at: segment.created_at,
+            completed_at: now_ms().max(segment.created_at),
+        };
+        let content = closed.content(&segment.buffer).to_string();
         if segment.record_created {
             let update = MessageRowUpdate {
                 content: Some(content),
@@ -249,26 +347,26 @@ impl StreamPersistenceAdapter {
             }
         }
 
-        Some(PersistedTextSegment { id: segment.id })
+        Some(closed)
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn persist_final_text(
+    pub async fn persist_final_text<'a>(
         &self,
-        text_segments: &[PersistedTextSegment],
+        text_segments: &'a [PersistedTextSegment],
         status: &str,
         final_text: &str,
         hidden: bool,
         rewrite_segments: bool,
-    ) -> Vec<FinalTextOverride> {
+    ) -> FinalTextWrite<'a> {
+        let mut write = FinalTextWrite::default();
         if !self.allows_write(RuntimeWriteKind::TerminalFinalize) {
-            return Vec::new();
+            return write;
         }
 
-        let mut overrides = Vec::new();
         if let Some(primary_segment) = text_segments.first() {
             if rewrite_segments {
-                let content = json!({ "content": final_text }).to_string();
+                let content = primary_segment.content(final_text).to_string();
                 let update = MessageRowUpdate {
                     content: Some(content),
                     status: Some(Some(status.to_owned())),
@@ -280,9 +378,11 @@ impl StreamPersistenceAdapter {
                     .await
                 {
                     log_persist_error(&e, "Failed to rewrite finalized text segment");
+                } else if !hidden {
+                    write.visible_id = Some(&primary_segment.id);
                 }
-                overrides.push(FinalTextOverride {
-                    msg_id: primary_segment.id.clone(),
+                write.overrides.push(FinalTextOverride {
+                    segment: primary_segment.clone(),
                     text: final_text.to_owned(),
                     hidden,
                 });
@@ -300,8 +400,8 @@ impl StreamPersistenceAdapter {
                     {
                         log_persist_error(&e, "Failed to hide superseded text segment");
                     }
-                    overrides.push(FinalTextOverride {
-                        msg_id: segment.id.clone(),
+                    write.overrides.push(FinalTextOverride {
+                        segment: segment.clone(),
                         text: String::new(),
                         hidden: true,
                     });
@@ -319,20 +419,25 @@ impl StreamPersistenceAdapter {
                         .await
                     {
                         log_persist_error(&e, "Failed to finalize text segment status");
+                        write.visible_id = None;
+                    } else {
+                        write.visible_id = Some(&segment.id);
                     }
                 }
             }
         } else if !hidden {
+            let created_at = now_ms();
             let row = MessageRow {
                 id: self.msg_id.clone(),
                 conversation_id: self.conversation_id.clone(),
                 msg_id: Some(self.msg_id.clone()),
                 r#type: "text".into(),
+                // The segment write failed; its actual start/end are unavailable.
                 content: json!({ "content": final_text }).to_string(),
                 position: Some("left".into()),
                 status: Some(status.to_owned()),
                 hidden: false,
-                created_at: now_ms(),
+                created_at,
                 backend_turn_id: self.current_backend_turn_id(),
             };
             if let Err(e) = self.repo.insert_message(&self.user_id, &row).await {
@@ -340,7 +445,7 @@ impl StreamPersistenceAdapter {
             }
         }
 
-        overrides
+        write
     }
 
     #[tracing::instrument(skip_all)]
@@ -407,7 +512,7 @@ impl StreamPersistenceAdapter {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn persist_thinking_segment(&self, segment: ThinkingSegmentState, duration_ms: u64) {
+    pub async fn persist_thinking_segment(&self, segment: ThinkingSegmentState, completed_at: i64) {
         // An empty segment should no longer be reachable: StreamRelay drops a
         // thinking chunk that has no text before it can open one (see the POLICY
         // note there). This stays as the second line of defense — persisting a
@@ -423,7 +528,9 @@ impl StreamPersistenceAdapter {
         let content = json!({
             "content": segment.buffer,
             "status": "done",
-            "duration_ms": duration_ms,
+            "started_at":segment.started_at,
+            "completed_at":completed_at,
+            "duration_ms": completed_at-segment.started_at,
         })
         .to_string();
         let row = MessageRow {
@@ -443,9 +550,35 @@ impl StreamPersistenceAdapter {
         }
     }
 
+    // A fresh relay (including a between-turns workflow refresh) can be
+    // continuing a saved call. Read it only on this adapter's first encounter.
+    async fn recover_call<S: serde::de::DeserializeOwned + Copy>(
+        &self,
+        id: &str,
+        kind: &str,
+        path: &str,
+        now: i64,
+    ) -> Option<CallTime<S>> {
+        match self
+            .repo
+            .get_message_by_msg_id(&self.user_id, &self.conversation_id, id, kind)
+            .await
+        {
+            Ok(Some(row)) => Some(CallTime::from_row(&row, path, now)),
+            Ok(None) => Some(CallTime::new(now)),
+            Err(err) => {
+                log_persist_error(&err, "Failed to recover tool timing");
+                None
+            }
+        }
+    }
+
     /// Persist a Gemini-style tool_call event.
     #[tracing::instrument(skip_all)]
-    pub async fn persist_tool_call(&self, data: &aionui_ai_agent::protocol::events::tool_call::ToolCallEventData) {
+    pub async fn persist_tool_call(
+        &mut self,
+        data: &mut aionui_ai_agent::protocol::events::tool_call::ToolCallEventData,
+    ) {
         if !self.allows_write(RuntimeWriteKind::ToolCallPersist) {
             return;
         }
@@ -458,6 +591,22 @@ impl StreamPersistenceAdapter {
             return;
         }
 
+        let now = now_ms();
+        let time = if let Some(time) = self.calls.get_mut(&data.call_id) {
+            time
+        } else {
+            let Some(time) = self.recover_call(&data.call_id, "tool_call", "", now).await else {
+                return;
+            };
+            self.calls.entry(data.call_id.clone()).or_insert(time)
+        };
+        time.stamp(
+            now,
+            data.status != ToolCallStatus::Running,
+            &mut data.status,
+            &mut data.started_at,
+            &mut data.completed_at,
+        );
         let status = match data.status {
             ToolCallStatus::Running => "work",
             ToolCallStatus::Completed => "finish",
@@ -469,7 +618,7 @@ impl StreamPersistenceAdapter {
         let content = serde_json::to_string(data).unwrap_or_default();
 
         let row = MessageRow {
-            id: data.call_id.clone(),
+            id: time.row_id.clone().unwrap_or_else(|| data.call_id.clone()),
             conversation_id: self.conversation_id.clone(),
             msg_id: Some(data.call_id.clone()),
             r#type: "tool_call".into(),
@@ -477,7 +626,7 @@ impl StreamPersistenceAdapter {
             position: Some("left".into()),
             status: Some(status.to_owned()),
             hidden: false,
-            created_at: now_ms(),
+            created_at: time.start,
             backend_turn_id: self.current_backend_turn_id(),
         };
         if let Err(e) = self.repo.upsert_message(&self.user_id, &row).await {
@@ -553,12 +702,33 @@ impl StreamPersistenceAdapter {
     /// Persist an ACP (Claude CLI) tool call event.
     #[tracing::instrument(skip_all)]
     pub async fn persist_acp_tool_call(
-        &self,
-        data: &aionui_ai_agent::protocol::events::tool_call::AcpToolCallEventData,
+        &mut self,
+        data: &mut aionui_ai_agent::protocol::events::tool_call::AcpToolCallEventData,
     ) {
         if !self.allows_write(RuntimeWriteKind::AcpToolCallPersist) {
             return;
         }
+        let update = &mut data.update;
+        let now = now_ms();
+        let tool_call_id = &update.tool_call_id;
+        let time = if let Some(time) = self.acp_calls.get_mut(tool_call_id) {
+            time
+        } else {
+            let Some(time) = self.recover_call(tool_call_id, "acp_tool_call", "/update", now).await else {
+                return;
+            };
+            self.acp_calls.entry(tool_call_id.clone()).or_insert(time)
+        };
+        time.stamp(
+            now,
+            matches!(
+                update.status,
+                Some(AcpToolCallStatus::Completed | AcpToolCallStatus::Failed)
+            ),
+            &mut update.status,
+            &mut update.started_at,
+            &mut update.completed_at,
+        );
         let tool_call_id = &data.update.tool_call_id;
         let status = match data.update.status {
             Some(AcpToolCallStatus::Pending) | None => "work",
@@ -567,12 +737,12 @@ impl StreamPersistenceAdapter {
             Some(AcpToolCallStatus::Failed) => "error",
         };
 
-        let mut value = serde_json::to_value(data).unwrap_or_default();
+        let mut value = serde_json::to_value(&*data).unwrap_or_default();
         normalize_keys_to_snake_case(&mut value);
         let content = value.to_string();
 
         let row = MessageRow {
-            id: tool_call_id.clone(),
+            id: time.row_id.clone().unwrap_or_else(|| tool_call_id.clone()),
             conversation_id: self.conversation_id.clone(),
             msg_id: Some(tool_call_id.clone()),
             r#type: "acp_tool_call".into(),
@@ -580,7 +750,7 @@ impl StreamPersistenceAdapter {
             position: Some("left".into()),
             status: Some(status.to_owned()),
             hidden: false,
-            created_at: now_ms(),
+            created_at: time.start,
             backend_turn_id: self.current_backend_turn_id(),
         };
         if let Err(e) = self.repo.upsert_message(&self.user_id, &row).await {
@@ -596,44 +766,101 @@ impl StreamPersistenceAdapter {
     /// had a row — inserting for those would conjure junk cards.
     #[tracing::instrument(skip_all)]
     pub async fn settle_tool_call_if_present(
-        &self,
-        data: &aionui_ai_agent::protocol::events::tool_call::ToolCallEventData,
+        &mut self,
+        data: &mut aionui_ai_agent::protocol::events::tool_call::ToolCallEventData,
     ) -> bool {
-        let existing = self
+        let existing = match self
             .repo
             .get_message_by_msg_id(&self.user_id, &self.conversation_id, &data.call_id, "tool_call")
             .await
-            .unwrap_or(None);
-        if existing.is_none() {
-            debug!(call_id = %data.call_id, "settle-only frame for a row that does not exist; dropped");
-            return false;
-        }
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                debug!(call_id = %data.call_id, "settle-only frame for a row that does not exist; dropped");
+                return false;
+            }
+            Err(err) => {
+                log_persist_error(&err, "Failed to read tool_call for settle-only frame");
+                return false;
+            }
+        };
+        self.calls
+            .entry(data.call_id.clone())
+            .or_insert_with(|| CallTime::from_row(&existing, "", now_ms()));
         self.persist_tool_call(data).await;
         true
     }
 
     /// Persist a tool_group event (array of tool summaries).
     #[tracing::instrument(skip_all)]
-    pub async fn persist_tool_group(&self, entries: &[aionui_ai_agent::protocol::events::tool_call::ToolGroupEntry]) {
+    pub async fn persist_tool_group(&mut self, entries: &mut [ToolGroupEntry]) {
         if !self.allows_write(RuntimeWriteKind::ToolGroupPersist) {
             return;
         }
-        let all_done = entries.iter().all(|e| e.status.is_terminal());
-        let status = if all_done { "finish" } else { "work" };
-        let content = serde_json::to_string(entries).unwrap_or_default();
-
+        let now = now_ms();
         let group_id = entries
             .first()
             .map(|e| e.call_id.clone())
             .unwrap_or_else(ConversationService::mint_msg_id);
 
-        let existing = self
+        let existing = match self
             .repo
             .get_message_by_msg_id(&self.user_id, &self.conversation_id, &group_id, "tool_group")
             .await
-            .unwrap_or(None);
+        {
+            Ok(row) => row,
+            Err(err) => {
+                log_persist_error(&err, "Failed to recover tool_group timing");
+                return;
+            }
+        };
 
-        if existing.is_some() {
+        // A group is a full snapshot. SQLite replaces arrays, so recover the
+        // individual clocks by call_id before serializing the next snapshot.
+        if let Some(row) = &existing {
+            let previous = match serde_json::from_str::<Vec<ToolGroupEntry>>(&row.content) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    warn!(error = %err, "Invalid stored tool_group; leaving it intact");
+                    return;
+                }
+            };
+            for prev in previous {
+                let start =
+                    prev.started_at
+                        .filter(|n| *n > 0)
+                        .unwrap_or(if row.created_at > 0 { row.created_at } else { now });
+                let time = self
+                    .group_calls
+                    .entry(prev.call_id)
+                    .or_insert_with(|| CallTime::new(start));
+                time.start = time.start.min(start);
+                if let Some(end) = prev.completed_at.filter(|n| *n >= time.start) {
+                    time.end.get_or_insert(end);
+                }
+                if prev.status.is_terminal() {
+                    time.terminal.get_or_insert(prev.status);
+                }
+            }
+        }
+        for entry in entries.iter_mut() {
+            let time = self
+                .group_calls
+                .entry(entry.call_id.clone())
+                .or_insert_with(|| CallTime::new(now));
+            time.stamp(
+                now,
+                entry.status.is_terminal(),
+                &mut entry.status,
+                &mut entry.started_at,
+                &mut entry.completed_at,
+            );
+        }
+        let all_done = entries.iter().all(|e| e.status.is_terminal());
+        let status = if all_done { "finish" } else { "work" };
+        let content = serde_json::to_string(entries).unwrap_or_default();
+        let created_at = entries.first().and_then(|e| e.started_at).unwrap_or(now);
+        if let Some(row) = existing {
             let update = MessageRowUpdate {
                 content: Some(content),
                 status: Some(Some(status.to_owned())),
@@ -641,7 +868,7 @@ impl StreamPersistenceAdapter {
             };
             if let Err(e) = self
                 .repo
-                .update_message(&self.user_id, &self.conversation_id, &group_id, &update)
+                .update_message(&self.user_id, &self.conversation_id, &row.id, &update)
                 .await
             {
                 error!(error = %ErrorChain(&e), "Failed to update tool_group message");
@@ -656,12 +883,196 @@ impl StreamPersistenceAdapter {
                 position: Some("left".into()),
                 status: Some(status.to_owned()),
                 hidden: false,
-                created_at: now_ms(),
+                created_at,
                 backend_turn_id: self.current_backend_turn_id(),
             };
             if let Err(e) = self.repo.insert_message(&self.user_id, &row).await {
                 error!(error = %ErrorChain(&e), "Failed to persist tool_group message");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aionui_ai_agent::protocol::events::tool_call::{AcpToolCallEventData, ToolCallEventData};
+    use aionui_db::{Database, SqliteConversationRepository, init_database, init_database_memory};
+
+    const USER: &str = "system_default_user";
+
+    async fn create_parent(db: &Database) {
+        sqlx::query("INSERT INTO conversations(id,user_id,name,type,created_at,updated_at) VALUES('conv',?,'test','gemini',1,1)")
+            .bind(USER).execute(db.pool()).await.unwrap();
+    }
+
+    fn adapter(db: &Database) -> StreamPersistenceAdapter {
+        StreamPersistenceAdapter::new(
+            USER.into(),
+            "conv".into(),
+            "turn".into(),
+            Arc::new(SqliteConversationRepository::new(db.pool().clone())),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_first_insert_retries_full_text_on_flush_or_finalize() {
+        for flush in [false, true] {
+            let db = init_database_memory().await.unwrap();
+            let writer = adapter(&db);
+            let mut segment = TextSegmentState {
+                id: "segment".into(),
+                buffer: "first".into(),
+                created_at: 123,
+                record_created: false,
+                flush_counter: 0,
+            };
+            // Missing parent makes the first transactional insert fail.
+            writer.flush_text_segment(&mut segment).await;
+            assert!(!segment.record_created);
+            create_parent(&db).await;
+            segment.buffer.push_str(" second");
+            if flush {
+                writer.flush_text_segment(&mut segment).await;
+                assert!(segment.record_created);
+            }
+            segment.buffer.push_str(" third");
+            writer.finalize_text_segment(&segment, "finish").await.unwrap();
+            let rows = sqlx::query_as::<_, MessageRow>("SELECT * FROM messages")
+                .fetch_all(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "segment");
+            assert_eq!(rows[0].status.as_deref(), Some("finish"));
+            assert_eq!(rows[0].created_at, 123);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&rows[0].content).unwrap()["content"],
+                "first second third"
+            );
+        }
+    }
+
+    fn call(id: &str, status: &str) -> ToolCallEventData {
+        serde_json::from_value(json!({"call_id":id,"status":status})).unwrap()
+    }
+
+    fn acp(status: &str) -> AcpToolCallEventData {
+        serde_json::from_value(json!({"session_id":"s","update":{"sessionUpdate":"tool_call_update","tool_call_id":"acp","status":status}})).unwrap()
+    }
+
+    fn group(ids: &[&str]) -> Vec<ToolGroupEntry> {
+        ids.iter()
+            .map(|id| serde_json::from_value(json!({"call_id":id,"status":"Executing","name":"tool"})).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn restart_updates_legacy_row_ids_in_place_and_freezes_clocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart.db");
+        let db = init_database(&path).await.unwrap();
+        create_parent(&db).await;
+        let mut writer = adapter(&db);
+        writer.persist_tool_call(&mut call("plain", "running")).await;
+        writer.persist_acp_tool_call(&mut acp("in_progress")).await;
+        let mut entries = group(&["g", "b", "c", "removed"]);
+        entries[1].status = ToolGroupStatus::Success;
+        writer.persist_tool_group(&mut entries).await;
+        let mut legacy = call("legacy", "completed");
+        writer.persist_tool_call(&mut legacy).await;
+        sqlx::query("UPDATE messages SET id='physical-'||id, content=json_remove(content,'$.completed_at')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        drop(writer);
+        db.pool().close().await;
+
+        let db = init_database(&path).await.unwrap();
+        let mut writer = adapter(&db);
+        let mut plain = call("plain", "completed");
+        assert!(writer.settle_tool_call_if_present(&mut plain).await);
+        let mut remote = acp("completed");
+        writer.persist_acp_tool_call(&mut remote).await;
+        assert!(plain.completed_at.is_some() && remote.update.completed_at.is_some());
+        let mut changed = group(&["g", "c", "new", "b"]);
+        changed[1].status = ToolGroupStatus::Success;
+        writer.persist_tool_group(&mut changed).await;
+        assert_eq!(changed[3], entries[1]);
+        assert_eq!(changed[1].started_at, entries[2].started_at);
+        assert!(changed[1].completed_at.is_some() && changed[2].started_at.is_some());
+        let mut old = call("legacy", "completed");
+        writer.persist_tool_call(&mut old).await;
+        assert_eq!(old.completed_at, None);
+        drop(writer);
+        db.pool().close().await;
+
+        let db = init_database(&path).await.unwrap();
+        let mut writer = adapter(&db);
+        for (normal, other) in [("completed", "completed"), ("running", "in_progress")] {
+            let mut replay = call("plain", normal);
+            writer.persist_tool_call(&mut replay).await;
+            assert_eq!(replay.status, ToolCallStatus::Completed);
+            assert_eq!(replay.completed_at, plain.completed_at);
+            let mut replay = acp(other);
+            writer.persist_acp_tool_call(&mut replay).await;
+            assert!(matches!(replay.update.status, Some(AcpToolCallStatus::Completed)));
+            assert_eq!(replay.update.completed_at, remote.update.completed_at);
+        }
+        let rows = sqlx::query_as::<_, MessageRow>("SELECT * FROM messages")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let id = row.msg_id.as_deref().unwrap();
+            assert_eq!(row.id, format!("physical-{id}"));
+            let value: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+            if id == "g" {
+                assert_eq!(value, json!(changed));
+                continue;
+            }
+            assert_eq!(row.status.as_deref(), Some("finish"));
+            let body = if id == "acp" { &value["update"] } else { &value };
+            assert_eq!(body["started_at"], row.created_at);
+            assert_eq!(body["status"], "completed");
+            let expected = match id {
+                "plain" => plain.completed_at,
+                "acp" => remote.update.completed_at,
+                "legacy" => None,
+                _ => panic!("unexpected row"),
+            };
+            assert_eq!(body["completed_at"], json!(expected));
+        }
+        db.pool().close().await;
+    }
+
+    #[tokio::test]
+    async fn timing_decode_failure_neither_overwrites_nor_inserts_on_settle() {
+        let db = init_database_memory().await.unwrap();
+        create_parent(&db).await;
+        // Invalid UTF-8 fails SQLx decoding but leaves writes available.
+        sqlx::query("INSERT INTO messages(id,conversation_id,msg_id,type,content,created_at) VALUES('plain','conv','plain','tool_call',CAST(x'ff' AS TEXT),1)")
+            .execute(db.pool()).await.unwrap();
+        let mut writer = adapter(&db);
+        assert!(matches!(
+            writer
+                .repo
+                .get_message_by_msg_id(USER, "conv", "plain", "tool_call")
+                .await,
+            Err(DbError::Query(sqlx::Error::ColumnDecode { .. }))
+        ));
+        let mut data = call("plain", "completed");
+        writer.persist_tool_call(&mut data).await;
+        assert!(data.started_at.is_none());
+        assert!(!writer.settle_tool_call_if_present(&mut data).await);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT hex(content) FROM messages")
+                .fetch_all(db.pool())
+                .await
+                .unwrap(),
+            ["FF"]
+        );
     }
 }

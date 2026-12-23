@@ -7,6 +7,11 @@
 import { app } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  readVerifiedIsolatedFileSync,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from './isolatedRuntime';
 
 // 持久化文件：userData/renderer-recovery.json
 const STATE_FILE = 'renderer-recovery.json';
@@ -26,30 +31,70 @@ export interface RendererRecoveryPolicy {
   onCrash(reason: string): RendererCrashAction;
 }
 
-interface RecoveryState {
+type RecoveryState = {
   lastRelaunchAt?: number;
-}
+};
 
-function getStatePath(): string {
-  return path.join(app.getPath('userData'), STATE_FILE);
-}
-
-function readState(): RecoveryState {
+function readLocalStateFile(statePath: string): Buffer | null {
+  let stat: fs.Stats;
   try {
-    const p = getStatePath();
-    if (!fs.existsSync(p)) return {};
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
-    return parsed && typeof parsed === 'object' ? (parsed as RecoveryState) : {};
-  } catch {
-    return {};
+    stat = fs.lstatSync(statePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+    throw new Error(`[RendererRecovery] Recovery state is not a single-link regular file: ${statePath}`);
+  }
+  return fs.readFileSync(statePath);
+}
+
+function readState(): { ok: boolean; state: RecoveryState } {
+  try {
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const statePath = path.join(verifiedRoot ?? app.getPath('userData'), STATE_FILE);
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, statePath, { label: 'rendererRecoveryFile' })
+      : readLocalStateFile(statePath);
+    if (raw === null) return { ok: true, state: {} };
+
+    let state: RecoveryState | null;
+    try {
+      state = JSON.parse(raw.toString('utf8')) as RecoveryState | null;
+    } catch (error) {
+      // Keep malformed JSON repair for ordinary launches. Isolated state must be trustworthy.
+      if (!verifiedRoot && error instanceof SyntaxError) return { ok: true, state: {} };
+      throw error;
+    }
+    if (
+      !state ||
+      typeof state !== 'object' ||
+      Array.isArray(state) ||
+      (state.lastRelaunchAt !== undefined && (!Number.isFinite(state.lastRelaunchAt) || state.lastRelaunchAt < 0))
+    ) {
+      throw new Error('[RendererRecovery] Invalid relaunch throttle state');
+    }
+    return { ok: true, state };
+  } catch (error) {
+    console.warn('[RendererRecovery] Failed to read recovery state:', error);
+    return { ok: false, state: {} };
   }
 }
 
-function writeState(state: RecoveryState): void {
+function writeState(state: RecoveryState): boolean {
   try {
-    fs.writeFileSync(getStatePath(), JSON.stringify(state, null, 2), 'utf-8');
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const statePath = path.join(verifiedRoot ?? app.getPath('userData'), STATE_FILE);
+    const payload = JSON.stringify(state, null, 2);
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, statePath, payload, { label: 'rendererRecoveryFile' });
+    } else {
+      fs.writeFileSync(statePath, payload, 'utf8');
+    }
+    return true;
   } catch (err) {
     console.warn('[RendererRecovery] Failed to write recovery state:', err);
+    return false;
   }
 }
 
@@ -68,11 +113,13 @@ export function createRendererRecoveryPolicy(now: () => number = Date.now): Rend
   let lastCrashAt = 0;
 
   const escalate = (t: number): RendererCrashAction => {
-    const state = readState();
-    if (state.lastRelaunchAt && t - state.lastRelaunchAt < RENDERER_RELAUNCH_THROTTLE_MS) {
+    const { ok, state } = readState();
+    if (!ok || (state.lastRelaunchAt !== undefined && t - state.lastRelaunchAt < RENDERER_RELAUNCH_THROTTLE_MS)) {
       return { kind: 'give-up' };
     }
-    writeState({ ...state, lastRelaunchAt: t });
+    if (!writeState({ ...state, lastRelaunchAt: t })) {
+      return { kind: 'give-up' };
+    }
     return { kind: 'relaunch' };
   };
 

@@ -357,6 +357,7 @@ pub fn cron_job_to_response(job: &CronJob) -> CronJobResponse {
     });
 
     CronJobResponse {
+        delivery: None,
         id: job.id.clone(),
         name: job.name.clone(),
         description: job.description.clone(),

@@ -16,6 +16,7 @@
  */
 
 const { execSync, execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -23,6 +24,88 @@ const { verifyBundledAioncoreResources } = require('./verify-bundled-aioncore-re
 
 const GITHUB_OWNER = 'iOfficeAI';
 const GITHUB_REPO = 'AionCore';
+
+function normalizePathForOverlap(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const trimmed = resolved.replace(/[\\/]+$/, '');
+  if (process.platform === 'win32') {
+    return (/^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed).toLowerCase();
+  }
+  return trimmed || '/';
+}
+
+function isStrictlyInsidePath(childPath, parentPath) {
+  const normChild = normalizePathForOverlap(childPath);
+  const normParent = normalizePathForOverlap(parentPath);
+  if (normChild === normParent) return false;
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const prefix = normParent.endsWith(sep) ? normParent : `${normParent}${sep}`;
+  return normChild.startsWith(prefix);
+}
+
+function pathsOverlapCaseAware(pathA, pathB) {
+  const normA = normalizePathForOverlap(pathA);
+  const normB = normalizePathForOverlap(pathB);
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const prefixA = normA.endsWith(sep) ? normA : `${normA}${sep}`;
+  const prefixB = normB.endsWith(sep) ? normB : `${normB}${sep}`;
+  return normA === normB || normA.startsWith(prefixB) || normB.startsWith(prefixA);
+}
+
+function resolveCanonicalPhysicalPath(inputPath, label) {
+  const resolved = path.resolve(inputPath);
+  const parsed = path.parse(resolved);
+  const segments = resolved
+    .slice(parsed.root.length)
+    .split(/[\\/]+/)
+    .filter((seg) => seg.length > 0);
+
+  let current = parsed.root;
+  let deepestExisting = parsed.root;
+  let missingIndex = segments.length;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        missingIndex = i;
+        break;
+      }
+      throw new Error(`Failed to inspect path segment for ${label} (${current}): ${error.message}`, { cause: error });
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink or junction in ${label}: ${current}`);
+    }
+    deepestExisting = current;
+  }
+
+  const realpathFn = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+  const realDeepest = realpathFn(deepestExisting);
+  const missingSegments = segments.slice(missingIndex);
+  const canonical = missingSegments.length > 0 ? path.join(realDeepest, ...missingSegments) : path.resolve(realDeepest);
+  return { resolved, canonical };
+}
+
+function assertNoSymlinksInSubtree(rootDir, label) {
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const currentDir = stack.pop();
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing symlink or junction inside ${label}: ${fullPath}`);
+      }
+      if (stat.isDirectory()) {
+        stack.push(fullPath);
+      }
+    }
+  }
+}
 
 const ACTIONS_ARTIFACT_TARGETS = {
   'darwin-arm64': {
@@ -71,8 +154,30 @@ function copyFileSafe(sourcePath, targetPath) {
 }
 
 function copyDirectorySafe(sourcePath, targetPath) {
-  ensureDirectory(path.dirname(targetPath));
-  fs.cpSync(sourcePath, targetPath, { recursive: true, force: true });
+  const sourceStat = fs.lstatSync(sourcePath);
+  if (sourceStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink or junction inside copyDirectorySafe: ${sourcePath}`);
+  }
+  if (!sourceStat.isDirectory()) {
+    throw new Error(`Expected directory in copyDirectorySafe: ${sourcePath}`);
+  }
+
+  fs.mkdirSync(targetPath, { recursive: true });
+  const entries = fs.readdirSync(sourcePath, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcEntryPath = path.join(sourcePath, entry.name);
+    const dstEntryPath = path.join(targetPath, entry.name);
+    if (entry.isSymbolicLink() || fs.lstatSync(srcEntryPath).isSymbolicLink()) {
+      throw new Error(`Refusing symlink or junction inside copyDirectorySafe: ${srcEntryPath}`);
+    }
+    if (entry.isDirectory()) {
+      copyDirectorySafe(srcEntryPath, dstEntryPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcEntryPath, dstEntryPath);
+    } else {
+      throw new Error(`Unsupported filesystem entry inside copyDirectorySafe: ${srcEntryPath}`);
+    }
+  }
 }
 
 function ensureExecutableMode(filePath) {
@@ -468,38 +573,120 @@ function prepareAioncore(options) {
     `Preparing aioncore for ${runtimeKey} (${actionsRunId ? `actions run: ${actionsRunId}` : `version: ${tag}`})`
   );
 
-  removeDirectorySafe(targetDir);
-  ensureDirectory(targetDir);
+  const projectPhysical = resolveCanonicalPhysicalPath(projectRoot, 'projectRoot');
+  const bundledRootPhysical = resolveCanonicalPhysicalPath(
+    path.join(projectRoot, 'resources', 'bundled-aioncore'),
+    'worktree bundled-aioncore'
+  );
+  const targetDirPhysical = resolveCanonicalPhysicalPath(targetDir, 'worktree bundled-aioncore targetDir');
+  const outRootPhysical = resolveCanonicalPhysicalPath(path.join(projectRoot, 'out'), 'worktree out');
+  if (
+    !isStrictlyInsidePath(bundledRootPhysical.canonical, projectPhysical.canonical) ||
+    !isStrictlyInsidePath(targetDirPhysical.canonical, projectPhysical.canonical) ||
+    !isStrictlyInsidePath(outRootPhysical.canonical, projectPhysical.canonical)
+  ) {
+    throw new Error(
+      `Refusing to clean bundled-aioncore target whose physical path escapes projectRoot (${projectPhysical.canonical})`
+    );
+  }
 
   const localBundleDir = (process.env.AIONUI_BACKEND_LOCAL_BUNDLE_DIR || '').trim();
   if (localBundleDir) {
     const resolvedLocalBundleDir = path.resolve(localBundleDir);
-    const localBinaryPath = path.join(resolvedLocalBundleDir, binaryName);
-    const localManagedResourcesDir = path.join(resolvedLocalBundleDir, 'managed-resources');
     if (
-      fs.existsSync(resolvedLocalBundleDir) &&
-      fs.statSync(resolvedLocalBundleDir).isDirectory() &&
-      fs.existsSync(localBinaryPath) &&
-      fs.existsSync(localManagedResourcesDir)
+      pathsOverlapCaseAware(resolvedLocalBundleDir, bundledRootPhysical.resolved) ||
+      pathsOverlapCaseAware(resolvedLocalBundleDir, targetDirPhysical.resolved) ||
+      pathsOverlapCaseAware(resolvedLocalBundleDir, outRootPhysical.resolved)
     ) {
-      copyDirectorySafe(resolvedLocalBundleDir, targetDir);
-      ensureExecutableMode(targetBinaryPath);
-      const manifest = {
-        platform,
-        arch,
-        version: tag || `actions-run-${actionsRunId}` || 'local-bundle',
-        generatedAt: new Date().toISOString(),
-        sourceType: 'local-bundle',
-        source: { path: resolvedLocalBundleDir },
-        files: [binaryName, 'managed-resources/'],
-      };
-      writeJson(path.join(targetDir, 'manifest.json'), manifest);
-      verifyPreparedAioncoreBundle(projectRoot, platform, arch);
-      console.log(`  Using local aioncore bundle: ${resolvedLocalBundleDir}`);
-      return { prepared: true, dir: targetDir, sourceType: 'local-bundle' };
+      throw new Error(
+        `AIONUI_BACKEND_LOCAL_BUNDLE_DIR (${resolvedLocalBundleDir}) must not overlap worktree bundled-aioncore or out directory`
+      );
     }
-    console.warn(`  Local aioncore bundle is incomplete or missing: ${resolvedLocalBundleDir}`);
+
+    const localPhysical = resolveCanonicalPhysicalPath(localBundleDir, 'AIONUI_BACKEND_LOCAL_BUNDLE_DIR');
+    if (
+      pathsOverlapCaseAware(localPhysical.canonical, bundledRootPhysical.canonical) ||
+      pathsOverlapCaseAware(localPhysical.canonical, targetDirPhysical.canonical) ||
+      pathsOverlapCaseAware(localPhysical.canonical, outRootPhysical.canonical)
+    ) {
+      throw new Error(
+        `AIONUI_BACKEND_LOCAL_BUNDLE_DIR (${localPhysical.canonical}) must not overlap worktree bundled-aioncore or out directory`
+      );
+    }
+
+    const canonicalLocalDir = localPhysical.canonical;
+    const localBinaryPath = path.join(canonicalLocalDir, binaryName);
+    const localManagedResourcesDir = path.join(canonicalLocalDir, 'managed-resources');
+    const localManifestPath = path.join(canonicalLocalDir, 'manifest.json');
+    if (
+      !fs.existsSync(canonicalLocalDir) ||
+      !fs.statSync(canonicalLocalDir).isDirectory() ||
+      !fs.existsSync(localBinaryPath) ||
+      !fs.existsSync(localManagedResourcesDir)
+    ) {
+      throw new Error(
+        `AIONUI_BACKEND_LOCAL_BUNDLE_DIR is incomplete or missing (refusing to fall back to remote download): ${canonicalLocalDir}`
+      );
+    }
+    assertNoSymlinksInSubtree(canonicalLocalDir, 'AIONUI_BACKEND_LOCAL_BUNDLE_DIR');
+
+    let incomingManifest = null;
+    let sourceManifestSha256 = '';
+    if (fs.existsSync(localManifestPath)) {
+      const rawManifestBuf = fs.readFileSync(localManifestPath);
+      sourceManifestSha256 = crypto.createHash('sha256').update(rawManifestBuf).digest('hex').toUpperCase();
+      incomingManifest = JSON.parse(rawManifestBuf.toString('utf8'));
+    }
+
+    removeDirectorySafe(targetDirPhysical.canonical);
+    ensureDirectory(targetDirPhysical.canonical);
+    copyDirectorySafe(canonicalLocalDir, targetDirPhysical.canonical);
+    ensureExecutableMode(path.join(targetDirPhysical.canonical, binaryName));
+
+    const provenanceFields = {};
+    if (incomingManifest && typeof incomingManifest === 'object') {
+      for (const key of [
+        'coreCommit',
+        'aioncoreExeSha256',
+        'managedManifestSha256',
+        'managedTreeSha256',
+        'managedFileCount',
+        'builtFromRepo',
+      ]) {
+        if (incomingManifest[key] !== undefined && incomingManifest[key] !== null && incomingManifest[key] !== '') {
+          provenanceFields[key] = incomingManifest[key];
+        }
+      }
+    }
+    if (sourceManifestSha256) {
+      provenanceFields.sourceManifestSha256 = sourceManifestSha256;
+    }
+
+    const manifest = {
+      platform,
+      arch,
+      version:
+        (incomingManifest && typeof incomingManifest.version === 'string' && incomingManifest.version.trim()) ||
+        tag ||
+        `actions-run-${actionsRunId}` ||
+        'local-bundle',
+      generatedAt: new Date().toISOString(),
+      sourceType: 'local-bundle',
+      source: {
+        path: canonicalLocalDir,
+        ...(sourceManifestSha256 ? { manifestSha256: sourceManifestSha256 } : {}),
+      },
+      files: [binaryName, 'managed-resources/'],
+      ...provenanceFields,
+    };
+    writeJson(path.join(targetDirPhysical.canonical, 'manifest.json'), manifest);
+    verifyPreparedAioncoreBundle(projectRoot, platform, arch);
+    console.log(`  Using local aioncore bundle: ${canonicalLocalDir}`);
+    return { prepared: true, dir: targetDirPhysical.canonical, sourceType: 'local-bundle' };
   }
+
+  removeDirectorySafe(targetDirPhysical.canonical);
+  ensureDirectory(targetDirPhysical.canonical);
 
   let sourcePath = null;
   let sourceType = 'none';
@@ -584,6 +771,7 @@ function prepareAioncore(options) {
 }
 
 module.exports = {
+  copyDirectorySafe,
   getActionsArtifactMissingMessage,
   getActionsArtifactName,
   prepareAioncore,

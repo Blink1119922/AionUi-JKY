@@ -14,6 +14,7 @@ const { execSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { terminateProcessesUnderDirectory } = require('./cleanup-worktree-processes');
 
 // DMG retry logic for macOS: detects DMG creation failures by checking artifacts
 // (.app exists but .dmg missing) and retries only the DMG step using
@@ -446,27 +447,6 @@ function tryRemoveDir(targetDir) {
   }
 }
 
-function isProcessRunningWindows(imageName) {
-  if (process.platform !== 'win32') return false;
-  try {
-    const result = execSync(`tasklist /FI "IMAGENAME eq ${imageName}"`, {
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return result.toString().toLowerCase().includes(imageName.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function killWindowsProcesses(imageNames) {
-  if (process.platform !== 'win32') return;
-  for (const name of imageNames) {
-    try {
-      execSync(`taskkill /F /IM ${name}`, { stdio: 'ignore' });
-    } catch {}
-  }
-}
-
 function formatExecError(error) {
   return [error?.message, error?.stdout?.toString?.(), error?.stderr?.toString?.()].filter(Boolean).join('\n').trim();
 }
@@ -844,15 +824,23 @@ try {
     const winUnpackedDir = path.join(outDir, 'win-unpacked');
     let cleaned = tryRemoveDir(winUnpackedDir);
     if (!cleaned) {
-      const aionRunning = isProcessRunningWindows('AionUi.exe');
-      const electronRunning = isProcessRunningWindows('electron.exe');
-      if (aionRunning || electronRunning) {
-        console.log('⚠️  Detected running AionUi/Electron process. Attempting to close...');
-        killWindowsProcesses(['AionUi.exe', 'electron.exe']);
+      const termResult = terminateProcessesUnderDirectory(winUnpackedDir);
+      if (!termResult.ok) {
+        console.warn(`⚠️  Process cleanup inside ${winUnpackedDir} reported issue: ${termResult.error}`);
+      }
+      if (termResult.killed > 0) {
+        console.log(
+          `⚠️  Closed ${termResult.killed} lingering process(es) inside ${winUnpackedDir}. Retrying cleanup...`
+        );
         cleaned = tryRemoveDir(winUnpackedDir);
-        if (!cleaned) {
-          console.log('⚠️  Directory still locked. Please close any running AionUi/Electron processes and retry.');
-        }
+      }
+      if (!cleaned) {
+        const enumDetail = termResult.ok
+          ? `killed=${termResult.killed}, failed=0, unverifiable=0`
+          : `cleanup error: ${termResult.error}`;
+        throw new Error(
+          `Output directory is still locked: ${winUnpackedDir} (${enumDetail}). Refusing global process termination; close processes inside this worktree and retry.`
+        );
       }
     }
   }
@@ -889,7 +877,10 @@ try {
     }
     console.log('   Retrying local build with win.signAndEditExecutable=false...');
     console.log('   This fallback is intended for transient rcedit / file-lock failures on developer machines.');
-    killWindowsProcesses(['AionUi.exe', 'electron.exe']);
+    const retryTerm = terminateProcessesUnderDirectory(path.join(outDir, 'win-unpacked'));
+    if (!retryTerm.ok) {
+      console.warn(`   Process cleanup enumeration warning before retry: ${retryTerm.error}`);
+    }
     cleanupWindowsPackOutput();
 
     try {

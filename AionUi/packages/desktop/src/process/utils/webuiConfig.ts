@@ -9,11 +9,21 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { networkInterfaces } from 'os';
 import { getSystemDir } from './initStorage';
+import {
+  clampIsolatedAllowRemote,
+  isIsolatedDesktopRuntime,
+  readVerifiedIsolatedFileSync,
+  renameVerifiedIsolatedFile,
+  resolveVerifiedIsolatedSubpath,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileWithIdentity,
+} from './isolatedRuntime';
 import { httpRequest } from '@/common/adapter/httpBridge';
 import { startWebHost, type WebHostHandle } from '@aionui/web-host';
 import { getDataPath } from './utils';
 
 const WEBUI_CONFIG_FILE = 'webui.config.json';
+let isolatedConfigWrites: Promise<void> = Promise.resolve();
 const DESKTOP_WEBUI_ENABLED_KEY = 'webui.desktop.enabled';
 const DESKTOP_WEBUI_ALLOW_REMOTE_KEY = 'webui.desktop.allowRemote';
 const DESKTOP_WEBUI_PORT_KEY = 'webui.desktop.port';
@@ -87,14 +97,18 @@ export const parseBooleanEnv = (value?: string): boolean | null => {
 
 export const loadUserWebUIConfig = (): { config: WebUIUserConfig; path: string | null; exists: boolean } => {
   try {
-    const userDataPath = app.getPath('userData');
-    const configPath = path.join(userDataPath, WEBUI_CONFIG_FILE);
-    if (!fs.existsSync(configPath)) {
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const configPath = path.join(verifiedRoot ?? app.getPath('userData'), WEBUI_CONFIG_FILE);
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, configPath, { label: 'webuiConfigFile' })
+      : fs.existsSync(configPath)
+        ? fs.readFileSync(configPath)
+        : null;
+    if (!raw) {
       return { config: {}, path: configPath, exists: false };
     }
 
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.toString('utf8'));
     if (!parsed || typeof parsed !== 'object') {
       return { config: {}, path: configPath, exists: false };
     }
@@ -111,19 +125,38 @@ export const loadUserWebUIConfig = (): { config: WebUIUserConfig; path: string |
  * Write-to-tmp-then-rename prevents corruption if the process is killed mid-write.
  */
 export const saveUserWebUIConfig = async (config: WebUIUserConfig): Promise<void> => {
-  const userDataPath = app.getPath('userData');
-  const configPath = path.join(userDataPath, WEBUI_CONFIG_FILE);
-  const tmpPath = `${configPath}.tmp`;
+  const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+  const userDataPath = verifiedRoot ?? app.getPath('userData');
+  const rawConfigPath = path.join(userDataPath, WEBUI_CONFIG_FILE);
+  const rawTmpPath = `${rawConfigPath}.tmp`;
 
   const sanitized: WebUIUserConfig = {};
   if (config.port !== undefined) sanitized.port = config.port;
   if (config.allowRemote !== undefined) sanitized.allowRemote = config.allowRemote;
   if (config.adminUsername !== undefined) sanitized.adminUsername = config.adminUsername;
 
-  await fs.promises.mkdir(userDataPath, { recursive: true });
   const payload = JSON.stringify(sanitized, null, 2) + '\n';
-  await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf-8', mode: 0o600 });
-  await fs.promises.rename(tmpPath, configPath);
+  if (verifiedRoot) {
+    // The temporary name is shared by saves, so finish each rename before the next write opens it.
+    const save = isolatedConfigWrites.then(async () => {
+      resolveVerifiedIsolatedSubpath(verifiedRoot, rawConfigPath, { label: 'webuiConfigFile' });
+      const source = await writeVerifiedIsolatedFileWithIdentity(verifiedRoot, rawTmpPath, payload, {
+        label: 'webuiConfigTmpFile',
+        mode: 0o600,
+      });
+      await renameVerifiedIsolatedFile(verifiedRoot, source.path, rawConfigPath, {
+        label: 'webuiConfigFile',
+        expectedSourceDev: source.dev,
+        expectedSourceIno: source.ino,
+      });
+    });
+    isolatedConfigWrites = save.catch(() => {});
+    return save;
+  }
+
+  await fs.promises.mkdir(userDataPath, { recursive: true });
+  await fs.promises.writeFile(rawTmpPath, payload, { encoding: 'utf-8', mode: 0o600 });
+  await fs.promises.rename(rawTmpPath, rawConfigPath);
 };
 
 // Keep aligned with renderer's WEBUI_DEFAULT_PORT (common/config/constants.ts):
@@ -150,9 +183,18 @@ export const resolveWebUIPort = (
   return DEFAULT_WEBUI_PORT;
 };
 
-export const resolveRemoteAccess = (config: WebUIUserConfig, isRemoteMode: boolean): boolean => {
-  const envRemote = parseBooleanEnv(process.env.AIONUI_ALLOW_REMOTE || process.env.AIONUI_REMOTE);
-  const hostHint = process.env.AIONUI_HOST?.trim();
+export const resolveRemoteAccess = (
+  config: WebUIUserConfig,
+  isRemoteMode: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv
+): boolean => {
+  if (isIsolatedDesktopRuntime(env, argv)) {
+    return false;
+  }
+
+  const envRemote = parseBooleanEnv(env.AIONUI_ALLOW_REMOTE || env.AIONUI_REMOTE);
+  const hostHint = env.AIONUI_HOST?.trim();
   const hostRequestsRemote = hostHint ? ['0.0.0.0', '::', '::0'].includes(hostHint) : false;
   const configRemote = config.allowRemote === true;
 
@@ -221,7 +263,7 @@ export async function startDesktopWebUI(opts: { port?: number; allowRemote?: boo
     await stopDesktopWebUI();
   }
 
-  const allowRemote = opts.allowRemote === true;
+  const allowRemote = clampIsolatedAllowRemote(opts.allowRemote === true);
   const preferredPort = parsePortValue(opts.port) ?? DEFAULT_WEBUI_PORT;
   const sysDir = getSystemDir();
 
@@ -315,14 +357,28 @@ export function getDesktopWebUIStatus(): {
   };
 }
 
+export function shouldSkipIsolatedWebUIAutoRestore(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv
+): boolean {
+  if (!isIsolatedDesktopRuntime(env, argv)) return false;
+  return parseBooleanEnv(env.AIONUI_ISOLATED_ALLOW_WEBUI_RESTORE) !== true;
+}
+
 export const restoreDesktopWebUIFromPreferences = async (): Promise<void> => {
+  if (shouldSkipIsolatedWebUIAutoRestore()) {
+    console.log('[WebUI] Skipping auto-restore in isolated desktop runtime');
+    return;
+  }
+
   const { enabled, allowRemote, port } = await readWebUIDesktopPreferences();
   if (!enabled) return;
 
   const preferredPort = port ?? DEFAULT_WEBUI_PORT;
+  const effectiveAllowRemote = clampIsolatedAllowRemote(allowRemote);
 
   try {
-    const handle = await startDesktopWebUI({ port: preferredPort, allowRemote });
+    const handle = await startDesktopWebUI({ port: preferredPort, allowRemote: effectiveAllowRemote });
     console.log(
       `[WebUI] Auto-restored from desktop preferences (port=${handle.port}, allowRemote=${handle.allowRemote})`
     );

@@ -7,6 +7,8 @@ import useSWR from 'swr';
 import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conversationCache';
 import { removeTeamWithCronCleanup } from '../utils/removeTeamAssistantWithCronCleanup';
 import { pruneOrphanTeamStorage } from '../utils/teamStorage';
+import { syncTeamCompletionRegistry } from './useTeamCompletionStore';
+import { syncCrossTeamNames } from './useCrossTeamInboxStore';
 
 export function useTeamList() {
   const { user } = useAuth();
@@ -46,8 +48,13 @@ export function useTeamList() {
   // that as "no teams" would wipe every team's prefs on each cold start.
   useEffect(() => {
     if (data === undefined) return;
-    pruneOrphanTeamStorage(data.map((t) => t.id));
-  }, [data]);
+    pruneOrphanTeamStorage(
+      data.map((t) => t.id),
+      user_id
+    );
+    syncTeamCompletionRegistry(data, user_id);
+    syncCrossTeamNames(data, user?.id ?? 'local');
+  }, [data, user_id, user?.id]);
 
   const removeTeam = useCallback(
     async (id: string) => {

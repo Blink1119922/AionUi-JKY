@@ -544,7 +544,11 @@
     "output": "出力",
     "thought": "思考",
     "cachedRead": "キャッシュ読み取り",
-    "cachedWrite": "キャッシュ書き込み"
+    "cachedWrite": "キャッシュ書き込み",
+    "estimatedHint": "ローカルのコンテキスト追跡に基づく推定値",
+    "compactionCount": "自動圧縮回数：{{count}} 回",
+    "teamNormalHint": "現在のモジュールはそのまま完結できます。上限に近づくと自動的に圧縮されます。",
+    "teamCompactionWarningHint": "複数回の自動圧縮が行われました。現在のモジュールの仕上げに集中し、完了後に新しいコンテキストを開始してください。"
   },
   "skill_generator": {
     "title": "Generate Skill/Rule",
