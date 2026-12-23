@@ -544,7 +544,11 @@
     "output": "Output",
     "thought": "Thinking",
     "cachedRead": "Cache read",
-    "cachedWrite": "Cache write"
+    "cachedWrite": "Cache write",
+    "estimatedHint": "Estimated from local context tracking",
+    "compactionCount": "Auto-compacted: {{count}} time(s)",
+    "teamNormalHint": "Current module can continue to completion; context auto-compacts near the limit.",
+    "teamCompactionWarningHint": "Auto-compacted multiple times. Focus on wrapping up the current module cleanly, then start a new context after closing it."
   },
   "skill_generator": {
     "title": "Generate Skill/Rule",

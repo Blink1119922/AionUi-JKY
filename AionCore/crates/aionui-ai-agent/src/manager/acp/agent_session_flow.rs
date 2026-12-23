@@ -43,6 +43,7 @@ impl AcpAgentManager {
         let (session_response, legacy_models) = self.protocol.new_session(req).await?;
 
         let sid = session_response.session_id.to_string();
+        self.confirm_anchor_binding(&sid).await?;
 
         {
             let mut session = self.session.write().await;
@@ -92,6 +93,7 @@ impl AcpAgentManager {
             error = %err,
             "open_session_resume: stale session id rejected by CLI; clearing persisted session id and rebuilding via session/new"
         );
+        self.clear_disowned_anchor().await?;
         {
             let mut session = self.session.write().await;
             session.clear_session_id();
@@ -139,6 +141,7 @@ impl AcpAgentManager {
                 Err(e) => return Err(e.into()),
             };
             let new_sid = new_response.session_id.to_string();
+            self.confirm_anchor_binding(&new_sid).await?;
 
             {
                 let mut session = self.session.write().await;
@@ -193,6 +196,7 @@ impl AcpAgentManager {
                 }
                 Err(e) => return Err(e.into()),
             };
+            self.confirm_anchor_binding(session_id).await?;
 
             {
                 let mut session = self.session.write().await;
@@ -226,6 +230,7 @@ impl AcpAgentManager {
         // Legacy path: backend advertised neither claude-meta-resume nor
         // session/load. Seed the aggregate with the stored id and let the
         // caller prompt — matches pre-refactor behaviour.
+        self.confirm_anchor_binding(session_id).await?;
         {
             let mut session = self.session.write().await;
             session.set_session_id(DomainSessionId::new(session_id.to_owned()));
@@ -287,6 +292,7 @@ impl AcpAgentManager {
             Err(e) => return Err(e.into()),
         };
         let new_sid = fork_response.session_id.to_string();
+        self.confirm_anchor_binding(&new_sid).await?;
 
         {
             let mut session = self.session.write().await;
@@ -343,6 +349,7 @@ impl AcpAgentManager {
         // Emit Start event
         self.runtime.emit(AgentStreamEvent::Start(StartEventData {
             session_id: Some(sid.to_owned()),
+            ..Default::default()
         }));
 
         // Scope stderr classification to this prompt so stale lines from an
@@ -1213,10 +1220,12 @@ mod tests {
         let mut rx = tx.subscribe();
         tx.send(AgentStreamEvent::Start(StartEventData {
             session_id: Some("s1".into()),
+            ..Default::default()
         }))
         .unwrap();
         tx.send(AgentStreamEvent::Finish(FinishEventData {
             session_id: Some("s1".into()),
+            ..Default::default()
         }))
         .unwrap();
 
@@ -1245,6 +1254,8 @@ mod tests {
         let mut rx = tx.subscribe();
         tx.send(AgentStreamEvent::Start(StartEventData::default())).unwrap();
         tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "c1".into(),
             name: "read_file".into(),
             args: serde_json::json!({}),

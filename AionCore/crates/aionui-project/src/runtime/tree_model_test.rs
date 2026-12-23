@@ -221,6 +221,7 @@ async fn apply_is_idempotent_when_nothing_changed() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn apply_synthesizes_rename_for_same_inode() {
     let (mut tree, dir) = real_tree();
@@ -237,6 +238,33 @@ async fn apply_synthesizes_rename_for_same_inode() {
             from: "old.txt".to_owned(),
             to: "new.txt".to_owned()
         }]
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn apply_reports_add_and_remove_for_rename_without_inode() {
+    let (mut tree, dir) = real_tree();
+    std::fs::write(dir.path().join("old.txt"), b"x").unwrap();
+    let c = canon(dir.path());
+    tree.mount(c.as_str()).await.unwrap();
+
+    std::fs::rename(dir.path().join("old.txt"), dir.path().join("new.txt")).unwrap();
+
+    let delta = tree.apply(c.as_str(), Hint::All).await.unwrap().expect("changes");
+    let mut changes = delta.changes;
+    changes.sort_by_key(|change| format!("{change:?}"));
+    assert_eq!(
+        changes,
+        vec![
+            Change::Added {
+                name: "new.txt".to_owned(),
+                kind: Kind::File,
+            },
+            Change::Removed {
+                name: "old.txt".to_owned()
+            },
+        ]
     );
 }
 

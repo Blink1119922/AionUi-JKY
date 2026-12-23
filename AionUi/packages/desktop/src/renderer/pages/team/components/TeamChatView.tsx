@@ -61,6 +61,8 @@ const AionrsTeamChat: React.FC<{
   assistant_name?: string;
   teamSendMessage?: TeamSendOverride;
   teamRuntime?: ReturnType<typeof buildTeamSendRuntime>;
+  contextUsageMode?: 'single' | 'team';
+  compactionCount?: number;
   loadedSkills?: string[];
   loadedMcpServers?: string[];
   loadedMcpStatuses?: IConversationMcpStatus[];
@@ -70,6 +72,8 @@ const AionrsTeamChat: React.FC<{
   assistant_name,
   teamSendMessage,
   teamRuntime,
+  contextUsageMode,
+  compactionCount,
   loadedSkills,
   loadedMcpServers,
   loadedMcpStatuses,
@@ -94,6 +98,8 @@ const AionrsTeamChat: React.FC<{
       agent_name={assistant_name}
       teamSendMessage={teamSendMessage}
       teamRuntime={teamRuntime}
+      contextUsageMode={contextUsageMode}
+      compactionCount={compactionCount}
       loadedSkills={loadedSkills}
       loadedMcpServers={loadedMcpServers}
       loadedMcpStatuses={loadedMcpStatuses}
@@ -111,6 +117,10 @@ type TeamChatViewProps = {
   assistant_backend?: string;
   agent_icon?: string;
   isLeader?: boolean;
+  compactionCount?: number;
+  contextResetEpoch?: number;
+  lastAutoIdleResetAtMs?: number | null;
+  teamSnapshotSeq?: number;
   teamRunView?: TeamRunViewState;
   onTeamRunAck?: (ack: ITeamRunAck) => void;
   onRunStateStale?: () => Promise<TeamRunReconcileResult>;
@@ -130,6 +140,10 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
   assistant_backend,
   agent_icon,
   isLeader,
+  compactionCount = 0,
+  contextResetEpoch,
+  lastAutoIdleResetAtMs,
+  teamSnapshotSeq,
   teamRunView = EMPTY_TEAM_RUN_VIEW,
   onTeamRunAck,
   onRunStateStale,
@@ -268,6 +282,11 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
             emptySlot={emptySlot}
             teamSendMessage={teamSendMessageOverride}
             teamRuntime={teamRuntime}
+            contextUsageMode='team'
+            compactionCount={compactionCount}
+            contextResetEpoch={contextResetEpoch}
+            lastAutoIdleResetAtMs={lastAutoIdleResetAtMs}
+            teamSnapshotSeq={teamSnapshotSeq}
             loadedSkills={capabilitySnapshot?.skills}
             loadedMcpServers={capabilitySnapshot?.mcp_servers}
             loadedMcpStatuses={capabilitySnapshot?.mcp_statuses}
@@ -282,6 +301,8 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
             assistant_name={resolvedAssistantName}
             teamSendMessage={teamSendMessageOverride}
             teamRuntime={teamRuntime}
+            contextUsageMode='team'
+            compactionCount={compactionCount}
             loadedSkills={capabilitySnapshot?.skills}
             loadedMcpServers={capabilitySnapshot?.mcp_servers}
             loadedMcpStatuses={capabilitySnapshot?.mcp_statuses}

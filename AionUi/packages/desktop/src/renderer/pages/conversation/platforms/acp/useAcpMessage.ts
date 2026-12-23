@@ -5,8 +5,17 @@
  */
 
 import { ipcBridge } from '@/common';
-import { isErrorTipMessage, normalizeTextMessageContent, transformMessage } from '@/common/chat/chatLib';
+import {
+  isEmptyTextCloseFrame,
+  isErrorTipMessage,
+  normalizeTextMessageContent,
+  transformMessage,
+} from '@/common/chat/chatLib';
 import type { AvailableCommand, TMessage } from '@/common/chat/chatLib';
+import {
+  extractAuthoritativeAutoIdleResetReceipt,
+  isAuthoritativeTeamSystemMessage,
+} from '@/common/chat/teamSystemNotice';
 import { mapAcpCommandsToSlashCommands } from '@/common/chat/slash/acpMapping';
 import type { SlashCommandItem } from '@/common/chat/slash/types';
 import type { IResponseMessage } from '@/common/adapter/ipcBridge';
@@ -75,6 +84,14 @@ export function tokenUsageFromAcpUsage(data: {
     if (Object.keys(breakdown).length > 0) {
       usage.breakdown = breakdown;
     }
+    if (typeof data._meta.source === 'string' && data._meta.source.length > 0) {
+      usage.source = data._meta.source;
+    }
+    if (typeof data._meta.estimated === 'boolean') {
+      usage.estimated = data._meta.estimated;
+    } else if (usage.source === 'local_projected') {
+      usage.estimated = true;
+    }
   }
   return usage;
 }
@@ -100,9 +117,138 @@ function fetchAcpSlashCommands(conversation_id: string): Promise<SlashCommandIte
   return promise;
 }
 
+function readFiniteNonNegativeInt(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
+}
+
+function readPositiveIntOrNull(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : null;
+}
+
+function readOptionalTrimmedString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+type TrackedUsageOwnership = {
+  frameEpoch?: number;
+  firstCreatedAtMs?: number;
+  lastCreatedAtMs?: number;
+  reconnectSeq: number;
+  observedAfterResetSeq: number;
+  finished?: boolean;
+};
+
+type LastAcceptedUsageSource = {
+  kind: 'live' | 'snapshot';
+  turnId?: string;
+  sessionId?: string;
+  frameEpoch?: number;
+  createdAtMs?: number;
+  reconnectSeq: number;
+  observedAfterResetSeq: number;
+};
+
+type UnmatchedLiveReset = {
+  seq: number;
+  hasResetFrame: boolean;
+  matchedAutoIdleMs: number | null;
+};
+
+type OwnershipClassification = 'pre_reset' | 'post_reset' | 'ambiguous';
+
+type UsageSnapshotPayload = {
+  used?: number;
+  size?: number | null;
+  reset?: boolean;
+  cost?: { amount: number; currency: string };
+  _meta?: Record<string, unknown>;
+} | null;
+
+function classifyUsageOwnership(
+  meta: Pick<
+    TrackedUsageOwnership,
+    'frameEpoch' | 'firstCreatedAtMs' | 'lastCreatedAtMs' | 'reconnectSeq' | 'observedAfterResetSeq'
+  >,
+  params: {
+    source: 'in_band_reset_frame' | 'team_system_notice' | 'out_of_band_props';
+    incomingEpoch?: number;
+    boundaryMs: number | null;
+    reconnectBoundarySeq: number | null;
+    resetSeqBefore?: number;
+  }
+): OwnershipClassification {
+  if (params.incomingEpoch !== undefined && meta.frameEpoch !== undefined) {
+    return meta.frameEpoch < params.incomingEpoch ? 'pre_reset' : 'post_reset';
+  }
+  if (params.boundaryMs !== null) {
+    if (meta.lastCreatedAtMs !== undefined && meta.lastCreatedAtMs < params.boundaryMs) {
+      return 'pre_reset';
+    }
+    if (meta.firstCreatedAtMs !== undefined && meta.firstCreatedAtMs >= params.boundaryMs) {
+      return 'post_reset';
+    }
+  }
+  if (params.reconnectBoundarySeq !== null && meta.reconnectSeq < params.reconnectBoundarySeq) {
+    return 'pre_reset';
+  }
+  if (params.source === 'in_band_reset_frame') {
+    return 'pre_reset';
+  }
+  if (params.resetSeqBefore !== undefined && meta.observedAfterResetSeq >= params.resetSeqBefore) {
+    return 'post_reset';
+  }
+  return 'ambiguous';
+}
+
+function mergeOwnershipMeta(
+  existing: TrackedUsageOwnership | undefined,
+  update: {
+    frameEpoch?: number;
+    createdAtMs?: number;
+    reconnectSeq: number;
+    observedAfterResetSeq: number;
+    finished?: boolean;
+  }
+): TrackedUsageOwnership {
+  const createdAt =
+    typeof update.createdAtMs === 'number' && Number.isFinite(update.createdAtMs) ? update.createdAtMs : undefined;
+  const firstCreatedAtMs =
+    existing?.firstCreatedAtMs !== undefined && createdAt !== undefined
+      ? Math.min(existing.firstCreatedAtMs, createdAt)
+      : (existing?.firstCreatedAtMs ?? createdAt);
+  const lastCreatedAtMs =
+    existing?.lastCreatedAtMs !== undefined && createdAt !== undefined
+      ? Math.max(existing.lastCreatedAtMs, createdAt)
+      : (existing?.lastCreatedAtMs ?? createdAt);
+  const frameEpoch =
+    existing?.frameEpoch !== undefined && update.frameEpoch !== undefined
+      ? Math.max(existing.frameEpoch, update.frameEpoch)
+      : (update.frameEpoch ?? existing?.frameEpoch);
+  return {
+    ...(frameEpoch !== undefined ? { frameEpoch } : {}),
+    ...(firstCreatedAtMs !== undefined ? { firstCreatedAtMs } : {}),
+    ...(lastCreatedAtMs !== undefined ? { lastCreatedAtMs } : {}),
+    // Keep the earliest reconnect generation at which this turn/session was observed:
+    // a pre-disconnect turn cannot become post-reset via a late frame after reconnect.
+    reconnectSeq: existing ? Math.min(existing.reconnectSeq, update.reconnectSeq) : update.reconnectSeq,
+    observedAfterResetSeq: existing
+      ? Math.max(existing.observedAfterResetSeq, update.observedAfterResetSeq)
+      : update.observedAfterResetSeq,
+    finished: existing?.finished || update.finished || undefined,
+  };
+}
+
 export const useAcpMessage = (
   conversation_id: string,
-  options?: { skipWarmup?: boolean; prepareRuntime?: () => Promise<void> }
+  options?: {
+    skipWarmup?: boolean;
+    prepareRuntime?: () => Promise<void>;
+    contextResetEpoch?: number;
+    lastAutoIdleResetAtMs?: number | null;
+    teamSnapshotSeq?: number;
+  }
 ): UseAcpMessageReturn => {
   const mergeLiveMessage = useMergeLiveMessage();
   const [running, setRunning] = useState(false);
@@ -118,8 +264,508 @@ export const useAcpMessage = (
   // Turn start origin for the elapsed indicator; backed by the module-level
   // conversation turn clock so it survives unmount on conversation switches.
   const [turnStartedAtMs, setTurnStartedAtMs] = useState<number | null>(null);
+  // Monotonic counters guarding usage hydration against out-of-order responses:
+  // - `liveUsageSeqRef` bumps on every live `acp_context_usage` WS frame;
+  // - `usageResetSeqRef` bumps on every reset (`{ reset: true }`) so no request
+  //   started before a reset can backfill stale `used`, `size`, `breakdown`, or `cost`;
+  // - `usageStateSeqRef` bumps on both live frames and accepted `getUsage`
+  //   resolutions so slower `getConversation` snapshots never clobber fresher state.
+  const liveUsageSeqRef = useRef(0);
+  const usageResetSeqRef = useRef(0);
+  const usageStateSeqRef = useRef(0);
+  const resetEventSeqRef = useRef(0);
+  const latestLiveResetSeqRef = useRef(0);
+  const latestStreamActivitySeqRef = useRef(0);
+  const reconnectSeqRef = useRef(0);
+  // First WS reconnect generation whose team snapshot / reset confirmation has not yet
+  // been consumed. Subsequent consecutive reconnects before confirmation do NOT advance
+  // this boundary, so live turns observed after reconnect #1 are classified as ambiguous
+  // (reconciled via /usage) instead of being misclassified as pre-reset and blacklisted.
+  const pendingReconnectBoundaryGenRef = useRef<number | null>(null);
+  const unmountedRef = useRef(false);
+  const trackedUsageConversationIdRef = useRef(conversation_id);
+  const currentContextResetEpochRef = useRef<number | undefined>(readFiniteNonNegativeInt(options?.contextResetEpoch));
+  const currentTeamSnapshotSeqRef = useRef<number | undefined>(readFiniteNonNegativeInt(options?.teamSnapshotSeq));
+  const initialAutoIdleResetAtMs = readPositiveIntOrNull(options?.lastAutoIdleResetAtMs);
+  const lastAutoIdleResetAtMsRef = useRef<number | null>(initialAutoIdleResetAtMs);
+  const handledAutoIdleResetAtMsRef = useRef<number | null>(initialAutoIdleResetAtMs);
+  const resetBoundaryMsRef = useRef<number | null>(initialAutoIdleResetAtMs);
+  const activeTurnsRef = useRef<Map<string, TrackedUsageOwnership>>(new Map());
+  const staleEpochTurnIdsRef = useRef<Set<string>>(new Set());
+  const activeSessionsRef = useRef<Map<string, TrackedUsageOwnership>>(new Map());
+  const staleEpochSessionIdsRef = useRef<Set<string>>(new Set());
+  const unmatchedLiveResetsRef = useRef<UnmatchedLiveReset[]>([]);
+  const lastOutOfBandResetRef = useRef<{ seq: number; activitySeq: number; hasResetFrame: boolean } | null>(null);
+  const lastAcceptedUsageRef = useRef<LastAcceptedUsageSource | null>(null);
   const [tokenUsage, setTokenUsage] = useState<TokenUsageData | null>(null);
   const [context_limit, setContextLimit] = useState<number>(0);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsub = ipcBridge.realtime?.reconnected?.on(() => {
+      const nextGen = reconnectSeqRef.current + 1;
+      reconnectSeqRef.current = nextGen;
+      if (pendingReconnectBoundaryGenRef.current === null) {
+        pendingReconnectBoundaryGenRef.current = nextGen;
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
+  const recordActiveTurn = useCallback(
+    (
+      turnId: string | undefined,
+      update: {
+        frameEpoch?: number;
+        createdAtMs?: number;
+        finished?: boolean;
+      }
+    ) => {
+      if (!turnId || staleEpochTurnIdsRef.current.has(turnId)) return;
+      const prev = activeTurnsRef.current.get(turnId);
+      activeTurnsRef.current.set(
+        turnId,
+        mergeOwnershipMeta(prev, {
+          ...update,
+          reconnectSeq: reconnectSeqRef.current,
+          observedAfterResetSeq: latestLiveResetSeqRef.current,
+        })
+      );
+    },
+    []
+  );
+
+  const recordActiveSession = useCallback(
+    (
+      sessionId: string | undefined,
+      update: {
+        frameEpoch?: number;
+        createdAtMs?: number;
+      }
+    ) => {
+      if (!sessionId || staleEpochSessionIdsRef.current.has(sessionId)) return;
+      const prev = activeSessionsRef.current.get(sessionId);
+      activeSessionsRef.current.set(
+        sessionId,
+        mergeOwnershipMeta(prev, {
+          ...update,
+          reconnectSeq: reconnectSeqRef.current,
+          observedAfterResetSeq: latestLiveResetSeqRef.current,
+        })
+      );
+    },
+    []
+  );
+
+  const advanceResetBoundaryMs = useCallback((boundaryMs: number | null | undefined) => {
+    const normalizedBoundary = readPositiveIntOrNull(boundaryMs);
+    if (normalizedBoundary !== null) {
+      resetBoundaryMsRef.current =
+        resetBoundaryMsRef.current === null
+          ? normalizedBoundary
+          : Math.max(resetBoundaryMsRef.current, normalizedBoundary);
+    }
+  }, []);
+
+  const applyUsageSnapshot = useCallback(
+    (
+      usage: UsageSnapshotPayload,
+      context: {
+        targetConversationId: string;
+        liveUsageSeqAtStart: number;
+        resetSeqAtStart: number;
+        allowResetTrigger: boolean;
+      }
+    ) => {
+      if (unmountedRef.current || trackedUsageConversationIdRef.current !== context.targetConversationId) {
+        return;
+      }
+      // Reject ALL backfill (including `size`, `breakdown`, `cost`) if a
+      // context reset occurred after this request was initiated.
+      if (usageResetSeqRef.current !== context.resetSeqAtStart) {
+        return;
+      }
+      const usageMeta = usage?._meta;
+      const snapshotEpoch = readFiniteNonNegativeInt(usageMeta?.context_reset_epoch);
+      if (
+        snapshotEpoch !== undefined &&
+        currentContextResetEpochRef.current !== undefined &&
+        snapshotEpoch < currentContextResetEpochRef.current
+      ) {
+        return;
+      }
+      const snapshotSessionId =
+        readOptionalTrimmedString(usageMeta?.session_id) ?? readOptionalTrimmedString(usageMeta?.backend_session_id);
+      if (snapshotSessionId && staleEpochSessionIdsRef.current.has(snapshotSessionId)) {
+        return;
+      }
+      const size = usage && typeof usage.size === 'number' && usage.size > 0 && !usage.reset ? usage.size : 0;
+      if (liveUsageSeqRef.current !== context.liveUsageSeqAtStart) {
+        if (size > 0) {
+          setContextLimit((prev) => (prev > 0 ? prev : size));
+        }
+        return;
+      }
+      usageStateSeqRef.current += 1;
+      if (usage?.reset === true) {
+        if (context.allowResetTrigger) {
+          liveUsageSeqRef.current += 1;
+          usageResetSeqRef.current += 1;
+          lastAcceptedUsageRef.current = null;
+          setTokenUsage(null);
+          setContextLimit(0);
+        }
+        return;
+      }
+      if (!usage) {
+        lastAcceptedUsageRef.current = null;
+        setTokenUsage(null);
+        setContextLimit(size);
+        return;
+      }
+      if (snapshotSessionId) {
+        recordActiveSession(snapshotSessionId, { frameEpoch: snapshotEpoch });
+      }
+      lastAcceptedUsageRef.current = {
+        kind: 'snapshot',
+        sessionId: snapshotSessionId,
+        frameEpoch: snapshotEpoch,
+        reconnectSeq: reconnectSeqRef.current,
+        observedAfterResetSeq: latestLiveResetSeqRef.current,
+      };
+      if (typeof usage.used !== 'number' || usage.used <= 0) {
+        const meta = tokenUsageFromAcpUsage({
+          used: 0,
+          cost: usage.cost,
+          _meta: usage._meta,
+        });
+        setTokenUsage(
+          meta.breakdown || meta.cost || meta.source !== undefined || meta.estimated !== undefined ? meta : null
+        );
+        setContextLimit(size);
+        return;
+      }
+      setTokenUsage(tokenUsageFromAcpUsage({ ...usage, used: usage.used }));
+      setContextLimit(size);
+    },
+    [recordActiveSession]
+  );
+
+  const refetchAuthoritativeUsage = useCallback(
+    (targetConversationId: string) => {
+      const getter = ipcBridge.conversation?.getUsage?.invoke;
+      if (!getter) return;
+      const liveUsageSeqAtStart = liveUsageSeqRef.current;
+      const resetSeqAtStart = usageResetSeqRef.current;
+      void getter({ conversation_id: targetConversationId })
+        .then((usage) => {
+          applyUsageSnapshot(usage, {
+            targetConversationId,
+            liveUsageSeqAtStart,
+            resetSeqAtStart,
+            allowResetTrigger: false,
+          });
+        })
+        .catch(() => {});
+    },
+    [applyUsageSnapshot]
+  );
+
+  const applyContextReset = useCallback(
+    (params: {
+      source: 'in_band_reset_frame' | 'team_system_notice' | 'out_of_band_props';
+      incomingEpoch?: number;
+      boundaryMs?: number | null;
+      resetSeqBefore?: number;
+    }) => {
+      const normalizedBoundary = readPositiveIntOrNull(params.boundaryMs);
+      advanceResetBoundaryMs(normalizedBoundary);
+
+      const effectiveBoundary = normalizedBoundary ?? resetBoundaryMsRef.current;
+      const reconnectBoundarySeq = pendingReconnectBoundaryGenRef.current;
+      const classifyParams = {
+        source: params.source,
+        incomingEpoch: params.incomingEpoch,
+        boundaryMs: effectiveBoundary,
+        reconnectBoundarySeq,
+        resetSeqBefore: params.resetSeqBefore,
+      };
+
+      let hasAmbiguousActive = false;
+      for (const [turnId, meta] of Array.from(activeTurnsRef.current.entries())) {
+        const verdict = classifyUsageOwnership(meta, classifyParams);
+        if (verdict === 'pre_reset') {
+          staleEpochTurnIdsRef.current.add(turnId);
+          activeTurnsRef.current.delete(turnId);
+        } else if (verdict === 'ambiguous') {
+          hasAmbiguousActive = true;
+        }
+      }
+
+      for (const [sessionId, meta] of Array.from(activeSessionsRef.current.entries())) {
+        const verdict = classifyUsageOwnership(meta, classifyParams);
+        if (verdict === 'pre_reset') {
+          staleEpochSessionIdsRef.current.add(sessionId);
+          activeSessionsRef.current.delete(sessionId);
+        } else if (verdict === 'ambiguous') {
+          hasAmbiguousActive = true;
+        }
+      }
+
+      const lastUsage = lastAcceptedUsageRef.current;
+      let lastUsageVerdict: OwnershipClassification = 'pre_reset';
+      if (lastUsage) {
+        const turnMeta = lastUsage.turnId ? activeTurnsRef.current.get(lastUsage.turnId) : undefined;
+        const sessionMeta = lastUsage.sessionId ? activeSessionsRef.current.get(lastUsage.sessionId) : undefined;
+        const combinedReconnectSeq = Math.min(
+          lastUsage.reconnectSeq,
+          turnMeta?.reconnectSeq ?? lastUsage.reconnectSeq,
+          sessionMeta?.reconnectSeq ?? lastUsage.reconnectSeq
+        );
+        const combinedMeta: TrackedUsageOwnership = {
+          frameEpoch: lastUsage.frameEpoch ?? turnMeta?.frameEpoch ?? sessionMeta?.frameEpoch,
+          firstCreatedAtMs: turnMeta?.firstCreatedAtMs ?? sessionMeta?.firstCreatedAtMs ?? lastUsage.createdAtMs,
+          lastCreatedAtMs: turnMeta?.lastCreatedAtMs ?? sessionMeta?.lastCreatedAtMs ?? lastUsage.createdAtMs,
+          reconnectSeq: combinedReconnectSeq,
+          observedAfterResetSeq: Math.max(
+            lastUsage.observedAfterResetSeq,
+            turnMeta?.observedAfterResetSeq ?? 0,
+            sessionMeta?.observedAfterResetSeq ?? 0
+          ),
+        };
+        if (
+          (lastUsage.turnId && staleEpochTurnIdsRef.current.has(lastUsage.turnId)) ||
+          (lastUsage.sessionId && staleEpochSessionIdsRef.current.has(lastUsage.sessionId))
+        ) {
+          lastUsageVerdict = 'pre_reset';
+        } else {
+          lastUsageVerdict = classifyUsageOwnership(combinedMeta, classifyParams);
+        }
+        if (lastUsageVerdict === 'ambiguous' && lastUsage.kind === 'live') {
+          hasAmbiguousActive = true;
+        }
+      }
+
+      if (params.source !== 'in_band_reset_frame') {
+        pendingReconnectBoundaryGenRef.current = null;
+      }
+
+      // Always bump usageResetSeqRef so in-flight pre-reset HTTP fetches cannot backfill.
+      usageResetSeqRef.current += 1;
+
+      if (lastUsage && lastUsageVerdict === 'post_reset') {
+        // Usage currently displayed already belongs to the post-reset epoch; keep it intact.
+        return;
+      }
+
+      liveUsageSeqRef.current += 1;
+      usageStateSeqRef.current += 1;
+      lastAcceptedUsageRef.current = null;
+      setTokenUsage(null);
+      setContextLimit(0);
+
+      if (params.source !== 'in_band_reset_frame' && hasAmbiguousActive) {
+        // Ownership of an in-flight turn (e.g. real stream_relay.rs frame arriving
+        // after reconnect before delayed GET /teams/{id} resolved) could not be
+        // uniquely proven pre-reset. We intentionally did NOT blacklist it and now
+        // reconcile against the backend's authoritative /usage endpoint.
+        refetchAuthoritativeUsage(trackedUsageConversationIdRef.current);
+      }
+    },
+    [advanceResetBoundaryMs, refetchAuthoritativeUsage]
+  );
+
+  const handleAuthoritativeAutoIdleNotice = useCallback(
+    (resetAtMs: number) => {
+      const normalizedMs = readPositiveIntOrNull(resetAtMs);
+      if (normalizedMs === null) return;
+      if (handledAutoIdleResetAtMsRef.current !== null && normalizedMs <= handledAutoIdleResetAtMsRef.current) {
+        // Duplicate or older auto-idle notice for an already-handled reset — do NOT clobber active turn.
+        return;
+      }
+
+      handledAutoIdleResetAtMsRef.current = normalizedMs;
+      advanceResetBoundaryMs(normalizedMs);
+
+      // Coalesce with an already-applied in-band `acp_context_usage { reset: true }`
+      // for the same reset so a new turn started immediately after `reset: true` is
+      // never wiped or blacklisted.
+      const pendingWithoutAutoIdle = unmatchedLiveResetsRef.current.find((entry) => entry.matchedAutoIdleMs === null);
+      if (pendingWithoutAutoIdle) {
+        pendingWithoutAutoIdle.matchedAutoIdleMs = normalizedMs;
+        // Still retire any explicitly pre-boundary turns/sessions without touching post-reset turns.
+        for (const [turnId, meta] of Array.from(activeTurnsRef.current.entries())) {
+          if (meta.lastCreatedAtMs !== undefined && meta.lastCreatedAtMs < normalizedMs) {
+            staleEpochTurnIdsRef.current.add(turnId);
+            activeTurnsRef.current.delete(turnId);
+          }
+        }
+        for (const [sessionId, meta] of Array.from(activeSessionsRef.current.entries())) {
+          if (meta.lastCreatedAtMs !== undefined && meta.lastCreatedAtMs < normalizedMs) {
+            staleEpochSessionIdsRef.current.add(sessionId);
+            activeSessionsRef.current.delete(sessionId);
+          }
+        }
+        return;
+      }
+
+      const seq = ++resetEventSeqRef.current;
+      latestLiveResetSeqRef.current = seq;
+      unmatchedLiveResetsRef.current.push({
+        seq,
+        hasResetFrame: false,
+        matchedAutoIdleMs: normalizedMs,
+      });
+      applyContextReset({
+        source: 'team_system_notice',
+        boundaryMs: normalizedMs,
+      });
+    },
+    [advanceResetBoundaryMs, applyContextReset]
+  );
+
+  useEffect(() => {
+    const incomingEpoch = readFiniteNonNegativeInt(options?.contextResetEpoch);
+    const incomingAutoIdleMs = readPositiveIntOrNull(options?.lastAutoIdleResetAtMs);
+    const incomingSnapshotSeq = readFiniteNonNegativeInt(options?.teamSnapshotSeq);
+
+    if (trackedUsageConversationIdRef.current !== conversation_id) {
+      trackedUsageConversationIdRef.current = conversation_id;
+      currentContextResetEpochRef.current = incomingEpoch;
+      currentTeamSnapshotSeqRef.current = incomingSnapshotSeq;
+      lastAutoIdleResetAtMsRef.current = incomingAutoIdleMs;
+      handledAutoIdleResetAtMsRef.current = incomingAutoIdleMs;
+      resetBoundaryMsRef.current = incomingAutoIdleMs;
+      pendingReconnectBoundaryGenRef.current = null;
+      activeTurnsRef.current.clear();
+      staleEpochTurnIdsRef.current.clear();
+      activeSessionsRef.current.clear();
+      staleEpochSessionIdsRef.current.clear();
+      unmatchedLiveResetsRef.current = [];
+      lastOutOfBandResetRef.current = null;
+      lastAcceptedUsageRef.current = null;
+      latestLiveResetSeqRef.current = 0;
+      latestStreamActivitySeqRef.current = 0;
+      return;
+    }
+
+    let snapshotAdvanced = false;
+    if (incomingSnapshotSeq !== undefined) {
+      const prevSnapshotSeq = currentTeamSnapshotSeqRef.current;
+      if (prevSnapshotSeq === undefined) {
+        currentTeamSnapshotSeqRef.current = incomingSnapshotSeq;
+        if (incomingSnapshotSeq > 0) {
+          snapshotAdvanced = true;
+        }
+      } else if (incomingSnapshotSeq > prevSnapshotSeq) {
+        currentTeamSnapshotSeqRef.current = incomingSnapshotSeq;
+        snapshotAdvanced = true;
+      } else if (incomingSnapshotSeq < prevSnapshotSeq) {
+        currentTeamSnapshotSeqRef.current = incomingSnapshotSeq;
+      }
+    }
+
+    let epochAdvancedBy = 0;
+    if (incomingEpoch !== undefined) {
+      const prevEpoch = currentContextResetEpochRef.current;
+      if (prevEpoch === undefined) {
+        currentContextResetEpochRef.current = incomingEpoch;
+        if (incomingEpoch > 0) {
+          epochAdvancedBy = incomingEpoch;
+        }
+      } else if (incomingEpoch > prevEpoch) {
+        epochAdvancedBy = incomingEpoch - prevEpoch;
+        currentContextResetEpochRef.current = incomingEpoch;
+      }
+    }
+
+    const alreadyHandledAutoIdle =
+      incomingAutoIdleMs !== null &&
+      handledAutoIdleResetAtMsRef.current !== null &&
+      incomingAutoIdleMs <= handledAutoIdleResetAtMsRef.current;
+    let autoIdleAdvanced = incomingAutoIdleMs !== null && !alreadyHandledAutoIdle;
+    const snapshotConfirmedReset = epochAdvancedBy > 0 || autoIdleAdvanced;
+
+    if (incomingAutoIdleMs !== null) {
+      lastAutoIdleResetAtMsRef.current = incomingAutoIdleMs;
+    } else if (options?.lastAutoIdleResetAtMs === null) {
+      lastAutoIdleResetAtMsRef.current = null;
+    }
+
+    // Deduplicate against already-applied in-band live reset signals (acp_context_usage{reset:true}
+    // and/or team_system context_reset notice) for the same reset event.
+    if (incomingAutoIdleMs !== null && alreadyHandledAutoIdle) {
+      const matchIdx = unmatchedLiveResetsRef.current.findIndex(
+        (entry) => entry.matchedAutoIdleMs === incomingAutoIdleMs
+      );
+      if (matchIdx >= 0) {
+        unmatchedLiveResetsRef.current.splice(matchIdx, 1);
+        if (epochAdvancedBy > 0) {
+          epochAdvancedBy -= 1;
+        }
+      }
+    }
+
+    while (epochAdvancedBy > 0 && unmatchedLiveResetsRef.current.length > 0) {
+      const consumed = unmatchedLiveResetsRef.current.shift()!;
+      epochAdvancedBy -= 1;
+      if (autoIdleAdvanced && incomingAutoIdleMs !== null && consumed.matchedAutoIdleMs === null) {
+        handledAutoIdleResetAtMsRef.current = incomingAutoIdleMs;
+        advanceResetBoundaryMs(incomingAutoIdleMs);
+        autoIdleAdvanced = false;
+      }
+    }
+
+    if (autoIdleAdvanced && incomingAutoIdleMs !== null && incomingEpoch === undefined) {
+      const idx = unmatchedLiveResetsRef.current.findIndex((entry) => entry.matchedAutoIdleMs === null);
+      if (idx >= 0) {
+        unmatchedLiveResetsRef.current.splice(idx, 1);
+        handledAutoIdleResetAtMsRef.current = incomingAutoIdleMs;
+        advanceResetBoundaryMs(incomingAutoIdleMs);
+        autoIdleAdvanced = false;
+      }
+    }
+
+    if (epochAdvancedBy > 0 || autoIdleAdvanced) {
+      if (incomingAutoIdleMs !== null) {
+        handledAutoIdleResetAtMsRef.current =
+          handledAutoIdleResetAtMsRef.current === null
+            ? incomingAutoIdleMs
+            : Math.max(handledAutoIdleResetAtMsRef.current, incomingAutoIdleMs);
+      }
+      const seq = ++resetEventSeqRef.current;
+      lastOutOfBandResetRef.current = {
+        seq,
+        activitySeq: latestStreamActivitySeqRef.current,
+        hasResetFrame: false,
+      };
+      applyContextReset({
+        source: 'out_of_band_props',
+        incomingEpoch,
+        boundaryMs: incomingAutoIdleMs,
+      });
+    } else if (snapshotConfirmedReset || snapshotAdvanced) {
+      // Either a deduplicated reset signal or a freshly fetched team snapshot
+      // (`teamSnapshotSeq` advanced, even with the same epoch) has confirmed the
+      // server state after any prior reconnect, so clear the pending boundary.
+      pendingReconnectBoundaryGenRef.current = null;
+    }
+  }, [
+    advanceResetBoundaryMs,
+    applyContextReset,
+    conversation_id,
+    options?.contextResetEpoch,
+    options?.lastAutoIdleResetAtMs,
+    options?.teamSnapshotSeq,
+  ]);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
 
   // Use refs to sync state for immediate access in event handlers
@@ -199,13 +845,26 @@ export const useAcpMessage = (
       boundaryMessage: Pick<IResponseMessage, 'conversation_id' | 'created_at'>,
       completeOptions?: {
         duration?: number;
+        startedAt?: number;
+        completedAt?: number;
       }
     ) => {
       const activeThinking = activeThinkingRef.current;
       if (!activeThinking) return;
 
-      const endTime = boundaryMessage.created_at ?? Date.now();
-      const duration = completeOptions?.duration ?? Math.max(0, endTime - activeThinking.startedAt);
+      const startedAt =
+        typeof completeOptions?.startedAt === 'number' &&
+        Number.isFinite(completeOptions.startedAt) &&
+        completeOptions.startedAt > 0
+          ? completeOptions.startedAt
+          : activeThinking.startedAt;
+      const endTime =
+        typeof completeOptions?.completedAt === 'number' &&
+        Number.isFinite(completeOptions.completedAt) &&
+        completeOptions.completedAt > 0
+          ? completeOptions.completedAt
+          : (boundaryMessage.created_at ?? Date.now());
+      const duration = completeOptions?.duration ?? Math.max(0, endTime - startedAt);
 
       mergeLiveMessage({
         id: `${activeThinking.msgId}-thinking-done`,
@@ -213,10 +872,12 @@ export const useAcpMessage = (
         msg_id: activeThinking.msgId,
         conversation_id: boundaryMessage.conversation_id,
         position: 'left',
-        created_at: endTime,
+        created_at: startedAt,
         content: {
           content: '',
           duration,
+          started_at: startedAt,
+          completed_at: endTime,
           status: 'done',
         },
       });
@@ -261,6 +922,29 @@ export const useAcpMessage = (
         return;
       }
 
+      const isTextOrContent = message.type === 'text' || message.type === 'content';
+      const isAuthoritativeSystemText =
+        isTextOrContent && isAuthoritativeTeamSystemMessage(message.data, message.position);
+      const isProjectedTeamText =
+        isAuthoritativeSystemText ||
+        (isTextOrContent &&
+          (message.position === undefined || message.position === 'left') &&
+          normalizeTextMessageContent(message.data).teammateMessage === true);
+
+      if (message.type !== 'acp_context_usage' && message.type !== 'teammate_message' && !isProjectedTeamText) {
+        const activeTurnId = readOptionalTrimmedString(message.turn_id);
+        const isTerminal = message.type === 'finish' || message.type === 'error' || isErrorTipMessage(message);
+        if (!isTerminal && message.type !== 'tips') {
+          latestStreamActivitySeqRef.current += 1;
+        }
+        if (activeTurnId) {
+          recordActiveTurn(activeTurnId, {
+            createdAtMs: message.created_at,
+            finished: isTerminal,
+          });
+        }
+      }
+
       if (isErrorTipMessage(message)) {
         turnFinishedRef.current = true;
         setRunning(false);
@@ -280,29 +964,27 @@ export const useAcpMessage = (
         return;
       }
 
+      const transformedMessage = transformMessage(message);
+      const isEmptyTextClose = transformedMessage?.type === 'text' && isEmptyTextCloseFrame(transformedMessage);
+      // Match Core StreamRelay's real thinking segment boundaries: only content/text,
+      // tool frames, or turn terminal frames close an active thinking segment if the
+      // server did not emit an explicit thinking done frame. Side-channel updates
+      // such as `plan`, `tips`, permissions, and metadata never freeze thinking early.
       const shouldCompleteThinking =
-        activeThinkingRef.current &&
-        ![
-          'thought',
-          'thinking',
-          'start',
-          'request_trace',
-          'acp_context_usage',
-          'acp_model_info',
-          'acp_config_option',
-          'codex_model_info',
-          'available_commands',
-          'slash_commands_updated',
-          'agent_status',
-          'user_content',
-          'teammate_message',
-        ].includes(message.type);
+        Boolean(activeThinkingRef.current) &&
+        !isProjectedTeamText &&
+        !isEmptyTextClose &&
+        (message.type === 'text' ||
+          message.type === 'content' ||
+          message.type === 'tool_call' ||
+          message.type === 'acp_tool_call' ||
+          message.type === 'tool_group' ||
+          message.type === 'finish' ||
+          message.type === 'error');
 
       if (shouldCompleteThinking) {
         completeActiveThinking(message);
       }
-
-      const transformedMessage = transformMessage(message);
       switch (message.type) {
         case 'thought':
           // Thought events are now handled by AcpAgentManager (converted to thinking messages)
@@ -313,12 +995,22 @@ export const useAcpMessage = (
           }
           break;
         case 'thinking': {
-          const thinkingData = message.data as { status?: string; duration?: number; duration_ms?: number };
+          const thinkingData = message.data as {
+            status?: string;
+            duration?: number;
+            duration_ms?: number;
+            started_at?: number;
+            completed_at?: number;
+          };
           if (thinkingData?.status === 'done') {
             if (activeThinkingRef.current?.msgId === message.msg_id) {
               completeActiveThinking(message, {
                 duration: thinkingData.duration ?? thinkingData.duration_ms,
+                startedAt: thinkingData.started_at,
+                completedAt: thinkingData.completed_at,
               });
+            } else if (transformedMessage) {
+              mergeLiveMessage(transformedMessage);
             }
             break;
           }
@@ -328,15 +1020,24 @@ export const useAcpMessage = (
             setRunning(true);
             runningRef.current = true;
           }
+          const thinkingStartedAt =
+            (typeof thinkingData?.started_at === 'number' &&
+            Number.isFinite(thinkingData.started_at) &&
+            thinkingData.started_at > 0
+              ? thinkingData.started_at
+              : undefined) ??
+            (typeof message.created_at === 'number' && Number.isFinite(message.created_at) && message.created_at > 0
+              ? message.created_at
+              : Date.now());
           if (!activeThinkingRef.current) {
             activeThinkingRef.current = {
               msgId: message.msg_id,
-              startedAt: message.created_at ?? Date.now(),
+              startedAt: thinkingStartedAt,
             };
           } else if (activeThinkingRef.current.msgId !== message.msg_id) {
             activeThinkingRef.current = {
               msgId: message.msg_id,
-              startedAt: message.created_at ?? Date.now(),
+              startedAt: thinkingStartedAt,
             };
           }
           hasThinkingMessageRef.current = true;
@@ -385,6 +1086,25 @@ export const useAcpMessage = (
           break;
         case 'text':
         case 'content': {
+          if (isProjectedTeamText) {
+            if (isAuthoritativeSystemText) {
+              const receipt = extractAuthoritativeAutoIdleResetReceipt(message.data, message.position);
+              if (receipt) {
+                handleAuthoritativeAutoIdleNotice(receipt.reset_at_ms);
+              }
+            }
+            // Out-of-turn projected team_system / teammate `type="text"` bubbles
+            // (broadcast by AionCore `insert_raw_message`) must NEVER flip `running`
+            // from false to true or mutate active turn/thought state.
+            if (transformedMessage) {
+              mergeLiveMessage(transformedMessage);
+            }
+            break;
+          }
+          if (transformedMessage?.type === 'text' && isEmptyTextCloseFrame(transformedMessage)) {
+            mergeLiveMessage(transformedMessage);
+            break;
+          }
           // First content token — AI has started responding, clear processing indicator
           if (!hasContentInTurnRef.current) {
             hasContentInTurnRef.current = true;
@@ -437,6 +1157,12 @@ export const useAcpMessage = (
         case 'teammate_message': {
           const tmMsg = message.data as TMessage;
           if (tmMsg && tmMsg.conversation_id === conversation_id) {
+            if (tmMsg.type === 'text') {
+              const receipt = extractAuthoritativeAutoIdleResetReceipt(tmMsg.content, tmMsg.position);
+              if (receipt) {
+                handleAuthoritativeAutoIdleNotice(receipt.reset_at_ms);
+              }
+            }
             mergeLiveMessage(
               tmMsg.type === 'text'
                 ? {
@@ -486,22 +1212,160 @@ export const useAcpMessage = (
           break;
         case 'acp_context_usage': {
           const usageData = message.data as {
-            used: number;
-            size: number;
+            used?: number | null;
+            size?: number | null;
+            reset?: boolean;
+            context_reset_epoch?: number;
+            session_id?: string;
+            backend_session_id?: string;
             cost?: { amount: number; currency: string };
             _meta?: Record<string, unknown>;
           };
-          if (usageData && typeof usageData.used === 'number') {
-            setTokenUsage((prev) => {
-              const next = tokenUsageFromAcpUsage(usageData);
-              // Mid-turn UsageUpdate notifications carry no per-turn
-              // breakdown; keep the last end-of-turn one until replaced.
-              if (!next.breakdown && prev?.breakdown) next.breakdown = prev.breakdown;
-              if (!next.cost && prev?.cost) next.cost = prev.cost;
-              return next;
+          if (!usageData || typeof usageData !== 'object') {
+            break;
+          }
+          const frameEpoch =
+            readFiniteNonNegativeInt(usageData.context_reset_epoch) ??
+            readFiniteNonNegativeInt(usageData._meta?.context_reset_epoch);
+          const frameSessionId =
+            readOptionalTrimmedString(usageData.session_id) ??
+            readOptionalTrimmedString(usageData.backend_session_id) ??
+            readOptionalTrimmedString(usageData._meta?.session_id) ??
+            readOptionalTrimmedString(usageData._meta?.backend_session_id);
+          const frameTurnId = readOptionalTrimmedString(message.turn_id);
+          if (usageData.reset === true) {
+            if (frameEpoch !== undefined) {
+              if (
+                currentContextResetEpochRef.current !== undefined &&
+                frameEpoch < currentContextResetEpochRef.current
+              ) {
+                break;
+              }
+              if (
+                currentContextResetEpochRef.current === undefined ||
+                frameEpoch > currentContextResetEpochRef.current
+              ) {
+                currentContextResetEpochRef.current = frameEpoch;
+                const seq = ++resetEventSeqRef.current;
+                latestLiveResetSeqRef.current = seq;
+                applyContextReset({
+                  source: 'in_band_reset_frame',
+                  incomingEpoch: frameEpoch,
+                  boundaryMs: message.created_at ?? null,
+                });
+              } else if (!lastAcceptedUsageRef.current) {
+                applyContextReset({
+                  source: 'in_band_reset_frame',
+                  incomingEpoch: frameEpoch,
+                  boundaryMs: message.created_at ?? null,
+                });
+              }
+              break;
+            }
+
+            const lastOob = lastOutOfBandResetRef.current;
+            if (lastOob && !lastOob.hasResetFrame && latestStreamActivitySeqRef.current === lastOob.activitySeq) {
+              lastOob.hasResetFrame = true;
+              advanceResetBoundaryMs(message.created_at ?? null);
+              break;
+            }
+
+            const pendingWithoutResetFrame = unmatchedLiveResetsRef.current.find((entry) => !entry.hasResetFrame);
+            if (pendingWithoutResetFrame && !lastAcceptedUsageRef.current) {
+              pendingWithoutResetFrame.hasResetFrame = true;
+              advanceResetBoundaryMs(message.created_at ?? null);
+              break;
+            }
+
+            const seq = ++resetEventSeqRef.current;
+            latestLiveResetSeqRef.current = seq;
+            unmatchedLiveResetsRef.current.push({
+              seq,
+              hasResetFrame: true,
+              matchedAutoIdleMs: null,
             });
-            if (usageData.size > 0) {
-              setContextLimit(usageData.size);
+            applyContextReset({
+              source: 'in_band_reset_frame',
+              boundaryMs: message.created_at ?? null,
+            });
+            break;
+          }
+          if (
+            frameEpoch !== undefined &&
+            currentContextResetEpochRef.current !== undefined &&
+            frameEpoch < currentContextResetEpochRef.current
+          ) {
+            break;
+          }
+          if (frameSessionId && staleEpochSessionIdsRef.current.has(frameSessionId)) {
+            break;
+          }
+          if (frameTurnId && staleEpochTurnIdsRef.current.has(frameTurnId)) {
+            break;
+          }
+          if (
+            typeof message.created_at === 'number' &&
+            Number.isFinite(message.created_at) &&
+            resetBoundaryMsRef.current !== null &&
+            message.created_at < resetBoundaryMsRef.current
+          ) {
+            break;
+          }
+          latestStreamActivitySeqRef.current += 1;
+          if (frameTurnId) {
+            recordActiveTurn(frameTurnId, { frameEpoch, createdAtMs: message.created_at });
+          }
+          if (frameSessionId) {
+            recordActiveSession(frameSessionId, { frameEpoch, createdAtMs: message.created_at });
+          }
+          lastAcceptedUsageRef.current = {
+            kind: 'live',
+            turnId: frameTurnId,
+            sessionId: frameSessionId,
+            frameEpoch,
+            createdAtMs:
+              typeof message.created_at === 'number' && Number.isFinite(message.created_at)
+                ? message.created_at
+                : undefined,
+            reconnectSeq: reconnectSeqRef.current,
+            observedAfterResetSeq: latestLiveResetSeqRef.current,
+          };
+          liveUsageSeqRef.current += 1;
+          usageStateSeqRef.current += 1;
+          if (typeof usageData.size === 'number' && usageData.size > 0) {
+            setContextLimit(usageData.size);
+          }
+          if (typeof usageData.used === 'number' && usageData.used > 0) {
+            // Do not carry forward prev.breakdown / prev.cost onto a new occupancy
+            // reading: otherwise compaction or a new turn displays stale details.
+            setTokenUsage(
+              tokenUsageFromAcpUsage({
+                used: usageData.used,
+                cost: usageData.cost,
+                _meta: usageData._meta,
+              })
+            );
+          } else {
+            // Metadata-only frame (e.g. ACP result.usage after authoritative
+            // usage_update, or Turn 1 startup { used: 0, size }): merge cost/breakdown
+            // onto an existing non-zero reading without overwriting occupancy.
+            const meta = tokenUsageFromAcpUsage({
+              used: 0,
+              cost: usageData.cost,
+              _meta: usageData._meta,
+            });
+            if (meta.breakdown || meta.cost || meta.source !== undefined || meta.estimated !== undefined) {
+              setTokenUsage((prev) => ({
+                total_tokens: prev?.total_tokens ?? 0,
+                ...(prev?.breakdown ? { breakdown: prev.breakdown } : {}),
+                ...(prev?.cost ? { cost: prev.cost } : {}),
+                ...(prev?.source !== undefined ? { source: prev.source } : {}),
+                ...(prev?.estimated !== undefined ? { estimated: prev.estimated } : {}),
+                ...(meta.breakdown ? { breakdown: meta.breakdown } : {}),
+                ...(meta.cost ? { cost: meta.cost } : {}),
+                ...(meta.source !== undefined ? { source: meta.source } : {}),
+                ...(meta.estimated !== undefined ? { estimated: meta.estimated } : {}),
+              }));
             }
           }
           break;
@@ -569,6 +1433,11 @@ export const useAcpMessage = (
     },
     [
       conversation_id,
+      advanceResetBoundaryMs,
+      applyContextReset,
+      handleAuthoritativeAutoIdleNotice,
+      recordActiveTurn,
+      recordActiveSession,
       mergeLiveMessage,
       completeActiveThinking,
       markTurnEnded,
@@ -612,6 +1481,8 @@ export const useAcpMessage = (
     aiProcessingRef.current = false;
     setTurnStartedAtMs(null);
 
+    const convUsageStateSeqAtStart = usageStateSeqRef.current;
+    const convUsageResetSeqAtStart = usageResetSeqRef.current;
     void getConversationOrNull(conversation_id)
       .then((res) => {
         if (cancelled) {
@@ -643,13 +1514,25 @@ export const useAcpMessage = (
         }
         setHasHydratedRunningState(true);
 
-        // Restore persisted context usage data
+        // Restore persisted context usage data only if neither a live usage
+        // frame, an authoritative getUsage response, nor a context reset has
+        // landed since this fetch started.
         // Antigravity persists the same usage fields through this surface, so
         // gating on `acp` alone loses its context meter on reload.
-        if ((res.type === 'acp' || res.type === 'antigravity') && res.extra?.last_token_usage) {
+        if (
+          usageStateSeqRef.current === convUsageStateSeqAtStart &&
+          usageResetSeqRef.current === convUsageResetSeqAtStart &&
+          (res.type === 'acp' || res.type === 'antigravity') &&
+          res.extra?.last_token_usage
+        ) {
           const { last_token_usage, last_context_limit } = res.extra;
           if (last_token_usage.total_tokens > 0) {
             setTokenUsage(last_token_usage);
+            lastAcceptedUsageRef.current = {
+              kind: 'snapshot',
+              reconnectSeq: reconnectSeqRef.current,
+              observedAfterResetSeq: latestLiveResetSeqRef.current,
+            };
           }
           if (last_context_limit && last_context_limit > 0) {
             setContextLimit(last_context_limit);
@@ -697,22 +1580,27 @@ export const useAcpMessage = (
       })
       .catch(() => {});
     // Hydrate the context-usage indicator from the backend snapshot. Live
-    // acp_context_usage stream events may land first, so never overwrite a
-    // value that is already set.
+    // acp_context_usage stream events arriving after this fetch started take
+    // precedence; otherwise the snapshot is authoritative (including clearing
+    // stale state when a context reset returned `null`/empty).
+    const usageSeqAtStart = liveUsageSeqRef.current;
+    const resetSeqAtStart = usageResetSeqRef.current;
     void runtimeReady
       .then(() => ipcBridge.conversation.getUsage.invoke({ conversation_id }))
       .then((usage) => {
-        if (cancelled || !usage || typeof usage.used !== 'number' || usage.used <= 0) return;
-        setTokenUsage((prev) => prev ?? tokenUsageFromAcpUsage(usage));
-        if (usage.size > 0) {
-          setContextLimit((prev) => (prev > 0 ? prev : usage.size));
-        }
+        if (cancelled) return;
+        applyUsageSnapshot(usage, {
+          targetConversationId: conversation_id,
+          liveUsageSeqAtStart: usageSeqAtStart,
+          resetSeqAtStart,
+          allowResetTrigger: true,
+        });
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [conversation_id, options?.prepareRuntime, options?.skipWarmup]);
+  }, [applyUsageSnapshot, conversation_id, options?.prepareRuntime, options?.skipWarmup]);
 
   const resetState = useCallback(() => {
     turnFinishedRef.current = true;

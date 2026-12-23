@@ -544,7 +544,11 @@
     "output": "Sortie",
     "thought": "Réflexion",
     "cachedRead": "Lecture du cache",
-    "cachedWrite": "Écriture du cache"
+    "cachedWrite": "Écriture du cache",
+    "estimatedHint": "Estimé à partir du suivi local du contexte",
+    "compactionCount": "Compactage automatique : {{count}} fois",
+    "teamNormalHint": "Le module en cours peut être mené à bien ; le contexte sera compacté automatiquement à l'approche de la limite.",
+    "teamCompactionWarningHint": "Compacté automatiquement plusieurs fois. Concentrez-vous sur la finalisation propre du module actuel, puis démarrez un nouveau contexte une fois clôturé."
   },
   "skill_generator": {
     "title": "Générer une compétence/règle",

@@ -64,6 +64,7 @@ fn team_agent(slot_id: &str, name: &str, role: TeammateRole, conversation_id: &s
         slot_id: slot_id.to_owned(),
         name: name.to_owned(),
         role,
+        deputy: false,
         conversation_id: conversation_id.to_owned(),
         backend: "acp".to_owned(),
         model: "claude".to_owned(),
@@ -71,6 +72,8 @@ fn team_agent(slot_id: &str, name: &str, role: TeammateRole, conversation_id: &s
         status: None,
         conversation_type: None,
         cli_path: None,
+        driver_override: None,
+        context_governance: Default::default(),
     }
 }
 

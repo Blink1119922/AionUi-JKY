@@ -673,8 +673,42 @@ async fn agent_overrides_roundtrip_and_management_summary() {
     assert!(envs.iter().any(|e| e["name"] == "ANTHROPIC_API_KEY"));
 }
 
+fn init_offline_runtime(root: &std::path::Path) {
+    aionui_runtime::init(root);
+    aionui_runtime::set_managed_resources_mode(aionui_runtime::ManagedResourcesMode::Bundled);
+}
+
 #[tokio::test]
 async fn npx_bridged_agent_rejects_command_override() {
+    // The runtime root is write-once and the resource mode is process-wide.
+    // Re-enter just this test so neither setting leaks to parallel tests.
+    const CHILD_ROOT: &str = "AIONUI_TEST_NPX_CHILD_ROOT";
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        std::fs::create_dir(&bundle).unwrap();
+        let mut child = aionui_runtime::Builder::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "npx_bridged_agent_rejects_command_override", "--nocapture"])
+            .env(CHILD_ROOT, temp.path())
+            .env("AIONUI_BUNDLED_MANAGED_RESOURCES", bundle);
+        let status = child.spawn().unwrap().wait().await.unwrap();
+        assert!(status.success(), "npx override test failed: {status}");
+        // Also catch an exact filter that silently ran zero tests.
+        assert!(temp.path().join("runtime/node").is_dir());
+        return;
+    };
+
+    let root = std::path::PathBuf::from(root);
+    init_offline_runtime(&root);
+    // Saving the env override triggers a health check. Fail before building
+    // routes if the check could download Node or run a bundled npx.
+    assert!(aionui_runtime::managed_resources::requires_bundled_resources());
+    let bundle = aionui_runtime::managed_resources::bundled_root_path().unwrap();
+    assert_eq!(bundle, root.join("bundle"));
+    assert!(bundle.read_dir().unwrap().next().is_none());
+    assert!(!root.join("runtime").exists());
+
     let (mut app, services, _mock_tm) = build_app_with_mock_tasks().await;
     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "Pass123!").await;
 

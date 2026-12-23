@@ -529,7 +529,11 @@
     "output": "Çıktı",
     "thought": "Düşünme",
     "cachedRead": "Önbellek okuma",
-    "cachedWrite": "Önbellek yazma"
+    "cachedWrite": "Önbellek yazma",
+    "estimatedHint": "Yerel bağlam takibine dayalı tahmin",
+    "compactionCount": "Otomatik sıkıştırma: {{count}} kez",
+    "teamNormalHint": "Mevcut modülü tamamlamaya devam edebilirsiniz; limite yaklaşıldığında bağlam otomatik olarak sıkıştırılır.",
+    "teamCompactionWarningHint": "Birden fazla kez otomatik sıkıştırıldı. Mevcut modülü eksiksiz tamamlamaya odaklanın ve kapattıktan sonra yeni bağlam başlatın."
   },
   "skill_generator": {
     "title": "Yetenek/Kural Oluştur",

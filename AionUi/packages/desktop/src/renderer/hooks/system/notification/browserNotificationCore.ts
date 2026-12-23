@@ -19,6 +19,7 @@ export type NotificationGate = {
   permission: NotificationPermissionState;
   settingEnabled: boolean;
   documentHidden: boolean;
+  allowWhenFocused?: boolean;
 };
 
 export const shouldShowNotification = (gate: NotificationGate): boolean =>
@@ -27,7 +28,7 @@ export const shouldShowNotification = (gate: NotificationGate): boolean =>
   gate.isSecureContext &&
   gate.permission === 'granted' &&
   gate.settingEnabled &&
-  gate.documentHidden;
+  (gate.documentHidden || gate.allowWhenFocused === true);
 
 /**
  * Max length of a conversation name embedded in a turn-completed notification.
@@ -48,6 +49,16 @@ export const truncateConversationName = (name: string, maxLength: number = CONVE
 };
 
 export type NotificationKind = 'confirmation' | 'turnCompleted';
+
+export type NotificationDedupeKind = 'team-completion' | 'cross-team' | 'turn-completed' | 'confirmation';
+
+/**
+ * Builds a kind-scoped deduplication identifier so distinct notification
+ * categories (e.g. team completion vs. cross-team alerts) never suppress each
+ * other even when targeting the same team or event id.
+ */
+export const buildNotificationDedupeKey = (kind: NotificationDedupeKind | string, id: string): string =>
+  `${kind}:${id}`;
 
 export type NotificationPayload = {
   body: string;
@@ -71,6 +82,14 @@ export type BrowserNotificationDeps = {
    * confirmation body ignores it.
    */
   bodyFor: (kind: NotificationKind, conversationId?: string) => string;
+  /**
+   * Returns true when `conversationId` belongs to a team member session.
+   * Per-member `finish` frames are suppressed so whole-team completion
+   * notifications fire once via the team run lifecycle instead of once per
+   * member turn; confirmation frames (`acp_permission`/`permission`/`ask`)
+   * remain unaffected.
+   */
+  isTeamMemberConversation?: (conversationId: string) => boolean | Promise<boolean>;
 };
 
 /**
@@ -104,6 +123,18 @@ export const createBrowserNotificationController = (deps: BrowserNotificationDep
   // turn dedup above.
   const notifiedConfirmationKeys = new Set<string>();
 
+  let disposed = false;
+  const showFinish = (message: StreamMessage) => {
+    if (disposed) return;
+    if (message.turn_id && message.turn_id === lastNotifiedTurnId) return;
+    if (!deps.shouldShow()) return;
+    lastNotifiedTurnId = message.turn_id ?? null;
+    deps.show({
+      body: deps.bodyFor('turnCompleted', message.conversation_id),
+      conversationId: message.conversation_id,
+      kind: 'turnCompleted',
+    });
+  };
   const onStreamMessage = (message: StreamMessage): void => {
     if (!message?.type) return;
 
@@ -121,16 +152,23 @@ export const createBrowserNotificationController = (deps: BrowserNotificationDep
     }
 
     if (message.type === 'finish') {
-      if (message.turn_id && message.turn_id === lastNotifiedTurnId) return;
       if (!deps.shouldShow()) return;
-      lastNotifiedTurnId = message.turn_id ?? null;
-      deps.show({
-        body: deps.bodyFor('turnCompleted', message.conversation_id),
-        conversationId: message.conversation_id,
-        kind: 'turnCompleted',
-      });
+      const member = message.conversation_id ? deps.isTeamMemberConversation?.(message.conversation_id) : false;
+      if (!member) showFinish(message);
+      else if (member !== true)
+        void member.then(
+          (isMember) => {
+            if (!isMember) showFinish(message);
+          },
+          () => showFinish(message)
+        );
     }
   };
 
-  return { onStreamMessage };
+  return {
+    onStreamMessage,
+    dispose: () => {
+      disposed = true;
+    },
+  };
 };

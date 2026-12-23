@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use aionui_api_types::{
-    TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus, TeamAgentRuntimeStatusPayload,
-    TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload, TeamMailboxChange,
-    TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload, TeamSlotWorkChangedPayload, TeamTaskChange,
-    TeamTaskChangedPayload, TeamTaskResponse, WebSocketMessage,
+    TeamAgentGovernanceChangedEvent, TeamAgentRemovedPayload, TeamAgentRenamedPayload, TeamAgentRuntimeStatus,
+    TeamAgentRuntimeStatusPayload, TeamAgentSpawnedPayload, TeamAgentStatusPayload, TeamChildTurnPayload,
+    TeamDeputyChangedEvent, TeamMailboxChange, TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamRunPayload,
+    TeamSlotWorkChangedPayload, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, WebSocketMessage,
 };
 use aionui_realtime::EventBroadcaster;
 use serde::Serialize;
@@ -19,6 +19,8 @@ pub const TEAM_AGENT_SPAWNED_EVENT: &str = "team.agentSpawned";
 pub const TEAM_AGENT_REMOVED_EVENT: &str = "team.agentRemoved";
 pub const TEAM_AGENT_RENAMED_EVENT: &str = "team.agentRenamed";
 pub const TEAM_AGENT_RUNTIME_STATUS_CHANGED_EVENT: &str = "team.agentRuntimeStatusChanged";
+pub const TEAM_AGENT_GOVERNANCE_CHANGED_EVENT: &str = "team.agentGovernanceChanged";
+pub const TEAM_DEPUTY_CHANGED_EVENT: &str = "team.deputyChanged";
 pub const TEAM_LIST_CHANGED_EVENT: &str = "team.listChanged";
 pub const TEAM_CREATED_EVENT: &str = "team.created";
 pub const TEAM_REMOVED_EVENT: &str = "team.removed";
@@ -101,6 +103,18 @@ impl TeamEventEmitter {
         self.broadcaster.broadcast(event);
     }
 
+    pub(crate) fn broadcast_deputy_changed(&self, deputy_slot_id: Option<&str>, previous_slot_id: Option<&str>) {
+        let payload = TeamDeputyChangedEvent {
+            team_id: self.team_id.clone(),
+            deputy_slot_id: deputy_slot_id.map(str::to_owned),
+            previous_slot_id: previous_slot_id.map(str::to_owned),
+        };
+        self.broadcaster.broadcast(WebSocketMessage::new(
+            TEAM_DEPUTY_CHANGED_EVENT,
+            self.scoped_payload(payload),
+        ));
+    }
+
     pub fn broadcast_agent_runtime_status(
         &self,
         agent: &TeamAgent,
@@ -129,6 +143,35 @@ impl TeamEventEmitter {
         // Keep per-user scoping so the event is delivered only to the owning
         // user's WebSocket subscribers.
         let event = WebSocketMessage::new(TEAM_AGENT_RUNTIME_STATUS_CHANGED_EVENT, self.scoped_payload(payload));
+        self.broadcaster.broadcast(event);
+    }
+
+    pub fn broadcast_agent_governance_changed(&self, agent: &TeamAgent) {
+        let governance = &agent.context_governance;
+        let payload = TeamAgentGovernanceChangedEvent {
+            team_id: self.team_id.clone(),
+            slot_id: agent.slot_id.clone(),
+            awaiting_context_reset: governance.awaiting_context_reset,
+            completed_module_task_id: governance.completed_module_task_id.clone(),
+            completed_module_subject: governance.completed_module_subject.clone(),
+            context_reset_epoch: governance.context_reset_epoch,
+            compaction_count: governance.compaction_count,
+            context_warning: governance.warning_level(),
+            auto_reset_attempted_epoch: governance.auto_reset_attempted_epoch,
+            auto_reset_blocked_reason: governance.auto_reset_blocked_reason,
+            last_auto_idle_reset: governance.last_auto_idle_reset,
+            auto_reset_candidate_paths: governance.auto_reset_candidate_paths.clone(),
+        };
+        info!(
+            team_id = %payload.team_id,
+            slot_id = %payload.slot_id,
+            awaiting_context_reset = payload.awaiting_context_reset,
+            context_reset_epoch = payload.context_reset_epoch,
+            compaction_count = payload.compaction_count,
+            context_warning = ?payload.context_warning,
+            "team agent context governance broadcast"
+        );
+        let event = WebSocketMessage::new(TEAM_AGENT_GOVERNANCE_CHANGED_EVENT, self.scoped_payload(payload));
         self.broadcaster.broadcast(event);
     }
 
@@ -283,6 +326,7 @@ mod tests {
             slot_id: "slot-2".into(),
             name: "Worker".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "conv-2".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -290,6 +334,8 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
         emitter.broadcast_agent_spawned(&agent);
 
@@ -311,6 +357,7 @@ mod tests {
             slot_id: "slot-runtime".into(),
             name: "Worker".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "conv-runtime".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -318,6 +365,8 @@ mod tests {
             status: Some(TeammateStatus::Idle),
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
 
         emitter.broadcast_agent_runtime_status(&agent, TeamAgentRuntimeStatus::Ready, None);
@@ -593,5 +642,96 @@ mod tests {
             let payload: TeamAgentStatusPayload = serde_json::from_value(event.data.clone()).unwrap();
             assert_eq!(payload.status, *exp);
         }
+    }
+
+    #[test]
+    fn agent_governance_changed_event_has_correct_shape_and_user_routing() {
+        let (emitter, bc) = make_emitter();
+        let mut agent = TeamAgent {
+            slot_id: "worker-1".into(),
+            name: "Worker".into(),
+            role: TeammateRole::Teammate,
+            deputy: false,
+            conversation_id: "conv-1".into(),
+            backend: "claude".into(),
+            model: "sonnet".into(),
+            assistant_id: None,
+            status: Some(TeammateStatus::Idle),
+            conversation_type: None,
+            cli_path: None,
+            driver_override: None,
+            context_governance: crate::types::ContextGovernanceState {
+                awaiting_context_reset: true,
+                completed_module_task_id: Some("tk-1".into()),
+                completed_module_subject: Some("Module A".into()),
+                locked_at_ms: Some(1_700_000_000_000),
+                context_reset_epoch: 1,
+                compaction_count: 2,
+                auto_reset_attempted_epoch: Some(1),
+                auto_reset_blocked_reason: Some(aionui_api_types::AutoResetBlockReason::MissingPath),
+                auto_reset_candidate_paths: vec!["suggested.md".into()],
+                ..Default::default()
+            },
+        };
+
+        emitter.broadcast_agent_governance_changed(&agent);
+
+        agent.context_governance.awaiting_context_reset = false;
+        agent.context_governance.completed_module_task_id = None;
+        agent.context_governance.completed_module_subject = None;
+        agent.context_governance.context_reset_epoch = 2;
+        agent.context_governance.compaction_count = 0;
+        agent.context_governance.clear_auto_reset_attempt();
+        emitter.broadcast_agent_governance_changed(&agent);
+
+        let events = bc.events();
+        assert_eq!(events.len(), 2);
+
+        assert_eq!(events[0].name, "team.agentGovernanceChanged");
+        assert_eq!(events[0].data["user_id"], "user-1");
+        let locked: TeamAgentGovernanceChangedEvent = serde_json::from_value(events[0].data.clone()).unwrap();
+        assert_eq!(locked.team_id, "team-1");
+        assert_eq!(locked.slot_id, "worker-1");
+        assert!(locked.awaiting_context_reset);
+        assert_eq!(locked.completed_module_task_id.as_deref(), Some("tk-1"));
+        assert_eq!(locked.completed_module_subject.as_deref(), Some("Module A"));
+        assert_eq!(locked.context_reset_epoch, 1);
+        assert_eq!(locked.compaction_count, 2);
+        assert_eq!(events[0].data["auto_reset_attempted_epoch"], 1);
+        assert_eq!(events[0].data["auto_reset_blocked_reason"], "missing_path");
+        assert_eq!(
+            events[0].data["auto_reset_candidate_paths"],
+            serde_json::json!(["suggested.md"])
+        );
+        assert_eq!(
+            locked.context_warning,
+            aionui_api_types::TeamContextWarningLevel::Yellow
+        );
+
+        assert_eq!(events[1].name, "team.agentGovernanceChanged");
+        assert_eq!(events[1].data["user_id"], "user-1");
+        // Unlocked payload explicitly serializes null so clients clear stale module info.
+        assert!(events[1].data.get("completed_module_task_id").is_some());
+        assert!(events[1].data["completed_module_task_id"].is_null());
+        assert!(events[1].data["completed_module_subject"].is_null());
+        assert_eq!(
+            events[1].data.get("auto_reset_attempted_epoch"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            events[1].data.get("auto_reset_blocked_reason"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(events[1].data["auto_reset_candidate_paths"], serde_json::json!([]));
+        let unlocked: TeamAgentGovernanceChangedEvent = serde_json::from_value(events[1].data.clone()).unwrap();
+        assert!(!unlocked.awaiting_context_reset);
+        assert_eq!(unlocked.completed_module_task_id, None);
+        assert_eq!(unlocked.completed_module_subject, None);
+        assert_eq!(unlocked.context_reset_epoch, 2);
+        assert_eq!(unlocked.compaction_count, 0);
+        assert_eq!(
+            unlocked.context_warning,
+            aionui_api_types::TeamContextWarningLevel::None
+        );
     }
 }

@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const isolatedPaths = vi.hoisted(() => ({ root: '' }));
 
 vi.mock('@/common/platform/bridge', () => ({
   bridge: {
@@ -29,7 +34,11 @@ vi.mock('@/common/platform/bridge', () => ({
 vi.mock('electron', () => ({
   app: {
     getVersion: vi.fn(() => '1.0.0'),
-    getPath: vi.fn(() => '/test/path'),
+    getPath: vi.fn((name: string) => {
+      const dir = join(isolatedPaths.root || tmpdir(), name);
+      if (isolatedPaths.root) mkdirSync(dir, { recursive: true });
+      return dir;
+    }),
     exit: vi.fn(),
     isPackaged: true,
   },
@@ -99,8 +108,31 @@ const makeGitHubReleaseResponse = () => [
   },
 ];
 
-const getCheckHandler = async () => {
+const enableOfflineUpdateFixture = () => {
+  vi.doMock('@process/services/updateGuard', () => ({
+    LOCAL_SAFE_BUILD_UPDATE_GUARD_ACTIVE: false,
+  }));
+  vi.doMock('@process/services/autoUpdaterService', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@process/services/autoUpdaterService')>();
+    return {
+      ...actual,
+      LOCAL_SAFE_BUILD_UPDATES_DISABLED: false,
+    };
+  });
+};
+
+const resetUpdateFixtureMocks = () => {
+  vi.doUnmock('@process/services/updateGuard');
+  vi.doUnmock('@process/services/autoUpdaterService');
+};
+
+const getCheckHandler = async (options: { allowOnlineFixture?: boolean } = {}) => {
   vi.resetModules();
+  if (options.allowOnlineFixture) {
+    enableOfflineUpdateFixture();
+  } else {
+    resetUpdateFixtureMocks();
+  }
   const { initUpdateBridge } = await import('@process/bridge/updateBridge');
   const { ipcBridge } = await import('@/common');
 
@@ -163,16 +195,83 @@ const stubCdnAndGitHubFetch = () => {
   return fetchMock;
 };
 
+describe('local safe build production update guard', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    resetUpdateFixtureMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('always refuses online update check, download, and quitAndInstall in production custom builds', async () => {
+    const fetchMock = vi.fn(() => {
+      throw new Error('network should not be called in custom build');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { initUpdateBridge } = await import('@process/bridge/updateBridge');
+    const { autoUpdaterService, LOCAL_SAFE_BUILD_UPDATES_DISABLED, LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE } =
+      await import('@process/services/autoUpdaterService');
+    const { LOCAL_SAFE_BUILD_UPDATE_GUARD_ACTIVE } = await import('@process/services/updateGuard');
+    const { ipcBridge } = await import('@/common');
+    const { autoUpdater } = await import('electron-updater');
+
+    expect(LOCAL_SAFE_BUILD_UPDATES_DISABLED).toBe(true);
+    expect(LOCAL_SAFE_BUILD_UPDATE_GUARD_ACTIVE).toBe(true);
+
+    initUpdateBridge();
+
+    const checkHandler = vi.mocked(ipcBridge.update.check.provider).mock.calls.at(-1)?.[0];
+    const downloadHandler = vi.mocked(ipcBridge.update.download.provider).mock.calls.at(-1)?.[0];
+    const quitHandler = vi.mocked(ipcBridge.autoUpdate.quitAndInstall.provider).mock.calls.at(-1)?.[0];
+    expect(checkHandler).toBeTypeOf('function');
+    expect(downloadHandler).toBeTypeOf('function');
+    expect(quitHandler).toBeTypeOf('function');
+
+    await expect(checkHandler!({ repo: 'iOfficeAI/AionUi' })).resolves.toEqual({
+      success: false,
+      msg: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE,
+    });
+    await expect(
+      downloadHandler!({
+        downloadId: 'prod-blocked-1',
+        url: 'https://static.aionui.com/releases/1.9.22/AionUi-1.9.22-win-x64.exe',
+        file_name: 'AionUi-1.9.22-win-x64.exe',
+      })
+    ).resolves.toEqual({
+      success: false,
+      msg: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE,
+    });
+
+    const cleanup = vi.fn();
+    autoUpdaterService.resetForTest();
+    autoUpdaterService.setBeforeQuitAndInstall(cleanup);
+
+    await expect(autoUpdaterService.quitAndInstall()).rejects.toThrow(LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+    await expect(quitHandler!()).rejects.toThrow(LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('updateBridge CDN URL rewriting', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    resetUpdateFixtureMocks();
   });
 
   it('rewrites asset.url to the CDN path and keeps GitHub URL in fallbackUrl', async () => {
     const fetchMock = stubCdnAndGitHubFetch();
 
     try {
-      const handler = await getCheckHandler();
+      const handler = await getCheckHandler({ allowOnlineFixture: true });
       const result = await handler({ repo: 'iOfficeAI/AionUi' });
 
       expect(result.success).toBe(true);
@@ -199,7 +298,7 @@ describe('updateBridge CDN URL rewriting', () => {
     stubCdnAndGitHubFetch();
 
     try {
-      const handler = await getCheckHandler();
+      const handler = await getCheckHandler({ allowOnlineFixture: true });
       const result = await handler({ repo: 'iOfficeAI/AionUi' });
       const asset = result.data?.latest?.assets?.[0];
       expect(asset?.url).toMatch(/^https:\/\/static\.aionui\.com\/releases\/1\.9\.22\//);
@@ -211,9 +310,22 @@ describe('updateBridge CDN URL rewriting', () => {
 });
 
 describe('updateBridge allowlist includes CDN host', () => {
+  beforeEach(() => {
+    isolatedPaths.root = mkdtempSync(join(tmpdir(), 'aionui-update-allowlist-'));
+  });
+
+  afterEach(() => {
+    resetUpdateFixtureMocks();
+    if (isolatedPaths.root) {
+      rmSync(isolatedPaths.root, { recursive: true, force: true });
+      isolatedPaths.root = '';
+    }
+  });
+
   it('accepts static.aionui.com URLs for download', async () => {
     vi.resetModules();
     vi.clearAllMocks();
+    enableOfflineUpdateFixture();
 
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -230,6 +342,16 @@ describe('updateBridge allowlist includes CDN host', () => {
       const { initUpdateBridge } = await import('@process/bridge/updateBridge');
       const { ipcBridge } = await import('@/common');
 
+      let resolveTerminal!: (event: { downloadId: string; status: string; error?: string }) => void;
+      const terminalProgress = new Promise<{ downloadId: string; status: string; error?: string }>((resolve) => {
+        resolveTerminal = resolve;
+      });
+      vi.mocked(ipcBridge.update.downloadProgress.emit).mockImplementation((event) => {
+        if (event.status === 'completed' || event.status === 'error' || event.status === 'cancelled') {
+          resolveTerminal(event);
+        }
+      });
+
       initUpdateBridge();
 
       const provider = vi.mocked(ipcBridge.update.download.provider);
@@ -245,6 +367,16 @@ describe('updateBridge allowlist includes CDN host', () => {
 
       expect(result.success).toBe(true);
       expect(result.data?.downloadId).toBe('manual-download-1');
+
+      const finalEvent = await terminalProgress;
+      expect(finalEvent).toMatchObject({
+        downloadId: 'manual-download-1',
+        status: 'completed',
+      });
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://static.aionui.com/releases/1.9.22/AionUi-1.9.22-mac-arm64.dmg',
+        expect.any(Object)
+      );
     } finally {
       vi.unstubAllGlobals();
     }
@@ -253,6 +385,7 @@ describe('updateBridge allowlist includes CDN host', () => {
   it('rejects non-allowlisted hosts', async () => {
     vi.resetModules();
     vi.clearAllMocks();
+    enableOfflineUpdateFixture();
 
     const { initUpdateBridge } = await import('@process/bridge/updateBridge');
     const { ipcBridge } = await import('@/common');
@@ -271,6 +404,7 @@ describe('updateBridge allowlist includes CDN host', () => {
 
     // Download is refused before any network I/O; exact error text comes from i18n and isn't asserted here.
     expect(result.success).toBe(false);
+    expect(result.msg).not.toBe('自建版已停用更新');
   });
 });
 
@@ -287,6 +421,9 @@ describe('autoUpdate quitAndInstall lifecycle', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    isolatedPaths.root = mkdtempSync(join(tmpdir(), 'aionui-update-lifecycle-'));
+    vi.spyOn(process, 'chdir').mockImplementation(() => {});
+    enableOfflineUpdateFixture();
     vi.useFakeTimers();
     setPlatform('win32');
   });
@@ -294,7 +431,13 @@ describe('autoUpdate quitAndInstall lifecycle', () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+    vi.restoreAllMocks();
     setPlatform(originalPlatform);
+    resetUpdateFixtureMocks();
+    if (isolatedPaths.root) {
+      rmSync(isolatedPaths.root, { recursive: true, force: true });
+      isolatedPaths.root = '';
+    }
   });
 
   it('waits for the pre-install cleanup before starting the installer', async () => {

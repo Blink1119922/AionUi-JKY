@@ -170,11 +170,19 @@ async fn sse_401_returns_needs_auth() {
 
 #[tokio::test]
 async fn stdio_timeout_returns_timeout_error() {
-    // Use `sleep` which produces no stdout — our protocol read will block
+    // Keep stdout open without sending an MCP response.
     let svc = make_service_with_timeout(Duration::from_secs(1));
+    let (command, args): (&str, &[&str]) = if cfg!(windows) {
+        (
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"],
+        )
+    } else {
+        ("sleep", &["60"])
+    };
     let transport = McpServerTransport::Stdio {
-        command: "sleep".into(),
-        args: vec!["60".into()],
+        command: command.into(),
+        args: args.iter().map(|arg| (*arg).into()).collect(),
         env: HashMap::new(),
     };
 
@@ -286,20 +294,60 @@ async fn http_custom_headers_are_sent() {
 
 #[tokio::test]
 async fn stdio_with_args_spawns_correctly() {
-    // Use echo as a simple command that exits immediately
-    // Since echo doesn't speak MCP, we expect a protocol error (not a spawn error)
+    // The subprocess includes its argument in a JSON-RPC error after it
+    // receives the initialize request.
     let svc = make_service_with_timeout(Duration::from_secs(3));
+    let fixture = tempfile::tempdir().unwrap();
+    let message = "hello from argv";
+    let (command, args) = if cfg!(windows) {
+        let script = fixture.path().join("stdio fixture.ps1");
+        std::fs::write(
+            &script,
+            r#"param([string]$message)
+[void][Console]::ReadLine()
+@{jsonrpc='2.0'; id=1; error=@{code=-32602; message=$message}} | ConvertTo-Json -Compress
+"#,
+        )
+        .unwrap();
+        (
+            "powershell.exe",
+            vec![
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                script.to_str().unwrap(),
+                message,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+    } else {
+        (
+            "sh",
+            vec![
+                "-c",
+                r#"read -r request && printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"%s"}}\n' "$1""#,
+                "stdio-fixture",
+                message,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        )
+    };
     let transport = McpServerTransport::Stdio {
-        command: "echo".into(),
-        args: vec!["hello".into()],
+        command: command.into(),
+        args,
         env: HashMap::new(),
     };
 
     let result = svc.test_connection("echo-server", &transport).await;
 
-    // echo outputs "hello\n" then exits — not valid JSON-RPC
     assert!(!result.success);
     let error = result.error.as_deref().unwrap();
-    // Should be a protocol error, not a spawn error
-    assert!(!error.contains("Command not found"), "echo should be found");
+    assert!(!error.contains("Command not found"), "fixture command should be found");
+    assert_eq!(error, "initialize error: hello from argv (code -32602)");
 }

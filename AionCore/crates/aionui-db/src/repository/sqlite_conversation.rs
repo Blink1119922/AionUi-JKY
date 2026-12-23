@@ -1,4 +1,9 @@
+mod driver_switch;
 use sqlx::{Row, SqlitePool};
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use aionui_common::{PaginatedResult, TimestampMs};
 
@@ -25,11 +30,36 @@ use crate::repository::conversation::{
 #[derive(Clone, Debug)]
 pub struct SqliteConversationRepository {
     pool: SqlitePool,
+    write_gate: Option<Arc<Semaphore>>,
 }
+
+// Without ANALYZE SQLite may scan every message of this type on a miss.
+const TYPED_MESSAGE_SQL: &str = "SELECT m.* FROM messages AS m INDEXED BY idx_messages_msg_id \
+             INNER JOIN conversations c ON c.id = m.conversation_id \
+             WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?";
 
 impl SqliteConversationRepository {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self { pool, write_gate: None }
+    }
+
+    pub fn with_write_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.write_gate = Some(gate);
+        self
+    }
+
+    // SQLite allows one writer. Wait in FIFO order outside the pool so
+    // queued BEGIN IMMEDIATE transactions do not occupy the readers' slots.
+    async fn write_permit(&self) -> Result<Option<OwnedSemaphorePermit>, DbError> {
+        match &self.write_gate {
+            Some(gate) => gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map(Some)
+                .map_err(|_| DbError::Query(sqlx::Error::PoolClosed)),
+            None => Ok(None),
+        }
     }
 
     async fn conversation_exists_for_user(&self, user_id: &str, conversation_id: &str) -> Result<bool, DbError> {
@@ -50,29 +80,35 @@ impl SqliteConversationRepository {
         }
     }
 
+    // Validate ownership under BEGIN IMMEDIATE on the writer connection.
+    async fn ensure_message_parent(
+        connection: &mut sqlx::SqliteConnection,
+        user_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), DbError> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ? AND id = ?)")
+                .bind(user_id)
+                .bind(conversation_id)
+                .fetch_one(connection)
+                .await?;
+        if !exists {
+            return Err(DbError::NotFound(format!("Conversation '{conversation_id}' not found")));
+        }
+        Ok(())
+    }
+
     async fn insert_message_once(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
         // BEGIN IMMEDIATE claims the writer lock up front (same pattern as
         // `claim_run`) so concurrent inserters queue on SQLite's busy handler
         // instead of a read-then-write transaction failing with "database is
         // locked" when it tries to upgrade to the write lock.
+        let _permit = self.write_permit().await?;
         let mut connection = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
 
         let result: Result<(), DbError> = async {
-            // Ownership check inside the same transaction as the insert +
-            // bump, so parent-chain authorization and the write are atomic.
-            let exists: i64 =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ? AND id = ?)")
-                    .bind(user_id)
-                    .bind(&message.conversation_id)
-                    .fetch_one(&mut *connection)
-                    .await?;
-            if exists == 0 {
-                return Err(DbError::NotFound(format!(
-                    "Conversation '{}' not found",
-                    message.conversation_id
-                )));
-            }
+            Self::ensure_message_parent(&mut connection, user_id, &message.conversation_id).await?;
             sqlx::query(
                 "INSERT INTO messages \
                     (id, conversation_id, msg_id, type, content, position, \
@@ -118,10 +154,12 @@ impl SqliteConversationRepository {
 
     async fn upsert_message_once(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
         // Writer-lock-first transaction; see `insert_message_once` for why.
+        let _permit = self.write_permit().await?;
         let mut connection = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
 
         let result: Result<(), DbError> = async {
+            Self::ensure_message_parent(&mut connection, user_id, &message.conversation_id).await?;
             let result = sqlx::query(
                 "INSERT INTO messages \
                 (id, conversation_id, msg_id, type, content, position, \
@@ -153,6 +191,8 @@ impl SqliteConversationRepository {
                 created_at = MIN(messages.created_at, excluded.created_at), \
                 backend_turn_id = COALESCE(messages.backend_turn_id, excluded.backend_turn_id) \
              WHERE messages.conversation_id = excluded.conversation_id \
+               AND messages.type = excluded.type \
+               AND (messages.msg_id IS NULL OR excluded.msg_id IS NULL OR messages.msg_id = excluded.msg_id) \
                AND EXISTS ( \
                     SELECT 1 FROM conversations c \
                     WHERE c.id = messages.conversation_id AND c.user_id = ? \
@@ -172,12 +212,10 @@ impl SqliteConversationRepository {
             .execute(&mut *connection)
             .await?;
 
-            // 0 rows: either the id exists under another conversation, or the
-            // user-scope EXISTS guard rejected a foreign owner. The rollback
-            // below means the timestamp bump never applies either way.
+            // A conflicting row must neither change identity nor bump recency.
             if result.rows_affected() == 0 {
                 return Err(DbError::Conflict(format!(
-                    "Message with id '{}' already exists outside the requested conversation",
+                    "Message with id '{}' already exists with a different conversation, type or message ID",
                     message.id
                 )));
             }
@@ -262,6 +300,8 @@ impl SqliteConversationRepository {
         user_id: &str,
         conv_id: &str,
         items: Vec<MessageRow>,
+        direction: &MessagePageDirection,
+        overflow: bool,
     ) -> Result<MessagePageResult, DbError> {
         let Some(first) = items.first() else {
             return Ok(MessagePageResult {
@@ -275,12 +315,21 @@ impl SqliteConversationRepository {
             .last()
             .map(MessagePageCursor::from)
             .unwrap_or(first_cursor.clone());
-        let has_more_before = self
-            .visible_message_exists_before(user_id, conv_id, &first_cursor)
-            .await?;
-        let has_more_after = self
-            .visible_message_exists_after(user_id, conv_id, &last_cursor)
-            .await?;
+        // The extra row answers only the edge in the fetch direction.
+        let has_more_before = match direction {
+            MessagePageDirection::InitialLatest | MessagePageDirection::Before { .. } => overflow,
+            _ => {
+                self.visible_message_exists_before(user_id, conv_id, &first_cursor)
+                    .await?
+            }
+        };
+        let has_more_after = match direction {
+            MessagePageDirection::After { .. } => overflow,
+            _ => {
+                self.visible_message_exists_after(user_id, conv_id, &last_cursor)
+                    .await?
+            }
+        };
 
         Ok(MessagePageResult {
             items,
@@ -339,6 +388,24 @@ impl IConversationRepository for SqliteConversationRepository {
         .await?;
 
         Ok(())
+    }
+
+    async fn update_extra_if_unchanged(
+        &self,
+        user_id: &str,
+        id: &str,
+        expected_extra: &str,
+        new_extra: &str,
+    ) -> Result<bool, DbError> {
+        let _permit = self.write_permit().await?;
+        let result = sqlx::query("UPDATE conversations SET extra = ? WHERE user_id = ? AND id = ? AND extra = ?")
+            .bind(new_extra)
+            .bind(user_id)
+            .bind(id)
+            .bind(expected_extra)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn update(&self, user_id: &str, id: &str, updates: &ConversationRowUpdate) -> Result<(), DbError> {
@@ -655,6 +722,100 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(rows)
     }
 
+    async fn prepare_team_driver_switch(&self, user: &str, id: &str, request: &str) -> Result<(), DbError> {
+        self.prepare_driver_journal(user, id, request).await
+    }
+
+    async fn rebind_team_driver(
+        &self,
+        user: &str,
+        id: &str,
+        request: &str,
+        binding: &crate::TeamDriverRebind,
+    ) -> Result<crate::AcpAnchorTicket, DbError> {
+        self.write_driver_binding(user, id, request, binding).await
+    }
+
+    async fn interrupted_team_driver_switches(&self) -> Result<Vec<(String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT user_id,id
+             FROM conversations
+             WHERE CASE WHEN json_valid(extra) THEN json_type(extra,'$.teamId')='text'
+               AND json_extract(extra,'$.driver_switch.phase') IN ('preparing','rebound') END",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn finish_team_driver_switch(
+        &self,
+        user: &str,
+        id: &str,
+        request: Option<&str>,
+        rollback: bool,
+    ) -> Result<(), DbError> {
+        self.settle_driver_journal(user, id, request, rollback).await
+    }
+
+    async fn update_team_assistant_rules(
+        &self,
+        user_id: &str,
+        id: &str,
+        content: &str,
+        meta: &serde_json::Value,
+        pending: Option<&serde_json::Value>,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        let team_id: String = sqlx::query_scalar("UPDATE conversations
+             SET extra = json_set(extra, CASE type WHEN 'aionrs' THEN '$.preset_rules' ELSE '$.preset_context' END, ?, '$.assistant_rules_meta', json(?))
+             WHERE user_id = ?
+               AND id = ?
+               AND json_extract(extra,'$.teamId') IS NOT NULL
+               AND json_type(extra,'$.driver_switch') IS NULL
+             RETURNING json_extract(extra,'$.teamId')")
+            .bind(content)
+            .bind(meta.to_string())
+            .bind(user_id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let changed = sqlx::query(
+            "UPDATE conversation_assistant_snapshots SET rules_content = ?, updated_at = ? WHERE conversation_id = ?",
+        )
+        .bind(content)
+        .bind(aionui_common::now_ms())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(DbError::NotFound(id.into()));
+        }
+        if let Some(pending) = pending {
+            let index: i64 = sqlx::query_scalar(
+                "SELECT e.key
+             FROM teams, json_each(teams.agents) e
+             WHERE teams.user_id=?
+               AND teams.id=?
+               AND coalesce(json_extract(e.value,'$.conversation_id'),json_extract(e.value,'$.conversationId'))=?",
+            )
+            .bind(user_id)
+            .bind(&team_id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let path = format!("$[{index}].context_governance.pending_rules_delivery");
+            sqlx::query("UPDATE teams SET agents=json_set(agents, ?, json(?)) WHERE user_id=? AND id=?")
+                .bind(path)
+                .bind(pending.to_string())
+                .bind(user_id)
+                .bind(team_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn get_assistant_snapshot(
         &self,
         user_id: &str,
@@ -671,6 +832,37 @@ impl IConversationRepository for SqliteConversationRepository {
         .await?;
 
         Ok(row)
+    }
+
+    async fn get_assistant_snapshots_batch(
+        &self,
+        user_id: &str,
+        conv_ids: &[String],
+    ) -> Result<HashMap<String, ConversationAssistantSnapshotRow>, DbError> {
+        let mut ids: Vec<_> = conv_ids.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = HashMap::new();
+        for chunk in ids.chunks(200) {
+            let mut query = sqlx::QueryBuilder::new(
+                "SELECT s.* FROM conversation_assistant_snapshots s \
+                INNER JOIN conversations c ON c.id = s.conversation_id WHERE c.user_id = ",
+            );
+            query.push_bind(user_id).push(" AND s.conversation_id IN (");
+            let mut params = query.separated(", ");
+            for id in chunk {
+                params.push_bind(*id);
+            }
+            query.push(")");
+            for row in query
+                .build_query_as::<ConversationAssistantSnapshotRow>()
+                .fetch_all(&self.pool)
+                .await?
+            {
+                rows.insert(row.conversation_id.clone(), row);
+            }
+        }
+        Ok(rows)
     }
 
     async fn upsert_assistant_snapshot(
@@ -804,7 +996,7 @@ impl IConversationRepository for SqliteConversationRepository {
 
         let mut rows = match &params.direction {
             MessagePageDirection::InitialLatest => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
+                sqlx::query_as::<_, MessageRow>(
                     "SELECT m.* FROM messages m \
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
@@ -817,13 +1009,10 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(conv_id)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows.reverse();
-                rows
+                .await?
             }
             MessagePageDirection::Before { cursor } => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
+                sqlx::query_as::<_, MessageRow>(
                     "SELECT m.* FROM messages m \
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
@@ -840,13 +1029,10 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(&cursor.id)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows.reverse();
-                rows
+                .await?
             }
             MessagePageDirection::After { cursor } => {
-                let mut rows = sqlx::query_as::<_, MessageRow>(
+                sqlx::query_as::<_, MessageRow>(
                     "SELECT m.* FROM messages m \
                       INNER JOIN conversations c ON c.id = m.conversation_id \
                       WHERE c.user_id = ? \
@@ -863,9 +1049,7 @@ impl IConversationRepository for SqliteConversationRepository {
                 .bind(&cursor.id)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
-                .await?;
-                rows.truncate(limit as usize);
-                rows
+                .await?
             }
             MessagePageDirection::Anchor { message_id } => {
                 let anchor = sqlx::query_as::<_, MessageRow>(
@@ -944,8 +1128,16 @@ impl IConversationRepository for SqliteConversationRepository {
                 rows
             }
         };
-        rows.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-        self.page_with_flags(user_id, conv_id, rows).await
+        let overflow = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        if matches!(
+            params.direction,
+            MessagePageDirection::InitialLatest | MessagePageDirection::Before { .. }
+        ) {
+            rows.reverse();
+        }
+        self.page_with_flags(user_id, conv_id, rows, &params.direction, overflow)
+            .await
     }
 
     async fn get_message(&self, user_id: &str, conv_id: &str, message_id: &str) -> Result<Option<MessageRow>, DbError> {
@@ -1019,6 +1211,7 @@ impl IConversationRepository for SqliteConversationRepository {
         query = query.bind(id);
         query = query.bind(user_id);
 
+        let _permit = self.write_permit().await?;
         let result = query.execute(&self.pool).await?;
 
         if result.rows_affected() == 0 {
@@ -1194,17 +1387,13 @@ impl IConversationRepository for SqliteConversationRepository {
         msg_id: &str,
         msg_type: &str,
     ) -> Result<Option<MessageRow>, DbError> {
-        let row = sqlx::query_as::<_, MessageRow>(
-            "SELECT m.* FROM messages m \
-             INNER JOIN conversations c ON c.id = m.conversation_id \
-             WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?",
-        )
-        .bind(user_id)
-        .bind(conv_id)
-        .bind(msg_id)
-        .bind(msg_type)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row = sqlx::query_as::<_, MessageRow>(TYPED_MESSAGE_SQL)
+            .bind(user_id)
+            .bind(conv_id)
+            .bind(msg_id)
+            .bind(msg_type)
+            .fetch_optional(&self.pool)
+            .await?;
 
         Ok(row)
     }
@@ -2643,5 +2832,63 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f.effective_limit(), 50);
+    }
+
+    #[tokio::test]
+    async fn typed_lookup_plan_at_scale() {
+        for size in [10_000, 100_000] {
+            let (repo, db) = setup().await;
+            for i in 0..100 {
+                let mut conv = sample_conversation(SYSTEM_USER_ID);
+                conv.id = format!("c{i}");
+                repo.create(&conv).await.unwrap();
+            }
+            sqlx::query(
+                "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1 < ?)
+                INSERT INTO messages (id,conversation_id,msg_id,type,content,created_at)
+                SELECT 'row'||n,'c'||(n%100),'call'||n,'tool_call','{}',n+1 FROM seq",
+            )
+            .bind(size)
+            .execute(db.pool())
+            .await
+            .unwrap();
+            for analyzed in [false, true] {
+                if analyzed {
+                    sqlx::query("ANALYZE").execute(db.pool()).await.unwrap();
+                }
+                let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {TYPED_MESSAGE_SQL}"))
+                    .bind(SYSTEM_USER_ID)
+                    .bind("c0")
+                    .bind("call0")
+                    .bind("tool_call")
+                    .fetch_all(db.pool())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get::<String, _>("detail"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("{size} analyzed={analyzed} {plan}");
+                assert!(
+                    plan.contains("SEARCH m USING INDEX idx_messages_msg_id")
+                        && !plan.contains("idx_messages_type_created"),
+                    "{plan}"
+                );
+                for (id, expected) in [("missing", None), ("call0", Some("row0"))] {
+                    let mut samples = Vec::new();
+                    for _ in 0..101 {
+                        let start = std::time::Instant::now();
+                        let row = repo
+                            .get_message_by_msg_id(SYSTEM_USER_ID, "c0", id, "tool_call")
+                            .await
+                            .unwrap();
+                        samples.push(start.elapsed());
+                        assert_eq!(row.as_ref().map(|r| r.id.as_str()), expected);
+                    }
+                    samples.sort_unstable();
+                    eprintln!("{id} median={:?}", samples[50]);
+                }
+            }
+        }
     }
 }

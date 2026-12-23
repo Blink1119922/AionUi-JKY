@@ -161,7 +161,7 @@ impl PairingStatus {
 ///
 /// Remaining fields are captured in `extra` for extensibility
 /// (API Spec `[key: string]: unknown`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct PluginCredentials {
     // Telegram
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +197,12 @@ pub struct PluginCredentials {
     // Extensibility
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for PluginCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 impl PluginCredentials {

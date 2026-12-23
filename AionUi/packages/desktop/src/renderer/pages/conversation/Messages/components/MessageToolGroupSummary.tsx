@@ -2,14 +2,16 @@ import type { BadgeProps } from '@arco-design/web-react';
 import { Badge, Button, Message, Spin, Tooltip } from '@arco-design/web-react';
 import { IconDown, IconRight } from '@arco-design/web-react/icon';
 import { Checklist, Download, Right } from '@icon-park/react';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ipcBridge } from '@/common';
 import { getAcpImageFileName } from '@/common/chat/acpToolCallOutput';
 import type { NormalizedToolCall, NormalizedToolStatus, ToolMessage } from '@/common/chat/normalizeToolCall';
 import { normalizeToolMessages, hasRunningToolMessages } from '@/common/chat/normalizeToolCall';
 import LocalImageView from '@/renderer/components/media/LocalImageView';
+import { aggregateStepTimings, getNormalizedToolTiming } from '@/renderer/utils/chat/messageTime';
 import { downloadFileFromPath } from '@/renderer/utils/file/download';
+import StepTimingBadge from './StepTimingBadge';
 import './MessageToolGroupSummary.css';
 
 const statusToBadge = (status: NormalizedToolStatus): BadgeProps['status'] => {
@@ -92,6 +94,14 @@ const ToolItemDetail: React.FC<{ item: NormalizedToolCall }> = ({ item }) => {
             <span className='m-l-4px opacity-80 text-13px'>{displayItem.description}</span>
           )}
         </span>
+        <StepTimingBadge
+          startedAt={displayItem.startedAt}
+          completedAt={displayItem.completedAt}
+          durationMs={displayItem.durationMs}
+          isRunning={displayItem.status === 'running' && displayItem.completedAt === undefined}
+          mode='point'
+          testId={`tool-item-timing-${displayItem.key}`}
+        />
         {hasDetail && (
           <span className='flex-shrink-0 cursor-pointer hover:color-#4E5969 transition-colors' onClick={toggleExpanded}>
             {expanded ? <IconDown style={{ fontSize: 12 }} /> : <IconRight style={{ fontSize: 12 }} />}
@@ -140,26 +150,57 @@ const ToolItemDetail: React.FC<{ item: NormalizedToolCall }> = ({ item }) => {
   );
 };
 
-const MessageToolGroupSummary: React.FC<{ messages: ToolMessage[] }> = ({ messages }) => {
-  const hasRunning = hasRunningToolMessages(messages);
-  const [showMore, setShowMore] = useState(hasRunning);
+export interface MessageToolGroupSummaryProps {
+  messages: ToolMessage[];
+  expanded?: boolean;
+  onToggle?: () => void;
+  defaultExpanded?: boolean;
+}
 
-  useEffect(() => {
-    if (hasRunning) setShowMore(true);
-  }, [hasRunning]);
+const MessageToolGroupSummary: React.FC<MessageToolGroupSummaryProps> = ({
+  messages,
+  expanded,
+  onToggle,
+  defaultExpanded,
+}) => {
+  const hasRunning = hasRunningToolMessages(messages);
+  const [userToggled, setUserToggled] = useState<boolean | null>(null);
+  const isControlled = expanded !== undefined;
+  const showMore = isControlled
+    ? expanded
+    : hasRunning || (userToggled !== null ? userToggled : Boolean(defaultExpanded));
+
+  const handleToggle = useCallback(() => {
+    if (isControlled) {
+      onToggle?.();
+      return;
+    }
+    setUserToggled((prev) => !(hasRunning || (prev !== null ? prev : Boolean(defaultExpanded))));
+  }, [defaultExpanded, hasRunning, isControlled, onToggle]);
 
   const tools = useMemo(() => normalizeToolMessages(messages), [messages]);
+  const summaryTiming = useMemo(() => aggregateStepTimings(tools.map(getNormalizedToolTiming)), [tools]);
 
   return (
     <div className='tool-group-summary'>
-      <div className='tool-group-summary__header' onClick={() => setShowMore(!showMore)}>
-        <span className='tool-group-summary__icon'>
-          {hasRunning ? <Spin size={12} /> : <Checklist theme='outline' size='14' />}
-        </span>
-        <span className='tool-group-summary__label'>View Steps {tools.length > 0 ? `· ${tools.length}` : ''}</span>
-        <span className={`tool-group-summary__arrow${showMore ? ' tool-group-summary__arrow--open' : ''}`}>
-          <Right theme='outline' size='12' />
-        </span>
+      <div className='flex items-center gap-8px flex-wrap'>
+        <div className='tool-group-summary__header' onClick={handleToggle}>
+          <span className='tool-group-summary__icon'>
+            {hasRunning ? <Spin size={12} /> : <Checklist theme='outline' size='14' />}
+          </span>
+          <span className='tool-group-summary__label'>View Steps {tools.length > 0 ? `· ${tools.length}` : ''}</span>
+          <span className={`tool-group-summary__arrow${showMore ? ' tool-group-summary__arrow--open' : ''}`}>
+            <Right theme='outline' size='12' />
+          </span>
+        </div>
+        <StepTimingBadge
+          startedAt={summaryTiming.startedAt}
+          completedAt={summaryTiming.completedAt}
+          durationMs={summaryTiming.durationMs}
+          isRunning={summaryTiming.isRunning}
+          mode='range'
+          testId='tool-group-summary-timing'
+        />
       </div>
       {showMore && (
         <div className='tool-group-summary__body'>

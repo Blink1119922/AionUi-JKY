@@ -6,11 +6,43 @@ use aionui_team::{TeamError, TeamToolCapabilityPort};
 
 pub(crate) struct TeamCapabilityResolver {
     repo: Arc<dyn IAgentMetadataRepository>,
+    spawner: Option<Arc<dyn aionui_process::Spawner>>,
 }
 
 impl TeamCapabilityResolver {
+    #[cfg(test)]
     pub(crate) fn new(repo: Arc<dyn IAgentMetadataRepository>) -> Self {
-        Self { repo }
+        Self { repo, spawner: None }
+    }
+
+    pub(crate) fn new_with_spawner(
+        repo: Arc<dyn IAgentMetadataRepository>,
+        spawner: Arc<dyn aionui_process::Spawner>,
+    ) -> Self {
+        Self {
+            repo,
+            spawner: Some(spawner),
+        }
+    }
+
+    /// Resolve Antigravity's effective runtime transport (`AgyAcp` vs `DirectCli`)
+    /// through the shared `resolve_antigravity_transport` authority (`R5`),
+    /// honouring persisted `command_override`, `< 1.5.1`, probe failure, and
+    /// `AIONUI_ANTIGRAVITY_LEGACY_CLI`.
+    pub(crate) async fn resolve_antigravity_transport_for_user(
+        &self,
+        user_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<aionui_session::AntigravityTransport, TeamError> {
+        let Some(spawner) = self.spawner.as_ref() else {
+            return Ok(aionui_session::current_antigravity_transport_sync());
+        };
+        let rows = self.repo.list_all_for_user(user_id).await?;
+        let cli_program = aionui_ai_agent::resolve_antigravity_cli_program_from_rows(&rows, agent_id);
+        let (transport, _) =
+            aionui_session::resolve_antigravity_transport(spawner, cli_program.as_deref(), "team-capability-resolver")
+                .await;
+        Ok(transport)
     }
 }
 
@@ -76,6 +108,11 @@ impl TeamToolCapabilityPort for TeamCapabilityResolver {
         backend: &str,
         agent_id: Option<&str>,
     ) -> Result<ResolvedBackendCapabilities, TeamError> {
+        if backend == "antigravity" {
+            let transport = self.resolve_antigravity_transport_for_user(user_id, agent_id).await?;
+            return Ok(aionui_session::antigravity_resolved_backend_capabilities(transport));
+        }
+
         if let Some(descriptor) = aionui_session::backend_capability_descriptor(backend) {
             return Ok(descriptor.resolved());
         }
@@ -156,7 +193,9 @@ mod tests {
                 });
             assert_eq!(
                 capabilities,
-                descriptor.resolved(),
+                aionui_session::backend_capability_descriptor(descriptor.backend_id)
+                    .unwrap()
+                    .resolved(),
                 "registered direct backend {} bypassed its constructed descriptor",
                 descriptor.backend_id
             );
@@ -196,5 +235,177 @@ mod tests {
         assert_eq!(no_shell.origin, CapabilityOrigin::AcpHandshake);
         assert!(!no_shell.mcp.stdio);
         assert!(!no_shell.cli_fallback);
+    }
+
+    #[tokio::test]
+    async fn antigravity_team_capability_resolver_shares_runtime_transport_probe() {
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+            std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+        let _env_guard = ENV_LOCK.lock().await;
+
+        struct ScopedLegacyEnv(Option<String>);
+        impl ScopedLegacyEnv {
+            fn set(value: Option<&str>) -> Self {
+                let prev = std::env::var("AIONUI_ANTIGRAVITY_LEGACY_CLI").ok();
+                match value {
+                    Some(v) => unsafe { std::env::set_var("AIONUI_ANTIGRAVITY_LEGACY_CLI", v) },
+                    None => unsafe { std::env::remove_var("AIONUI_ANTIGRAVITY_LEGACY_CLI") },
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for ScopedLegacyEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => unsafe { std::env::set_var("AIONUI_ANTIGRAVITY_LEGACY_CLI", v) },
+                    None => unsafe { std::env::remove_var("AIONUI_ANTIGRAVITY_LEGACY_CLI") },
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        enum ProbeReply {
+            Version(String),
+            Fail,
+        }
+
+        struct FakeSpawner {
+            reply: Arc<Mutex<ProbeReply>>,
+            observed_programs: Arc<Mutex<Vec<PathBuf>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl aionui_process::Spawner for FakeSpawner {
+            async fn spawn(
+                &self,
+                spec: aionui_common::CommandSpec,
+                _extra_env: &[(String, String)],
+                _opaque_owner_tag: &str,
+            ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
+                self.observed_programs.lock().unwrap().push(spec.command.clone());
+                let reply = self.reply.lock().unwrap().clone();
+                match reply {
+                    ProbeReply::Fail => Err(aionui_process::ProcessError::internal("probe failed")),
+                    ProbeReply::Version(line) => {
+                        #[cfg(windows)]
+                        let echo_spec = aionui_common::CommandSpec {
+                            command: PathBuf::from("cmd.exe"),
+                            args: vec!["/C".into(), format!("echo {line}")],
+                            env: Vec::new(),
+                            cwd: None,
+                        };
+                        #[cfg(not(windows))]
+                        let echo_spec = aionui_common::CommandSpec {
+                            command: PathBuf::from("/bin/sh"),
+                            args: vec!["-c".into(), format!("printf '%s\\n' '{line}'")],
+                            env: Vec::new(),
+                            cwd: None,
+                        };
+                        let proc = aionui_process::ManagedProcess::spawn(echo_spec, &[]).await?;
+                        Ok(Arc::new(proc))
+                    }
+                }
+            }
+        }
+
+        let _clean_env = ScopedLegacyEnv::set(None);
+        let db = init_database_memory().await.unwrap();
+        let custom_agy_path = "/opt/custom/bin/agy-team-test";
+        sqlx::query("UPDATE agent_metadata SET command_override = ? WHERE backend = 'antigravity'")
+            .bind(custom_agy_path)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let reply = Arc::new(Mutex::new(ProbeReply::Version("agy 1.5.8".into())));
+        let observed_programs = Arc::new(Mutex::new(Vec::new()));
+        let spawner: Arc<dyn aionui_process::Spawner> = Arc::new(FakeSpawner {
+            reply: reply.clone(),
+            observed_programs: observed_programs.clone(),
+        });
+        let resolver = TeamCapabilityResolver::new_with_spawner(
+            Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone())),
+            spawner,
+        );
+
+        let caps_acp = resolver
+            .resolve("system_default_user", "antigravity", None)
+            .await
+            .unwrap();
+        assert_eq!(caps_acp.mcp.stdio, aionui_session::antigravity_team_mcp_enabled());
+        assert!(caps_acp.cli_fallback);
+        assert_eq!(observed_programs.lock().unwrap().len(), 1);
+
+        // 1) >= 1.5.1 + custom command_override -> AgyAcp, and repeated calls hit single-flight cache!
+        let transport_acp = resolver
+            .resolve_antigravity_transport_for_user("system_default_user", None)
+            .await
+            .unwrap();
+        assert_eq!(transport_acp, aionui_session::AntigravityTransport::AgyAcp);
+        let transport_cached = resolver
+            .resolve_antigravity_transport_for_user("system_default_user", None)
+            .await
+            .unwrap();
+        assert_eq!(transport_cached, aionui_session::AntigravityTransport::AgyAcp);
+        assert_eq!(
+            observed_programs.lock().unwrap().len(),
+            1,
+            "second transport resolution for same command_override must hit cache"
+        );
+        assert_eq!(
+            observed_programs.lock().unwrap().last().and_then(|p| p.to_str()),
+            Some(custom_agy_path)
+        );
+
+        // 2) < 1.5.1 on an older binary path -> DirectCli.
+        sqlx::query("UPDATE agent_metadata SET command_override = ? WHERE backend = 'antigravity'")
+            .bind("/opt/custom/bin/agy-team-150")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        *reply.lock().unwrap() = ProbeReply::Version("1.5.0".into());
+        assert_eq!(
+            resolver
+                .resolve_antigravity_transport_for_user("system_default_user", None)
+                .await
+                .unwrap(),
+            aionui_session::AntigravityTransport::DirectCli
+        );
+
+        // 3) Probe failure on broken binary path -> DirectCli.
+        sqlx::query("UPDATE agent_metadata SET command_override = ? WHERE backend = 'antigravity'")
+            .bind("/opt/custom/bin/agy-team-broken")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        *reply.lock().unwrap() = ProbeReply::Fail;
+        assert_eq!(
+            resolver
+                .resolve_antigravity_transport_for_user("system_default_user", None)
+                .await
+                .unwrap(),
+            aionui_session::AntigravityTransport::DirectCli
+        );
+
+        // 4) AIONUI_ANTIGRAVITY_LEGACY_CLI=1 even on cached 1.5.8 binary -> DirectCli immediately!
+        sqlx::query("UPDATE agent_metadata SET command_override = ? WHERE backend = 'antigravity'")
+            .bind(custom_agy_path)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        *reply.lock().unwrap() = ProbeReply::Version("agy 1.5.8".into());
+        let _legacy_on = ScopedLegacyEnv::set(Some("1"));
+        assert_eq!(
+            resolver
+                .resolve_antigravity_transport_for_user("system_default_user", None)
+                .await
+                .unwrap(),
+            aionui_session::AntigravityTransport::DirectCli
+        );
+
+        db.close().await;
     }
 }

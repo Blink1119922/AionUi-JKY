@@ -232,6 +232,10 @@ export interface TokenUsageData {
   breakdown?: TokenUsageBreakdown;
   /** Cumulative session cost as reported by the agent */
   cost?: TokenUsageCost;
+  /** Usage provenance reported by the backend (e.g. 'provider_exact' | 'local_projected') */
+  source?: string;
+  /** True when occupancy is locally estimated/projected rather than provider-exact */
+  estimated?: boolean;
 }
 
 export type TChatConversation =

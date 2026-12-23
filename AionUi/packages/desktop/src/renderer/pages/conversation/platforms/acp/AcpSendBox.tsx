@@ -113,7 +113,19 @@ const AcpSendBox: React.FC<{
   messageState: UseAcpMessageReturn;
   teamSendMessage?: (payload: { input: string; files: ChatFileRef[] }) => Promise<void>;
   teamRuntime?: TeamSendBoxRuntime;
-}> = ({ conversation_id, backend, session_mode, agent_name, messageState, teamSendMessage, teamRuntime }) => {
+  contextUsageMode?: 'single' | 'team';
+  compactionCount?: number;
+}> = ({
+  conversation_id,
+  backend,
+  session_mode,
+  agent_name,
+  messageState,
+  teamSendMessage,
+  teamRuntime,
+  contextUsageMode,
+  compactionCount,
+}) => {
   const {
     aiProcessing,
     setAiProcessing,
@@ -930,7 +942,14 @@ Please check your local CLI tool authentication status`,
                 {t('team.interruptAndSend')}
               </Button>
             )}
-            {tokenUsage ? <ContextUsageIndicator tokenUsage={tokenUsage} context_limit={context_limit} /> : undefined}
+            {tokenUsage || (contextUsageMode === 'team' && compactionCount >= 2) ? (
+              <ContextUsageIndicator
+                tokenUsage={tokenUsage}
+                context_limit={context_limit}
+                mode={contextUsageMode}
+                compactionCount={compactionCount}
+              />
+            ) : undefined}
           </>
         }
         onAddToDraft={handleAddToQueue}

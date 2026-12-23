@@ -1,4 +1,6 @@
 mod common;
+#[path = "team_e2e/stdio_review.rs"]
+mod stdio_review;
 
 use aionui_db::{IConversationRepository, MessagePageDirection, MessagePageParams};
 use axum::http::StatusCode;
@@ -1219,7 +1221,14 @@ async fn es1b_team_mcp_list_assistants_matches_assistant_projection() {
         serde_json::from_value(extra["team_mcp_stdio_config"].clone()).expect("team mcp config");
     assert_eq!(mcp_config.slot_id, lead_slot_id);
 
-    let mut stream = mcp_connect(mcp_config.port, &mcp_config.token, &mcp_config.slot_id).await;
+    assert!(extra["team_mcp_stdio_config"].get("token").is_none());
+    let seats = services.runtime_token_service.team_seats();
+    let seat = seats
+        .current(&lead_user_id, lead_conversation_id)
+        .expect("active lead seat");
+    let config = seats.runtime_mcp_config(&seat, &mcp_config, false).unwrap();
+    assert!(!lead_conversation.extra.contains(&config.token));
+    let mut stream = mcp_connect(config.port, &config.token, &config.slot_id).await;
     let list_resp = mcp_call_tool(&mut stream, 2, "team_list_assistants", json!({})).await;
     assert!(
         !list_resp["result"]["isError"].as_bool().unwrap_or(false),
@@ -1527,7 +1536,7 @@ async fn es1c_team_conversations_carry_assistant_bound_mcp_snapshot() {
 }
 
 #[tokio::test]
-async fn context_reset_rejects_leader_through_the_http_contract() {
+async fn context_reset_distinguishes_missing_acp_rows_aionrs_and_leader_through_http() {
     let (mut app, services) = build_app_with_mock_agents().await;
     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
     let data = create_team(&mut app, &services, &token, &csrf).await;
@@ -1541,12 +1550,484 @@ async fn context_reset_rejects_leader_through_the_http_contract() {
         &token,
         &csrf,
     );
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = body_json(resp).await;
     assert_eq!(body["code"], "TEAM_CONTEXT_RESET_LEADER_NOT_TARGETABLE");
     assert_eq!(body["details"]["slot_id"], leader_slot_id);
     assert!(body["details"].get("session_id").is_none());
+    let leader_conversation_id = data["assistants"][0]["conversation_id"].as_str().unwrap();
+    let leader_backend = data["assistants"][0]["backend"].as_str().unwrap();
+    let pool = services.database.pool();
+    for (backend, supported, availability) in [
+        ("codex", true, "session_stopped"),
+        ("claude", true, "session_stopped"),
+        ("aionrs", false, "unsupported"),
+    ] {
+        sqlx::query("UPDATE teams SET agents = json_set(agents, '$[0].backend', ?) WHERE id = ?")
+            .bind(backend)
+            .bind(team_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query("UPDATE acp_session SET session_id = ? WHERE conversation_id = ?")
+                .bind("stopped-leader-anchor")
+                .bind(leader_conversation_id)
+                .execute(pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let response = app
+            .clone()
+            .oneshot(get_with_token(&format!("/api/teams/{team_id}"), &token))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let current = body_json(response).await;
+        assert_eq!(
+            current["data"]["assistants"][0]["leader_context_reset"],
+            json!({"supported": supported, "availability": availability}),
+            "{backend}"
+        );
+        let result = app
+            .clone()
+            .oneshot(json_with_token(
+                "POST",
+                &format!("/api/teams/{team_id}/agents/{leader_slot_id}/context/self-reset"),
+                json!({}),
+                &token,
+                &csrf,
+            ))
+            .await
+            .unwrap();
+        let status = result.status();
+        let body = body_json(result).await;
+        if supported {
+            assert_eq!(status, StatusCode::OK, "{backend}: {body}");
+            assert_eq!(body["success"], true);
+            assert!(body.get("code").is_none());
+            assert!(body.get("details").is_none());
+            assert_eq!(body["data"]["reset_status"], "completed");
+            assert_eq!(body["data"]["runtime_status"], "dormant");
+            assert_eq!(body["data"]["binding_state"], "anchor_cleared_awaiting_first_turn");
+            assert!(body["data"]["new_backend_session_id"].is_null());
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{backend}: {body}");
+            assert_eq!(body["code"], "TEAM_MEMBER_UNSUPPORTED");
+            assert_eq!(
+                body["details"],
+                json!({
+                    "team_id": team_id,
+                    "slot_id": leader_slot_id,
+                    "conversation_id": leader_conversation_id,
+                    "backend": backend,
+                })
+            );
+        }
+        let anchor =
+            sqlx::query_scalar::<_, Option<String>>("SELECT session_id FROM acp_session WHERE conversation_id = ?")
+                .bind(leader_conversation_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(anchor.as_deref(), (!supported).then_some("stopped-leader-anchor"));
+    }
+    sqlx::query("UPDATE teams SET agents = json_set(agents, '$[0].backend', ?) WHERE id = ?")
+        .bind(leader_backend)
+        .bind(team_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let worker = &data["assistants"][1];
+    let slot_id = worker["slot_id"].as_str().unwrap();
+    let conversation_id = worker["conversation_id"].as_str().unwrap();
+    sqlx::query("DELETE FROM acp_session WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (kind, code) in [
+        ("acp", "missing_acp_session_row"),
+        ("antigravity", "missing_acp_session_row"),
+        ("gemini", "TEAM_MEMBER_UNSUPPORTED"),
+    ] {
+        sqlx::query("UPDATE conversations SET type = ? WHERE id = ?")
+            .bind(kind)
+            .bind(conversation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let req = json_with_token(
+            "POST",
+            &format!("/api/teams/{team_id}/agents/{slot_id}/context/reset"),
+            json!({}),
+            &token,
+            &csrf,
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
+        assert_eq!(body_json(resp).await["code"], code, "{kind}");
+    }
+
+    sqlx::query("UPDATE conversations SET type = 'aionrs' WHERE id = ?")
+        .bind(conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let resp = app
+        .oneshot(json_with_token(
+            "POST",
+            &format!("/api/teams/{team_id}/agents/{slot_id}/context/reset"),
+            json!({}),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["reset_status"], "completed");
+    assert_eq!(body["data"]["runtime_status"], "dormant");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM acp_session WHERE conversation_id = ?")
+        .bind(conversation_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[derive(Default)]
+struct DelayedModelConfirmation {
+    accepted: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+struct ModelSwitchTask {
+    id: String,
+    workspace: String,
+    ticket: Option<aionui_db::AcpAnchorTicket>,
+    model: std::sync::Mutex<String>,
+    delay: std::sync::Arc<DelayedModelConfirmation>,
+}
+
+#[async_trait::async_trait]
+impl aionui_ai_agent::IAgentTask for ModelSwitchTask {
+    fn agent_type(&self) -> aionui_common::AgentType {
+        aionui_common::AgentType::Acp
+    }
+    fn conversation_id(&self) -> &str {
+        &self.id
+    }
+    fn workspace(&self) -> &str {
+        &self.workspace
+    }
+    fn status(&self) -> Option<aionui_common::ConversationStatus> {
+        None
+    }
+    fn last_activity_at(&self) -> aionui_common::TimestampMs {
+        aionui_common::now_ms()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<aionui_ai_agent::AgentStreamEvent> {
+        tokio::sync::broadcast::channel(1).1
+    }
+    async fn acp_anchor_ticket(&self) -> Option<aionui_db::AcpAnchorTicket> {
+        self.ticket.clone()
+    }
+    async fn send_message(
+        &self,
+        _: aionui_ai_agent::types::SendMessageData,
+    ) -> Result<(), aionui_ai_agent::AgentSendError> {
+        Ok(())
+    }
+    async fn cancel(&self) -> Result<(), aionui_ai_agent::AgentError> {
+        Ok(())
+    }
+    fn kill(&self, _: Option<aionui_common::AgentKillReason>) -> Result<(), aionui_ai_agent::AgentError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl aionui_ai_agent::IMockAgent for ModelSwitchTask {
+    async fn get_config_options(
+        &self,
+    ) -> Result<aionui_api_types::GetConfigOptionsResponse, aionui_ai_agent::AgentError> {
+        Ok(aionui_api_types::GetConfigOptionsResponse {
+            config_options: vec![
+                aionui_api_types::AcpConfigOptionDto {
+                    id: "model".into(),
+                    name: None,
+                    label: None,
+                    description: None,
+                    category: Some("model".into()),
+                    option_type: "select".into(),
+                    current_value: Some(self.model.lock().unwrap().clone()),
+                    options: vec![],
+                },
+                aionui_api_types::AcpConfigOptionDto {
+                    id: "mode".into(),
+                    name: None,
+                    label: None,
+                    description: None,
+                    category: Some("mode".into()),
+                    option_type: "select".into(),
+                    current_value: Some("default".into()),
+                    options: vec![],
+                },
+            ],
+        })
+    }
+
+    async fn set_config_option(
+        &self,
+        option_id: &str,
+        value: &str,
+    ) -> Result<aionui_api_types::SetConfigOptionResponse, aionui_ai_agent::AgentError> {
+        if option_id == "model" {
+            *self.model.lock().unwrap() = value.to_owned();
+        } else {
+            assert_eq!(option_id, "mode");
+        }
+        let options = self.get_config_options().await?.config_options;
+        if value == "model-a" {
+            self.delay.accepted.notify_one();
+            self.delay.release.notified().await;
+        }
+        Ok(aionui_api_types::SetConfigOptionResponse {
+            confirmation: aionui_api_types::ConfigOptionConfirmation::Observed,
+            config_options: Some(options),
+        })
+    }
+}
+
+#[tokio::test]
+async fn delayed_team_model_confirmation_cannot_overwrite_the_replacement_across_storage_and_runtime() {
+    use aionui_ai_agent::{AgentInstance, WorkerTaskManagerImpl};
+    use aionui_conversation::{AcpAnchorResetOutcome, AcpAnchorResetRequest};
+    use aionui_db::{IAcpSessionRepository, SqliteAcpSessionRepository};
+    use std::{sync::Arc, time::Duration};
+
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let delay = Arc::new(DelayedModelConfirmation::default());
+    let factory_delay = delay.clone();
+    let factory_workspace = workspace.path().to_string_lossy().into_owned();
+    let manager = Arc::new(WorkerTaskManagerImpl::new(Arc::new(move |opts| {
+        let task = ModelSwitchTask {
+            id: opts.conversation_id().to_owned(),
+            workspace: factory_workspace.clone(),
+            ticket: opts.context.anchor_ticket().cloned(),
+            model: std::sync::Mutex::new("seed-model".into()),
+            delay: factory_delay.clone(),
+        };
+        Box::pin(async move { Ok(AgentInstance::Mock(Arc::new(task))) })
+    })));
+    let services = aionui_app::AppServices::from_config(db, &aionui_app::AppConfig::default())
+        .await
+        .unwrap()
+        .with_worker_task_manager(manager);
+    let mut app = aionui_app::create_router(&services).await.unwrap();
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let data = create_team(&mut app, &services, &token, &csrf).await;
+    let team_id = data["id"].as_str().unwrap();
+    let member = &data["assistants"][1];
+    let cid = member["conversation_id"].as_str().unwrap();
+    let slot_id = member["slot_id"].as_str().unwrap();
+    let ensure = json_with_token(
+        "POST",
+        &format!("/api/teams/{team_id}/session"),
+        json!({}),
+        &token,
+        &csrf,
+    );
+    assert_eq!(app.clone().oneshot(ensure).await.unwrap().status(), StatusCode::OK);
+
+    let conv = &services.conversation_service;
+    let repo = &services.conversation_repo;
+    let user = repo.owner_user_id(cid).await.unwrap().unwrap();
+    conv.update_extra(&user, cid, json!({"workspace": workspace.path()}))
+        .await
+        .unwrap();
+    let row = repo.get(&user, cid).await.unwrap().unwrap();
+    let opts = conv.build_task_options_for_runtime(&row, None).await.unwrap();
+    let a = services.worker_task_manager.get_or_build_task(cid, opts).await.unwrap();
+    let a_ticket = a.as_task().acp_anchor_ticket().await.unwrap();
+    let url = format!("/api/teams/{team_id}/conversations/{cid}/config-options/model");
+    let req = json_with_token("PUT", &url, json!({"value":"model-a"}), &token, &csrf);
+    let old_app = app.clone();
+    let old_write = tokio::spawn(async move { old_app.oneshot(req).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), delay.accepted.notified())
+        .await
+        .unwrap();
+
+    let AcpAnchorResetOutcome::Cleared(b_ticket) = conv
+        .begin_acp_anchor_reset(
+            &user,
+            cid,
+            AcpAnchorResetRequest {
+                request_id: "takeover",
+                scope: "team",
+                idempotency_key: None,
+                expected: &a_ticket,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("takeover did not clear the anchor")
+    };
+    services
+        .worker_task_manager
+        .kill_and_wait_checked(cid, None)
+        .await
+        .unwrap();
+    let row = repo.get(&user, cid).await.unwrap().unwrap();
+    let opts = conv.build_task_options_for_runtime(&row, None).await.unwrap();
+    let b = services.worker_task_manager.get_or_build_task(cid, opts).await.unwrap();
+    assert_eq!(b.as_task().acp_anchor_ticket().await.as_ref(), Some(&b_ticket));
+    let req = json_with_token("PUT", &url, json!({"value":"model-b"}), &token, &csrf);
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", body_json(response).await);
+
+    // Also exercise the later roster-persistence gateway with A's ticket,
+    // as if it had returned just before takeover and then waited to save.
+    let late = conv
+        .persist_confirmed_model(&user, cid, "model-a", Some(&a_ticket))
+        .await;
+    assert!(matches!(
+        late,
+        Err(aionui_conversation::ConversationError::ContextReset(
+            aionui_api_types::ContextResetDiagnostic::AnchorCasConflict
+        ))
+    ));
+    delay.release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(5), old_write)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(response).await["code"], "anchor_cas_conflict");
+
+    let pool = services.database.pool();
+    let runtime = SqliteAcpSessionRepository::new(pool.clone())
+        .load_runtime_state_for_user(&user, cid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.current_model_id.as_deref(), Some("model-b"));
+    assert_eq!(conversation_extra(&services, cid).await["current_model_id"], "model-b");
+    let snapshot = repo.get_assistant_snapshot(&user, cid).await.unwrap().unwrap();
+    assert_eq!(snapshot.resolved_model_id.as_deref(), Some("model-b"));
+    let roster: String = sqlx::query_scalar("SELECT agents FROM teams WHERE id = ?")
+        .bind(team_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let roster: Vec<Value> = serde_json::from_str(&roster).unwrap();
+    assert_eq!(
+        roster.iter().find(|agent| agent["slot_id"] == slot_id).unwrap()["model"],
+        "model-b"
+    );
+    let live = services.worker_task_manager.get_task(cid).unwrap();
+    assert!(live.is_same_task(&b));
+    assert_eq!(
+        live.get_config_options().await.unwrap().config_options[0]
+            .current_value
+            .as_deref(),
+        Some("model-b")
+    );
+
+    // Dead-anchor self-heal case (🔴 4): (request_id, anchor_epoch, attach_attempt)
+    // stays unchanged, while acp_session.session_id advances from "healed-old" to
+    // "healed-new". A delayed confirmation carrying "healed-old" must return 409
+    // without mutating DB, extra, snapshot, or the team roster.
+    assert!(
+        SqliteAcpSessionRepository::new(pool.clone())
+            .update_session_id_for_user(&user, cid, "healed-old")
+            .await
+            .unwrap()
+    );
+    services
+        .worker_task_manager
+        .kill_and_wait_checked(cid, None)
+        .await
+        .unwrap();
+    let row = repo.get(&user, cid).await.unwrap().unwrap();
+    let opts = conv.build_task_options_for_runtime(&row, None).await.unwrap();
+    let stale_task = services.worker_task_manager.get_or_build_task(cid, opts).await.unwrap();
+    let stale_healed_ticket = stale_task.as_task().acp_anchor_ticket().await.unwrap();
+    assert_eq!(
+        stale_healed_ticket.expected_prev_session_id.as_deref(),
+        Some("healed-old")
+    );
+    assert!(
+        SqliteAcpSessionRepository::new(pool.clone())
+            .update_session_id_for_user(&user, cid, "healed-new")
+            .await
+            .unwrap()
+    );
+    let late_healed = conv
+        .persist_confirmed_model(&user, cid, "stale-model", Some(&stale_healed_ticket))
+        .await;
+    assert!(matches!(
+        late_healed,
+        Err(aionui_conversation::ConversationError::ContextReset(
+            aionui_api_types::ContextResetDiagnostic::AnchorCasConflict
+        ))
+    ));
+    let req = json_with_token("PUT", &url, json!({"value":"stale-model"}), &token, &csrf);
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(resp).await["code"], "anchor_cas_conflict");
+
+    // Also verify POST /api/teams/{id}/session-mode propagates 409 on stale member ticket
+    // and leaves teams.session_mode untouched (🔴 5).
+    let mode_before: Option<String> = sqlx::query_scalar("SELECT session_mode FROM teams WHERE id = ?")
+        .bind(team_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mode_req = json_with_token(
+        "POST",
+        &format!("/api/teams/{team_id}/session-mode"),
+        json!({"mode": "yolo"}),
+        &token,
+        &csrf,
+    );
+    let mode_resp = app.clone().oneshot(mode_req).await.unwrap();
+    assert_eq!(mode_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(mode_resp).await["code"], "anchor_cas_conflict");
+    let mode_after: Option<String> = sqlx::query_scalar("SELECT session_mode FROM teams WHERE id = ?")
+        .bind(team_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(mode_after, mode_before);
+
+    let runtime = SqliteAcpSessionRepository::new(pool.clone())
+        .load_runtime_state_for_user(&user, cid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime.current_model_id.as_deref(), Some("model-b"));
+    assert_eq!(conversation_extra(&services, cid).await["current_model_id"], "model-b");
+    let snapshot = repo.get_assistant_snapshot(&user, cid).await.unwrap().unwrap();
+    assert_eq!(snapshot.resolved_model_id.as_deref(), Some("model-b"));
+    let roster: String = sqlx::query_scalar("SELECT agents FROM teams WHERE id = ?")
+        .bind(team_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let roster: Vec<Value> = serde_json::from_str(&roster).unwrap();
+    assert_eq!(
+        roster.iter().find(|agent| agent["slot_id"] == slot_id).unwrap()["model"],
+        "model-b"
+    );
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
 //! SQLite-backed assistant repositories.
 
+use std::collections::HashMap;
+
 use aionui_common::{TimestampMs, now_ms};
 use sqlx::SqlitePool;
 
@@ -30,6 +32,17 @@ impl SqliteAssistantRepository {
 
 fn is_unique_violation(err: &dyn sqlx::error::DatabaseError) -> bool {
     err.code().is_some_and(|c| c == "2067" || c == "1555")
+}
+
+impl DbError {
+    /// Shared by repository upserts and transactional built-in clones.
+    pub fn from_assistant_definition_write(error: sqlx::Error) -> Self {
+        if error.as_database_error().is_some_and(is_unique_violation) {
+            Self::Conflict("assistant definition already exists".into())
+        } else {
+            Self::from(error)
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -373,7 +386,8 @@ impl SqliteAssistantDefinitionRepository {
         .bind(now)
         .bind(now)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(DbError::from_assistant_definition_write)?;
 
         if result.rows_affected() == 0 {
             return Err(DbError::Conflict(format!(
@@ -627,6 +641,37 @@ impl IAssistantDefinitionRepository for SqliteAssistantDefinitionRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn get_by_assistant_ids_for_user(
+        &self,
+        user_id: &str,
+        assistant_ids: &[String],
+    ) -> Result<HashMap<String, AssistantDefinitionRow>, DbError> {
+        let mut ids: Vec<_> = assistant_ids.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = HashMap::new();
+        for chunk in ids.chunks(200) {
+            let mut query =
+                sqlx::QueryBuilder::new("SELECT * FROM assistant_definitions WHERE (user_id IS NULL OR user_id = ");
+            query.push_bind(user_id).push(") AND assistant_id IN (");
+            let mut params = query.separated(", ");
+            for id in chunk {
+                params.push_bind(*id);
+            }
+            // Match the point lookup: prefer the user's row for this exact ID,
+            // independent of source_ref shadowing in list_for_user.
+            query.push(") AND deleted_at IS NULL ORDER BY assistant_id ASC, user_id IS NULL ASC");
+            for row in query
+                .build_query_as::<AssistantDefinitionRow>()
+                .fetch_all(&self.pool)
+                .await?
+            {
+                rows.entry(row.assistant_id.clone()).or_insert(row);
+            }
+        }
+        Ok(rows)
     }
 
     async fn get_by_assistant_id_including_deleted(
@@ -1045,6 +1090,16 @@ mod tests {
         let p = SqliteAssistantPreferenceRepository::new(db.pool().clone());
         ensure_user(&db, USER_B).await;
         (d, s, p, db)
+    }
+
+    #[tokio::test]
+    async fn unique_assistant_clone_is_a_conflict() {
+        let (repo, _, _, _db) = setup_v2().await;
+        let original = definition_params_with_id("first", "same", None, "Name");
+        let duplicate = definition_params_with_id("second", "same", None, "Name");
+        repo.upsert_for_user(USER_B, &original).await.unwrap();
+        let result = repo.upsert_for_user(USER_B, &duplicate).await;
+        assert!(matches!(result, Err(DbError::Conflict(_))));
     }
 
     async fn ensure_user(db: &crate::Database, user_id: &str) {
@@ -1593,6 +1648,69 @@ mod tests {
             .unwrap();
         assert_eq!(user_a.unwrap().id, "builtin_def");
         assert_eq!(user_b.unwrap().id, "builtin_def");
+    }
+
+    #[tokio::test]
+    async fn definition_batch_matches_single_reads_across_scopes_and_chunks() {
+        use sqlx::Connection;
+        let (d, _, _, db) = setup_v2().await;
+        let mut ids = vec![
+            "missing".to_string(),
+            "shared".into(),
+            "shared".into(),
+            "private".into(),
+        ];
+        for n in 0..201 {
+            let id = format!("builtin-{n}");
+            d.upsert_global(&builtin_definition_params(&id, &id, Some(&id), &id))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        d.upsert_global(&builtin_definition_params(
+            "global",
+            "shared",
+            Some("global-ref"),
+            "global",
+        ))
+        .await
+        .unwrap();
+        d.upsert_for_user(
+            USER_B,
+            &definition_params_with_id("clone", "shared", Some("global-ref"), "clone"),
+        )
+        .await
+        .unwrap();
+        d.upsert_for_user(
+            USER_B,
+            &definition_params_with_id("personal", "private", Some("builtin-0"), "private"),
+        )
+        .await
+        .unwrap();
+        assert!(d.get_by_assistant_ids_for_user(USER_A, &[]).await.unwrap().is_empty());
+        for (user, expected) in [(USER_A, "global"), (USER_B, "clone"), (USER_B, "global")] {
+            db.pool()
+                .acquire()
+                .await
+                .unwrap()
+                .clear_cached_statements()
+                .await
+                .unwrap();
+            let batch = d.get_by_assistant_ids_for_user(user, &ids).await.unwrap();
+            assert_eq!(db.pool().acquire().await.unwrap().cached_statements_size(), 2);
+            assert_eq!(batch["shared"].id, expected);
+            assert_eq!(batch["builtin-0"].id, "builtin-0");
+            assert_eq!(batch.contains_key("private"), user == USER_B);
+            for id in &ids {
+                assert_eq!(
+                    serde_json::json!(batch.get(id)),
+                    serde_json::json!(d.get_by_assistant_id_for_user(user, id).await.unwrap())
+                );
+            }
+            if expected == "clone" {
+                assert!(d.soft_delete_for_user(USER_B, "clone", 123).await.unwrap());
+            }
+        }
     }
 
     #[tokio::test]

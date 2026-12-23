@@ -36,10 +36,12 @@ pub fn backfill_skills_if_missing(extra: &mut Value, auto_inject_now: &[String])
         return false;
     };
 
+    let had_legacy = ["enabled_skills", "exclude_builtin_skills", "loaded_skills"]
+        .iter()
+        .any(|key| obj.contains_key(*key));
     let legacy_enabled = take_string_array(obj, "enabled_skills");
     let legacy_excluded = take_string_array(obj, "exclude_builtin_skills");
-    let legacy_loaded = obj.remove("loaded_skills");
-    let had_legacy = !legacy_enabled.is_empty() || !legacy_excluded.is_empty() || legacy_loaded.is_some();
+    obj.remove("loaded_skills");
 
     let needs_compute = !obj.contains_key("skills");
     if needs_compute {

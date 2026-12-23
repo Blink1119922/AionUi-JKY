@@ -186,3 +186,33 @@ export interface ImportAssistantsResult {
   failed: number;
   errors: ImportError[];
 }
+
+export const SUPPORTED_ASSISTANT_DRIVERS = ['codex', 'antigravity', 'claude', 'aionrs'] as const;
+export type SupportedAssistantDriverId = (typeof SUPPORTED_ASSISTANT_DRIVERS)[number];
+
+export type AssistantDriverModelMode = 'auto' | 'fixed';
+
+export interface AssistantDriverProfile {
+  driverId: string;
+  hasCustomRule: boolean;
+  ruleContent: string;
+  defaultModelMode: AssistantDriverModelMode;
+  defaultModelValue: string | null;
+  updatedAt: number | null;
+}
+
+export interface AssistantDriverProfilesResponse {
+  assistantId: string;
+  defaultDriver: string;
+  profiles: Record<string, AssistantDriverProfile>;
+}
+
+export interface UpdateAssistantDriverProfileRequest {
+  ruleContent?: string | null;
+  defaultModelMode?: AssistantDriverModelMode;
+  defaultModelValue?: string | null;
+}
+
+export interface DeleteAssistantDriverProfileResponse {
+  deleted: boolean;
+}

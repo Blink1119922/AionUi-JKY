@@ -8,6 +8,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
+import {
+  readVerifiedIsolatedFileSync,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from './isolatedRuntime';
 
 const FILE_NAME = 'analytics.json';
 
@@ -19,21 +24,40 @@ type AnalyticsData = { id: string };
  * No personal data is collected — the ID is a random UUID.
  */
 export function getOrCreateAnalyticsId(): string {
-  const file_path = path.join(app.getPath('userData'), FILE_NAME);
+  let verifiedRoot: string | null;
+  let filePath: string;
   try {
-    if (fs.existsSync(file_path)) {
-      const data = JSON.parse(fs.readFileSync(file_path, 'utf8')) as AnalyticsData;
-      if (typeof data?.id === 'string' && data.id.length > 0) {
-        return data.id;
-      }
-    }
+    verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    filePath = path.join(verifiedRoot ?? app.getPath('userData'), FILE_NAME);
   } catch {
-    // fall through to generate a new one
+    return crypto.randomUUID();
   }
 
+  let contents: Buffer | null = null;
+  try {
+    contents = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, filePath, { label: 'analyticsIdFile' })
+      : fs.readFileSync(filePath);
+  } catch {
+    // An isolated file that failed validation or reading must not be replaced.
+    if (verifiedRoot) return crypto.randomUUID();
+  }
+  if (contents) {
+    try {
+      const data = JSON.parse(contents.toString('utf8')) as AnalyticsData;
+      if (typeof data?.id === 'string' && data.id.length > 0) return data.id;
+    } catch {
+      // An unreadable JSON payload can be replaced after the file passes the guard.
+    }
+  }
   const id = crypto.randomUUID();
   try {
-    fs.writeFileSync(file_path, JSON.stringify({ id }), { mode: 0o600 });
+    const payload = JSON.stringify({ id });
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, filePath, payload, { label: 'analyticsIdFile', mode: 0o600 });
+    } else {
+      fs.writeFileSync(filePath, payload, { mode: 0o600 });
+    }
   } catch {
     // best-effort — if write fails, the ID won't persist but won't throw either
   }

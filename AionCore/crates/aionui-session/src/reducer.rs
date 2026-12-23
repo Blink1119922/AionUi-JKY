@@ -428,6 +428,8 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
         // SessionInfo is a read-only query reply (context budget / cost) — never a
         // turn signal. The conversation projects it; FSM no-op.
         | SessionEvent::SessionInfo { .. }
+        // ContextCompacted is a compaction telemetry/refresh signal; FSM no-op.
+        | SessionEvent::ContextCompacted { .. }
         // SessionTitle is an agent-generated conversation title — applied by the
         // conversation layer under the name_source guard. Never a turn signal.
         | SessionEvent::SessionTitle { .. }

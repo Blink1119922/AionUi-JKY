@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::AgentError;
 use crate::manager::acp::config_option_catalog::{
-    enrich_handshake_with_config_option_catalog, merge_config_option_values,
+    enrich_handshake_with_config_option_catalog, filter_config_option_entries, merge_config_option_values,
 };
 
 /// Capacity of the catalog-sync MPSC channel. A single writer thread
@@ -75,12 +75,105 @@ enum InlineProbeOutcome {
     PendingRecheck,
 }
 
+static NEXT_CATALOG_SOURCE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate a monotonically ordered catalog producer epoch (`B14`).
+pub fn next_catalog_source_epoch() -> u64 {
+    NEXT_CATALOG_SOURCE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Provenance + monotonic version of a [`CatalogSyncMessage`] (`B14`).
+///
+/// Allows `AgentRegistry`'s consumer task to reject queued or preempted updates
+/// from a terminated runtime generation (`G1` after `G2` took over) and resolve
+/// multi-session updates for the same `agent_metadata_id` deterministically
+/// (per-axis newest-session-wins by `source_epoch`).
+#[derive(Clone)]
+pub struct CatalogSource {
+    pub conversation_id: Option<String>,
+    pub source_epoch: u64,
+    is_revoked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CatalogSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogSource")
+            .field("conversation_id", &self.conversation_id)
+            .field("source_epoch", &self.source_epoch)
+            .field("is_revoked", &self.is_revoked())
+            .finish()
+    }
+}
+
+impl CatalogSource {
+    pub fn session(
+        conversation_id: Option<String>,
+        source_epoch: u64,
+        is_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            conversation_id,
+            source_epoch,
+            is_revoked: Some(is_revoked),
+        }
+    }
+
+    pub fn unscoped() -> Self {
+        Self {
+            conversation_id: None,
+            source_epoch: next_catalog_source_epoch(),
+            is_revoked: None,
+        }
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.is_revoked.as_ref().is_some_and(|check| check())
+    }
+}
+
+#[derive(Default)]
+struct CatalogApplyTracker {
+    /// Keyed by `(agent_metadata_id, conversation_id)` (`R13`: `agent_metadata` rows are
+    /// machine-level and shared across users via `WHERE agent_id = ?`).
+    latest_conv_epoch: HashMap<(String, String), u64>,
+    /// Keyed by `(agent_metadata_id, axis)` (`R13`).
+    latest_axis_epoch: HashMap<(String, &'static str), u64>,
+    /// Per-option-id watermarks for non-mode/non-model `config_options` entries (`R13`),
+    /// keyed by `(agent_metadata_id, option_id)`.
+    latest_option_epoch: HashMap<(String, String), u64>,
+}
+
+struct PendingCatalogWatermarks {
+    conv_update: Option<((String, String), u64)>,
+    axis_updates: Vec<((String, &'static str), u64)>,
+    option_updates: Vec<((String, String), u64)>,
+}
+
+impl CatalogApplyTracker {
+    fn commit(&mut self, pending: PendingCatalogWatermarks) {
+        if let Some((conv_key, epoch)) = pending.conv_update {
+            let entry = self.latest_conv_epoch.entry(conv_key).or_insert(0);
+            *entry = (*entry).max(epoch);
+        }
+        for (axis_key, epoch) in pending.axis_updates {
+            let entry = self.latest_axis_epoch.entry(axis_key).or_insert(0);
+            *entry = (*entry).max(epoch);
+        }
+        for (opt_key, epoch) in pending.option_updates {
+            let entry = self.latest_option_epoch.entry(opt_key).or_insert(0);
+            *entry = (*entry).max(epoch);
+        }
+    }
+}
+
 /// One unit of work submitted to the catalog sync consumer task.
 #[derive(Debug)]
 pub(crate) struct CatalogSyncMessage {
+    pub(crate) persisted: Option<tokio::sync::oneshot::Sender<bool>>,
     pub(crate) user_id: String,
     pub(crate) agent_metadata_id: String,
     pub(crate) handshake: AgentHandshake,
+    pub(crate) source: CatalogSource,
 }
 
 /// A `CatalogSender` wired to a plain receiver, so catalog-publishing logic can
@@ -112,6 +205,8 @@ pub struct AgentRegistry {
     /// slow history) during the last hydrate/refresh. Settled by
     /// [`Self::run_slow_probe_recheck`].
     pending_recheck: RwLock<Vec<String>>,
+    /// Consumer-side version watermarks rejecting stale runtime generations (`B14`).
+    catalog_watermarks: std::sync::Mutex<CatalogApplyTracker>,
 }
 
 impl AgentRegistry {
@@ -128,10 +223,48 @@ impl AgentRegistry {
             catalog_tx: tx,
             probe_policy,
             pending_recheck: RwLock::new(Vec::new()),
+            catalog_watermarks: std::sync::Mutex::new(CatalogApplyTracker::default()),
         });
 
         this.clone().spawn_catalog_consumer(rx);
         this
+    }
+
+    fn evaluate_catalog_message(&self, msg: &CatalogSyncMessage) -> Option<(AgentHandshake, PendingCatalogWatermarks)> {
+        let tracker = self.catalog_watermarks.lock().unwrap_or_else(|e| e.into_inner());
+        evaluate_catalog_message_against_tracker(&tracker, msg)
+    }
+
+    fn commit_catalog_watermarks(&self, pending: PendingCatalogWatermarks) {
+        let mut tracker = self.catalog_watermarks.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.commit(pending);
+    }
+
+    pub(crate) async fn process_catalog_message(&self, msg: CatalogSyncMessage) -> Result<(), AgentError> {
+        let Some((mut filtered, pending_watermarks)) = self.evaluate_catalog_message(&msg) else {
+            return Ok(());
+        };
+        // A newer session can supersede either axis independently. Publish
+        // models and their options together or retry with a fresh epoch.
+        if msg.persisted.is_some() {
+            let Some(current) = self.get(&msg.agent_metadata_id).await else {
+                return Ok(());
+            };
+            if filtered.available_models.is_none() || filtered.config_options.is_none() || !current.enabled {
+                return Ok(());
+            }
+            crate::catalog_refresh::retain_settings(&mut filtered, &current.handshake);
+        }
+        let persisted = self
+            .apply_handshake_inner_with_source(&msg.user_id, &msg.agent_metadata_id, &filtered, Some(&msg.source))
+            .await?;
+        if persisted {
+            self.commit_catalog_watermarks(pending_watermarks);
+        }
+        if let Some(ack) = msg.persisted {
+            let _ = ack.send(persisted);
+        }
+        Ok(())
     }
 
     /// Drive the single consumer task. Runs until every sender (including
@@ -141,13 +274,12 @@ impl AgentRegistry {
     fn spawn_catalog_consumer(self: Arc<Self>, mut rx: mpsc::Receiver<CatalogSyncMessage>) {
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                if let Err(err) = self
-                    .apply_handshake_inner(&msg.user_id, &msg.agent_metadata_id, &msg.handshake)
-                    .await
-                {
+                let user_id = msg.user_id.clone();
+                let agent_metadata_id = msg.agent_metadata_id.clone();
+                if let Err(err) = self.process_catalog_message(msg).await {
                     warn!(
-                        user_id = %msg.user_id,
-                        agent_metadata_id = %msg.agent_metadata_id,
+                        user_id = %user_id,
+                        agent_metadata_id = %agent_metadata_id,
                         error = %err,
                         "Catalog sync: apply_handshake failed"
                     );
@@ -164,23 +296,46 @@ impl AgentRegistry {
     /// tests and the consumer itself.
     ///
     /// `None` fields are left untouched (partial update).
+    #[cfg(test)]
     async fn apply_handshake_inner(
         &self,
         user_id: &str,
         id: &str,
         snapshot: &AgentHandshake,
     ) -> Result<(), AgentError> {
+        let enriched = enrich_handshake_with_config_option_catalog(snapshot);
+        let _ = self
+            .apply_handshake_inner_with_source(user_id, id, &enriched, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn apply_handshake_inner_with_source(
+        &self,
+        user_id: &str,
+        id: &str,
+        snapshot: &AgentHandshake,
+        source: Option<&CatalogSource>,
+    ) -> Result<bool, AgentError> {
+        // `R13`: `snapshot` already holds the complete derived & epoch-filtered fields
+        // (`enrich_handshake_with_config_option_catalog` ran BEFORE per-axis watermark
+        // validation). Merge only the permitted `config_options` onto the target row's
+        // existing `config_options` WITHOUT re-running `enrich` on the merged blob so
+        // neither filtered incoming options nor older DB options can resurrect stale
+        // `available_modes` / `available_models`!
         let mut snapshot = snapshot.clone();
         if let Some(incoming_config_options) = snapshot.config_options.as_ref() {
-            let existing_config_options = self.existing_config_options_for_user(user_id, id).await?;
+            let existing_config_options = self.existing_config_options_for_row(user_id, id).await?;
             if let Some(merged_config_options) =
                 merge_config_option_values(existing_config_options.as_ref(), incoming_config_options)
             {
                 snapshot.config_options = Some(merged_config_options);
             }
         }
+        if source.is_some_and(CatalogSource::is_revoked) {
+            return Ok(false);
+        }
 
-        let snapshot = enrich_handshake_with_config_option_catalog(&snapshot);
         let agent_capabilities = encode_optional(&snapshot.agent_capabilities, "agent_capabilities")?;
         let auth_methods = encode_optional(&snapshot.auth_methods, "auth_methods")?;
         let config_options = encode_optional(&snapshot.config_options, "config_options")?;
@@ -202,7 +357,7 @@ impl AgentRegistry {
         // the single catalog row regardless of the acting user.
         let row = self.repo.apply_handshake(id, &params).await;
         let Some(row) = row.map_err(|e| AgentError::internal(format!("apply_handshake: {e}")))? else {
-            return Ok(());
+            return Ok(false);
         };
 
         let can_update_global_cache = row.user_id.is_none() || row.user_id.as_deref() == Some(SYSTEM_DEFAULT_USER_ID);
@@ -227,16 +382,22 @@ impl AgentRegistry {
             self.update_cached_unavailable_reason(&meta.id, reason).await;
             self.by_id.write().await.insert(meta.id.clone(), meta);
         }
-        Ok(())
+        Ok(true)
     }
 
-    async fn existing_config_options_for_user(&self, user_id: &str, id: &str) -> Result<Option<Value>, AgentError> {
-        let row = if user_id == SYSTEM_DEFAULT_USER_ID {
+    async fn existing_config_options_for_row(&self, user_id: &str, id: &str) -> Result<Option<Value>, AgentError> {
+        let row = match if user_id == SYSTEM_DEFAULT_USER_ID {
             self.repo.get(id).await
         } else {
             self.repo.get_for_user(user_id, id).await
         }
-        .map_err(|e| AgentError::internal(format!("load agent_metadata '{id}' for handshake merge: {e}")))?;
+        .map_err(|e| AgentError::internal(format!("load agent_metadata '{id}' for handshake merge: {e}")))?
+        {
+            Some(row) => Some(row),
+            None => self.repo.get(id).await.map_err(|e| {
+                AgentError::internal(format!("load shared agent_metadata '{id}' for handshake merge: {e}"))
+            })?,
+        };
         Ok(row
             .and_then(|row| decode_row(row, AvailabilityProjection::Cached))
             .and_then(|(meta, _)| meta.handshake.config_options))
@@ -1487,14 +1648,46 @@ pub struct CatalogSender {
 }
 
 impl CatalogSender {
+    pub(crate) async fn publish_models(
+        &self,
+        agent_metadata_id: String,
+        handshake: AgentHandshake,
+        source: CatalogSource,
+    ) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let msg = CatalogSyncMessage {
+            user_id: SYSTEM_DEFAULT_USER_ID.into(),
+            agent_metadata_id,
+            handshake,
+            source,
+            persisted: Some(tx),
+        };
+        self.tx.send(msg).await.is_ok() && rx.await.unwrap_or(false)
+    }
+
     /// Submit a partial handshake update. Returns without error when the
     /// channel is closed (only happens at shutdown) or full — callers do
     /// not need to care because the consumer is best-effort.
     pub fn send_partial(&self, user_id: String, agent_metadata_id: String, handshake: AgentHandshake) {
+        self.send_partial_with_source(user_id, agent_metadata_id, handshake, CatalogSource::unscoped());
+    }
+
+    pub fn send_partial_with_source(
+        &self,
+        user_id: String,
+        agent_metadata_id: String,
+        handshake: AgentHandshake,
+        source: CatalogSource,
+    ) {
+        if source.is_revoked() {
+            return;
+        }
         let msg = CatalogSyncMessage {
+            persisted: None,
             user_id,
             agent_metadata_id,
             handshake,
+            source,
         };
         if let Err(err) = self.tx.try_send(msg) {
             use mpsc::error::TrySendError;
@@ -1685,6 +1878,7 @@ mod tests {
             .filter(|descriptor| descriptor.origin == aionui_common::CapabilityOrigin::DirectDescriptor)
         {
             let backend = descriptor.backend_id;
+            let descriptor = aionui_session::backend_capability_descriptor(backend).unwrap();
             let meta = reg.find_builtin_by_backend(backend).await.unwrap_or_else(|| {
                 panic!(
                     "direct backend {backend} has a capability descriptor but no builtin registry entry; register both together"
@@ -2271,4 +2465,233 @@ mod tests {
         assert!(names.contains(&"ANTHROPIC_API_KEY"));
         assert!(!names.contains(&"PATH"), "blocked key must be skipped");
     }
+
+    #[test]
+    fn filter_catalog_message_drops_revoked_and_stale_epoch_messages() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut tracker = super::CatalogApplyTracker::default();
+        let g1_revoked = Arc::new(AtomicBool::new(false));
+        let g1_flag = Arc::clone(&g1_revoked);
+        let g1_epoch = super::next_catalog_source_epoch();
+        let g2_epoch = super::next_catalog_source_epoch();
+        let sample_handshake = || aionui_api_types::AgentHandshake {
+            available_models: Some(serde_json::json!([{"id": "m1"}])),
+            ..Default::default()
+        };
+
+        // Simulate G1 queued before revoke, then G1 gets killed (`g1_revoked = true`):
+        let g1_queued = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u1".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: sample_handshake(),
+            source: super::CatalogSource::session(
+                Some("conv-1".into()),
+                g1_epoch,
+                Arc::new(move || g1_flag.load(Ordering::SeqCst)),
+            ),
+        };
+        g1_revoked.store(true, Ordering::SeqCst);
+        assert!(
+            super::filter_catalog_message_with_tracker(&mut tracker, &g1_queued).is_none(),
+            "consumer must drop queued catalog partial once source runtime is revoked (B14)"
+        );
+
+        // Simulate G2 publishing `g2_epoch`, followed by an unrevoked out-of-order `g1_epoch`:
+        let g2_msg = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u1".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: sample_handshake(),
+            source: super::CatalogSource::session(Some("conv-1".into()), g2_epoch, Arc::new(|| false)),
+        };
+        assert!(super::filter_catalog_message_with_tracker(&mut tracker, &g2_msg).is_some());
+
+        let g1_late = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u1".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: sample_handshake(),
+            source: super::CatalogSource::session(Some("conv-1".into()), g1_epoch, Arc::new(|| false)),
+        };
+        assert!(
+            super::filter_catalog_message_with_tracker(&mut tracker, &g1_late).is_none(),
+            "consumer must drop lower source_epoch message after newer generation published (B14)"
+        );
+
+        // Multi-session per-axis determinism on the shared `agent_metadata` row (`B14` + `R13`):
+        // newer session B publishing only `available_modes` does not block live session A's
+        // `available_models`, while another user (`u2`) writing the SAME shared `agent_metadata_id`
+        // shares the row's watermarks so stale `u2` epochs cannot regress `u1`'s newer catalog!
+        let sess_b_epoch = super::next_catalog_source_epoch();
+        let sess_b_modes = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u1".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: aionui_api_types::AgentHandshake {
+                available_modes: Some(serde_json::json!([{"id": "default"}])),
+                ..Default::default()
+            },
+            source: super::CatalogSource::session(Some("conv-2".into()), sess_b_epoch, Arc::new(|| false)),
+        };
+        assert!(super::filter_catalog_message_with_tracker(&mut tracker, &sess_b_modes).is_some());
+        // Session G2 (`g2_epoch < sess_b_epoch`) still allowed to update `available_models` (different axis),
+        // while its `available_modes` axis is filtered out!
+        let g2_mixed = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u1".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: aionui_api_types::AgentHandshake {
+                available_modes: Some(serde_json::json!([{"id": "old-mode"}])),
+                available_models: Some(serde_json::json!([{"id": "m2"}])),
+                ..Default::default()
+            },
+            source: super::CatalogSource::session(Some("conv-1".into()), g2_epoch, Arc::new(|| false)),
+        };
+        let filtered_mixed =
+            super::filter_catalog_message_with_tracker(&mut tracker, &g2_mixed).expect("models axis passes");
+        assert!(filtered_mixed.available_modes.is_none());
+        assert!(filtered_mixed.available_models.is_some());
+        // Different user `u2` targeting the SAME shared `agent_metadata` row at an older epoch (`g1_epoch < g2_epoch`)
+        // MUST be rejected on `available_models`, while a distinct agent row (`other-agent`) is independent:
+        let u2_stale_same_row = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u2".into(),
+            agent_metadata_id: "antigravity".into(),
+            handshake: sample_handshake(),
+            source: super::CatalogSource::session(Some("conv-u2".into()), g1_epoch, Arc::new(|| false)),
+        };
+        assert!(
+            super::filter_catalog_message_with_tracker(&mut tracker, &u2_stale_same_row).is_none(),
+            "shared agent_metadata row watermarks must reject older epochs across users (R13)"
+        );
+        let other_agent_msg = super::CatalogSyncMessage {
+            persisted: None,
+            user_id: "u2".into(),
+            agent_metadata_id: "other-agent".into(),
+            handshake: sample_handshake(),
+            source: super::CatalogSource::session(Some("conv-u2".into()), g1_epoch, Arc::new(|| false)),
+        };
+        assert!(super::filter_catalog_message_with_tracker(&mut tracker, &other_agent_msg).is_some());
+    }
+}
+
+#[cfg(test)]
+fn filter_catalog_message_with_tracker(
+    tracker: &mut CatalogApplyTracker,
+    msg: &CatalogSyncMessage,
+) -> Option<AgentHandshake> {
+    let (filtered, pending) = evaluate_catalog_message_against_tracker(tracker, msg)?;
+    tracker.commit(pending);
+    Some(filtered)
+}
+
+fn evaluate_catalog_message_against_tracker(
+    tracker: &CatalogApplyTracker,
+    msg: &CatalogSyncMessage,
+) -> Option<(AgentHandshake, PendingCatalogWatermarks)> {
+    if msg.source.is_revoked() {
+        debug!(
+            agent_metadata_id = %msg.agent_metadata_id,
+            source_epoch = msg.source.source_epoch,
+            "Catalog sync: dropping message from revoked runtime generation"
+        );
+        return None;
+    }
+    let mut conv_update = None;
+    if let Some(conv_id) = msg.source.conversation_id.as_ref() {
+        let conv_key = (msg.agent_metadata_id.clone(), conv_id.clone());
+        let prev = tracker.latest_conv_epoch.get(&conv_key).copied().unwrap_or(0);
+        if msg.source.source_epoch < prev {
+            debug!(
+                agent_metadata_id = %msg.agent_metadata_id,
+                conversation_id = %conv_id,
+                source_epoch = msg.source.source_epoch,
+                latest_conv_epoch = prev,
+                "Catalog sync: dropping stale conversation generation snapshot"
+            );
+            return None;
+        }
+        conv_update = Some((conv_key, msg.source.source_epoch));
+    }
+
+    let mut filtered = msg.handshake.clone();
+    let mut axis_updates = Vec::with_capacity(6);
+    let mut option_updates = Vec::new();
+    let axis_is_current = |axis| {
+        let key = (msg.agent_metadata_id.clone(), axis);
+        msg.source.source_epoch >= tracker.latest_axis_epoch.get(&key).copied().unwrap_or(0)
+    };
+    let mut check_axis = |axis: &'static str, present: bool| -> bool {
+        if !present || !axis_is_current(axis) {
+            return false;
+        }
+        let key = (msg.agent_metadata_id.clone(), axis);
+        axis_updates.push((key, msg.source.source_epoch));
+        true
+    };
+    if !check_axis("agent_capabilities", filtered.agent_capabilities.is_some()) {
+        filtered.agent_capabilities = None;
+    }
+    if !check_axis("auth_methods", filtered.auth_methods.is_some()) {
+        filtered.auth_methods = None;
+    }
+    let mut accepted_mode_option = false;
+    let mut accepted_model_option = false;
+    if let Some(raw_opts) = filtered.config_options.take() {
+        if let Some(opts) = filter_config_option_entries(&raw_opts, |opt, is_mode, is_model| {
+            if (is_mode && !axis_is_current("available_modes")) || (is_model && !axis_is_current("available_models")) {
+                return false;
+            }
+            let opt_key = (msg.agent_metadata_id.clone(), opt.id.to_string());
+            let prev = tracker.latest_option_epoch.get(&opt_key).copied().unwrap_or(0);
+            if msg.source.source_epoch < prev {
+                return false;
+            }
+            option_updates.push((opt_key, msg.source.source_epoch));
+            accepted_mode_option |= is_mode;
+            accepted_model_option |= is_model;
+            true
+        }) {
+            filtered.config_options = Some(opts);
+        } else if crate::manager::acp::config_option_catalog::extract_config_options_from_value(&raw_opts).is_none()
+            && check_axis("config_options", true)
+        {
+            filtered.config_options = Some(raw_opts);
+        }
+    }
+    // Derive selectors only from accepted options. A valid but empty option
+    // still participates in both watermarks even when it yields no selector.
+    filtered = enrich_handshake_with_config_option_catalog(&filtered);
+    if !check_axis(
+        "available_modes",
+        filtered.available_modes.is_some() || accepted_mode_option,
+    ) {
+        filtered.available_modes = None;
+    }
+    if !check_axis(
+        "available_models",
+        filtered.available_models.is_some() || accepted_model_option,
+    ) {
+        filtered.available_models = None;
+    }
+    if !check_axis("available_commands", filtered.available_commands.is_some()) {
+        filtered.available_commands = None;
+    }
+    let any_left = filtered.agent_capabilities.is_some()
+        || filtered.auth_methods.is_some()
+        || filtered.config_options.is_some()
+        || filtered.available_modes.is_some()
+        || filtered.available_models.is_some()
+        || filtered.available_commands.is_some();
+    any_left.then_some((
+        filtered,
+        PendingCatalogWatermarks {
+            conv_update,
+            axis_updates,
+            option_updates,
+        },
+    ))
 }

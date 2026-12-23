@@ -3,6 +3,7 @@
 //! Conversation and message CRUD with streaming relay and event emission.
 mod acp_error_recovery;
 mod agent_health_policy;
+mod antigravity_retry;
 mod background_stream;
 mod convert;
 pub mod error;
@@ -40,8 +41,9 @@ pub use runtime_create::ConversationCreateError;
 pub use runtime_routes::{ConversationRuntimeRouterState, conversation_runtime_routes};
 pub use service::is_temp_session_workspace;
 pub use service::{
-    ConversationAgentTurnOutcome, ConversationAgentTurnRequest, ConversationAgentTurnStarted,
-    ConversationAgentTurnStartedCallback, ConversationAgentTurnStatus, ConversationService,
+    AcpAnchorResetOutcome, AcpAnchorResetRequest, AcpContextResetSupport, ConversationAgentTurnOutcome,
+    ConversationAgentTurnRequest, ConversationAgentTurnStarted, ConversationAgentTurnStartedCallback,
+    ConversationAgentTurnStatus, ConversationService,
 };
 pub use state::ConversationRouterState;
 

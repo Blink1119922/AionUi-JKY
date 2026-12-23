@@ -544,7 +544,11 @@
     "output": "輸出",
     "thought": "思考",
     "cachedRead": "快取讀取",
-    "cachedWrite": "快取寫入"
+    "cachedWrite": "快取寫入",
+    "estimatedHint": "依據本地上下文統計估算",
+    "compactionCount": "已自動壓縮：{{count}} 次",
+    "teamNormalHint": "目前模組可繼續完成收尾，接近上限時會自動壓縮",
+    "teamCompactionWarningHint": "已多次自動壓縮，請專注將目前模組完整收尾，結單後再開始新上下文"
   },
   "skill_generator": {
     "title": "Generate Skill/Rule",

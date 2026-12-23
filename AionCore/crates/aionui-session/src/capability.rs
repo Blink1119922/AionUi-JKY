@@ -25,6 +25,15 @@ pub enum ModeSwitchEffect {
     NextTurn,
 }
 
+/// Whether the current backend instance confirmed its model catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelCatalogState {
+    #[default]
+    Unknown,
+    Stale,
+    Refreshed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Capabilities {
     /// Parse tier: Parsed (full-field, e.g. claude) / Hook (lifecycle hooks
@@ -45,6 +54,7 @@ pub struct Capabilities {
     /// NEW (007 §9.10/Addendum 7): models this backend advertises (handshake-
     /// filled; UI renders the switcher). Open set, not a fixed enum.
     pub available_models: Vec<ModelInfo>,
+    pub model_catalog_state: ModelCatalogState,
     /// NEW (007 §9.10): modes this backend advertises. Open set, discovery-filled —
     /// codex (feature 012) carries the permission-profile ids `permissionProfile/list`
     /// advertises. The three BUILT-IN tiers are surfaced as the LEGACY bare tokens the old
@@ -113,6 +123,8 @@ pub struct Capabilities {
     /// `PendingNextTurn`; without it the response was self-fulfilling (cache the request
     /// as an override, read it straight back, report success).
     pub mode_switch_effect: ModeSwitchEffect,
+    /// A per-turn backend can accept a model change while its old process runs.
+    pub model_switch_effect: ModeSwitchEffect,
     /// NEW (#101): user-invokable slash commands the backend advertises (claude
     /// `control_request{initialize}` response `commands[]`; ACP `session/update`
     /// `available_commands_update`; incl. MCP/plugin/skill-derived). Open set,
@@ -268,7 +280,42 @@ pub struct SignalSet {
 /// same default as `Capabilities`). Locked against the real capability
 /// constructors by tests below and module-local asserts in each backend.
 pub fn backend_supports_midturn_delivery(backend: &str) -> bool {
-    matches!(backend, "claude" | "codex")
+    match backend {
+        "claude" | "codex" => true,
+        "antigravity" => crate::backend::current_antigravity_transport_sync().supports_midturn_delivery(),
+        _ => false,
+    }
+}
+
+/// Authoritative async `supports_midturn_delivery` check that probes the actual
+/// configured Antigravity CLI binary and honours `AIONUI_ANTIGRAVITY_LEGACY_CLI`,
+/// eliminating static/runtime drift on `< 1.5.1`, probe failure, or legacy fallback.
+pub async fn resolve_backend_supports_midturn_delivery(
+    backend: &str,
+    spawner: Option<&std::sync::Arc<dyn aionui_process::Spawner>>,
+    cli_program: Option<&std::path::Path>,
+    owner_tag: &str,
+) -> bool {
+    match backend {
+        "claude" | "codex" => true,
+        "antigravity" => {
+            if crate::backend::antigravity_legacy_override_enabled(
+                std::env::var(crate::backend::ENV_ANTIGRAVITY_LEGACY_CLI)
+                    .ok()
+                    .as_deref(),
+            ) {
+                return false;
+            }
+            let Some(spawner) = spawner else {
+                // Without a live spawner, we cannot verify `agy >= 1.5.1`; stay
+                // conservative (`DirectCli` = false) unless caller probes via spawner.
+                return false;
+            };
+            let (transport, _) = crate::backend::resolve_antigravity_transport(spawner, cli_program, owner_tag).await;
+            transport.supports_midturn_delivery()
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +323,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn midturn_delivery_is_opt_in_and_antigravity_is_excluded() {
+    fn midturn_delivery_is_opt_in_by_default() {
         // Default MUST be false: a new backend is ACP-like until proven otherwise.
         assert!(!Capabilities::default().supports_midturn_delivery);
     }
@@ -286,12 +333,17 @@ mod tests {
     /// lock lives module-local in `adapter::claude` tests.)
     #[test]
     fn static_backend_table_matches_capability_constructors() {
+        crate::backend::reset_probed_transport_hint_for_test();
         assert_eq!(
             backend_supports_midturn_delivery("codex"),
             crate::backend::codex_capabilities().supports_midturn_delivery,
         );
         assert_eq!(
-            backend_supports_midturn_delivery("antigravity"),
+            crate::backend::AntigravityTransport::AgyAcp.supports_midturn_delivery(),
+            crate::backend::antigravity_acp_capabilities().supports_midturn_delivery,
+        );
+        assert_eq!(
+            crate::backend::AntigravityTransport::DirectCli.supports_midturn_delivery(),
             crate::backend::antigravity_capabilities().supports_midturn_delivery,
         );
         // Any ACP agent id (open set) falls through to the ACP connection's bit.

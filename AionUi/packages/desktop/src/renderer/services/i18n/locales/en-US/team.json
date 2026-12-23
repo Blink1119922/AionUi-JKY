@@ -1,4 +1,6 @@
 {
+  "notFound": "Team not found or access denied.",
+  "loadError": "Failed to load team.",
   "sider": {
     "title": "Teams",
     "createTeam": "New Team",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Team deleted",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Mark all as viewed",
+    "unreadCompleted": "Completed, unviewed",
+    "unreadFailed": "Failed, unviewed",
+    "unreadCancelled": "Interrupted, unviewed"
   },
   "newAgent": "New Assistant",
   "noMessages": "No messages yet.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "Runtime driver",
+    "modelLabel": "Model",
+    "modelAuto": "Auto (default)",
+    "driverAssistantDefault": "Assistant default ({{driver}})",
+    "driverAssistantDefaultPlain": "Assistant default"
   },
   "removeAgent": {
     "confirmTitle": "Remove Team Member",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "Add to team"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "Deputy {{name}} failed to start",
+    "deputySuffix": " (Deputy)"
   },
   "reorderMember": "Drag to reorder member",
   "interruptAndSend": "Interrupt & send",
@@ -143,15 +157,23 @@
       "confirmContent": "This will stop the current agent session and create a new backend session for the next message. Chat history, tasks, files, model, and member settings will be kept, but the agent will no longer have the reasoning context from the previous session.",
       "confirm": "Start new context",
       "success": "Started a new context for {{memberName}}.",
+      "dormantSuccess": "Cleared previous context for {{memberName}}. It will start fresh on next wake.",
       "partialSuccess": "The context was reset for {{memberName}}, but the agent failed to restart. Use Retry start.",
       "notApplied": "Could not start a new context. The current context was kept.",
-      "failed": "Failed to start a new context. Please try again."
-    }
+      "failed": "Failed to start a new context. Please try again.",
+      "leaderConfirmTitle": "Start a new context for leader {{memberName}}?",
+      "leaderConfirmContent": "Starts a fresh context connection for the Team Leader. Team chat history, tasks, member settings, selected model, and workspace will all be kept, while reasoning memory from the previous session is cleared."
+    },
+    "leaderResetTitle": "Start new leader context",
+    "leaderResetTooltip": "Start a new context for the Team Leader (keeps chat history, tasks, and member settings)",
+    "leaderUnsupportedTooltip": "Starting a new context is not supported for this Team Leader (Antigravity, Codex, and Claude leaders only)."
   },
   "systemNotice": {
     "sender": "Team",
     "contextResetSuccess": "Started a new context for {{memberName}}.",
-    "contextResetRuntimeFailed": "The context was reset for {{memberName}}, but the agent failed to restart."
+    "contextResetDormant": "Cleared previous context for {{memberName}} (dormant; will start fresh on next wake).",
+    "contextResetRuntimeFailed": "The context was reset for {{memberName}}, but the agent failed to restart.",
+    "contextResetAutoIdle": "Automatically cleared previous context for {{memberName}} at {{time}} after {{hours}}h idle (dormant; will start fresh on next wake)."
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "Message",
       "idle_notification": "Idle notice",
       "shutdown_request": "Shutdown request"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Completed previous module \"{{subject}}\". Start a new context before taking on the next module.",
+    "awaitingResetGeneric": "Previous module task is complete. Start a new context before taking on the next module.",
+    "startNewContext": "Start new context",
+    "tabAwaitingResetTooltip": "Previous module complete — recommended to start a new context",
+    "compactionYellowBanner": "Context auto-compaction has triggered {{count}} time(s). Focus on wrapping up and merging the current module, then start a new context after closing it (current collaboration will not be interrupted).",
+    "tabCompactionYellowTooltip": "Auto-compacted {{count}} time(s) — focus on wrapping up the current module, then start a new context after closing it",
+    "compactionYellowBannerDeputy": "Context auto-compaction has triggered {{count}} time(s) (the Deputy Leader does not auto-reset per single module). Save a handoff document at the end of the current wave, then start a new context.",
+    "tabCompactionYellowTooltipDeputy": "Auto-compacted {{count}} time(s) — save a handoff document at the end of the current wave, then start a new context",
+    "compactionYellowBannerLeader": "Context auto-compaction has triggered {{count}} time(s). Save a handoff document at a milestone boundary, then start a new context.",
+    "tabCompactionYellowTooltipLeader": "Auto-compacted {{count}} time(s) — save a handoff document at a milestone boundary, then start a new context",
+    "autoResetBlockedMissingPath": "Handoff marker detected without a valid .md file path; the current context was kept. Provide the path to start a new context.",
+    "autoResetBlockedAmbiguousPaths": "Multiple conflicting handoff file paths were detected; the current context was kept. Confirm the path to start a new context.",
+    "autoResetBlockedUnreadableFile": "The specified handoff file is missing or unreadable; the current context was kept. Verify the path to start a new context.",
+    "autoResetBlockedAction": "Set handoff & start new context",
+    "leaderAutoIdleResetBanner": "Automatically started a new context at {{time}} after {{hours}}h idle"
+  },
+  "driver": {
+    "customRuleBadge": "Rule"
+  },
+  "switchDriver": {
+    "actionTitle": "Switch driver…",
+    "actionDescription": "Switch runtime driver in place while keeping this slot and chat history.",
+    "unsupportedTooltip": "In-place driver switching is only supported for Codex, Antigravity, and Claude slots.",
+    "modalTitle": "Switch driver for {{memberName}}",
+    "preservedHint": "Preserved: slot identity, task board ownership, and all visible chat history in this pane.",
+    "freshSessionHint": "Changed: the target driver starts a fresh underlying model session (previous reasoning memory is not carried over). Optionally provide a handoff file path below.",
+    "targetDriverLabel": "Target driver",
+    "currentDriverLabel": "Current: {{driver}}",
+    "currentBadge": "Current",
+    "handoffLabel": "Handoff file path (optional)",
+    "handoffPlaceholder": "e.g. .scratch/handoff.md",
+    "handoffHint": "Optional workspace-relative Markdown handoff file for the new driver session to read on its first turn.",
+    "confirm": "Switch driver",
+    "interruptAndSwitch": "Interrupt turn & switch",
+    "busyConfirmMessage": "This slot is currently executing a turn. Interrupt the active turn and switch drivers now?",
+    "rolledBackMessage": "Driver switch failed and the slot was automatically rolled back to {{driver}}. Your chat history and tasks are intact.",
+    "unsupportedMessage": "In-place driver switching is not supported for the selected driver.",
+    "failedMessage": "Failed to switch driver. Please check the configuration and try again.",
+    "unchangedNotice": "{{memberName}} is already running on {{driver}}.",
+    "switchedNotice": "Switched {{memberName}} from {{fromDriver}} to {{toDriver}} in place.",
+    "switchedWithConflictsNotice": "Switched {{memberName}} from {{fromDriver}} to {{toDriver}}. Cross-vendor review conflicts: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "Apply latest rules",
+    "applyLatestShort": "Apply rules",
+    "applyDescription": "Apply the latest assistant rules on the next turn without resetting context.",
+    "staleMenuDescription": "Assistant rules have updates. Apply now for the next turn without resetting context.",
+    "staleTooltip": "Assistant rules have updates",
+    "pendingDeliveryDescription": "Latest rules are queued and will take effect on the next turn.",
+    "syncAll": "Sync team rules",
+    "syncAllTooltip": "Apply the latest assistant rules to all team slots without interrupting context.",
+    "slotApplied": "Applied latest assistant rules to {{memberName}} (takes effect on the next turn).",
+    "slotUnchanged": "{{memberName}} is already using the latest assistant rules.",
+    "slotSkippedNoAssistant": "Skipped {{memberName}}: no assistant is linked to this slot.",
+    "slotSkippedAssistantDeleted": "Skipped {{memberName}}: the linked assistant has been deleted.",
+    "teamSummary": "Team rules synced: {{applied}} applied (effective next turn), {{unchanged}} unchanged, {{skipped}} skipped.",
+    "applyFailed": "Failed to apply latest assistant rules."
+  },
+  "deputy": {
+    "badge": "Deputy",
+    "badgeShort": "D",
+    "badgeTooltip": "Deputy Leader",
+    "setAction": "Set as Deputy Leader",
+    "setDescription": "Coordinate daily tasks and report key milestones to the Team Leader.",
+    "unsetAction": "Remove Deputy Leader",
+    "unsetDescription": "Return to regular teammate; daily reports will go back to the Team Leader.",
+    "replaceConfirmTitle": "Change Deputy Leader",
+    "replaceConfirmContent": "{{currentName}} is currently the Deputy Leader. Switch Deputy Leader to {{nextName}}? {{currentName}} will return to a regular teammate.",
+    "replaceConfirmOk": "Switch Deputy",
+    "setSuccess": "Set {{memberName}} as Deputy Leader.",
+    "replaceSuccess": "Switched Deputy Leader to {{memberName}} ({{previousName}} returned to regular teammate).",
+    "unsetSuccess": "Removed Deputy Leader role from {{memberName}}.",
+    "errorAwaitingReset": "{{memberName}} is waiting for a new context after completing a module. Start a new context first before setting as Deputy Leader.",
+    "errorTargetInvalid": "This member cannot be set as Deputy Leader (may be the Team Leader, missing, or being removed).",
+    "errorFailed": "Failed to update Deputy Leader. Please try again."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Team auto-reset settings",
+    "menuDescription": "Configure automatic idle context reset for this team's leader.",
+    "modalTitle": "Team leader auto-reset settings",
+    "modalHint": "Clears only the Team Leader's previous context silently while dormant (zero LLM tokens) when the whole team is idle with no unread wakeable messages. Chat history and tasks are preserved.",
+    "unsupportedNotice": "This Team Leader driver (Aion CLI or unsupported driver) does not support idle auto-reset. Only Antigravity, Codex, and Claude leaders are supported.",
+    "modeLabel": "Policy mode",
+    "modeInherit": "Inherit global setting",
+    "modeInheritDesc": "Follow the default policy configured in System Settings.",
+    "globalEnabledSummary": "Global: Enabled · {{hours}}h",
+    "globalDisabledSummary": "Global: Off",
+    "modeDisabled": "Disable for this team",
+    "modeDisabledDesc": "Never automatically clear this team leader's context on idle.",
+    "modeCustom": "Custom for this team",
+    "modeCustomDesc": "Enable idle auto-reset for this team with custom threshold and task guard.",
+    "idleHours": "Idle threshold",
+    "idleHoursHint": "Integer between 1 and 720 hours.",
+    "hoursSuffix": "h",
+    "requireNoActiveTasks": "Only reset when no active tasks",
+    "requireNoActiveTasksDesc": "Skip auto-reset while the task board has pending or in-progress tasks.",
+    "save": "Save",
+    "saveSuccess": "Saved team leader auto-reset settings.",
+    "saveFailed": "Failed to save team leader auto-reset settings.",
+    "loadFailed": "Failed to load team leader auto-reset settings."
+  },
+  "notification": {
+    "runCompleted": "Team finished its task",
+    "runCompletedNamed": "\"{{name}}\" finished its task",
+    "runFailed": "Team run failed",
+    "runFailedNamed": "\"{{name}}\" run failed",
+    "runCancelled": "Team run was interrupted",
+    "runCancelledNamed": "\"{{name}}\" was interrupted"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Cross-team notices",
+    "siderTooltip": "Cross-team notices: {{unread}} unread · {{pending}} pending · {{failed}} failed",
+    "siderTooltipStale": "Cross-team notices (stale): {{unread}} unread · {{pending}} pending · {{failed}} failed",
+    "siderStaleTooltip": "Failed to refresh cross-team notices. Showing cached data; click to retry.",
+    "countUnread": "{{count}} unread",
+    "countPending": "{{count}} pending",
+    "countFailed": "{{count}} failed",
+    "persisted": "Persisted",
+    "markRead": "Mark as read",
+    "markReadFailed": "Failed to mark cross-team notice as read. Please try again.",
+    "read": "Read",
+    "unread": "Unread",
+    "fromTeam": "From {{source}}",
+    "resource": "Resource: {{resource}}",
+    "coordRef": "Coord #{{id}}",
+    "acceptedAt": "Accepted {{time}}",
+    "startedAt": "Woken {{time}}",
+    "readAt": "Read {{time}}",
+    "staleBanner": "Failed to refresh cross-team notices. Showing cached data (stale).",
+    "staleBannerWithCode": "Failed to refresh cross-team notices ({{code}}). Showing cached data (stale).",
+    "staleTag": "Stale",
+    "retry": "Retry",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "executionError": "Execution error after wake: {{detail}}",
+    "reason": {
+      "exception": "Exception",
+      "urgent": "Urgent"
+    },
+    "status": {
+      "queued_busy": "Queued · Target busy",
+      "queued_dormant": "Queued · Team dormant",
+      "queued_resetting": "Queued · Resetting context",
+      "woken": "Woken",
+      "failed": "Delivery failed"
+    },
+    "errorCode": {
+      "TARGET_GONE": "Target team was deleted or is unavailable",
+      "REVOKED": "Sender authorization was revoked",
+      "LEAD_CHANGED": "Target team leader changed",
+      "REVIEW_BLOCKED": "Blocked by review gate",
+      "ATTACH_FAILED": "Failed to attach target team leader",
+      "DISPATCH_UNKNOWN": "Dispatch outcome uncertain; manual check required",
+      "STORE_UNAVAILABLE": "Cross-team inbox is temporarily unavailable",
+      "STORE_CORRUPT": "Cross-team inbox data is corrupted",
+      "NETWORK_ERROR": "Failed to reach the backend service",
+      "UNKNOWN": "Error code: {{code}}"
+    },
+    "notification": {
+      "pending": "New cross-team notice waiting for delivery",
+      "failed": "A cross-team notice failed to deliver"
     }
   }
 }

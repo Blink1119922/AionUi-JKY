@@ -83,4 +83,30 @@ describe('ensureBackendMcpCatalog', () => {
     expect(result.builtinServers).toEqual([]);
     expect(result.allServers).toEqual([]);
   });
+
+  it('swallows builtin MCP setting errors by default and still returns user servers', async () => {
+    getClientBusinessSettingMock.mockRejectedValueOnce(new Error('builtin mcp setting failed'));
+
+    const result = await ensureBackendMcpCatalog();
+
+    expect(result.userServers).toHaveLength(1);
+    expect(result.builtinServers).toEqual([]);
+    expect(result.allServers).toHaveLength(1);
+  });
+
+  it('propagates builtin MCP setting errors when strict mode is enabled', async () => {
+    getClientBusinessSettingMock.mockRejectedValueOnce(new Error('builtin mcp setting failed'));
+
+    await expect(ensureBackendMcpCatalog({ strict: true })).rejects.toThrow('builtin mcp setting failed');
+  });
+
+  it('succeeds in strict mode when builtin MCP setting is unset (undefined)', async () => {
+    getClientBusinessSettingMock.mockResolvedValueOnce(undefined);
+
+    const result = await ensureBackendMcpCatalog({ strict: true });
+
+    expect(result.userServers).toHaveLength(1);
+    expect(result.builtinServers).toEqual([]);
+    expect(result.allServers).toHaveLength(1);
+  });
 });

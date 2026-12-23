@@ -1,5 +1,6 @@
 pub mod acp_session;
 pub mod agent_metadata;
+mod anchor_control;
 pub mod assistant;
 pub mod channel;
 mod client_preference;
@@ -7,11 +8,13 @@ pub mod conversation;
 pub mod cron;
 pub mod diagnostics;
 mod diagnostics_sanitizer;
+pub mod leader_idle;
 pub mod mcp_server;
 pub mod oauth_token;
 pub mod project;
 pub mod provider;
 pub mod remote_agent;
+pub mod server_prefs;
 mod settings;
 pub mod sidebar;
 pub mod skill;
@@ -40,6 +43,10 @@ pub mod user_order;
 
 pub use acp_session::{CreateAcpSessionParams, IAcpSessionRepository, PersistedSessionState, SaveRuntimeStateParams};
 pub use agent_metadata::IAgentMetadataRepository;
+pub use anchor_control::{
+    AcpAnchorControl, AcpAnchorTicket, AcpAnchorWrite, AcpHandoffAnchorPin, AcpResetConfigSeed,
+    acp_attach_attempt_flag, invalidate_acp_attach_attempt, lock_acp_session_anchor, pin_acp_handoff_anchor,
+};
 pub use assistant::{
     IAssistantDefinitionRepository, IAssistantOverlayRepository, IAssistantOverrideRepository,
     IAssistantPreferenceRepository, IAssistantRepository,

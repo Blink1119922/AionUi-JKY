@@ -1,8 +1,9 @@
+import { Tooltip } from '@arco-design/web-react';
 import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { CloseSmall, Drag, Edit, Plus } from '@icon-park/react';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TeammateStatus } from '@/common/types/team/teamTypes';
 import { restrictToHorizontalAxis } from '@/renderer/utils/ui/dndModifiers';
@@ -10,6 +11,7 @@ import AgentStatusBadge from './AgentStatusBadge';
 import TeamAgentIdentity from './TeamAgentIdentity';
 import { useTeamTabs } from '../hooks/TeamTabsContext';
 import TeamAddMemberPopover from './memberPicker/TeamAddMemberPopover';
+import { attachHorizontalWheelScroller, getHorizontalScrollOverflow } from '../utils/horizontalWheelScroll';
 
 const TAB_OVERFLOW_THRESHOLD = 10;
 
@@ -22,8 +24,15 @@ type TeamTabViewProps = {
   isActive: boolean;
   status: TeammateStatus;
   isLeader: boolean;
+  isDeputy?: boolean;
   /** warmup 失败：头像加红环 + 感叹角标提示。 */
   warmupFailed?: boolean;
+  /** Whether this teammate completed a module task and is awaiting a fresh context. */
+  awaitingContextReset?: boolean;
+  /** Whether this member triggered the gentle yellow compaction warning (>= 2 compactions). */
+  compactionYellowWarning?: boolean;
+  /** Cumulative auto-compaction count in the current context epoch. */
+  compactionCount?: number;
   /** 成员身份色 CSS 值（胶囊底色 / 选中描边）。 */
   color: string;
   /** Number of pending permission confirmations for this agent */
@@ -44,7 +53,11 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   isActive,
   status,
   isLeader,
+  isDeputy = false,
   warmupFailed = false,
+  awaitingContextReset = false,
+  compactionYellowWarning = false,
+  compactionCount = 0,
   color,
   pendingCount = 0,
   dragActive,
@@ -109,13 +122,25 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   // 不遮头像和状态点），拖动时兄弟胶囊实时让位（transform 平移），松手原位落地。
   // dragActive 期间冻结其他胶囊的 hover 增宽（拖动经过时布局不能跳）；正被拖动的胶囊则保持
   // 手柄和按钮可见，宽度全程恒定。
+  const effectiveDeputy = !isLeader && isDeputy;
   const showDragHandle = !isLeader && !editing && ((hovered && !dragActive) || isDragging);
   const showHoverActions = !editing && ((hovered && !dragActive) || isDragging);
+  const showAwaitingResetBadge = !isLeader && awaitingContextReset;
+  const showCompactionYellowBadge = !showAwaitingResetBadge && compactionYellowWarning;
+  const compactionYellowTooltipKey = isLeader
+    ? 'team.contextGovernance.tabCompactionYellowTooltipLeader'
+    : effectiveDeputy
+      ? 'team.contextGovernance.tabCompactionYellowTooltipDeputy'
+      : 'team.contextGovernance.tabCompactionYellowTooltip';
+  const compactionYellowTooltip = showCompactionYellowBadge
+    ? t(compactionYellowTooltipKey, { count: compactionCount })
+    : undefined;
   return (
     <div
       ref={setNodeRef}
       data-testid={`team-tab-${slot_id}`}
       data-team-tab-role={isLeader ? 'leader' : 'teammate'}
+      data-team-tab-duty={effectiveDeputy ? 'deputy' : undefined}
       data-active={isActive ? 'true' : 'false'}
       className='relative flex items-center gap-6px ps-6px pe-10px h-34px max-w-220px cursor-pointer rounded-999px border border-solid transition-colors duration-150 shrink-0 bg-[color:var(--bg-2)]'
       style={{
@@ -173,6 +198,7 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
             icon={icon}
             conversation_id={conversation_id}
             isLeader={isLeader}
+            isDeputy={effectiveDeputy}
             className='min-w-0 flex-1 !gap-6px'
             logoClassName={`w-22px h-22px object-cover rounded-full ${warmupFailed ? 'grayscale' : ''}`}
             avatarClassName={`w-22px h-22px rounded-full flex items-center justify-center text-12px leading-none bg-fill-2 shrink-0 ${warmupFailed ? 'grayscale' : ''}`}
@@ -193,6 +219,23 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
               )
             }
           />
+          {showAwaitingResetBadge ? (
+            <Tooltip content={t('team.contextGovernance.tabAwaitingResetTooltip')}>
+              <span
+                data-testid={`team-tab-awaiting-reset-${slot_id}`}
+                aria-label={t('team.contextGovernance.tabAwaitingResetTooltip')}
+                className='shrink-0 inline-block w-8px h-8px rounded-full bg-info'
+              />
+            </Tooltip>
+          ) : showCompactionYellowBadge ? (
+            <Tooltip content={compactionYellowTooltip}>
+              <span
+                data-testid={`team-tab-compaction-yellow-${slot_id}`}
+                aria-label={compactionYellowTooltip}
+                className='shrink-0 inline-block w-8px h-8px rounded-full bg-warning'
+              />
+            </Tooltip>
+          ) : null}
         </div>
       )}
       {/* hover 时胶囊变宽、露出操作按钮；失焦则收起（胶囊变窄，只剩头像+文字）。拖拽期间冻结，避免布局跳动。 */}
@@ -258,6 +301,9 @@ const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingU
   // 拖拽进行中：冻结所有胶囊的 hover 增宽（改名/移除按钮），否则拖动经过时
   // 目标胶囊变宽→布局跳→hover 丢失→又变窄，形成闪烁循环。
   const [dragActive, setDragActive] = useState(false);
+  const dragActiveRef = useRef(dragActive);
+  dragActiveRef.current = dragActive;
+  const hasTabs = assistants.length > 0;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
   // Only teammates are sortable; the leader pill is rendered outside the sortable id list.
   const sortableIds = useMemo(
@@ -268,27 +314,45 @@ const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingU
   const updateTabOverflow = useCallback(() => {
     const container = tabsContainerRef.current;
     if (!container) return;
-    const hasOverflow = container.scrollWidth > container.clientWidth + 1;
-    setShowLeftFade(hasOverflow && container.scrollLeft > TAB_OVERFLOW_THRESHOLD);
-    setShowRightFade(
-      hasOverflow && container.scrollLeft + container.clientWidth < container.scrollWidth - TAB_OVERFLOW_THRESHOLD
-    );
+    const { canScrollLeft, canScrollRight } = getHorizontalScrollOverflow(container, TAB_OVERFLOW_THRESHOLD);
+    setShowLeftFade(canScrollLeft);
+    setShowRightFade(canScrollRight);
   }, []);
 
   useEffect(() => {
     const container = tabsContainerRef.current;
     if (!container) return;
+
+    const detachWheel = attachHorizontalWheelScroller(container, {
+      getScrollContainer: () => container,
+      shouldIgnore: () => dragActiveRef.current,
+      onScrolled: updateTabOverflow,
+    });
     container.addEventListener('scroll', updateTabOverflow, { passive: true });
     window.addEventListener('resize', updateTabOverflow);
-    const observer = new ResizeObserver(updateTabOverflow);
-    observer.observe(container);
+    const resizeObserver = new ResizeObserver(updateTabOverflow);
+    resizeObserver.observe(container);
     updateTabOverflow();
     return () => {
+      detachWheel();
       container.removeEventListener('scroll', updateTabOverflow);
       window.removeEventListener('resize', updateTabOverflow);
-      observer.disconnect();
+      resizeObserver.disconnect();
     };
-  }, [updateTabOverflow]);
+  }, [hasTabs, updateTabOverflow]);
+
+  useLayoutEffect(() => {
+    const container = tabsContainerRef.current;
+    updateTabOverflow();
+    if (!container) return;
+    const childObserver = new ResizeObserver(updateTabOverflow);
+    for (const child of Array.from(container.children)) {
+      childObserver.observe(child);
+    }
+    return () => {
+      childObserver.disconnect();
+    };
+  }, [assistants, updateTabOverflow]);
 
   const handleDragStart = useCallback(() => setDragActive(true), []);
 
@@ -311,67 +375,79 @@ const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingU
       className='relative shrink-0 bg-1 border-t border-x border-b border-solid border-[color:var(--border-base)]'
     >
       <div className='relative flex items-stretch min-h-48px'>
-        {/* 可横向滚动的成员胶囊列表 */}
-        <div
-          ref={tabsContainerRef}
-          className='flex items-center gap-6px flex-1 min-w-0 overflow-x-auto overflow-y-hidden py-8px px-12px [scrollbar-width:none]'
-        >
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            modifiers={[restrictToHorizontalAxis]}
-            onDragStart={handleDragStart}
-            onDragEnd={handleDragEnd}
-            onDragCancel={handleDragCancel}
+        <div className='relative flex flex-1 min-w-0 items-stretch'>
+          {/* 可横向滚动的成员胶囊列表 */}
+          <div
+            ref={tabsContainerRef}
+            data-testid='team-tabs-scroll-container'
+            className='flex items-center gap-6px flex-1 min-w-0 overflow-x-auto overflow-y-hidden py-8px ps-12px pe-16px [scrollbar-width:none]'
           >
-            <SortableContext items={sortableIds} strategy={horizontalListSortingStrategy}>
-              {assistants.map((assistant) => {
-                const statusInfo = statusMap.get(assistant.slot_id);
-                return (
-                  <TeamTabView
-                    key={assistant.slot_id}
-                    slot_id={assistant.slot_id}
-                    assistant_name={assistant.assistant_name}
-                    assistant_backend={assistant.assistant_backend}
-                    icon={assistant.icon}
-                    conversation_id={assistant.conversation_id}
-                    isActive={assistant.slot_id === activeSlotId}
-                    status={statusInfo?.status ?? assistant.status}
-                    isLeader={assistant.role === 'leader'}
-                    warmupFailed={failedSlotIds?.has(assistant.slot_id) ?? false}
-                    color={colorOf(assistant.slot_id)}
-                    pendingCount={pendingCounts?.get(assistant.slot_id) ?? 0}
-                    dragActive={dragActive}
-                    onSwitch={(slot_id) => {
-                      switchTab(slot_id);
-                      onTabClick?.(slot_id);
-                    }}
-                    onRename={
-                      renameAssistant && !memberOpsDisabled ? (sid, name) => void renameAssistant(sid, name) : undefined
-                    }
-                    onRemove={removeAssistant && !memberOpsDisabled ? (sid) => void removeAssistant(sid) : undefined}
-                  />
-                );
-              })}
-            </SortableContext>
-          </DndContext>
+            <DndContext
+              sensors={sensors}
+              collisionDetection={closestCenter}
+              modifiers={[restrictToHorizontalAxis]}
+              onDragStart={handleDragStart}
+              onDragEnd={handleDragEnd}
+              onDragCancel={handleDragCancel}
+            >
+              <SortableContext items={sortableIds} strategy={horizontalListSortingStrategy}>
+                {assistants.map((assistant) => {
+                  const statusInfo = statusMap.get(assistant.slot_id);
+                  const compactionCount = Math.max(0, Math.trunc(assistant.compaction_count ?? 0));
+                  const hasCompactionYellowWarning =
+                    assistant.awaiting_context_reset !== true &&
+                    (assistant.context_warning === 'yellow' || compactionCount >= 2);
+                  return (
+                    <TeamTabView
+                      key={assistant.slot_id}
+                      slot_id={assistant.slot_id}
+                      assistant_name={assistant.assistant_name}
+                      assistant_backend={assistant.assistant_backend}
+                      icon={assistant.icon}
+                      conversation_id={assistant.conversation_id}
+                      isActive={assistant.slot_id === activeSlotId}
+                      status={statusInfo?.status ?? assistant.status}
+                      isLeader={assistant.role === 'leader'}
+                      isDeputy={assistant.role !== 'leader' && assistant.deputy === true}
+                      warmupFailed={failedSlotIds?.has(assistant.slot_id) ?? false}
+                      awaitingContextReset={assistant.role !== 'leader' && assistant.awaiting_context_reset === true}
+                      compactionYellowWarning={hasCompactionYellowWarning}
+                      compactionCount={compactionCount}
+                      color={colorOf(assistant.slot_id)}
+                      pendingCount={pendingCounts?.get(assistant.slot_id) ?? 0}
+                      dragActive={dragActive}
+                      onSwitch={(slot_id) => {
+                        switchTab(slot_id);
+                        onTabClick?.(slot_id);
+                      }}
+                      onRename={
+                        renameAssistant && !memberOpsDisabled
+                          ? (sid, name) => void renameAssistant(sid, name)
+                          : undefined
+                      }
+                      onRemove={removeAssistant && !memberOpsDisabled ? (sid) => void removeAssistant(sid) : undefined}
+                    />
+                  );
+                })}
+              </SortableContext>
+            </DndContext>
+          </div>
+          {/* 两侧渐隐提示「还有更多」，锚定在滚动视口边缘，不越界盖住右侧固定的添加入口 */}
+          {showLeftFade && (
+            <div
+              data-testid='team-tabs-fade-left'
+              className='pointer-events-none absolute left-0 top-0 bottom-0 w-28px z-10'
+              style={{ background: 'linear-gradient(90deg, var(--color-bg-1), transparent)' }}
+            />
+          )}
+          {showRightFade && (
+            <div
+              data-testid='team-tabs-fade-right'
+              className='pointer-events-none absolute right-0 top-0 bottom-0 w-28px z-10'
+              style={{ background: 'linear-gradient(270deg, var(--color-bg-1), transparent)' }}
+            />
+          )}
         </div>
-        {/* 两侧渐隐提示「还有更多」，只覆盖滚动区、不盖固定的添加入口 */}
-        {showLeftFade && (
-          <div
-            className='pointer-events-none absolute start-0 top-0 bottom-0 w-28px z-10'
-            style={{ background: 'linear-gradient(90deg, var(--color-bg-1), transparent)' }}
-          />
-        )}
-        {showRightFade && (
-          <div
-            className='pointer-events-none absolute top-0 bottom-0 w-28px z-10'
-            style={{
-              right: 'var(--team-add-w, 132px)',
-              background: 'linear-gradient(270deg, var(--color-bg-1), transparent)',
-            }}
-          />
-        )}
         {/* 固定在最右、不随列表滚动的「添加成员」；左侧一根分隔线与成员列表隔开，按钮本身无边框。 */}
         {addAssistant ? (
           <div className='flex items-center shrink-0 border-s border-solid border-[color:var(--border-base)] px-8px'>

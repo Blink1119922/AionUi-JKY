@@ -1,4 +1,13 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { PREVIEW_SCOPE_KEY_PREFIX } from '@/renderer/pages/conversation/Preview/context/previewScope';
 import { refreshSession } from '@/common/adapter/sessionRefresh';
 // M6: CSRF removed with legacy webserver — stub functions for compatibility, re-implement in M7
@@ -7,7 +16,7 @@ const hasValidCsrfToken = (): boolean => true;
 const clearCookie = (_name: string, _path?: string): void => {};
 const CSRF_COOKIE_NAME = 'csrf-token';
 
-type AuthStatus = 'checking' | 'authenticated' | 'unauthenticated';
+export type AuthStatus = 'checking' | 'authenticated' | 'unauthenticated';
 
 export interface AuthUser {
   id: string;
@@ -35,7 +44,7 @@ interface LoginResult {
   shouldClearCache?: boolean;
 }
 
-interface AuthContextValue {
+export interface AuthContextValue {
   ready: boolean;
   user: AuthUser | null;
   status: AuthStatus;
@@ -49,7 +58,31 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 const AUTH_USER_ENDPOINT = '/api/auth/user';
 
-const isDesktopRuntime = typeof window !== 'undefined' && Boolean(window.electronAPI);
+const isDesktopRuntime = (): boolean => typeof window !== 'undefined' && Boolean(window.electronAPI);
+
+type AuthScopeListener = (scopeKey: string) => void;
+
+const authScopeListeners = new Set<AuthScopeListener>();
+
+export const resolveAuthScopeKey = (status: AuthStatus | undefined, userId: string | null | undefined): string => {
+  if (status !== undefined && status !== 'authenticated') {
+    return '';
+  }
+  return userId ? `user:${userId}` : '__local__';
+};
+
+const notifyAuthScopeListeners = (scopeKey: string): void => {
+  authScopeListeners.forEach((listener) => {
+    listener(scopeKey);
+  });
+};
+
+export const subscribeAuthScope = (listener: AuthScopeListener): (() => void) => {
+  authScopeListeners.add(listener);
+  return () => {
+    authScopeListeners.delete(listener);
+  };
+};
 
 // Clear expired auth cache including cookies and localStorage
 // 清除过期的认证缓存，包括 Cookie 和 localStorage
@@ -133,9 +166,24 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const [status, setStatus] = useState<AuthStatus>('checking');
   const [ready, setReady] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const lastBroadcastScopeRef = useRef<string | null>(null);
+
+  const broadcastAuthScope = useCallback((nextScopeKey: string) => {
+    if (lastBroadcastScopeRef.current === nextScopeKey) {
+      return;
+    }
+    lastBroadcastScopeRef.current = nextScopeKey;
+    notifyAuthScopeListeners(nextScopeKey);
+  }, []);
+
+  const scopeKey = resolveAuthScopeKey(status, user?.id);
+
+  useLayoutEffect(() => {
+    broadcastAuthScope(scopeKey);
+  }, [broadcastAuthScope, scopeKey]);
 
   const refresh = useCallback(async () => {
-    if (isDesktopRuntime) {
+    if (isDesktopRuntime()) {
       setStatus('authenticated');
       setUser(null);
       setReady(true);
@@ -167,7 +215,7 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
 
   const login = useCallback(async ({ username, password, remember }: LoginParams): Promise<LoginResult> => {
     try {
-      if (isDesktopRuntime) {
+      if (isDesktopRuntime()) {
         setReady(true);
         return { success: true };
       }
@@ -269,7 +317,7 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   }, []);
 
   const logout = useCallback(async () => {
-    if (isDesktopRuntime) {
+    if (isDesktopRuntime()) {
       setUser(null);
       setStatus('authenticated');
       setReady(true);
@@ -293,8 +341,9 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
       setStatus('unauthenticated');
       // Clear cache on logout for security
       clearAuthCache();
+      broadcastAuthScope('');
     }
-  }, []);
+  }, [broadcastAuthScope]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -312,8 +361,10 @@ export const AuthProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
+export const useOptionalAuth = (): AuthContextValue | undefined => useContext(AuthContext);
+
 export function useAuth(): AuthContextValue {
-  const context = useContext(AuthContext);
+  const context = useOptionalAuth();
   if (!context) {
     throw new Error('useAuth must be used within an AuthProvider');
   }

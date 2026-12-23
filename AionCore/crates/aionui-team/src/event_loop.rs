@@ -1,13 +1,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use aionui_ai_agent::AgentStreamEvent;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
+use aionui_api_types::{AgentErrorCode, TeamChildTurnPayload, TeamRunStatus};
+use aionui_common::now_ms;
 
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
 use crate::mailbox::Mailbox;
@@ -16,11 +18,10 @@ use crate::ports::{
     AgentTurnStartedCallback,
 };
 use crate::scheduler::TeammateManager;
-use crate::session::{PrepareBatchResult, TeamSession, WakeInput};
+use crate::session::{PrepareBatchResult, SettleSignal, TeamSession, WakeInput};
 use crate::team_run::target_role_for;
-use crate::types::TeammateStatus;
+use crate::types::{TeammateRole, TeammateStatus};
 use crate::work_coordinator::{BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
-use crate::work_source::WorkSource;
 
 pub struct EventLoopRegistry {
     notifiers: DashMap<String, Arc<Notify>>,
@@ -61,6 +62,13 @@ impl EventLoopRegistry {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.notifiers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_notification_probe(&self, slot_id: &str) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        assert!(self.notifiers.insert(slot_id.to_owned(), notify.clone()).is_none());
+        notify
     }
 
     pub fn notify(&self, slot_id: &str) {
@@ -190,9 +198,226 @@ enum ExecuteResult {
     WaitForSignal,
 }
 
-async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: WakeInput) -> ExecuteResult {
+#[derive(Default)]
+struct TurnObservation {
+    saw_session_not_found: bool,
+    last_assistant_text: Option<String>,
+}
+
+#[derive(Default)]
+struct TurnStream {
+    observation: TurnObservation,
+    current_text: String,
+    lagged: bool,
+}
+
+impl TurnStream {
+    fn close_text_segment(&mut self) {
+        let segment = std::mem::take(&mut self.current_text);
+        if !segment.trim().is_empty() {
+            self.observation.last_assistant_text = Some(segment);
+        }
+    }
+
+    fn observe(&mut self, event: AgentStreamEvent) -> bool {
+        match event {
+            AgentStreamEvent::Text(data) => self.current_text.push_str(&data.content),
+            AgentStreamEvent::SegmentBreak
+            | AgentStreamEvent::ToolCall(_)
+            | AgentStreamEvent::AcpToolCall(_)
+            | AgentStreamEvent::ToolGroup(_) => self.close_text_segment(),
+            AgentStreamEvent::Error(error) => {
+                self.observation.saw_session_not_found |= error.code == Some(AgentErrorCode::UserAgentSessionNotFound);
+            }
+            AgentStreamEvent::Finish(_) => return true,
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(mut self) -> TurnObservation {
+        self.close_text_segment();
+        if self.lagged {
+            self.observation.last_assistant_text = None;
+        }
+        self.observation
+    }
+}
+
+struct SessionNotFoundWatch {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<TurnObservation>,
+}
+
+impl SessionNotFoundWatch {
+    fn spawn(mut events: broadcast::Receiver<AgentStreamEvent>) -> Self {
+        let (stop, mut stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut stream = TurnStream::default();
+            loop {
+                let event = tokio::select! {
+                    _ = &mut stopped => {
+                        // Drain events already sent by this turn without waiting
+                        // on a task that may stay alive for future turns.
+                        for _ in 0..events.len() {
+                            match events.try_recv() {
+                                Ok(event) => {
+                                    if stream.observe(event) {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => stream.lagged = true,
+                                Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+                            }
+                        }
+                        break;
+                    }
+                    event = events.recv() => event,
+                };
+                match event {
+                    Ok(event) => {
+                        if stream.observe(event) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => stream.lagged = true,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            stream.finish()
+        });
+        Self { stop, task }
+    }
+
+    async fn finish(self) -> TurnObservation {
+        let _ = self.stop.send(());
+        self.task.await.unwrap_or_default()
+    }
+}
+
+fn is_session_not_found_failure(error: &AgentTurnExecutionError) -> bool {
+    let AgentTurnExecutionError::Failed { reason } = error else {
+        return false;
+    };
+    let reason = reason.to_ascii_lowercase();
+    [
+        "useragentsessionnotfound",
+        "user_agent_session_not_found",
+        "session not found",
+        "thread not found",
+        "no rollout found",
+    ]
+    .iter()
+    .any(|needle| reason.contains(*needle))
+}
+
+async fn settle_role_prompt(
+    ctx: &AgentLoopContext,
+    input: &WakeInput,
+    started: bool,
+    succeeded: bool,
+    saw_session_not_found: bool,
+) {
+    let post_turn_anchor = ctx.session.current_backend_session_anchor(&input.conversation_id).await;
+    let anchor_changed = input
+        .pre_turn_anchor_sid
+        .as_deref()
+        .is_some_and(|previous| post_turn_anchor.as_deref() != Some(previous));
+    if saw_session_not_found
+        || (!succeeded && (started || input.consumed_role_prompt))
+        || (!input.consumed_role_prompt && anchor_changed)
+    {
+        let _ = ctx.scheduler.require_role_prompt(&ctx.slot_id).await;
+    } else if succeeded && input.consumed_role_prompt {
+        ctx.scheduler
+            .record_role_prompt_delivery(&ctx.slot_id, post_turn_anchor)
+            .await;
+    }
+}
+
+async fn continue_after_turn_settlement(
+    ctx: &AgentLoopContext,
+    recorded_idle: bool,
+    signal: Option<SettleSignal<'_>>,
+) -> ExecuteResult {
+    if recorded_idle {
+        if let Some(service) = ctx.session.upgrade_service()
+            && let Err(error) = service.notify_deputy_yellow_at_idle(&ctx.session, &ctx.slot_id).await
+        {
+            warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error_kind = ?std::mem::discriminant(&error),
+                  "could not notify lead about deputy compaction");
+        }
+        if let Some(signal) = signal
+            && let Err(error) = ctx.session.enqueue_leader_settle_signal(&ctx.slot_id, signal).await
+        {
+            warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error = %error, "team settlement signal enqueue failed");
+        }
+    }
+    if ctx.session.maybe_spawn_auto_context_reset(&ctx.slot_id).await {
+        ExecuteResult::WaitForSignal
+    } else {
+        ExecuteResult::ContinueDraining
+    }
+}
+
+fn unlock_source<'a>(
+    sources: &[crate::work_source::WorkSource],
+    messages: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    use crate::work_source::WorkSource::*;
+    let business = |(from, text): (&str, &str)| from == "user" && !text.trim_start().starts_with('/');
+    let mut rows = messages.peekable();
+    if sources.is_empty() || rows.peek().is_none() {
+        return false;
+    }
+    if sources.iter().all(|s| *s == RecoveryDrain) {
+        return rows.all(business);
+    }
+    sources
+        .iter()
+        .zip(rows)
+        .any(|(s, row)| matches!(s, UserMessage | UserIntervention) && business(row))
+}
+
+#[test]
+fn cross_team_only_lead_user_business_unlocks() {
+    use crate::work_source::WorkSource::*;
+    let check = |source, text: &str| unlock_source(&[source], [("user", text)].into_iter());
+    for source in [UserMessage, UserIntervention, RecoveryDrain] {
+        assert!(check(source, "continue"));
+        assert!(!check(source, " /compact"));
+    }
+    for source in [LeadIntervention, UserCommand, CrossTeam, McpSendMessage] {
+        assert!(!check(source, "continue"))
+    }
+    assert!(!unlock_source(
+        &[RecoveryDrain, RecoveryDrain],
+        [("user", "ok"), ("agent", "no")].into_iter()
+    ));
+}
+
+async fn restore_rules(ctx: &AgentLoopContext, input: &mut WakeInput) {
+    if let Some((epoch, marker)) = input.rules_delivery.take()
+        && let Some(service) = ctx.session.upgrade_service()
+        && let Err(error) = service
+            .mutate_agent_context_governance(&ctx.user_id, &ctx.team_id, &ctx.slot_id, false, |_, _deputy, gov| {
+                if gov.context_reset_epoch == epoch && gov.pending_rules_delivery.is_none() {
+                    gov.pending_rules_delivery = Some(marker);
+                }
+            })
+            .await
+    {
+        warn!(slot_id=%ctx.slot_id, %error, "failed to restore undelivered assistant rules");
+    }
+}
+
+async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut input: WakeInput) -> ExecuteResult {
+    let turn_started_at_ms = now_ms();
     ctx.session.mirror_unread_to_conversation(&input).await;
     let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Working).await;
+    if let Err(error) = ctx.session.record_batch_write_vendor(&ctx.slot_id).await {
+        warn!(slot_id = %ctx.slot_id, error = %error, "failed to record task writer vendor");
+    }
 
     let files = input
         .unread
@@ -214,7 +439,22 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
     let callback_batch = batch.clone();
     let callback_started = started_seen.clone();
     let callback_emitter = ctx.session.team_event_emitter();
+    let watch = Arc::new(Mutex::new(None::<SessionNotFoundWatch>));
+    let callback_watch = Arc::clone(&watch);
+    let task_manager = Arc::clone(ctx.session.task_manager());
+    let service = ctx.session.upgrade_service();
+    let unlock = input.agent_role == TeammateRole::Lead
+        && unlock_source(
+            &batch.sources,
+            input
+                .unread
+                .iter()
+                .map(|m| (m.from_agent_id.as_str(), m.content.as_str())),
+        );
+    let callback_team = ctx.team_id.clone();
     let on_started: AgentTurnStartedCallback = Arc::new(move |started: AgentTurnStarted| {
+        let service = service.clone();
+        let team = callback_team.clone();
         let coordinator = coordinator.clone();
         let cancellation_port = cancellation_port.clone();
         let user_id = user_id.clone();
@@ -222,10 +462,26 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         let batch = callback_batch.clone();
         let callback_started = callback_started.clone();
         let emitter = callback_emitter.clone();
+        let watch = Arc::clone(&callback_watch);
+        let task_manager = Arc::clone(&task_manager);
         Box::pin(async move {
             callback_started.store(true, Ordering::SeqCst);
             match coordinator.mark_started(&batch, &started.turn_id) {
                 StartCommitResult::Accepted => {
+                    if (unlock || batch.cross_team_notice_id.is_some())
+                        && let Some(service) = service
+                        && let Err(error) = service
+                            .notice_started(&user_id, team, batch.batch_id.clone(), started.turn_id.clone(), unlock)
+                            .await
+                    {
+                        warn!(?error, "cross-team start persistence failed");
+                    }
+                    if let Some(task) = task_manager.get_task(&started.conversation_id) {
+                        let mut watch = watch.lock().unwrap_or_else(|error| error.into_inner());
+                        if watch.is_none() {
+                            *watch = Some(SessionNotFoundWatch::spawn(task.subscribe()));
+                        }
+                    }
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
                             TEAM_CHILD_TURN_STARTED_EVENT,
@@ -257,7 +513,8 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                             "late-start team batch cancellation failed"
                         );
                     }
-                    coordinator.cancel_batch(&batch, "late_start_cancelled");
+                    let (_commit, _settle_guard) =
+                        coordinator.cancel_batch_for_settlement(&batch, "late_start_cancelled");
                     if let Some(team_run_id) = started.team_run_id {
                         emitter.broadcast_child_turn(
                             TEAM_CHILD_TURN_CANCELLED_EVENT,
@@ -274,6 +531,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                             },
                         );
                     }
+                    drop(_settle_guard);
                 }
                 StartCommitResult::StaleOwner => {}
             }
@@ -286,19 +544,104 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         role: target_role_for(input.agent_role),
         conversation_id: input.conversation_id.clone(),
         user_id: ctx.user_id.clone(),
-        content: input.first_message,
+        content: std::mem::take(&mut input.first_message),
         files,
         source: AgentTurnSource::Mailbox {
             unread_count: unread_message_ids.len(),
             unread_message_ids,
         },
         on_started: Some(on_started),
+        delivery_budget: aionui_common::DeliveryAttemptBudget {
+            delivery_keys: batch.delivery_keys().to_vec(),
+            prior_attempts: ctx.session.work_coordinator().prior_delivery_attempts(&batch),
+        },
     };
 
-    let outcome = match ctx.turn_port.run_agent_turn(request).await {
+    if let Some(id) = &batch.cross_team_notice_id {
+        let accepted = if let Some(service) = ctx.session.upgrade_service() {
+            service
+                .begin_notice(
+                    &ctx.session,
+                    &ctx.slot_id,
+                    id.clone(),
+                    batch.batch_id.clone(),
+                    &input.conversation_id,
+                )
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+        if !accepted {
+            ctx.session
+                .work_coordinator()
+                .cancel_batch(&batch, "cross_team_not_dispatched");
+            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
+            restore_rules(ctx, &mut input).await;
+            settle_role_prompt(ctx, &input, false, false, false).await;
+            return ExecuteResult::ContinueDraining;
+        }
+    }
+    let result = ctx.turn_port.run_agent_turn(request).await;
+    if let Some(id) = &batch.cross_team_notice_id
+        && let Some(service) = ctx.session.upgrade_service()
+    {
+        let retry = !started_seen.load(Ordering::SeqCst) && result.as_ref().is_err_and(is_retryable_start_skip);
+        let failed = !result.as_ref().is_ok_and(|o| o.status.is_success());
+        if let Err(error) = service
+            .finish_notice(&ctx.user_id, id.clone(), batch.batch_id.clone(), retry, failed)
+            .await
+        {
+            warn!(?error, "cross-team outcome persistence failed");
+        }
+    }
+    if !result.as_ref().is_ok_and(|o| o.status.is_success()) {
+        restore_rules(ctx, &mut input).await;
+    }
+    let watch = watch.lock().unwrap_or_else(|error| error.into_inner()).take();
+    let observation = match watch {
+        Some(watch) => watch.finish().await,
+        None => TurnObservation::default(),
+    };
+    let started = started_seen.load(Ordering::SeqCst);
+    settle_role_prompt(
+        ctx,
+        &input,
+        started,
+        result.as_ref().is_ok_and(|outcome| outcome.status.is_success()),
+        observation.saw_session_not_found || result.as_ref().is_err_and(is_session_not_found_failure),
+    )
+    .await;
+
+    // Persist the completed turn before releasing its coordinator ownership.
+    // A queued fix can run before auto reset claims the slot.
+    if started
+        && input.agent_role == TeammateRole::Teammate
+        && let Some(service) = ctx.session.upgrade_service()
+        && let Err(error) = service
+            .capture_auto_reset_turn(
+                &ctx.session,
+                &ctx.slot_id,
+                turn_started_at_ms,
+                observation.last_assistant_text.as_deref(),
+            )
+            .await
+    {
+        warn!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            error_kind = ?std::mem::discriminant(&error),
+            "could not persist the team completion turn evidence"
+        );
+    }
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
-            ctx.session.work_coordinator().retry_start(&batch, "already_running");
+            if batch.cross_team_notice_id.is_some() {
+                ctx.session.work_coordinator().cancel_batch(&batch, "cross_team_retry");
+            } else {
+                ctx.session.work_coordinator().retry_start(&batch, "already_running");
+            }
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
             return ExecuteResult::WaitForSignal;
         }
@@ -320,8 +663,8 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                     );
                 }
                 let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
-                finalize_scheduler_turn(ctx).await;
-                return ExecuteResult::ContinueDraining;
+                record_scheduler_idle(ctx).await;
+                return continue_after_turn_settlement(ctx, true, None).await;
             }
             warn!(
                 team_id = %ctx.team_id,
@@ -330,34 +673,74 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
                 error = %error,
                 "agent turn start failed"
             );
-            let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
-            finalize_failed_delivery(ctx, &batch, &failure).await;
+            let (failure, _settle_guard) = ctx.session.work_coordinator().fail_batch_for_settlement(
+                &batch,
+                "turn_start_failed",
+                Default::default(),
+            );
+            finalize_failed_delivery(ctx, &input.conversation_id, &batch, &failure).await;
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
-            return ExecuteResult::ContinueDraining;
+            drop(_settle_guard);
+            return continue_after_turn_settlement(ctx, false, None).await;
         }
     };
 
+    ctx.session
+        .record_turn_compaction(&ctx.slot_id, outcome.compaction_delta)
+        .await;
+    if started
+        && outcome.status.is_success()
+        && input.agent_role == TeammateRole::Teammate
+        && let Some(service) = ctx.session.upgrade_service()
+        && let Err(error) = service
+            .capture_deputy_yellow_handoff(
+                &ctx.session,
+                &ctx.slot_id,
+                turn_started_at_ms,
+                observation.last_assistant_text.as_deref(),
+            )
+            .await
+    {
+        warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error_kind = ?std::mem::discriminant(&error),
+              "could not capture deputy handoff candidate");
+    }
+
+    let signal = if input.agent_role == TeammateRole::Teammate {
+        ctx.session.reserve_leader_settle_signal(&batch).await.unwrap_or_else(|error| {
+            warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error = %error, "team settlement reservation failed");
+            None
+        })
+    } else {
+        None
+    };
+    let mut _batch_settle_guard = None;
     let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
         (None, batch.team_run_ids.clone())
     } else if outcome.status.is_success() {
-        let completion = ctx.session.work_coordinator().complete_batch_with_ack(&batch);
+        let (completion, settle_guard) = ctx.session.work_coordinator().complete_batch_for_settlement(&batch);
+        _batch_settle_guard = settle_guard;
         if completion.commit_result == CommitResult::Committed {
-            mark_message_ids_read(ctx, &batch, &completion.ack_message_ids).await;
+            mark_message_ids_read(ctx, &input.conversation_id, &batch, &completion.ack_message_ids).await;
         }
         (
             (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
             completion.team_run_ids,
         )
     } else {
-        let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
-        finalize_failed_delivery(ctx, &batch, &failure).await;
+        let (failure, settle_guard) =
+            ctx.session
+                .work_coordinator()
+                .fail_batch_for_settlement(&batch, "turn_failed", outcome.delivery_attempts);
+        _batch_settle_guard = settle_guard;
+        finalize_failed_delivery(ctx, &input.conversation_id, &batch, &failure).await;
         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
         (
             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
             batch.team_run_ids.clone(),
         )
     };
+    let signal = signal.filter(|_| terminal_status.is_some());
     if let Some(status) = terminal_status {
         let emitter = ctx.session.team_event_emitter();
         for team_run_id in &terminal_team_run_ids {
@@ -378,39 +761,28 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
         }
     }
 
-    finalize_scheduler_turn(ctx).await;
-    ExecuteResult::ContinueDraining
+    record_scheduler_idle(ctx).await;
+    drop(_batch_settle_guard);
+    continue_after_turn_settlement(ctx, true, signal).await
 }
 
-async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
-    match ctx.scheduler.finalize_turn(&ctx.slot_id).await {
-        Ok(Some(wake_target)) if wake_target != ctx.slot_id => {
-            if let Err(error) = ctx
-                .session
-                .enqueue_leader_settle_signal(&wake_target, WorkSource::IdleNotification)
-                .await
-            {
-                warn!(
-                    team_id = %ctx.team_id,
-                    slot_id = %ctx.slot_id,
-                    wake_target,
-                    error = %error,
-                    "leader settle signal enqueue failed"
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(error) => warn!(
-            team_id = %ctx.team_id,
-            slot_id = %ctx.slot_id,
-            error = %error,
-            "scheduler turn finalization failed"
-        ),
+async fn record_scheduler_idle(ctx: &AgentLoopContext) {
+    if let Err(error) = ctx.scheduler.record_idle(&ctx.slot_id, None).await {
+        warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error = %error, "scheduler turn finalization failed");
     }
 }
 
-async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
+pub(crate) async fn finalize_failed_delivery(
+    ctx: &AgentLoopContext,
+    conversation_id: &str,
+    batch: &WorkBatch,
+    failure: &BatchFailureResult,
+) {
     if failure.exhausted_message_ids.is_empty() {
+        if batch.mailbox_message_ids.is_empty() {
+            ctx.turn_port
+                .acknowledge_delivery(conversation_id, batch.delivery_keys());
+        }
         return;
     }
     warn!(
@@ -420,14 +792,34 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
         exhausted_message_count = failure.exhausted_message_ids.len(),
         "team batch delivery retry limit reached; messages abandoned and slot paused"
     );
-    mark_message_ids_read(ctx, batch, &failure.exhausted_message_ids).await;
+    // `B12`: keep `settling_batch_id` populated across BOTH `mark_read_batch` AND
+    // `notify_leader_delivery_exhausted` so team idle reaper cannot close the
+    // generation before exhausted messages are marked read AND the leader notice is
+    // persisted + enqueued!
+    let marked_read = ctx
+        .mailbox
+        .mark_read_batch(&ctx.team_id, &failure.exhausted_message_ids)
+        .await;
+    if let Err(error) = &marked_read {
+        warn!(
+            team_id = %ctx.team_id,
+            slot_id = %ctx.slot_id,
+            batch_id = %batch.batch_id,
+            error = %error,
+            "team exhausted batch mailbox mark-read failed"
+        );
+    }
+    if marked_read.is_ok() {
+        ctx.turn_port
+            .acknowledge_delivery(conversation_id, &failure.exhausted_message_ids);
+    }
     // The slot is now paused and only a user or lead intervention can resume it,
     // so the lead has to hear about it or it will wait on a teammate forever.
-    if let Err(error) = ctx
+    let notified_leader = ctx
         .session
         .notify_leader_delivery_exhausted(&ctx.slot_id, failure.exhausted_message_ids.len())
-        .await
-    {
+        .await;
+    if let Err(error) = &notified_leader {
         warn!(
             team_id = %ctx.team_id,
             slot_id = %ctx.slot_id,
@@ -436,28 +828,55 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
             "team delivery exhaustion notice to lead failed"
         );
     }
+    if marked_read.is_ok() && notified_leader.is_ok() {
+        ctx.session
+            .work_coordinator()
+            .clear_settling_batch(&ctx.slot_id, &batch.batch_id);
+    }
 }
 
-async fn mark_message_ids_read(ctx: &AgentLoopContext, batch: &WorkBatch, message_ids: &[String]) {
+async fn mark_message_ids_read(
+    ctx: &AgentLoopContext,
+    conversation_id: &str,
+    batch: &WorkBatch,
+    message_ids: &[String],
+) {
     if message_ids.is_empty() {
+        ctx.turn_port
+            .acknowledge_delivery(conversation_id, batch.delivery_keys());
+        ctx.session
+            .work_coordinator()
+            .clear_settling_batch(&ctx.slot_id, &batch.batch_id);
         return;
     }
-    match ctx.mailbox.mark_read_batch(&ctx.team_id, message_ids).await {
-        Ok(()) => debug!(
-            team_id = %ctx.team_id,
-            slot_id = %ctx.slot_id,
-            batch_id = %batch.batch_id,
-            ack_count = message_ids.len(),
-            "team batch mailbox messages marked read"
-        ),
-        Err(error) => warn!(
+    if let Err(error) = ctx.mailbox.mark_read_batch(&ctx.team_id, message_ids).await {
+        warn!(
             team_id = %ctx.team_id,
             slot_id = %ctx.slot_id,
             batch_id = %batch.batch_id,
             error = %error,
-            "team batch mailbox terminal mark-read failed"
-        ),
+            "team batch mailbox mark-read failed; holding settlement until retry succeeds"
+        );
+        // The rows are already consumed. Retry the idempotent database write,
+        // never the turn, and retain the settlement barrier until it succeeds.
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if ctx.mailbox.mark_read_batch(&ctx.team_id, message_ids).await.is_ok() {
+                break;
+            }
+        }
     }
+    ctx.turn_port.acknowledge_delivery(conversation_id, message_ids);
+    ctx.session
+        .work_coordinator()
+        .clear_settling_batch(&ctx.slot_id, &batch.batch_id);
+    debug!(
+        team_id = %ctx.team_id,
+        slot_id = %ctx.slot_id,
+        batch_id = %batch.batch_id,
+        ack_count = message_ids.len(),
+        "team batch mailbox messages marked read"
+    );
 }
 
 #[cfg(test)]
@@ -465,7 +884,59 @@ mod registry_lifecycle_tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use super::EventLoopRegistry;
+    use super::{EventLoopRegistry, SessionNotFoundWatch, is_session_not_found_failure};
+    use aionui_ai_agent::AgentStreamEvent;
+    use aionui_ai_agent::protocol::events::{FinishEventData, TextEventData};
+
+    #[tokio::test]
+    async fn stream_watch_keeps_the_last_nonempty_segment_and_typed_error() {
+        let (sender, receiver) = tokio::sync::broadcast::channel(16);
+        let watch = SessionNotFoundWatch::spawn(receiver);
+        for event in [
+            AgentStreamEvent::Text(TextEventData {
+                content: "[handoff] old.md".into(),
+            }),
+            AgentStreamEvent::SegmentBreak,
+            AgentStreamEvent::Text(TextEventData {
+                content: "[hand".into(),
+            }),
+            AgentStreamEvent::Text(TextEventData {
+                content: "off] next.md".into(),
+            }),
+            AgentStreamEvent::SegmentBreak,
+            AgentStreamEvent::Text(TextEventData { content: " ".into() }),
+            AgentStreamEvent::Error(aionui_api_types::AgentStreamErrorData {
+                code: Some(aionui_api_types::AgentErrorCode::UserAgentSessionNotFound),
+                ..Default::default()
+            }),
+            AgentStreamEvent::Finish(FinishEventData::default()),
+        ] {
+            sender.send(event).unwrap();
+        }
+        let observation = watch.finish().await;
+        assert!(observation.saw_session_not_found);
+        assert_eq!(observation.last_assistant_text.as_deref(), Some("[handoff] next.md"));
+    }
+
+    #[test]
+    fn session_not_found_failure_uses_known_reason_spellings() {
+        use crate::ports::AgentTurnExecutionError;
+
+        for reason in [
+            "UserAgentSessionNotFound",
+            "USER_AGENT_SESSION_NOT_FOUND",
+            "Session Not Found",
+            "Thread Not Found",
+            "No Rollout Found",
+        ] {
+            assert!(is_session_not_found_failure(&AgentTurnExecutionError::Failed {
+                reason: reason.into()
+            }));
+        }
+        assert!(!is_session_not_found_failure(&AgentTurnExecutionError::Failed {
+            reason: "permission denied".into(),
+        }));
+    }
 
     #[test]
     fn remove_waits_for_in_progress_registration_lifecycle() {

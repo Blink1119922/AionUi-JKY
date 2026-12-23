@@ -5,6 +5,7 @@ use crate::role_prompt::TeamPromptRole;
 pub fn build_team_tool_usage(role: TeamPromptRole, transport: TeamToolTransport) -> String {
     let tool_role = match role {
         TeamPromptRole::Lead => TeamToolRole::Lead,
+        TeamPromptRole::Deputy => TeamToolRole::Deputy,
         TeamPromptRole::Teammate => TeamToolRole::Teammate,
     };
     let descriptors = aionui_api_types::team_tool_descriptors_for_role(tool_role);
@@ -37,6 +38,10 @@ For exact schema, run team capabilities.\n\n\
     }
     if role == TeamPromptRole::Teammate {
         text.push_str("\nLead-only tools are unavailable to teammates.\n");
+    } else if role == TeamPromptRole::Deputy {
+        text.push_str(
+            "\nUse the four management tools on ordinary teammates. The Lead handles spawning and shutdown.\n",
+        );
     }
     text
 }
@@ -70,6 +75,10 @@ For exact schema, run team capabilities.\n\n\
     }
     if role == TeamPromptRole::Teammate {
         text.push_str("\nLead-only tools are unavailable to teammates.\n");
+    } else if role == TeamPromptRole::Deputy {
+        text.push_str(
+            "\nUse the four management tools on ordinary teammates. The Lead handles spawning and shutdown.\n",
+        );
     }
     text
 }

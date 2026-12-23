@@ -106,6 +106,7 @@ pub(crate) struct AgentSlot {
     pub(crate) status: TeammateStatus,
     /// True until the first wake completes — used to inject role prompt on cold start.
     pub(crate) needs_role_prompt: bool,
+    pub(crate) role_prompt_anchor_sid: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,9 +136,11 @@ impl TeammateManager {
         task_board: Arc<TaskBoard>,
         broadcaster: Arc<dyn EventBroadcaster>,
     ) -> Self {
+        let deputy_id = crate::types::deputy_slot(agents).map(|agent| agent.slot_id.as_str());
         let mut slots = HashMap::new();
         for agent in agents {
             let mut a = agent.clone();
+            a.deputy = deputy_id == Some(a.slot_id.as_str());
             a.status = Some(TeammateStatus::Idle);
             slots.insert(
                 a.slot_id.clone(),
@@ -145,6 +148,7 @@ impl TeammateManager {
                     agent: a,
                     status: TeammateStatus::Idle,
                     needs_role_prompt: true,
+                    role_prompt_anchor_sid: None,
                 },
             );
         }

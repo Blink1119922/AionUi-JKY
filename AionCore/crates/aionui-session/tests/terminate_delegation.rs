@@ -1,10 +1,10 @@
-//! T2 (spec §10.7, plan §5): `SessionBackend::terminate` force-kill delegation +
-//! isolation. The claude/codex direct-CLI backends override `terminate` to drive
-//! `SuspendController::terminate` (abort reader → group-kill the process tree via
-//! `AgentIo::terminate`); the ACP-backed `AcpSessionBackend` deliberately does NOT
-//! override it, so its default trait `terminate` is a no-op and never tears down
-//! its suspend controller. Each backend is built over a terminate-counting
-//! `AgentIo` so the delegation is observable as an exact call count.
+//! T2 (spec §10.7, plan §5, closed-loop R6 / 23 `P-1`): `SessionBackend::terminate`
+//! force-kill delegation across direct-CLI AND persistent ACP backends (`agy acp`,
+//! external ACP bridges). Claude, Codex, and `AcpSessionBackend` all override
+//! `terminate` to drive `SuspendController::terminate` (abort reader → group-kill
+//! the process tree via `AgentIo::terminate`, latching `Terminated` so late wakes
+//! cannot respawn). Each backend is built over a terminate-counting `AgentIo` so
+//! the delegation and idempotence are observable as an exact call count.
 
 use std::sync::atomic::Ordering;
 
@@ -42,19 +42,22 @@ async fn codex_terminate_group_kills_via_suspend_once() {
 }
 
 #[tokio::test]
-async fn acp_terminate_is_default_noop_isolation() {
+async fn acp_terminate_group_kills_via_suspend_once() {
     let io = CountingTerminateIo::new();
     let counter = io.terminate_counter();
     let backend = AcpSessionBackend::build_with_io("acp-1", Box::new(io)).await;
 
-    // AcpSessionBackend does NOT override terminate → the default trait no-op runs
-    // and must NOT tear down its suspend controller (zero io.terminate calls).
+    // Closed-loop R6 / 23 `P-1`: AcpSessionBackend delegates `terminate()` to
+    // `SuspendController::terminate()` → `io.terminate()` so persistent ACP
+    // processes (`agy acp`, external bridges) never leak when external Arc clones
+    // outlive `WorkerTaskManager::kill_and_wait`.
+    backend.terminate().await;
     backend.terminate().await;
 
     assert_eq!(
         counter.load(Ordering::SeqCst),
-        0,
-        "AcpSessionBackend must not override terminate — isolation regression (spec §10.7)"
+        1,
+        "AcpSessionBackend terminate() must delegate to suspend.terminate() → io.terminate() idempotently once"
     );
 }
 

@@ -14,10 +14,11 @@
 //! hanging a `/api/conversations/*` path here would make
 //! `aionui-conversation/src/routes.rs`'s route list misleading.
 
-use aionui_ai_agent::{RuntimeTokenScope, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
+use aionui_ai_agent::RuntimeTokenScope;
 use aionui_api_types::{
-    ApiResponse, SessionCliEnvelope, SessionMentionableQuery, SessionMentionableResponse, SessionSendMessageRequest,
-    SessionSendMessageResponse, SessionToolErrorCode, SessionToolErrorPayload,
+    ApiResponse, SessionCliEnvelope, SessionMentionableQuery, SessionMentionableResponse, SessionReadQuery,
+    SessionReadResponse, SessionSendMessageRequest, SessionSendMessageResponse, SessionToolErrorCode,
+    SessionToolErrorPayload,
 };
 use aionui_auth::CurrentUser;
 use axum::extract::{Query, State};
@@ -34,6 +35,7 @@ const HEADER_RUNTIME_TOKEN: &str = "x-aionui-runtime-token";
 
 pub fn session_message_routes(state: SessionMessageRouterState) -> Router {
     Router::new()
+        .route("/api/runtime/session-messages/read", get(read))
         .route("/api/runtime/session-messages/send", post(send))
         .route("/api/runtime/session-messages/targets", get(targets))
         .with_state(state)
@@ -65,17 +67,11 @@ fn runtime_caller(
     let token = required_header(headers, HEADER_RUNTIME_TOKEN)?;
     state
         .runtime_token_service
-        .validate(
+        .validate_for_runtime(
             Some(&token),
             &user_id,
             &conversation_id,
             RuntimeTokenScope::ConversationHelper,
-            // Verified: `validate`'s 5th parameter is `session_generation: &str`
-            // (`runtime_token.rs:139-146`), and every conversation's helper
-            // token — team or not — is issued with this same constant (value
-            // `"default"`, `runtime_token.rs:8`). Despite the `TEAM_` prefix it
-            // is not team-specific; passing anything else fails validation.
-            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
         )
         .map_err(|_| SessionMessageError::SchemaValidation {
             reason: "runtime auth failed".to_owned(),
@@ -96,6 +92,29 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, Se
         .ok_or_else(|| SessionMessageError::SchemaValidation {
             reason: format!("missing header: {name}"),
         })
+}
+
+async fn read(
+    State(state): State<SessionMessageRouterState>,
+    headers: HeaderMap,
+    query: Result<Query<SessionReadQuery>, axum::extract::rejection::QueryRejection>,
+) -> (StatusCode, Json<SessionCliEnvelope<SessionReadResponse>>) {
+    let command = Some("session read".to_owned());
+    let Ok(caller) = runtime_caller(&state, &headers) else {
+        return unauthorized(command);
+    };
+    let Ok(Query(query)) = query else {
+        return envelope_failure(
+            SessionMessageError::SchemaValidation {
+                reason: "invalid read parameters".into(),
+            },
+            command,
+        );
+    };
+    match state.reader.read(&caller.user_id, &caller.conversation_id, query).await {
+        Ok(data) => (StatusCode::OK, Json(SessionCliEnvelope::success(data, command))),
+        Err(error) => envelope_failure(error, command),
+    }
 }
 
 async fn send(

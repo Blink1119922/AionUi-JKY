@@ -3,6 +3,13 @@
 // Renderer code should import from here instead of @process/team/types.
 
 import type { ChatFileRef } from '@/common/types/chatFile';
+import type {
+  ContextResetBindingState,
+  ContextResetHandoffState,
+  ContextResetState,
+} from '@/common/types/contextReset';
+
+export type { ContextResetBindingState, ContextResetHandoffState, ContextResetState };
 
 /** Role of a teammate within a team */
 export type TeammateRole = 'leader' | 'teammate';
@@ -32,10 +39,66 @@ export type TeamContextResetCapability = {
   availability: TeamContextResetAvailability;
 };
 
+/**
+ * Team context-reset & handoff mutation response: compatible with both legacy
+ * `{ reset_status, runtime_status, preserved_unread_count }` and v3
+ * `ContextResetState` (`binding_state`, `handoff_state`, `(boot_generation, state_version)`).
+ */
 export type TeamContextResetResponse = {
-  reset_status: 'completed' | 'not_applied';
-  runtime_status: 'ready' | 'failed';
-  preserved_unread_count: number;
+  reset_status?: 'completed' | 'not_applied';
+  runtime_status?: 'ready' | 'dormant' | 'failed';
+  preserved_unread_count?: number;
+  binding_state?: ContextResetBindingState;
+  new_backend_session_id?: string | null;
+  handoff_state?: ContextResetHandoffState;
+  handoff_path?: string | null;
+  request_id?: string | null;
+  boot_generation?: number | string | null;
+  state_version?: number | null;
+  failure_reason?: string | null;
+  error?: string | null;
+  context_reset_state?: ContextResetState | null;
+};
+
+export type TeamContextWarningLevel = 'none' | 'yellow';
+
+export type TeamAutoResetBlockedReason = 'missing_path' | 'ambiguous_paths' | 'unreadable_file';
+
+export type LeaderIdleResetReason = 'idle_timeout';
+
+/** Authoritative receipt persisted on the leader slot after a server-side idle auto-reset. */
+export type LeaderAutoIdleResetReceipt = {
+  reset_at_ms: number;
+  idle_hours: number;
+  reason: LeaderIdleResetReason;
+};
+
+export const MIN_LEADER_IDLE_RESET_HOURS = 1;
+export const MAX_LEADER_IDLE_RESET_HOURS = 720;
+export const DEFAULT_LEADER_IDLE_RESET_HOURS = 12;
+
+/** Global default policy for automatic idle context reset of team leaders (`GET/PUT /api/settings/leader-idle-reset-policy`). */
+export type LeaderIdleResetGlobalPolicy = {
+  enabled: boolean;
+  idle_hours: number;
+  require_no_active_tasks: boolean;
+};
+
+export const DEFAULT_LEADER_IDLE_RESET_GLOBAL_POLICY: LeaderIdleResetGlobalPolicy = {
+  enabled: false,
+  idle_hours: DEFAULT_LEADER_IDLE_RESET_HOURS,
+  require_no_active_tasks: true,
+};
+
+/** Per-team override policy (`GET/PUT /api/teams/{id}/leader-idle-reset-policy`). */
+export type TeamLeaderIdleResetPolicy =
+  | { mode: 'inherit' }
+  | { mode: 'disabled' }
+  | { mode: 'custom'; idle_hours: number; require_no_active_tasks: boolean };
+
+export type ISetTeamLeaderIdleResetPolicyParams = {
+  team_id: string;
+  policy: TeamLeaderIdleResetPolicy;
 };
 
 /** Persisted assistant configuration within a team */
@@ -43,6 +106,8 @@ export type TeamAssistant = {
   slot_id: string;
   conversation_id: string;
   role: TeammateRole;
+  /** Whether this teammate is designated as the team's deputy leader (at most one non-leader member). */
+  deputy?: boolean;
   assistant_backend: string;
   icon?: string;
   assistant_name: string;
@@ -52,6 +117,34 @@ export type TeamAssistant = {
   model?: string;
   pending_confirmations?: number;
   context_reset: TeamContextResetCapability;
+  /**
+   * Owner-triggered self-reset capability for the team leader (`ADR-0004`).
+   * Supported for Antigravity, Codex, and Claude leaders; non-whitelisted
+   * backends (e.g. `aionrs`) stay `{ supported: false, availability: 'unsupported' }`.
+   */
+  leader_context_reset?: TeamContextResetCapability;
+  /** Latest per-slot context-reset / handoff state snapshot from backend `GET /api/teams/{id}`. */
+  context_reset_state?: ContextResetState | null;
+  /** Whether the teammate completed a module task and is awaiting a fresh context before taking on the next module. */
+  awaiting_context_reset?: boolean;
+  /** Number of auto-compactions observed in the current context epoch. */
+  compaction_count?: number;
+  /** Context pressure warning level for team governance (`none` | `yellow`). */
+  context_warning?: TeamContextWarningLevel;
+  /** Completed module task ID that triggered `awaiting_context_reset`. */
+  completed_module_task_id?: string | null;
+  /** Completed module task subject shown in the gentle reset banner. */
+  completed_module_subject?: string | null;
+  /** Monotonic context-reset epoch for this team member slot. */
+  context_reset_epoch?: number;
+  /** Context-reset epoch for which server-side auto-reset reached a terminal attempt (`null` if not yet attempted). */
+  auto_reset_attempted_epoch?: number | null;
+  /** Reason why server-side automatic context reset was blocked during handoff pre-check (`null` when not blocked). */
+  auto_reset_blocked_reason?: TeamAutoResetBlockedReason | null;
+  /** Candidate handoff paths extracted during server-side auto-reset pre-check. */
+  auto_reset_candidate_paths?: string[];
+  /** Authoritative receipt of the latest server-side idle auto-reset (`null` when cleared/absent). */
+  last_auto_idle_reset?: LeaderAutoIdleResetReceipt | null;
 };
 
 /** Persisted team record (stored in SQLite `teams` table) */
@@ -83,6 +176,11 @@ export type ISendTeamMessageParams = {
 
 export type ISendTeamAgentMessageParams = ISendTeamMessageParams & {
   slot_id: string;
+};
+
+export type ISetTeamDeputyParams = {
+  team_id: string;
+  slot_id: string | null;
 };
 
 export type IInterruptTeamAgentParams = ISendTeamAgentMessageParams & {
@@ -222,6 +320,29 @@ export type ITeamAgentRuntimeStatusEvent = {
   error?: string;
 };
 
+/** IPC event pushed to renderer when a team member's context governance state changes */
+export type TeamAgentGovernanceChangedPayload = {
+  team_id: string;
+  slot_id: string;
+  awaiting_context_reset: boolean;
+  completed_module_task_id: string | null;
+  completed_module_subject: string | null;
+  context_reset_epoch: number;
+  compaction_count: number;
+  context_warning: 'none' | 'yellow';
+  auto_reset_attempted_epoch?: number | null;
+  auto_reset_blocked_reason?: TeamAutoResetBlockedReason | null;
+  auto_reset_candidate_paths?: string[];
+  last_auto_idle_reset?: LeaderAutoIdleResetReceipt | null;
+};
+
+/** IPC event pushed to renderer when a team's deputy leader designation changes */
+export type TeamDeputyChangedEvent = {
+  team_id: string;
+  deputy_slot_id: string | null;
+  previous_slot_id: string | null;
+};
+
 /** IPC event pushed to renderer when the team list changes (created/removed/agent changes) */
 export type ITeamListChangedEvent = {
   team_id: string;
@@ -342,4 +463,88 @@ export type ITeamSessionChangedEvent = {
   team_id: string;
   status?: string;
   error?: string;
+};
+
+/** Driver capability and assistant override summary returned by GET /api/teams/driver-options */
+export type TeamDriverOption = {
+  driverId: string;
+  backend: string;
+  label: string;
+  teamSupported: boolean;
+  inPlaceSwitchSupported: boolean;
+  isAssistantDefault: boolean;
+  hasCustomRule: boolean;
+  defaultModelMode: 'auto' | 'fixed';
+  defaultModelValue: string | null;
+};
+
+export type TeamDriverOptionsResponse = {
+  drivers: TeamDriverOption[];
+};
+
+export type TeamSwitchDriverParams = {
+  team_id: string;
+  slot_id: string;
+  backend: string;
+  model?: string | null;
+  handoffPath?: string | null;
+  interruptRunning?: boolean;
+};
+
+export type TeamSwitchDriverEndpoint = {
+  backend: string;
+  model: string | null;
+};
+
+export type TeamSwitchDriverResponse = {
+  slotId: string;
+  outcome: 'switched' | 'unchanged';
+  from: TeamSwitchDriverEndpoint;
+  to: TeamSwitchDriverEndpoint;
+  handoffState: string | null;
+  contextResetEpoch: number;
+  reviewConflicts: string[];
+};
+
+export type TeamAssistantRuleSource = 'driver_specific' | 'default';
+
+export type TeamAssistantRuleSlotStatus = {
+  slotId: string;
+  assistantId: string | null;
+  effectiveDriver: string;
+  appliedSha256: string | null;
+  liveSha256: string | null;
+  stale: boolean;
+  pendingDelivery: boolean;
+  source: TeamAssistantRuleSource | null;
+};
+
+export type TeamAssistantRulesStatusResponse = {
+  slots: TeamAssistantRuleSlotStatus[];
+};
+
+export type TeamApplyAssistantRulesOutcome =
+  | 'applied'
+  | 'unchanged'
+  | 'skipped_no_assistant'
+  | 'skipped_assistant_deleted';
+
+export type TeamApplyAssistantRulesSlotResult = {
+  slotId: string;
+  outcome: TeamApplyAssistantRulesOutcome;
+  rulesSha256: string | null;
+  previousSha256: string | null;
+  source: TeamAssistantRuleSource | null;
+  delivery: 'next_turn' | 'none';
+};
+
+export type TeamApplyAssistantRulesSummary = {
+  applied: number;
+  unchanged: number;
+  skipped: number;
+};
+
+export type TeamApplyAllAssistantRulesResponse = {
+  results: TeamApplyAssistantRulesSlotResult[];
+  summary: TeamApplyAssistantRulesSummary;
 };

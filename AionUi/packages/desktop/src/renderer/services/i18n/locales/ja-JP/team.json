@@ -1,4 +1,6 @@
 {
+  "notFound": "チームが見つからないか、アクセス権がありません。",
+  "loadError": "チームの読み込みに失敗しました。",
   "sider": {
     "title": "Teams",
     "createTeam": "New Team",
@@ -18,7 +20,11 @@
     "deleteSuccess": "チームを削除しました",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "すべて確認済みにする",
+    "unreadCompleted": "完了・未確認",
+    "unreadFailed": "失敗・未確認",
+    "unreadCancelled": "中断・未確認"
   },
   "newAgent": "新しいアシスタント",
   "noMessages": "No messages yet.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "実行ドライバー",
+    "modelLabel": "モデル",
+    "modelAuto": "自動（既定）",
+    "driverAssistantDefault": "アシスタント既定 ({{driver}})",
+    "driverAssistantDefaultPlain": "アシスタント既定"
   },
   "removeAgent": {
     "confirmTitle": "チームメンバーを削除",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "チームに追加"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "副リーダー「{{name}}」の起動に失敗しました",
+    "deputySuffix": "（副リーダー）"
   },
   "reorderMember": "ドラッグしてメンバーの順序を変更",
   "interruptAndSend": "中断して送信",
@@ -143,15 +157,23 @@
       "confirmContent": "現在のエージェントセッションを停止し、次のメッセージで新しいバックエンドセッションを作成します。チャット履歴、タスク、ファイル、モデル、メンバー設定は保持されますが、以前のセッションの推論コンテキストは失われます。",
       "confirm": "新しいコンテキストを開始",
       "success": "{{memberName}} の新しいコンテキストを開始しました。",
+      "dormantSuccess": "{{memberName}} の以前のコンテキストをクリアしました。次回起動時に新しいコンテキストを開始します。",
       "partialSuccess": "{{memberName}} のコンテキストはリセットされましたが、エージェントの再起動に失敗しました。「起動を再試行」を使用してください。",
       "notApplied": "新しいコンテキストを開始できませんでした。現在のコンテキストは保持されています。",
-      "failed": "新しいコンテキストの開始に失敗しました。もう一度お試しください。"
-    }
+      "failed": "新しいコンテキストの開始に失敗しました。もう一度お試しください。",
+      "leaderConfirmTitle": "リーダー {{memberName}} の新しいコンテキストを開始しますか？",
+      "leaderConfirmContent": "チームリーダーの新しいコンテキスト接続を開始します。チャット履歴、タスク、メンバー設定、選択中のモデル、ワークスペースは保持されますが、前回セッションの推論コンテキストはクリアされます。"
+    },
+    "leaderResetTitle": "リーダーの新しいコンテキストを開始",
+    "leaderResetTooltip": "チームリーダーの新しいコンテキストを開始します（履歴・タスク・設定は保持）",
+    "leaderUnsupportedTooltip": "このチームリーダーは新しいコンテキストの開始に対応していません（Antigravity、Codex、Claude リーダーのみ対応）。"
   },
   "systemNotice": {
     "sender": "チーム",
     "contextResetSuccess": "{{memberName}} の新しいコンテキストを開始しました。",
-    "contextResetRuntimeFailed": "{{memberName}} のコンテキストはリセットされましたが、エージェントの再起動に失敗しました。"
+    "contextResetDormant": "{{memberName}} の以前のコンテキストを静かにクリアしました（スリープ維持、次回起動時に新規開始）。",
+    "contextResetRuntimeFailed": "{{memberName}} のコンテキストはリセットされましたが、エージェントの再起動に失敗しました。",
+    "contextResetAutoIdle": "{{time}} に {{hours}} 時間のアイドル状態のため {{memberName}} の古いコンテキストを自動クリアしました（休止中；次回の起動時に新しいコンテキストを開始します）。"
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "メッセージ",
       "idle_notification": "アイドル通知",
       "shutdown_request": "停止リクエスト"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "前のモジュール「{{subject}}」が完了しました。次のモジュールに着手する前に新しいコンテキストを開始してください。",
+    "awaitingResetGeneric": "前のモジュールタスクが完了しました。次のモジュールに着手する前に新しいコンテキストを開始してください。",
+    "startNewContext": "新しいコンテキストを開始",
+    "tabAwaitingResetTooltip": "前のモジュールが完了しました。新しいコンテキストの開始をおすすめします",
+    "compactionYellowBanner": "コンテキスト圧縮が累計 {{count}} 回発生しました。現在のモジュールの仕上げとマージに集中し、完了後に新しいコンテキストを開始してください（現在の協業は中断されません）。",
+    "tabCompactionYellowTooltip": "累計 {{count}} 回のコンテキスト圧縮が発生 — 現在のモジュールの仕上げに集中し、完了後に新しいコンテキストを開始してください",
+    "compactionYellowBannerDeputy": "コンテキスト圧縮が累計 {{count}} 回発生しました（副リーダーは単一モジュール完了時に自動リセットされません）。現在のウェーブの区切りで引き継ぎドキュメントを保存し、新しいコンテキストを開始してください。",
+    "tabCompactionYellowTooltipDeputy": "累計 {{count}} 回のコンテキスト圧縮が発生 — 現在のウェーブの区切りで引き継ぎドキュメントを保存し、新しいコンテキストを開始してください",
+    "compactionYellowBannerLeader": "コンテキスト圧縮が累計 {{count}} 回発生しました。フェーズの区切りで引き継ぎドキュメントを保存し、新しいコンテキストを開始してください。",
+    "tabCompactionYellowTooltipLeader": "累計 {{count}} 回のコンテキスト圧縮が発生 — フェーズの区切りで引き継ぎドキュメントを保存し、新しいコンテキストを開始してください",
+    "autoResetBlockedMissingPath": "引き継ぎマーカーが検出されましたが有効な .md ファイルパスが見つからないため、現在のコンテキストを保持しました。パスを指定して新しいコンテキストを開始してください。",
+    "autoResetBlockedAmbiguousPaths": "複数の異なる引き継ぎファイルパスが検出されたため、現在のコンテキストを保持しました。パスを確認して新しいコンテキストを開始してください。",
+    "autoResetBlockedUnreadableFile": "指定された引き継ぎファイルが存在しないか読み取れないため、現在のコンテキストを保持しました。パスを確認して新しいコンテキストを開始してください。",
+    "autoResetBlockedAction": "引き継ぎを指定して新しいコンテキストを開始",
+    "leaderAutoIdleResetBanner": "{{time}} に {{hours}} 時間のアイドル状態のため新しいコンテキストを自動開始しました"
+  },
+  "driver": {
+    "customRuleBadge": "専用"
+  },
+  "switchDriver": {
+    "actionTitle": "ドライバーを切替…",
+    "actionDescription": "スロットと会話履歴を保持したまま実行ドライバーを切り替えます。",
+    "unsupportedTooltip": "その場でのドライバー切替は Codex / Antigravity / Claude のみ対応しています。",
+    "modalTitle": "{{memberName}} のドライバーを切替",
+    "preservedHint": "保持される項目：スロット ID、タスク割り当て、このペインの会話履歴。",
+    "freshSessionHint": "新規作成：切替先ドライバーで新しい基盤モデルセッションを開始します。必要に応じて下の handoff ファイルパスを指定できます。",
+    "targetDriverLabel": "切替先ドライバー",
+    "currentDriverLabel": "現在：{{driver}}",
+    "currentBadge": "現在",
+    "handoffLabel": "引き継ぎファイルパス（任意）",
+    "handoffPlaceholder": "例：.scratch/handoff.md",
+    "handoffHint": "新セッションの初回ターンで読み込む Markdown 引き継ぎファイル（任意）。",
+    "confirm": "ドライバーを切替",
+    "interruptAndSwitch": "現在のターンを中断して切替",
+    "busyConfirmMessage": "このスロットは現在ターンを実行中です。中断してからドライバーを切り替えますか？",
+    "rolledBackMessage": "ドライバー切替に失敗したため、元のドライバー {{driver}} に自動ロールバックしました。履歴とタスクは保持されています。",
+    "unsupportedMessage": "選択されたドライバーはその場での切替に対応していません。",
+    "failedMessage": "ドライバーの切替に失敗しました。設定を確認して再試行してください。",
+    "unchangedNotice": "{{memberName}} はすでに {{driver}} で実行中です。",
+    "switchedNotice": "{{memberName}} を {{fromDriver}} から {{toDriver}} に切り替えました。",
+    "switchedWithConflictsNotice": "{{memberName}} を {{fromDriver}} から {{toDriver}} に切り替えました。クロスベンダーレビュー注意：{{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "最新のアシスタントルールを適用",
+    "applyLatestShort": "ルール適用",
+    "applyDescription": "コンテキストを維持したまま最新のルールを次のターンから適用します。",
+    "staleMenuDescription": "アシスタントルールが更新されています。コンテキストを切らず次のターンから反映します。",
+    "staleTooltip": "未反映のルール更新があります",
+    "pendingDeliveryDescription": "最新ルールは待機中で、次のターンで反映されます。",
+    "syncAll": "チーム全体のルール同期",
+    "syncAllTooltip": "コンテキストを中断せずに全スロットへ最新のアシスタントルールを適用します。",
+    "slotApplied": "{{memberName}} に最新ルールを適用しました（次のターンから有効）。",
+    "slotUnchanged": "{{memberName}} はすでに最新のルールを使用しています。",
+    "slotSkippedNoAssistant": "{{memberName}} をスキップしました：紐づくアシスタントがありません。",
+    "slotSkippedAssistantDeleted": "{{memberName}} をスキップしました：紐づくアシスタントは削除されています。",
+    "teamSummary": "ルール同期完了：適用 {{applied}} 件（次ターン有効）、変更なし {{unchanged}} 件、スキップ {{skipped}} 件。",
+    "applyFailed": "最新のアシスタントルールの適用に失敗しました。"
+  },
+  "deputy": {
+    "badge": "副リーダー",
+    "badgeShort": "副",
+    "badgeTooltip": "副リーダー",
+    "setAction": "副リーダーに設定",
+    "setDescription": "日常タスクの割り当てと進行管理を行い、節目ごとにリーダーへ報告します。",
+    "unsetAction": "副リーダーを解除",
+    "unsetDescription": "通常メンバーに戻し、日常の報告先をチームリーダーに戻します。",
+    "replaceConfirmTitle": "副リーダーを変更",
+    "replaceConfirmContent": "現在の副リーダーは {{currentName}} です。副リーダーを {{nextName}} に切り替えますか？{{currentName}} は通常メンバーに戻ります。",
+    "replaceConfirmOk": "切り替える",
+    "setSuccess": "{{memberName}} を副リーダーに設定しました。",
+    "replaceSuccess": "副リーダーを {{memberName}} に切り替えました（{{previousName}} は通常メンバーに戻りました）。",
+    "unsetSuccess": "{{memberName}} の副リーダー設定を解除しました。",
+    "errorAwaitingReset": "{{memberName}} はモジュール完了後の新しいコンテキスト待ちです。先に新しいコンテキストを開始してから副リーダーに設定してください。",
+    "errorTargetInvalid": "このメンバーは副リーダーに設定できません（リーダー本人、存在しない、または削除中の可能性があります）。",
+    "errorFailed": "副リーダーの更新に失敗しました。もう一度お試しください。"
+  },
+  "leaderIdleReset": {
+    "menuTitle": "チーム自動リセット設定",
+    "menuDescription": "このチームのリーダーのアイドル時自動コンテキストクリアを設定します。",
+    "modalTitle": "チームリーダーの自動リセット設定",
+    "modalHint": "チーム全体がアイドル状態で未読の起動対象メッセージがない場合のみ、休止状態のままリーダーの古いコンテキストをゼロトークンで消去します。チャット履歴とタスクは保持されます。",
+    "unsupportedNotice": "現在のチームリーダーのドライバー（Aion CLI または非対応ドライバー）はアイドル自動リセットに非対応です。Antigravity・Codex・Claude リーダーのみ対応しています。",
+    "modeLabel": "ポリシーモード",
+    "modeInherit": "グローバル設定を継承",
+    "modeInheritDesc": "システム設定で構成された既定ポリシーに従います。",
+    "globalEnabledSummary": "グローバル：有効 · {{hours}}時間",
+    "globalDisabledSummary": "グローバル：オフ",
+    "modeDisabled": "このチームでは無効",
+    "modeDisabledDesc": "アイドル状態になってもこのチームリーダーのコンテキストを自動クリアしません。",
+    "modeCustom": "このチーム専用にカスタム",
+    "modeCustomDesc": "カスタムのしきい値とタスク保護でこのチームのアイドル自動リセットを有効にします。",
+    "idleHours": "アイドル時間しきい値",
+    "idleHoursHint": "1〜720 の整数（時間）を入力してください。",
+    "hoursSuffix": "時間",
+    "requireNoActiveTasks": "アクティブなタスクがない場合のみクリア",
+    "requireNoActiveTasksDesc": "タスクボードに保留中または進行中のタスクがある間は自動クリアをスキップします。",
+    "save": "保存",
+    "saveSuccess": "チームリーダーの自動リセット設定を保存しました。",
+    "saveFailed": "チームリーダーの自動リセット設定の保存に失敗しました。",
+    "loadFailed": "チームリーダーの自動リセット設定の読み込みに失敗しました。"
+  },
+  "notification": {
+    "runCompleted": "チームがタスクを完了しました",
+    "runCompletedNamed": "「{{name}}」がタスクを完了しました",
+    "runFailed": "チームの実行が失敗しました",
+    "runFailedNamed": "「{{name}}」の実行が失敗しました",
+    "runCancelled": "チームの実行が中断されました",
+    "runCancelledNamed": "「{{name}}」の実行が中断されました"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "チーム間通知",
+    "siderTooltip": "チーム間通知：未読 {{unread}} · 配信待ち {{pending}} · 失敗 {{failed}}",
+    "siderTooltipStale": "チーム間通知（古いデータ）：未読 {{unread}} · 配信待ち {{pending}} · 失敗 {{failed}}",
+    "siderStaleTooltip": "チーム間通知の更新に失敗しました。キャッシュを表示中です。クリックで再試行します。",
+    "countUnread": "未読 {{count}}",
+    "countPending": "配信待ち {{count}}",
+    "countFailed": "失敗 {{count}}",
+    "persisted": "永続化済み",
+    "markRead": "既読にする",
+    "markReadFailed": "チーム間通知を既読にできませんでした。もう一度お試しください。",
+    "read": "既読",
+    "unread": "未読",
+    "fromTeam": "送信元 {{source}}",
+    "resource": "リソース：{{resource}}",
+    "coordRef": "調整台帳 #{{id}}",
+    "acceptedAt": "受付 {{time}}",
+    "startedAt": "起動 {{time}}",
+    "readAt": "既読 {{time}}",
+    "staleBanner": "チーム間通知の更新に失敗しました。前回のキャッシュを表示しています（古いデータ）。",
+    "staleBannerWithCode": "チーム間通知の更新に失敗しました（{{code}}）。前回のキャッシュを表示しています（古いデータ）。",
+    "staleTag": "古いデータ",
+    "retry": "再試行",
+    "expand": "展開",
+    "collapse": "折りたたむ",
+    "executionError": "起動後の実行エラー：{{detail}}",
+    "reason": {
+      "exception": "特例承認",
+      "urgent": "緊急"
+    },
+    "status": {
+      "queued_busy": "待機中 · 相手チーム稼働中",
+      "queued_dormant": "待機中 · チーム休止中",
+      "queued_resetting": "待機中 · コンテキスト切替中",
+      "woken": "起動済み",
+      "failed": "配信失敗"
+    },
+    "errorCode": {
+      "TARGET_GONE": "対象チームが削除されたか利用できません",
+      "REVOKED": "送信権限が取り消されました",
+      "LEAD_CHANGED": "対象チームのリーダーが変更されました",
+      "REVIEW_BLOCKED": "レビューゲートによりブロックされました",
+      "ATTACH_FAILED": "対象チームリーダーの接続に失敗しました",
+      "DISPATCH_UNKNOWN": "配信結果が未確定のため手動確認が必要です",
+      "STORE_UNAVAILABLE": "チーム間受信箱が一時的に利用できません",
+      "STORE_CORRUPT": "チーム間受信箱のデータが破損しています",
+      "NETWORK_ERROR": "バックエンドサービスに接続できませんでした",
+      "UNKNOWN": "エラーコード：{{code}}"
+    },
+    "notification": {
+      "pending": "新しいチーム間通知が配信待ちです",
+      "failed": "チーム間通知の配信に失敗しました"
     }
   }
 }

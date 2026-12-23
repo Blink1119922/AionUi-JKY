@@ -1,13 +1,34 @@
 import { ipcBridge } from '@/common';
 import type { Assistant } from '@/common/types/agent/assistantTypes';
+import type {
+  SkillGovernanceOverview,
+  SkillGovernanceRollbackConflict,
+  SkillTier,
+} from '@/common/types/skillGovernance';
 import { useLayoutContext } from '@/renderer/hooks/context/LayoutContext';
-import { Button, Checkbox, Message, Modal } from '@arco-design/web-react';
+import {
+  extractUndoConflicts,
+  isHandledGovernanceConflictWarning,
+  isUndoConflictError,
+  useSkillGovernance,
+} from '@/renderer/hooks/skills/useSkillGovernance';
+import { Button, Checkbox, InputNumber, Message, Modal, Spin, Tag } from '@arco-design/web-react';
 import { Delete, Help, Lightning, Puzzle } from '@icon-park/react';
 import React, { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import useSWR from 'swr';
-import SkillUsedByStack, { getAssistantsUsingSkill } from './SkillUsedByStack';
+import SkillColdStandbyModal from './SkillColdStandbyModal';
+import { SkillPromptCostBadge, SkillTierSelect, SkillUsageBadge, getSkillTierLabel } from './SkillGovernanceBadges';
+import SkillRoleMatrixTab from './SkillRoleMatrixTab';
+import SkillSuggestionsDrawer from './SkillSuggestionsDrawer';
+import SkillUsedByStack from './SkillUsedByStack';
+import {
+  formatGovernanceDateTime,
+  isAuditCoverageComplete,
+  isProtectedCoreSkill,
+  resolveUsedByAssistants,
+} from './skillGovernanceHelpers';
 import SettingsPageWrapper from '../components/SettingsPageWrapper';
 import SettingsPageHeader from '../components/SettingsPageHeader';
 import TalkToButlerButton from '@/renderer/components/base/TalkToButlerButton';
@@ -129,17 +150,38 @@ interface SkillsHubSettingsProps {
   withWrapper?: boolean;
 }
 
-type SkillsTab = 'custom' | 'official';
+type SkillsTab = 'custom' | 'official' | 'matrix';
+type TierFilter = 'all' | SkillTier | 'archived';
 
 const getSkillsTabFromState = (state: unknown): SkillsTab => {
-  if (typeof state === 'object' && state !== null && 'skillsTab' in state && state.skillsTab === 'official') {
-    return 'official';
+  if (typeof state === 'object' && state !== null && 'skillsTab' in state) {
+    if (state.skillsTab === 'official') return 'official';
+    if (state.skillsTab === 'matrix') return 'matrix';
   }
   return 'custom';
 };
 
+interface LockedRollbackTarget {
+  backupId: string;
+  expectedRevision: number;
+  summary: string;
+}
+
+interface PendingRollbackConflict extends LockedRollbackTarget {
+  conflicts: Array<string | SkillGovernanceRollbackConflict>;
+}
+
+const isRollbackTargetValid = (
+  target: LockedRollbackTarget,
+  latestOverview: SkillGovernanceOverview | undefined
+): boolean => {
+  return Boolean(latestOverview?.lastBackup?.canRollback && latestOverview.lastBackup.backupId === target.backupId);
+};
+
 const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = true }) => {
   const { t, i18n } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const layout = useLayoutContext();
   const isMobile = layout?.isMobile ?? false;
   const location = useLocation();
@@ -156,15 +198,48 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
   const [importHistory, setImportHistory] = useState<SkillImportRecord[]>([]);
   const [importLimits, setImportLimits] = useState<SkillImportLimits | null>(null);
   const [activeTab, setActiveTab] = useState<SkillsTab>(() => getSkillsTabFromState(location.state));
+  const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   // Batch management (Custom tab only): multi-select skills for bulk deletion.
   const [batchMode, setBatchMode] = useState(false);
   const [selectedSkillNames, setSelectedSkillNames] = useState<Set<string>>(new Set());
+  // Governance UI dialogs & inline settings.
+  const [suggestionsDrawerOpen, setSuggestionsDrawerOpen] = useState(false);
+  const [coldStandbyTarget, setColdStandbyTarget] = useState<{
+    action: 'archive' | 'restore';
+    skillName: string;
+  } | null>(null);
+  const [observationDaysDraft, setObservationDaysDraft] = useState<number>(21);
+  const [savingObservationDays, setSavingObservationDays] = useState(false);
+  const [updatingTierSkill, setUpdatingTierSkill] = useState<string | null>(null);
+  const [rollbackConflictState, setRollbackConflictState] = useState<PendingRollbackConflict | null>(null);
+  const [rollingBackForce, setRollingBackForce] = useState(false);
   // Assistant catalog for the "used by" avatar stacks on skill cards.
   const { data: assistantCatalog } = useSWR<Assistant[]>('assistants.list', () => ipcBridge.assistants.list.invoke());
+  const {
+    overview: governanceOverview,
+    isLoading: governanceLoading,
+    busyAction: governanceBusyAction,
+    hasBridge: hasGovernanceBridge,
+    skillMap: governanceSkillMap,
+    getLatestOverview: getLatestGovernanceOverview,
+    refreshOverview: refreshGovernanceOverview,
+    previewAction: previewGovernanceAction,
+    applyAction: applyGovernanceAction,
+    rollback: rollbackGovernance,
+    refreshSuggestions: refreshGovernanceSuggestions,
+    coldStandby: runColdStandby,
+  } = useSkillGovernance({ enabled: !isImportHistoryView });
+
+  useEffect(() => {
+    if (typeof governanceOverview?.settings?.observationDays === 'number') {
+      setObservationDaysDraft(governanceOverview.settings.observationDays);
+    }
+  }, [governanceOverview?.settings?.observationDays]);
 
   const openSkillDetail = useCallback(
     (skillName: string) => {
-      void navigate(`/settings/skills/detail/${encodeURIComponent(skillName)}`, { state: { skillsTab: activeTab } });
+      const returnTab = activeTab === 'official' ? 'official' : 'custom';
+      void navigate(`/settings/skills/detail/${encodeURIComponent(skillName)}`, { state: { skillsTab: returnTab } });
     },
     [activeTab, navigate]
   );
@@ -181,23 +256,47 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
   const extensionSkills = useMemo(() => availableSkills.filter((s) => s.source === 'extension'), [availableSkills]);
   const importHistoryGroups = useMemo(() => buildImportHistoryGroups(importHistory), [importHistory]);
 
-  const matchesQuery = useCallback(
+  const matchesQueryAndTier = useCallback(
     (list: SkillInfo[]) => {
-      if (!search_query.trim()) return list;
-      const lowerQuery = search_query.toLowerCase();
-      return list.filter(
-        (s) =>
+      const lowerQuery = search_query.trim().toLowerCase();
+      return list.filter((s) => {
+        if (tierFilter !== 'all' && tierFilter !== 'archived') {
+          const gov = governanceSkillMap.get(s.name);
+          if (!gov || gov.tier !== tierFilter) return false;
+        }
+        if (!lowerQuery) return true;
+        return (
           s.name.toLowerCase().includes(lowerQuery) ||
           (s.description && s.description.toLowerCase().includes(lowerQuery))
-      );
+        );
+      });
     },
-    [search_query]
+    [governanceSkillMap, search_query, tierFilter]
   );
 
-  const filteredSkills = useMemo(() => matchesQuery(mySkills), [matchesQuery, mySkills]);
-  const filteredOfficialSkills = useMemo(() => matchesQuery(officialSkills), [matchesQuery, officialSkills]);
-  const filteredExtensionSkills = useMemo(() => matchesQuery(extensionSkills), [matchesQuery, extensionSkills]);
-  const filteredAutoSkills = useMemo(() => matchesQuery(builtinAutoSkills), [matchesQuery, builtinAutoSkills]);
+  const filteredSkills = useMemo(() => matchesQueryAndTier(mySkills), [matchesQueryAndTier, mySkills]);
+  const filteredOfficialSkills = useMemo(
+    () => matchesQueryAndTier(officialSkills),
+    [matchesQueryAndTier, officialSkills]
+  );
+  const filteredExtensionSkills = useMemo(
+    () => matchesQueryAndTier(extensionSkills),
+    [matchesQueryAndTier, extensionSkills]
+  );
+  const filteredAutoSkills = useMemo(
+    () => matchesQueryAndTier(builtinAutoSkills),
+    [matchesQueryAndTier, builtinAutoSkills]
+  );
+  const filteredDormantExtras = useMemo(() => {
+    const extras = governanceOverview?.dormantExtras ?? [];
+    const lowerQuery = search_query.trim().toLowerCase();
+    if (!lowerQuery) return extras;
+    return extras.filter(
+      (item) =>
+        item.skillName.toLowerCase().includes(lowerQuery) ||
+        (item.description && item.description.toLowerCase().includes(lowerQuery))
+    );
+  }, [governanceOverview?.dormantExtras, search_query]);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -212,11 +311,36 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
       setImportLimits(limits);
     } catch (error) {
       console.error('Failed to fetch skills:', error);
-      Message.error(t('settings.skillsHub.fetchError', { defaultValue: 'Failed to fetch skills' }));
+      Message.error(tRef.current('settings.skillsHub.fetchError', { defaultValue: 'Failed to fetch skills' }));
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, []);
+
+  const reloadAvailableSkills = useCallback(async () => {
+    try {
+      const skills = await ipcBridge.fs.listAvailableSkills.invoke();
+      setAvailableSkills(skills);
+    } catch (error) {
+      console.error('Failed to reload skills:', error);
+    }
+  }, []);
+
+  const handleColdStandby = useCallback(
+    async (params: {
+      action: 'archive' | 'restore';
+      skillName: string;
+      dryRun?: boolean;
+      expectedRevision?: number;
+    }) => {
+      const result = await runColdStandby(params);
+      if (!params.dryRun) {
+        await reloadAvailableSkills();
+      }
+      return result;
+    },
+    [reloadAvailableSkills, runColdStandby]
+  );
 
   useEffect(() => {
     void fetchData();
@@ -228,6 +352,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     if (!highlightName || loading) return;
     const target = availableSkills.find((s) => s.name === highlightName);
     if (target) {
+      setTierFilter('all');
       setActiveTab(target.source === 'custom' ? 'custom' : 'official');
     }
   }, [highlightName, loading, availableSkills]);
@@ -272,6 +397,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
       if (notice.importedNames.length > 0) {
         setSearchQuery('');
         void fetchData();
+        if (hasGovernanceBridge) void refreshGovernanceOverview();
       } else if (notice.type !== 'success') {
         void fetchData();
       }
@@ -286,11 +412,226 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
       await ipcBridge.fs.deleteSkill.invoke({ skill_name: skillName });
       Message.success(t('settings.skillsHub.deleteSuccess', { defaultValue: 'Skill deleted' }));
       void fetchData();
+      if (hasGovernanceBridge) void refreshGovernanceOverview();
     } catch (error) {
       console.error('Failed to delete skill:', error);
       Message.error(t('settings.skillsHub.deleteError', { defaultValue: 'Error deleting skill' }));
     }
   };
+
+  const handleQuickTierChange = useCallback(
+    async (skillName: string, nextTier: SkillTier) => {
+      setUpdatingTierSkill(skillName);
+      try {
+        await applyGovernanceAction({
+          type: 'set_config',
+          skillTiers: { [skillName]: nextTier },
+        });
+        Message.success(
+          t('settings.skillGovernance.tierUpdated', {
+            name: skillName,
+            tier: getSkillTierLabel(nextTier, t),
+            defaultValue: 'Updated "{{name}}" tier to {{tier}}',
+          })
+        );
+      } catch (error) {
+        console.error('Failed to update skill tier:', error);
+        if (!isHandledGovernanceConflictWarning(error)) {
+          Message.error(
+            t('settings.skillGovernance.actionFailed', { defaultValue: 'Failed to update skill governance' })
+          );
+        }
+      } finally {
+        setUpdatingTierSkill(null);
+      }
+    },
+    [applyGovernanceAction, t]
+  );
+
+  const handleSaveObservationDays = useCallback(async () => {
+    const clamped = Math.min(30, Math.max(14, Math.round(observationDaysDraft)));
+    setObservationDaysDraft(clamped);
+    setSavingObservationDays(true);
+    try {
+      await applyGovernanceAction({
+        type: 'set_config',
+        observationDays: clamped,
+      });
+      Message.success(
+        t('settings.skillGovernance.observationDaysSaved', {
+          days: clamped,
+          defaultValue: 'Observation window saved ({{days}} days)',
+        })
+      );
+    } catch (error) {
+      console.error('Failed to save observation days:', error);
+      if (!isHandledGovernanceConflictWarning(error)) {
+        Message.error(
+          t('settings.skillGovernance.actionFailed', { defaultValue: 'Failed to update skill governance' })
+        );
+      }
+    } finally {
+      setSavingObservationDays(false);
+    }
+  }, [applyGovernanceAction, observationDaysDraft, t]);
+
+  const handleRefreshSuggestions = useCallback(async () => {
+    try {
+      const result = await refreshGovernanceSuggestions();
+      switch (result.status) {
+        case 'ingested':
+          Message.success(
+            t('settings.skillGovernance.refreshIngested', {
+              defaultValue: 'Latest daily governance snapshot ingested',
+            })
+          );
+          break;
+        case 'already_latest':
+          Message.info(
+            t('settings.skillGovernance.refreshAlreadyLatest', {
+              defaultValue: 'Governance suggestions are already up to date',
+            })
+          );
+          break;
+        case 'no_staging_file':
+          Message.info(
+            t('settings.skillGovernance.refreshNoStagingFile', {
+              defaultValue: 'No new daily audit snapshot found in exchange folder',
+            })
+          );
+          break;
+        case 'isolated_disabled':
+          Message.warning(
+            t('settings.skillGovernance.refreshIsolatedDisabled', {
+              defaultValue: 'Suggestion ingestion is disabled in isolated mode without configured exchange path',
+            })
+          );
+          break;
+      }
+    } catch (error) {
+      console.error('Failed to refresh governance suggestions:', error);
+      Message.error(
+        t('settings.skillGovernance.refreshFailed', {
+          defaultValue: 'Failed to refresh governance suggestions',
+        })
+      );
+    }
+  }, [refreshGovernanceSuggestions, t]);
+
+  const warnRollbackTargetChanged = useCallback(() => {
+    Message.warning(
+      tRef.current('settings.skillGovernance.rollbackTargetChanged', {
+        defaultValue: 'The latest rollback backup has changed. Please review and confirm rollback again.',
+      })
+    );
+  }, []);
+
+  // Invalidate an open force-rollback modal immediately if the server's latest backup changes.
+  useEffect(() => {
+    if (!rollbackConflictState) return;
+    if (!isRollbackTargetValid(rollbackConflictState, governanceOverview)) {
+      setRollbackConflictState(null);
+      warnRollbackTargetChanged();
+    }
+  }, [governanceOverview, rollbackConflictState, warnRollbackTargetChanged]);
+
+  const executeRollback = useCallback(
+    async (lockedTarget: LockedRollbackTarget, force: boolean) => {
+      try {
+        const result = await rollbackGovernance({
+          force,
+          expectedRevision: lockedTarget.expectedRevision,
+        });
+        setRollbackConflictState(null);
+        Message.success(
+          t('settings.skillGovernance.rollbackSuccess', {
+            count: result.restoredAssistantIds.length,
+            defaultValue: 'Rolled back {{count}} assistant(s) to previous state',
+          })
+        );
+      } catch (error) {
+        if (!force && isUndoConflictError(error)) {
+          const latest = getLatestGovernanceOverview();
+          if (!isRollbackTargetValid(lockedTarget, latest)) {
+            setRollbackConflictState(null);
+            warnRollbackTargetChanged();
+            return;
+          }
+          setRollbackConflictState({
+            ...lockedTarget,
+            conflicts: extractUndoConflicts(error),
+          });
+          return;
+        }
+        if (isHandledGovernanceConflictWarning(error)) {
+          setRollbackConflictState(null);
+          return;
+        }
+        console.error('Failed to rollback governance change:', error);
+        Message.error(
+          t('settings.skillGovernance.actionFailed', { defaultValue: 'Failed to update skill governance' })
+        );
+      }
+    },
+    [getLatestGovernanceOverview, rollbackGovernance, t, warnRollbackTargetChanged]
+  );
+
+  const handleRequestRollback = useCallback(() => {
+    const backup = governanceOverview?.lastBackup;
+    if (!backup?.canRollback || typeof governanceOverview?.revision !== 'number') return;
+    const lockedTarget: LockedRollbackTarget = {
+      backupId: backup.backupId,
+      expectedRevision: governanceOverview.revision,
+      summary: backup.summary,
+    };
+    Modal.confirm({
+      title: t('settings.skillGovernance.rollbackConfirmTitle', {
+        defaultValue: 'Roll back last governance change?',
+      }),
+      content: (
+        <div className='text-13px text-t-secondary'>
+          <div>
+            {t('settings.skillGovernance.rollbackConfirmContent', {
+              summary: lockedTarget.summary,
+              defaultValue: 'This restores assistant skill assignments from backup: {{summary}}',
+            })}
+          </div>
+        </div>
+      ),
+      okButtonProps: { status: 'warning' },
+      okText: t('settings.skillGovernance.rollbackButton', { defaultValue: 'Roll back previous' }),
+      onOk: async () => {
+        if (!isRollbackTargetValid(lockedTarget, getLatestGovernanceOverview())) {
+          warnRollbackTargetChanged();
+          return;
+        }
+        await executeRollback(lockedTarget, false);
+      },
+    });
+  }, [
+    executeRollback,
+    getLatestGovernanceOverview,
+    governanceOverview?.lastBackup,
+    governanceOverview?.revision,
+    t,
+    warnRollbackTargetChanged,
+  ]);
+
+  const handleForceRollbackConfirm = useCallback(async () => {
+    const target = rollbackConflictState;
+    if (!target) return;
+    if (!isRollbackTargetValid(target, getLatestGovernanceOverview())) {
+      setRollbackConflictState(null);
+      warnRollbackTargetChanged();
+      return;
+    }
+    setRollingBackForce(true);
+    try {
+      await executeRollback(target, true);
+    } finally {
+      setRollingBackForce(false);
+    }
+  }, [executeRollback, getLatestGovernanceOverview, rollbackConflictState, warnRollbackTargetChanged]);
 
   const exitBatchMode = useCallback(() => {
     setBatchMode(false);
@@ -359,9 +700,10 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
         }
         exitBatchMode();
         void fetchData();
+        if (hasGovernanceBridge) void refreshGovernanceOverview();
       },
     });
-  }, [selectedSkillNames, exitBatchMode, fetchData, t]);
+  }, [selectedSkillNames, exitBatchMode, fetchData, hasGovernanceBridge, refreshGovernanceOverview, t]);
 
   const handleManualImport = async () => {
     try {
@@ -642,11 +984,45 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     </div>
   );
 
+  // Shared governance metadata strip shown under skill description when overview is available.
+  const renderSkillGovernanceMeta = (skillName: string) => {
+    const gov = governanceSkillMap.get(skillName);
+    if (!gov) return null;
+    return (
+      <div className='mt-4px flex flex-wrap items-center gap-6px'>
+        <SkillPromptCostBadge skillName={skillName} promptCost={gov.promptCost} />
+        <SkillUsageBadge
+          skillName={skillName}
+          usage30d={gov.usage30d}
+          auditSnapshot={governanceOverview?.auditSnapshot}
+        />
+        {gov.usedByDisabledAssistantCount > 0 ? (
+          <span
+            data-testid={`skill-disabled-used-by-${normalizeTestId(skillName)}`}
+            className='text-11px text-t-tertiary'
+          >
+            {t('settings.skillGovernance.disabledUsedByHint', {
+              count: gov.usedByDisabledAssistantCount,
+              defaultValue: '+{{count}} disabled',
+            })}
+          </span>
+        ) : null}
+      </div>
+    );
+  };
+
   // Read-only skill card used by the Official / Extension / Auto-injected sections.
   const renderReadonlySkillCard = (skill: SkillInfo, variant: 'official' | 'extension' | 'auto', testId?: string) => {
     const isAuto = variant === 'auto';
     const isExtension = variant === 'extension';
     const accent = isAuto ? 'success' : 'primary';
+    const gov = governanceSkillMap.get(skill.name);
+    const usedByAssistants = resolveUsedByAssistants(
+      skill.name,
+      assistantCatalog ?? [],
+      gov,
+      governanceOverview?.assistants
+    );
     return (
       <div
         key={skill.name}
@@ -683,9 +1059,18 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
               {skill.description}
             </p>
           )}
+          {renderSkillGovernanceMeta(skill.name)}
         </div>
-        <div className='shrink-0 sm:self-center flex items-center justify-end ps-4px'>
-          <SkillUsedByStack assistants={getAssistantsUsingSkill(skill.name, assistantCatalog ?? [])} />
+        <div className='shrink-0 sm:self-center flex flex-wrap items-center justify-end gap-8px ps-4px'>
+          {gov ? (
+            <SkillTierSelect
+              value={gov.tier}
+              disabled={updatingTierSkill === skill.name || isProtectedCoreSkill(skill.name)}
+              testId={`select-skill-tier-${normalizeTestId(skill.name)}`}
+              onChange={(nextTier) => void handleQuickTierChange(skill.name, nextTier)}
+            />
+          ) : null}
+          <SkillUsedByStack assistants={usedByAssistants} />
         </div>
       </div>
     );
@@ -749,235 +1134,551 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     });
   };
 
+  // Top governance status bar (audit snapshot banner, refresh, rollback, observation window).
+  const auditSnapshot = governanceOverview?.auditSnapshot ?? null;
+  const auditCoverageComplete = isAuditCoverageComplete(auditSnapshot);
+  const suggestionCount = auditSnapshot?.suggestions.length ?? 0;
+  const observationDaysDirty =
+    governanceOverview !== undefined && observationDaysDraft !== governanceOverview.settings.observationDays;
+
+  const governanceStatusBar = governanceOverview ? (
+    <div
+      data-testid='skill-governance-status-bar'
+      className='flex flex-col gap-10px rounded-12px border border-border-2 bg-2 px-14px py-12px md:rounded-16px'
+    >
+      <div className='flex flex-wrap items-center justify-between gap-10px'>
+        <div className='flex min-w-0 flex-wrap items-center gap-8px text-12px'>
+          {auditSnapshot && !auditCoverageComplete ? (
+            <span
+              data-testid='governance-insufficient-data-banner'
+              className='rounded-6px border border-[rgba(var(--warning-6),0.3)] bg-[rgba(var(--warning-6),0.10)] px-8px py-3px font-500 text-warning-6'
+            >
+              {t('settings.skillGovernance.insufficientDataBanner', {
+                defaultValue: 'Insufficient data — automatic demotion was skipped in this run.',
+              })}
+            </span>
+          ) : null}
+
+          {suggestionCount > 0 ? (
+            <div className='flex flex-wrap items-center gap-8px' data-testid='governance-suggestions-banner'>
+              <span className='font-500 text-t-primary'>
+                {t('settings.skillGovernance.suggestionsBannerText', {
+                  count: suggestionCount,
+                  defaultValue: '06:30 daily audit found {{count}} optimization suggestion(s).',
+                })}
+              </span>
+              <Button
+                size='mini'
+                type='primary'
+                data-testid='btn-open-suggestions-drawer'
+                onClick={() => setSuggestionsDrawerOpen(true)}
+              >
+                {t('settings.skillGovernance.previewSuggestionsAction', {
+                  count: suggestionCount,
+                  defaultValue: 'Review & preview ({{count}})',
+                })}
+              </Button>
+            </div>
+          ) : auditSnapshot ? (
+            <span className='text-t-secondary' data-testid='governance-audit-clean-status'>
+              {auditCoverageComplete
+                ? t('settings.skillGovernance.auditUpToDateSummary', {
+                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
+                    defaultValue: 'Last 06:30 audit: {{time}} · No pending suggestions.',
+                  })
+                : t('settings.skillGovernance.snapshotGeneratedAt', {
+                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
+                    defaultValue: 'Snapshot: {{time}}',
+                  })}
+            </span>
+          ) : (
+            <span className='text-t-tertiary' data-testid='governance-audit-empty-status'>
+              {t('settings.skillGovernance.noAuditSnapshotYet', {
+                defaultValue: 'No 06:30 daily audit snapshot ingested yet.',
+              })}
+            </span>
+          )}
+
+          {auditSnapshot?.stale ? (
+            <Tag size='small' color='orangered'>
+              {t('settings.skillGovernance.snapshotStale', { defaultValue: 'Stale (>7d)' })}
+            </Tag>
+          ) : null}
+        </div>
+
+        <div className='flex flex-wrap items-center gap-8px'>
+          <div className='flex items-center gap-6px text-12px text-t-secondary'>
+            <span>{t('settings.skillGovernance.observationDaysLabel', { defaultValue: 'Observation' })}</span>
+            <InputNumber
+              size='mini'
+              min={14}
+              max={30}
+              value={observationDaysDraft}
+              onChange={(val) => {
+                if (typeof val === 'number' && Number.isFinite(val)) {
+                  setObservationDaysDraft(val);
+                }
+              }}
+              style={{ width: 68 }}
+              data-testid='input-observation-days'
+            />
+            <span>{t('settings.skillGovernance.daysSuffix', { defaultValue: 'd' })}</span>
+            {observationDaysDirty ? (
+              <Button
+                size='mini'
+                type='primary'
+                loading={savingObservationDays}
+                data-testid='btn-save-observation-days'
+                onClick={() => void handleSaveObservationDays()}
+              >
+                {t('common.save', { defaultValue: 'Save' })}
+              </Button>
+            ) : null}
+          </div>
+
+          <Button
+            size='mini'
+            type='outline'
+            loading={governanceBusyAction === 'refreshSuggestions'}
+            data-testid='btn-refresh-suggestions'
+            onClick={() => void handleRefreshSuggestions()}
+          >
+            {t('settings.skillGovernance.refreshSuggestions', { defaultValue: 'Refresh suggestions' })}
+          </Button>
+
+          {governanceOverview.lastBackup?.canRollback ? (
+            <Button
+              size='mini'
+              status='warning'
+              loading={governanceBusyAction === 'rollback'}
+              data-testid='btn-rollback-governance'
+              title={governanceOverview.lastBackup.summary}
+              onClick={handleRequestRollback}
+            >
+              {t('settings.skillGovernance.rollbackButton', { defaultValue: 'Roll back previous' })}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  ) : null;
+
+  const tierFilterBar = governanceOverview ? (
+    <div className='flex flex-wrap items-center gap-6px' data-testid='skill-tier-filter-bar'>
+      {(
+        [
+          { key: 'all', label: t('settings.skillGovernance.filterAll', { defaultValue: 'All' }) },
+          { key: 'core', label: getSkillTierLabel('core', t) },
+          { key: 'role', label: getSkillTierLabel('role', t) },
+          { key: 'dormant', label: getSkillTierLabel('dormant', t) },
+          {
+            key: 'archived',
+            label: t('settings.skillGovernance.filterArchived', {
+              count: governanceOverview.dormantExtras.length,
+              defaultValue: 'Archived standby ({{count}})',
+            }),
+          },
+        ] as const
+      ).map((pill) => {
+        const active = tierFilter === pill.key;
+        return (
+          <Button
+            key={pill.key}
+            size='mini'
+            shape='round'
+            type={active ? 'outline' : 'secondary'}
+            aria-pressed={active}
+            data-testid={`tier-filter-${pill.key}`}
+            onClick={() => setTierFilter(pill.key)}
+            className={`!h-26px !px-10px !text-12px !font-500 ${
+              active
+                ? '!border-primary-6 !bg-[rgba(var(--primary-6),0.10)] !text-primary-6'
+                : '!border-border-2 !bg-base !text-t-secondary hover:!border-border-1 hover:!text-t-primary'
+            }`}
+          >
+            {pill.label}
+          </Button>
+        );
+      })}
+    </div>
+  ) : null;
+
+  const dormantExtrasPane = (
+    <div data-testid='dormant-extras-section' className='flex flex-col gap-10px'>
+      <p className='m-0 text-12px text-t-tertiary'>
+        {t('settings.skillGovernance.archivedStandbyHint', {
+          defaultValue:
+            'Shared skills moved to extra-skills/ and recorded in dormant-unmounted.json. Restore to move back into primary skills/.',
+        })}
+      </p>
+      {filteredDormantExtras.length === 0 ? (
+        <div className='rounded-12px border border-dashed border-border-2 bg-fill-1 py-36px text-center text-13px text-t-secondary'>
+          {t('settings.skillGovernance.noArchivedStandby', {
+            defaultValue: 'No archived cold standby skills.',
+          })}
+        </div>
+      ) : (
+        <div className='flex flex-col gap-8px rounded-12px border border-border-2 bg-2 p-8px md:rounded-16px md:p-10px'>
+          {filteredDormantExtras.map((item) => {
+            const normalized = normalizeTestId(item.skillName);
+            return (
+              <div
+                key={item.skillName}
+                data-testid={`dormant-extra-card-${normalized}`}
+                className='flex flex-col gap-12px rounded-12px border border-border-2 bg-base p-14px sm:flex-row sm:items-center sm:justify-between'
+              >
+                <div className='min-w-0 flex-1'>
+                  <div className='flex flex-wrap items-center gap-8px'>
+                    <span className='text-14px font-600 text-t-primary'>{item.skillName}</span>
+                    <span className='text-11px text-t-tertiary'>
+                      {t('settings.skillGovernance.archivedAtLabel', {
+                        time: formatGovernanceDateTime(item.archivedAt, i18n.language),
+                        defaultValue: 'Archived {{time}}',
+                      })}
+                    </span>
+                  </div>
+                  {item.description ? (
+                    <p className='m-0 mt-4px text-12px text-t-secondary line-clamp-2'>{item.description}</p>
+                  ) : null}
+                </div>
+                <Button
+                  size='small'
+                  type='outline'
+                  data-testid={`btn-restore-skill-${normalized}`}
+                  onClick={() => setColdStandbyTarget({ action: 'restore', skillName: item.skillName })}
+                >
+                  {t('settings.skillGovernance.restoreToPrimary', { defaultValue: 'Restore to primary' })}
+                </Button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
   // ======== Custom tab ========
   const customPane = (
     <div data-testid='my-skills-section' className='flex flex-col gap-12px'>
-      <div className='flex items-start justify-between gap-12px'>
-        <p className='m-0 flex-1 min-w-0 text-12px leading-relaxed text-t-tertiary'>
-          {t('settings.skillsHub.customHint', {
-            maxFileSize:
-              formatBytes(importLimits?.max_file_bytes) ??
-              t('settings.skillsHub.importHelpConfiguredLimit', { defaultValue: 'configured limit' }),
-            maxTotalSize:
-              formatBytes(importLimits?.max_total_bytes) ??
-              t('settings.skillsHub.importHelpConfiguredLimit', { defaultValue: 'configured limit' }),
-            defaultValue:
-              'Import a skill folder, parent folder, or zip; up to {{maxFileSize}} per file and {{maxTotalSize}} per skill; importing the same name overwrites the existing skill.',
-          })}
-        </p>
-        {mySkills.length > 0 && (
-          <div className='flex shrink-0 items-center gap-8px'>
-            {batchMode ? (
-              <>
-                <Button
-                  size='mini'
-                  type='text'
-                  className='!h-24px !px-8px !text-12px'
-                  data-testid='btn-batch-cancel'
-                  onClick={exitBatchMode}
-                >
-                  {t('common.cancel', { defaultValue: 'Cancel' })}
-                </Button>
-                <Button
-                  size='mini'
-                  status='warning'
-                  className='!h-24px !px-8px !text-12px'
-                  data-testid='btn-batch-delete'
-                  disabled={selectedSkillNames.size === 0}
-                  onClick={handleBatchDelete}
-                >
-                  {t('settings.skillsHub.batchDeleteAction', {
-                    count: selectedSkillNames.size,
-                    defaultValue: `Delete (${selectedSkillNames.size})`,
-                  })}
-                </Button>
-              </>
-            ) : (
-              <Button
-                size='mini'
-                type='text'
-                className='!h-24px !px-8px !text-12px !text-t-secondary hover:!text-t-primary'
-                data-testid='btn-batch-manage'
-                onClick={() => setBatchMode(true)}
-              >
-                {t('settings.skillsHub.batchManage', { defaultValue: 'Batch manage' })}
-              </Button>
-            )}
-          </div>
-        )}
-      </div>
-      {batchMode && mySkills.length > 0 && (
-        <div className='flex items-center justify-between gap-12px text-12px text-t-secondary'>
-          <Checkbox
-            data-testid='checkbox-select-all-skills'
-            checked={allVisibleSelected}
-            onChange={toggleSelectAllVisible}
-          >
-            <span className='text-12px text-t-secondary'>
-              {t('conversation.history.selectAll', { defaultValue: 'Select All' })}
-            </span>
-          </Checkbox>
-          <span>
-            {t('settings.skillsHub.batchSelectedCount', {
-              count: selectedSkillNames.size,
-              defaultValue: `${selectedSkillNames.size} selected`,
-            })}
-          </span>
-        </div>
-      )}
-      {mySkills.length > 0 ? (
-        <div className='flex flex-col gap-8px rounded-12px border border-border-2 bg-2 p-8px md:rounded-16px md:p-10px'>
-          {filteredSkills.length === 0 && (
-            <div className='text-center text-t-secondary text-13px py-32px bg-fill-1 rd-12px border border-border-2 border-dashed'>
-              {t('settings.skillsHub.noSearchResults', { defaultValue: 'No matching skills.' })}
-            </div>
-          )}
-          {filteredSkills.map((skill) => (
-            <div
-              key={skill.name}
-              data-testid={`my-skill-card-${normalizeTestId(skill.name)}`}
-              ref={(el) => {
-                skillRefs.current[skill.name] = el;
-              }}
-              onClick={batchMode ? () => toggleSkillSelected(skill.name) : () => openSkillDetail(skill.name)}
-              className={`group flex flex-col sm:flex-row gap-16px p-14px border rd-12px transition-all duration-200 cursor-pointer ${highlightedSkill === skill.name ? 'border-primary-5 bg-primary-1' : selectedSkillNames.has(skill.name) && batchMode ? 'border-transparent bg-[rgba(var(--primary-6),0.06)]' : 'border-transparent bg-base hover:border-border-2'}`}
-            >
-              {batchMode && (
-                <div className='shrink-0 flex items-center sm:self-center'>
-                  <Checkbox
-                    data-testid={`checkbox-skill-${normalizeTestId(skill.name)}`}
-                    checked={selectedSkillNames.has(skill.name)}
-                    onChange={() => toggleSkillSelected(skill.name)}
-                    onClick={(e) => e.stopPropagation()}
-                  />
-                </div>
-              )}
-              <div className='shrink-0 flex items-start sm:mt-2px'>
-                <div
-                  className={`w-40px h-40px rd-10px flex items-center justify-center font-bold text-16px shadow-sm text-transform-uppercase ${getAvatarColorClass(skill.name)}`}
-                >
-                  {skill.name.charAt(0).toUpperCase()}
-                </div>
-              </div>
-
-              <div className='flex-1 min-w-0 flex flex-col justify-center gap-4px'>
-                <h3 className='text-14px font-semibold text-t-primary/90 truncate m-0'>{skill.name}</h3>
-                {skill.description && (
-                  <p className='text-13px text-t-secondary leading-relaxed line-clamp-2 m-0' title={skill.description}>
-                    {skill.description}
-                  </p>
+      {tierFilterBar}
+      {tierFilter === 'archived' ? (
+        dormantExtrasPane
+      ) : (
+        <>
+          <div className='flex items-start justify-between gap-12px'>
+            <p className='m-0 flex-1 min-w-0 text-12px leading-relaxed text-t-tertiary'>
+              {t('settings.skillsHub.customHint', {
+                maxFileSize:
+                  formatBytes(importLimits?.max_file_bytes) ??
+                  t('settings.skillsHub.importHelpConfiguredLimit', { defaultValue: 'configured limit' }),
+                maxTotalSize:
+                  formatBytes(importLimits?.max_total_bytes) ??
+                  t('settings.skillsHub.importHelpConfiguredLimit', { defaultValue: 'configured limit' }),
+                defaultValue:
+                  'Import a skill folder, parent folder, or zip; up to {{maxFileSize}} per file and {{maxTotalSize}} per skill; importing the same name overwrites the existing skill.',
+              })}
+            </p>
+            {mySkills.length > 0 && (
+              <div className='flex shrink-0 items-center gap-8px'>
+                {batchMode ? (
+                  <>
+                    <Button
+                      size='mini'
+                      type='text'
+                      className='!h-24px !px-8px !text-12px'
+                      data-testid='btn-batch-cancel'
+                      onClick={exitBatchMode}
+                    >
+                      {t('common.cancel', { defaultValue: 'Cancel' })}
+                    </Button>
+                    <Button
+                      size='mini'
+                      status='warning'
+                      className='!h-24px !px-8px !text-12px'
+                      data-testid='btn-batch-delete'
+                      disabled={selectedSkillNames.size === 0}
+                      onClick={handleBatchDelete}
+                    >
+                      {t('settings.skillsHub.batchDeleteAction', {
+                        count: selectedSkillNames.size,
+                        defaultValue: `Delete (${selectedSkillNames.size})`,
+                      })}
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size='mini'
+                    type='text'
+                    className='!h-24px !px-8px !text-12px !text-t-secondary hover:!text-t-primary'
+                    data-testid='btn-batch-manage'
+                    onClick={() => setBatchMode(true)}
+                  >
+                    {t('settings.skillsHub.batchManage', { defaultValue: 'Batch manage' })}
+                  </Button>
                 )}
               </div>
-
-              {!batchMode && (
-                <div className='shrink-0 sm:self-center flex items-center justify-end gap-10px mt-12px sm:mt-0 ps-4px'>
-                  <SkillUsedByStack assistants={getAssistantsUsingSkill(skill.name, assistantCatalog ?? [])} />
-                  <button
-                    data-testid={`btn-delete-${normalizeTestId(skill.name)}`}
-                    className='p-8px hover:bg-danger-1 hover:text-danger-6 text-t-tertiary rd-6px outline-none flex items-center justify-center border border-transparent cursor-pointer transition-colors shadow-sm bg-base sm:bg-transparent sm:shadow-none opacity-100 sm:opacity-0 group-hover:opacity-100 transition-opacity'
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      Modal.confirm({
-                        title: t('settings.skillsHub.deleteConfirmTitle', { defaultValue: 'Delete Skill' }),
-                        content: (
-                          <div>
-                            <div>
-                              {t('settings.skillsHub.deleteConfirmContent', {
-                                name: skill.name,
-                                defaultValue: `Are you sure you want to delete "${skill.name}"?`,
-                              })}
-                            </div>
-                            <div className='text-12px text-t-tertiary mt-8px'>
-                              {t('settings.skillsHub.deleteAffectsNewOnlyHint', {
-                                defaultValue:
-                                  'Deleting only affects new conversations. Skills already selected in existing conversations keep working.',
-                              })}
-                            </div>
-                          </div>
-                        ),
-                        okButtonProps: { status: 'danger' },
-                        okText: t('common.delete', { defaultValue: 'Delete' }),
-                        onOk: () => void handleDelete(skill.name),
-                        wrapClassName: 'modal-delete-skill',
-                      });
-                    }}
-                    title={t('common.delete', { defaultValue: 'Delete' })}
-                  >
-                    <Delete size={16} />
-                  </button>
+            )}
+          </div>
+          {batchMode && mySkills.length > 0 && (
+            <div className='flex items-center justify-between gap-12px text-12px text-t-secondary'>
+              <Checkbox
+                data-testid='checkbox-select-all-skills'
+                checked={allVisibleSelected}
+                onChange={toggleSelectAllVisible}
+              >
+                <span className='text-12px text-t-secondary'>
+                  {t('conversation.history.selectAll', { defaultValue: 'Select All' })}
+                </span>
+              </Checkbox>
+              <span>
+                {t('settings.skillsHub.batchSelectedCount', {
+                  count: selectedSkillNames.size,
+                  defaultValue: `${selectedSkillNames.size} selected`,
+                })}
+              </span>
+            </div>
+          )}
+          {mySkills.length > 0 ? (
+            <div className='flex flex-col gap-8px rounded-12px border border-border-2 bg-2 p-8px md:rounded-16px md:p-10px'>
+              {filteredSkills.length === 0 && (
+                <div className='text-center text-t-secondary text-13px py-32px bg-fill-1 rd-12px border border-border-2 border-dashed'>
+                  {t('settings.skillsHub.noSearchResults', { defaultValue: 'No matching skills.' })}
                 </div>
               )}
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div className='text-center text-t-secondary text-13px py-40px bg-fill-1 rd-12px border border-border-2 border-dashed'>
-          {loading
-            ? t('common.loading', { defaultValue: 'Please wait...' })
-            : t('settings.skillsHub.noSkills', {
-                defaultValue: 'No skills found. Import some to get started.',
+              {filteredSkills.map((skill) => {
+                const normalized = normalizeTestId(skill.name);
+                const gov = governanceSkillMap.get(skill.name);
+                const usedByAssistants = resolveUsedByAssistants(
+                  skill.name,
+                  assistantCatalog ?? [],
+                  gov,
+                  governanceOverview?.assistants
+                );
+                const showArchiveButton = Boolean(
+                  gov && !gov.isBuiltin && (gov.canArchiveToExtra || gov.tier === 'dormant')
+                );
+                return (
+                  <div
+                    key={skill.name}
+                    data-testid={`my-skill-card-${normalized}`}
+                    ref={(el) => {
+                      skillRefs.current[skill.name] = el;
+                    }}
+                    onClick={batchMode ? () => toggleSkillSelected(skill.name) : () => openSkillDetail(skill.name)}
+                    className={`group flex flex-col sm:flex-row gap-16px p-14px border rd-12px transition-all duration-200 cursor-pointer ${highlightedSkill === skill.name ? 'border-primary-5 bg-primary-1' : selectedSkillNames.has(skill.name) && batchMode ? 'border-transparent bg-[rgba(var(--primary-6),0.06)]' : 'border-transparent bg-base hover:border-border-2'}`}
+                  >
+                    {batchMode && (
+                      <div className='shrink-0 flex items-center sm:self-center'>
+                        <Checkbox
+                          data-testid={`checkbox-skill-${normalized}`}
+                          checked={selectedSkillNames.has(skill.name)}
+                          onChange={() => toggleSkillSelected(skill.name)}
+                          onClick={(e) => e.stopPropagation()}
+                        />
+                      </div>
+                    )}
+                    <div className='shrink-0 flex items-start sm:mt-2px'>
+                      <div
+                        className={`w-40px h-40px rd-10px flex items-center justify-center font-bold text-16px shadow-sm text-transform-uppercase ${getAvatarColorClass(skill.name)}`}
+                      >
+                        {skill.name.charAt(0).toUpperCase()}
+                      </div>
+                    </div>
+
+                    <div className='flex-1 min-w-0 flex flex-col justify-center gap-4px'>
+                      <h3 className='text-14px font-semibold text-t-primary/90 truncate m-0'>{skill.name}</h3>
+                      {skill.description && (
+                        <p
+                          className='text-13px text-t-secondary leading-relaxed line-clamp-2 m-0'
+                          title={skill.description}
+                        >
+                          {skill.description}
+                        </p>
+                      )}
+                      {renderSkillGovernanceMeta(skill.name)}
+                    </div>
+
+                    {!batchMode && (
+                      <div className='shrink-0 sm:self-center flex flex-wrap items-center justify-end gap-8px mt-12px sm:mt-0 ps-4px'>
+                        {gov ? (
+                          <SkillTierSelect
+                            value={gov.tier}
+                            disabled={updatingTierSkill === skill.name || isProtectedCoreSkill(skill.name)}
+                            testId={`select-skill-tier-${normalized}`}
+                            onChange={(nextTier) => void handleQuickTierChange(skill.name, nextTier)}
+                          />
+                        ) : null}
+                        {showArchiveButton ? (
+                          <Button
+                            size='mini'
+                            type='outline'
+                            data-testid={`btn-archive-skill-${normalized}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setColdStandbyTarget({ action: 'archive', skillName: skill.name });
+                            }}
+                          >
+                            {t('settings.skillGovernance.archiveToExtra', { defaultValue: 'Archive to extra' })}
+                          </Button>
+                        ) : null}
+                        <SkillUsedByStack assistants={usedByAssistants} />
+                        <button
+                          data-testid={`btn-delete-${normalized}`}
+                          className='p-8px hover:bg-danger-1 hover:text-danger-6 text-t-tertiary rd-6px outline-none flex items-center justify-center border border-transparent cursor-pointer transition-colors shadow-sm bg-base sm:bg-transparent sm:shadow-none opacity-100 sm:opacity-0 group-hover:opacity-100 transition-opacity'
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            Modal.confirm({
+                              title: t('settings.skillsHub.deleteConfirmTitle', { defaultValue: 'Delete Skill' }),
+                              content: (
+                                <div>
+                                  <div>
+                                    {t('settings.skillsHub.deleteConfirmContent', {
+                                      name: skill.name,
+                                      defaultValue: `Are you sure you want to delete "${skill.name}"?`,
+                                    })}
+                                  </div>
+                                  <div className='text-12px text-t-tertiary mt-8px'>
+                                    {t('settings.skillsHub.deleteAffectsNewOnlyHint', {
+                                      defaultValue:
+                                        'Deleting only affects new conversations. Skills already selected in existing conversations keep working.',
+                                    })}
+                                  </div>
+                                </div>
+                              ),
+                              okButtonProps: { status: 'danger' },
+                              okText: t('common.delete', { defaultValue: 'Delete' }),
+                              onOk: () => void handleDelete(skill.name),
+                              wrapClassName: 'modal-delete-skill',
+                            });
+                          }}
+                          title={t('common.delete', { defaultValue: 'Delete' })}
+                        >
+                          <Delete size={16} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
               })}
-        </div>
+            </div>
+          ) : (
+            <div className='text-center text-t-secondary text-13px py-40px bg-fill-1 rd-12px border border-border-2 border-dashed'>
+              {loading
+                ? t('common.loading', { defaultValue: 'Please wait...' })
+                : t('settings.skillsHub.noSkills', {
+                    defaultValue: 'No skills found. Import some to get started.',
+                  })}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
 
   // ======== Official tab (official builtin list + extension + auto-injected sections) ========
   const officialPane = (
-    <div className='flex flex-col gap-24px'>
-      <div data-testid='official-skills-section'>
-        <p className='m-0 mb-12px text-12px leading-relaxed text-t-tertiary'>
-          {t('settings.skillsHub.officialHint', {
-            defaultValue: 'Built-in skills maintained by AionUi — read-only and updated with each release.',
-          })}
-        </p>
-        {officialSkills.length > 0 ? (
-          <div className='flex flex-col gap-8px rounded-12px border border-border-2 bg-2 p-8px md:rounded-16px md:p-10px'>
-            {filteredOfficialSkills.length === 0 && (
-              <div className='text-center text-t-secondary text-13px py-32px bg-fill-1 rd-12px border border-border-2 border-dashed'>
-                {t('settings.skillsHub.noSearchResults', { defaultValue: 'No matching skills.' })}
+    <div className='flex flex-col gap-16px'>
+      {tierFilterBar}
+      {tierFilter === 'archived' ? (
+        dormantExtrasPane
+      ) : (
+        <div className='flex flex-col gap-24px'>
+          <div data-testid='official-skills-section'>
+            <p className='m-0 mb-12px text-12px leading-relaxed text-t-tertiary'>
+              {t('settings.skillsHub.officialHint', {
+                defaultValue: 'Built-in skills maintained by AionUi — read-only and updated with each release.',
+              })}
+            </p>
+            {officialSkills.length > 0 ? (
+              <div className='flex flex-col gap-8px rounded-12px border border-border-2 bg-2 p-8px md:rounded-16px md:p-10px'>
+                {filteredOfficialSkills.length === 0 && (
+                  <div className='text-center text-t-secondary text-13px py-32px bg-fill-1 rd-12px border border-border-2 border-dashed'>
+                    {t('settings.skillsHub.noSearchResults', { defaultValue: 'No matching skills.' })}
+                  </div>
+                )}
+                {filteredOfficialSkills.map((skill) =>
+                  renderReadonlySkillCard(skill, 'official', `official-skill-card-${normalizeTestId(skill.name)}`)
+                )}
+              </div>
+            ) : (
+              <div className='text-center text-t-secondary text-13px py-40px bg-fill-1 rd-12px border border-border-2 border-dashed'>
+                {loading
+                  ? t('common.loading', { defaultValue: 'Please wait...' })
+                  : t('settings.skillsHub.officialSkillsEmpty', { defaultValue: 'No official skills available.' })}
               </div>
             )}
-            {filteredOfficialSkills.map((skill) =>
-              renderReadonlySkillCard(skill, 'official', `official-skill-card-${normalizeTestId(skill.name)}`)
+          </div>
+
+          {extensionSkills.length > 0 &&
+            readonlySection(
+              'extension-skills-section',
+              <Puzzle theme='filled' size={18} fill='var(--color-primary-6)' />,
+              t('settings.extensionSkills', { defaultValue: 'Extension Skills' }),
+              extensionSkills.length,
+              'bg-[rgba(var(--primary-6),0.08)] text-primary-6',
+              filteredExtensionSkills,
+              'extension'
             )}
-          </div>
-        ) : (
-          <div className='text-center text-t-secondary text-13px py-40px bg-fill-1 rd-12px border border-border-2 border-dashed'>
-            {loading
-              ? t('common.loading', { defaultValue: 'Please wait...' })
-              : t('settings.skillsHub.officialSkillsEmpty', { defaultValue: 'No official skills available.' })}
-          </div>
-        )}
-      </div>
 
-      {extensionSkills.length > 0 &&
-        readonlySection(
-          'extension-skills-section',
-          <Puzzle theme='filled' size={18} fill='var(--color-primary-6)' />,
-          t('settings.extensionSkills', { defaultValue: 'Extension Skills' }),
-          extensionSkills.length,
-          'bg-[rgba(var(--primary-6),0.08)] text-primary-6',
-          filteredExtensionSkills,
-          'extension'
-        )}
-
-      {builtinAutoSkills.length > 0 &&
-        readonlySection(
-          'auto-skills-section',
-          <Lightning theme='filled' size={18} fill='var(--color-success-6)' />,
-          t('settings.autoInjectedSkills'),
-          builtinAutoSkills.length,
-          'bg-[rgba(var(--success-6),0.08)] text-[rgb(var(--success-6))]',
-          filteredAutoSkills,
-          'auto',
-          t('settings.autoInjectedSkillsHint', {
-            defaultValue:
-              'Loaded automatically into every conversation — no need to enable them; the agent decides when to use them.',
-          })
-        )}
+          {builtinAutoSkills.length > 0 &&
+            readonlySection(
+              'auto-skills-section',
+              <Lightning theme='filled' size={18} fill='var(--color-success-6)' />,
+              t('settings.autoInjectedSkills'),
+              builtinAutoSkills.length,
+              'bg-[rgba(var(--success-6),0.08)] text-[rgb(var(--success-6))]',
+              filteredAutoSkills,
+              'auto',
+              t('settings.autoInjectedSkillsHint', {
+                defaultValue:
+                  'Loaded automatically into every conversation — no need to enable them; the agent decides when to use them.',
+              })
+            )}
+        </div>
+      )}
     </div>
   );
+
+  // ======== Role Matrix tab ========
+  const matrixPane = governanceOverview ? (
+    <SkillRoleMatrixTab
+      overview={governanceOverview}
+      onPreviewAction={previewGovernanceAction}
+      onApplyAction={applyGovernanceAction}
+    />
+  ) : governanceLoading ? (
+    <div className='flex items-center justify-center py-48px'>
+      <Spin />
+    </div>
+  ) : (
+    <div className='rounded-12px border border-dashed border-border-2 bg-fill-1 py-40px text-center text-13px text-t-secondary'>
+      {t('settings.skillGovernance.overviewUnavailable', {
+        defaultValue: 'Skill governance data is currently unavailable.',
+      })}
+    </div>
+  );
+
+  const headerTabs = [
+    {
+      key: 'custom',
+      label: t('settings.skillsHub.tabCustom', { defaultValue: 'Custom' }),
+      count: mySkills.length,
+    },
+    {
+      key: 'official',
+      label: t('settings.skillsHub.tabOfficial', { defaultValue: 'Official' }),
+      count: officialSkills.length + extensionSkills.length + builtinAutoSkills.length,
+    },
+    ...(hasGovernanceBridge
+      ? [
+          {
+            key: 'matrix',
+            label: t('settings.skillGovernance.tabMatrix', { defaultValue: 'Role Matrix' }),
+            count: governanceOverview?.assistants.length,
+          },
+        ]
+      : []),
+  ];
 
   const mainContent = isImportHistoryView ? (
     importHistoryContent
@@ -992,7 +1693,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
         actions={
           <>
             {/* Mobile: the actions row is too crowded — drop the search box entirely. */}
-            {!isMobile && searchBox('input-search-my-skills')}
+            {!isMobile && activeTab !== 'matrix' && searchBox('input-search-my-skills')}
             <Button
               type='text'
               size='small'
@@ -1014,25 +1715,83 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
             />
           </>
         }
-        tabs={[
-          {
-            key: 'custom',
-            label: t('settings.skillsHub.tabCustom', { defaultValue: 'Custom' }),
-            count: mySkills.length,
-          },
-          {
-            key: 'official',
-            label: t('settings.skillsHub.tabOfficial', { defaultValue: 'Official' }),
-            count: officialSkills.length + extensionSkills.length + builtinAutoSkills.length,
-          },
-        ]}
+        tabs={headerTabs}
         activeTab={activeTab}
         onTabChange={(key) => {
-          setActiveTab(key as 'custom' | 'official');
+          setActiveTab(key as SkillsTab);
           exitBatchMode();
         }}
       />
-      {activeTab === 'custom' ? customPane : officialPane}
+
+      {governanceStatusBar}
+
+      {activeTab === 'custom' ? customPane : activeTab === 'official' ? officialPane : matrixPane}
+
+      <SkillSuggestionsDrawer
+        visible={suggestionsDrawerOpen}
+        auditSnapshot={auditSnapshot}
+        onClose={() => setSuggestionsDrawerOpen(false)}
+        onPreviewAction={previewGovernanceAction}
+        onApplyAction={applyGovernanceAction}
+      />
+
+      <SkillColdStandbyModal
+        visible={coldStandbyTarget !== null}
+        action={coldStandbyTarget?.action ?? 'archive'}
+        skillName={coldStandbyTarget?.skillName ?? null}
+        onColdStandby={handleColdStandby}
+        onClose={() => setColdStandbyTarget(null)}
+      />
+
+      <Modal
+        visible={rollbackConflictState !== null}
+        title={t('settings.skillGovernance.rollbackConflictTitle', {
+          defaultValue: 'Rollback conflict detected',
+        })}
+        onCancel={() => {
+          if (!rollingBackForce) setRollbackConflictState(null);
+        }}
+        footer={
+          <div className='flex items-center justify-end gap-8px'>
+            <Button disabled={rollingBackForce} onClick={() => setRollbackConflictState(null)}>
+              {t('common.cancel', { defaultValue: 'Cancel' })}
+            </Button>
+            <Button
+              type='primary'
+              status='warning'
+              loading={rollingBackForce}
+              data-testid='btn-force-rollback'
+              onClick={() => void handleForceRollbackConfirm()}
+            >
+              {t('settings.skillGovernance.rollbackForceConfirm', { defaultValue: 'Force overwrite & roll back' })}
+            </Button>
+          </div>
+        }
+      >
+        <div className='flex flex-col gap-8px text-12px text-t-secondary' data-testid='rollback-conflict-modal'>
+          <p className='m-0'>
+            {t('settings.skillGovernance.rollbackConflictDescription', {
+              defaultValue:
+                'One or more assistants were modified after the last governance apply. Confirm force rollback to overwrite them anyway.',
+            })}
+          </p>
+          {rollbackConflictState && rollbackConflictState.conflicts.length > 0 ? (
+            <ul className='m-0 list-disc ps-16px text-t-primary'>
+              {rollbackConflictState.conflicts.map((item, idx) => {
+                if (typeof item === 'string') {
+                  const matched = governanceOverview?.assistants.find((a) => a.assistantId === item);
+                  return <li key={`${idx}-${item}`}>{matched ? matched.name : item}</li>;
+                }
+                return (
+                  <li key={`${idx}-${item.assistantId}`}>
+                    {`${item.name || item.assistantId}${item.reason ? ` (${item.reason})` : ''}`}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
+      </Modal>
     </div>
   );
 

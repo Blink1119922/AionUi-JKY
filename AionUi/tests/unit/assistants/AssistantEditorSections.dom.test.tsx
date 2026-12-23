@@ -256,7 +256,7 @@ describe('AssistantEditorSections', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders auto defaults consistently for model, permission, skills, and MCP', () => {
+  it('renders auto defaults for model and permission as remember-last-used and auto skills/MCP as all selectable checked', () => {
     renderWithProviders(
       <AssistantEditorSections
         editor={createEditor({
@@ -267,21 +267,39 @@ describe('AssistantEditorSections', () => {
             mcps: {
               mode: 'auto',
               setMode: vi.fn(),
-              availableServers: [{ id: 'mcp-a', name: 'Server A', enabled: true } as any],
+              availableServers: [
+                { id: 'mcp-a', name: 'Server A', enabled: true } as any,
+                { id: 'mcp-disabled', name: 'Disabled Server', enabled: false } as any,
+              ],
               selectedIds: [],
               setSelectedIds: vi.fn(),
             },
           },
           skills: {
             availableSkills: [
-              { name: 'browse', description: 'Browse the web', location: '', is_custom: false, source: 'builtin' },
+              {
+                name: 'browse',
+                description: 'Browse the web',
+                location: '',
+                is_auto_inject: false,
+                is_custom: false,
+                source: 'builtin',
+              },
+              {
+                name: 'my-skill',
+                description: 'Custom skill',
+                location: '',
+                is_auto_inject: false,
+                is_custom: true,
+                source: 'custom',
+              },
             ],
             selectedSkills: [],
             setSelectedSkills: vi.fn(),
             pendingSkills: [],
             setDeletePendingSkillName: vi.fn(),
             setDeleteCustomSkillName: vi.fn(),
-            builtinAutoSkills: [],
+            builtinAutoSkills: [{ name: 'auto-builtin', description: 'Auto skill' }],
             disabledBuiltinSkills: [],
             setDisabledBuiltinSkills: vi.fn(),
           },
@@ -294,8 +312,8 @@ describe('AssistantEditorSections', () => {
     expect(screen.getByTestId('select-assistant-default-permission')).toHaveTextContent(
       'Remember last used automatically'
     );
-    expect(screen.getByTestId('select-assistant-default-skills')).toHaveTextContent('Remember last used automatically');
-    expect(screen.getByTestId('select-assistant-default-mcp')).toHaveTextContent('Remember last used automatically');
+    expect(screen.getByTestId('select-assistant-default-skills')).toHaveTextContent('Selected 3 items');
+    expect(screen.getByTestId('select-assistant-default-mcp')).toHaveTextContent('Selected 1 items');
     expect(screen.getByTestId('select-assistant-default-skills').className).toMatch(/summarySelect/);
     expect(screen.getByTestId('select-assistant-default-mcp').className).toMatch(/summarySelect/);
   });
@@ -418,7 +436,7 @@ describe('AssistantEditorSections', () => {
     });
   });
 
-  it('keeps builtin and disabled MCP servers in the default MCP summary', () => {
+  it('keeps builtin and disabled MCP servers in the default MCP fixed selection', () => {
     renderWithProviders(
       <AssistantEditorSections
         editor={createEditor({
@@ -451,8 +469,12 @@ describe('AssistantEditorSections', () => {
       />
     );
 
-    const defaultsCard = screen.getByTestId('assistant-card-defaults');
-    expect(within(defaultsCard).getByText('User MCP、Disabled MCP、Builtin MCP')).toBeInTheDocument();
+    const mcpSelect = screen.getByTestId('select-assistant-default-mcp');
+    expect(mcpSelect).toHaveTextContent('Selected 3 items');
+    fireEvent.click(mcpSelect);
+    expect(screen.getByText('User MCP')).toBeInTheDocument();
+    expect(screen.getByText('Disabled MCP')).toBeInTheDocument();
+    expect(screen.getByText('Builtin MCP')).toBeInTheDocument();
   });
 
   it('uses provider-backed models for aionrs even when detected agent metadata exposes model options', () => {
@@ -785,7 +807,7 @@ describe('AssistantEditorSections', () => {
     });
   });
 
-  it('keeps builtin default model and permission editable while showing prompts as read-only content', () => {
+  it('keeps builtin default model, permission, skills, and MCP editable while showing identity, prompts, and rules as read-only', () => {
     const { container } = renderWithProviders(
       <AssistantEditorSections
         editor={createEditor({
@@ -814,7 +836,14 @@ describe('AssistantEditorSections', () => {
           rules: { content: 'builtin rules', setContent: vi.fn(), viewMode: 'preview', setViewMode: vi.fn() },
           skills: {
             availableSkills: [
-              { name: 'browse', description: 'Browse the web', location: '', is_custom: false, source: 'builtin' },
+              {
+                name: 'browse',
+                description: 'Browse the web',
+                location: '',
+                is_auto_inject: false,
+                is_custom: false,
+                source: 'builtin',
+              },
             ],
             selectedSkills: ['browse'],
             setSelectedSkills: vi.fn(),
@@ -849,12 +878,21 @@ describe('AssistantEditorSections', () => {
 
     const modelSelect = container.querySelector('[data-testid="select-assistant-default-model"]');
     const permissionSelect = container.querySelector('[data-testid="select-assistant-default-permission"]');
+    const skillsSelect = screen.getByTestId('select-assistant-default-skills');
+    const mcpSelect = screen.getByTestId('select-assistant-default-mcp');
     expect(modelSelect?.className).not.toContain('arco-select-disabled');
     expect(permissionSelect?.className).not.toContain('arco-select-disabled');
-    expect(screen.queryByTestId('select-assistant-default-skills')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('select-assistant-default-mcp')).not.toBeInTheDocument();
-    expect(screen.getByText('browse')).toBeInTheDocument();
-    expect(screen.getByText('Server A')).toBeInTheDocument();
+    expect(skillsSelect.className).not.toContain('arco-select-disabled');
+    expect(mcpSelect.className).not.toContain('arco-select-disabled');
+    expect(skillsSelect).toHaveTextContent('Selected 1 items');
+    expect(mcpSelect).toHaveTextContent('Selected 1 items');
+    expect(screen.getByTestId('btn-assistant-skills-select-all')).toBeInTheDocument();
+    expect(screen.getByTestId('btn-assistant-skills-select-all-exclude-builtin')).toBeInTheDocument();
+    expect(screen.getByTestId('btn-assistant-mcp-select-all')).toBeInTheDocument();
+
+    expect(screen.getByTestId('input-assistant-name')).toBeDisabled();
+    expect(screen.getByTestId('input-assistant-desc')).toBeDisabled();
+    expect(within(screen.getByTestId('assistant-card-rules')).queryByRole('button', { name: 'Edit' })).toBeNull();
 
     const promptCard = screen.getByTestId('assistant-card-prompts');
     const promptScope = within(promptCard);
@@ -980,7 +1018,7 @@ describe('AssistantEditorSections', () => {
     expect(screen.getByTestId('btn-open-mcp-settings')).toBeInTheDocument();
   });
 
-  it('switches default skills from auto to fixed when selecting a concrete skill', async () => {
+  it('switches default skills from auto to fixed when toggling a concrete skill out of default all-selected state', async () => {
     const setDefaultSkillsMode = vi.fn();
     const setSelectedSkills = vi.fn();
 
@@ -992,7 +1030,22 @@ describe('AssistantEditorSections', () => {
           },
           skills: {
             availableSkills: [
-              { name: 'browse', description: 'Browse the web', location: '', is_custom: false, source: 'builtin' },
+              {
+                name: 'browse',
+                description: 'Browse the web',
+                location: '',
+                is_auto_inject: false,
+                is_custom: false,
+                source: 'builtin',
+              },
+              {
+                name: 'write',
+                description: 'Write docs',
+                location: '',
+                is_auto_inject: false,
+                is_custom: true,
+                source: 'custom',
+              },
             ],
             selectedSkills: [],
             setSelectedSkills,
@@ -1012,8 +1065,143 @@ describe('AssistantEditorSections', () => {
     fireEvent.click(await screen.findByText('browse'));
 
     expect(setDefaultSkillsMode).toHaveBeenCalledWith('fixed');
-    expect(setSelectedSkills).toHaveBeenCalledWith(['browse']);
+    expect(setSelectedSkills).toHaveBeenCalledWith(['write']);
   });
+
+  it.each(['builtin', 'user', 'generated'] as const)(
+    'supports independent Select All, Select All excluding built-in skills, and MCP Select All for %s assistants',
+    (assistantSource) => {
+      const setDefaultSkillsMode = vi.fn();
+      const setSelectedSkills = vi.fn();
+      const setDisabledBuiltinSkills = vi.fn();
+      const setDefaultMcpMode = vi.fn();
+      const setSelectedMcpIds = vi.fn();
+
+      renderWithProviders(
+        <AssistantEditorSections
+          editor={createEditor({
+            isCreating: false,
+            defaults: {
+              skills: { mode: 'auto', setMode: setDefaultSkillsMode },
+              mcps: {
+                mode: 'auto',
+                setMode: setDefaultMcpMode,
+                availableServers: [
+                  { id: 'mcp-1', name: 'Server One', enabled: true } as any,
+                  { id: 'mcp-2', name: 'Server Two', enabled: true } as any,
+                  { id: 'mcp-off', name: 'Disabled Server', enabled: false } as any,
+                  { id: 'aionui-team', name: 'aionui-team', enabled: true } as any,
+                ],
+                selectedIds: [],
+                setSelectedIds: setSelectedMcpIds,
+              },
+            },
+            skills: {
+              availableSkills: [
+                {
+                  name: 'builtin-auto',
+                  description: 'Auto builtin',
+                  location: '',
+                  is_auto_inject: true,
+                  is_custom: false,
+                  source: 'builtin',
+                },
+                {
+                  name: 'builtin-opt',
+                  description: 'Optional builtin',
+                  location: '',
+                  is_auto_inject: false,
+                  is_custom: false,
+                  source: 'builtin',
+                },
+                {
+                  name: 'custom-skill',
+                  description: 'Custom skill',
+                  location: '',
+                  is_auto_inject: false,
+                  is_custom: true,
+                  source: 'custom',
+                },
+                {
+                  name: 'cron-skill',
+                  description: 'Cron skill',
+                  location: '',
+                  is_auto_inject: false,
+                  is_custom: false,
+                  source: 'cron',
+                },
+                {
+                  name: 'ext-skill',
+                  description: 'Extension skill',
+                  location: '',
+                  is_auto_inject: false,
+                  is_custom: false,
+                  source: 'extension',
+                },
+              ],
+              selectedSkills: [],
+              setSelectedSkills,
+              pendingSkills: [{ name: 'pending-custom', description: 'Pending skill' }],
+              setDeletePendingSkillName: vi.fn(),
+              setDeleteCustomSkillName: vi.fn(),
+              builtinAutoSkills: [{ name: 'builtin-auto', description: 'Auto builtin' }],
+              disabledBuiltinSkills: [],
+              setDisabledBuiltinSkills,
+            },
+          })}
+          activeAssistant={{
+            id: `${assistantSource}-assistant`,
+            name: 'Assistant',
+            sort_order: 1,
+            source: assistantSource,
+            enabled: true,
+            agent_id: 'agent-claude',
+            agent: { type: 'acp', source: 'builtin', acp_backend: 'claude' },
+          }}
+        />
+      );
+
+      // In auto mode, all 6 skills and 2 enabled non-team MCPs are shown as selected
+      expect(screen.getByTestId('select-assistant-default-skills')).toHaveTextContent('Selected 6 items');
+      expect(screen.getByTestId('select-assistant-default-mcp')).toHaveTextContent('Selected 2 items');
+
+      // 1. Skills "Select all, excluding built-in skills" excludes both optional builtin and auto-injected builtin skills without touching MCP
+      fireEvent.click(screen.getByTestId('btn-assistant-skills-select-all-exclude-builtin'));
+      expect(setDefaultSkillsMode).toHaveBeenCalledWith('fixed');
+      expect(setSelectedSkills).toHaveBeenCalledWith(['pending-custom', 'custom-skill', 'cron-skill', 'ext-skill']);
+      expect(setDisabledBuiltinSkills).toHaveBeenCalledWith(['builtin-auto']);
+      expect(setDefaultMcpMode).not.toHaveBeenCalled();
+      expect(setSelectedMcpIds).not.toHaveBeenCalled();
+
+      // 2. Skills "Select all" selects all optional skills (including optional builtin) and clears disabledBuiltinSkills without touching MCP
+      setDefaultSkillsMode.mockClear();
+      setSelectedSkills.mockClear();
+      setDisabledBuiltinSkills.mockClear();
+      fireEvent.click(screen.getByTestId('btn-assistant-skills-select-all'));
+      expect(setDefaultSkillsMode).toHaveBeenCalledWith('fixed');
+      expect(setSelectedSkills).toHaveBeenCalledWith([
+        'pending-custom',
+        'builtin-opt',
+        'custom-skill',
+        'cron-skill',
+        'ext-skill',
+      ]);
+      expect(setDisabledBuiltinSkills).toHaveBeenCalledWith([]);
+      expect(setDefaultMcpMode).not.toHaveBeenCalled();
+      expect(setSelectedMcpIds).not.toHaveBeenCalled();
+
+      // 3. MCP "Select all" selects only enabled non-team MCPs without touching Skills
+      setDefaultSkillsMode.mockClear();
+      setSelectedSkills.mockClear();
+      setDisabledBuiltinSkills.mockClear();
+      fireEvent.click(screen.getByTestId('btn-assistant-mcp-select-all'));
+      expect(setDefaultMcpMode).toHaveBeenCalledWith('fixed');
+      expect(setSelectedMcpIds).toHaveBeenCalledWith(['mcp-1', 'mcp-2']);
+      expect(setDefaultSkillsMode).not.toHaveBeenCalled();
+      expect(setSelectedSkills).not.toHaveBeenCalled();
+      expect(setDisabledBuiltinSkills).not.toHaveBeenCalled();
+    }
+  );
 
   it('uses stronger contrast classes for applies-immediately badges', () => {
     renderWithProviders(<AssistantEditorSections editor={createEditor()} activeAssistant={null} />);

@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aionui_api_types::{ConversationRuntimeSummary, TeamRunTargetRole};
-use aionui_common::ResolvedBackendCapabilities;
+use aionui_common::{DeliveryAttemptBudget, DeliveryAttemptOutcome, ResolvedBackendCapabilities};
 use async_trait::async_trait;
 
 use crate::error::TeamError;
@@ -136,6 +136,18 @@ impl NativeSlashCommandPort for NoopNativeSlashCommandPort {
 
 #[async_trait]
 pub trait TeamAssistantCatalogPort: Send + Sync {
+    async fn assistant_default_model(&self, _user: &str, _id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
+
+    async fn driver_profiles(
+        &self,
+        _user_id: &str,
+        _assistant_id: &str,
+    ) -> Result<Option<aionui_api_types::AssistantDriverProfiles>, TeamError> {
+        Ok(None)
+    }
+
     async fn list_team_selectable_assistants(&self, user_id: &str)
     -> Result<Vec<TeamAssistantCatalogEntry>, TeamError>;
 
@@ -181,6 +193,7 @@ pub struct AgentTurnRequest {
     pub files: Vec<String>,
     pub source: AgentTurnSource,
     pub on_started: Option<AgentTurnStartedCallback>,
+    pub delivery_budget: DeliveryAttemptBudget,
 }
 
 impl fmt::Debug for AgentTurnRequest {
@@ -230,6 +243,8 @@ pub struct AgentTurnOutcome {
     pub turn_id: String,
     pub status: AgentTurnStatus,
     pub runtime: Option<ConversationRuntimeSummary>,
+    pub delivery_attempts: DeliveryAttemptOutcome,
+    pub compaction_delta: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -243,6 +258,8 @@ pub enum AgentTurnExecutionError {
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
     async fn run_agent_turn(&self, request: AgentTurnRequest) -> Result<AgentTurnOutcome, AgentTurnExecutionError>;
+
+    fn acknowledge_delivery(&self, _conversation_id: &str, _keys: &[String]) {}
 }
 
 #[async_trait]

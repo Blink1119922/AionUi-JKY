@@ -301,6 +301,14 @@ impl CountingTerminateIo {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stalled() -> Self {
+        Self {
+            inner: FakeAgentIo::never_exits(Vec::new()).with_gated_tail(Vec::new()),
+            ..Self::new()
+        }
+    }
+
     /// A handle to the shared terminate-call counter. Clone it BEFORE the io is
     /// moved into a backend/suspend controller to assert the count afterwards.
     pub fn terminate_counter(&self) -> Arc<AtomicUsize> {
@@ -340,7 +348,7 @@ impl AgentIo for CountingTerminateIo {
 #[derive(Default)]
 pub struct FakeSpawner {
     calls: AtomicUsize,
-    last_command: Mutex<Option<CommandSpec>>,
+    commands: Mutex<Vec<CommandSpec>>,
 }
 
 impl FakeSpawner {
@@ -353,7 +361,11 @@ impl FakeSpawner {
     }
 
     pub async fn last_command(&self) -> Option<CommandSpec> {
-        self.last_command.lock().await.clone()
+        self.commands.lock().await.last().cloned()
+    }
+
+    pub async fn commands(&self) -> Vec<CommandSpec> {
+        self.commands.lock().await.clone()
     }
 }
 
@@ -366,7 +378,7 @@ impl Spawner for FakeSpawner {
         _opaque_owner_tag: &str,
     ) -> Result<Arc<ManagedProcess>, ProcessError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        *self.last_command.lock().await = Some(spec);
+        self.commands.lock().await.push(spec);
         // Cannot synthesize an Arc<ManagedProcess> without a real process.
         Err(ProcessError::internal(
             "FakeSpawner: records the call, does not spawn a real process",

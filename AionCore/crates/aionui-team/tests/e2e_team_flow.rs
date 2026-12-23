@@ -89,10 +89,12 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -154,10 +156,12 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -214,6 +218,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
             status: if attempt == 1 {
@@ -222,6 +227,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
                 AgentTurnStatus::Completed
             },
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -232,6 +238,7 @@ struct BlockingStartTurnPort {
 }
 
 struct HoldFirstRunningTurnPort {
+    hold_slot: Option<&'static str>,
     requests: Arc<Mutex<Vec<AgentTurnRequest>>>,
     first_started_tx: Mutex<Option<oneshot::Sender<()>>>,
     first_release_rx: Mutex<Option<oneshot::Receiver<()>>>,
@@ -241,6 +248,7 @@ impl HoldFirstRunningTurnPort {
     fn new(first_started_tx: oneshot::Sender<()>, first_release_rx: oneshot::Receiver<()>) -> Self {
         Self {
             requests: Arc::new(Mutex::new(Vec::new())),
+            hold_slot: None,
             first_started_tx: Mutex::new(Some(first_started_tx)),
             first_release_rx: Mutex::new(Some(first_release_rx)),
         }
@@ -270,7 +278,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             })
             .await;
         }
-        if turn_index == 1 {
+        if self.hold_slot.is_none_or(|slot| slot == request.slot_id) {
             if let Some(tx) = self.first_started_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -280,10 +288,12 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             }
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -318,10 +328,12 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-late-start".into(),
             status: AgentTurnStatus::Completed,
             runtime: None,
+            compaction_delta: 0,
         })
     }
 }
@@ -449,9 +461,7 @@ impl RecordingAgent {
     /// Fire a Finish event on the agent's stream (simulates agent completing a turn).
     #[allow(dead_code)]
     fn fire_finish(&self) {
-        let _ = self
-            .event_tx
-            .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }));
+        let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
     }
 }
 
@@ -581,9 +591,26 @@ fn session_port(session: &TeamSession) -> u16 {
     session.mcp_stdio_config("lead-1").port
 }
 
-/// Get the MCP server auth token from a TeamSession using the public mcp_stdio_config API.
-fn session_token(session: &TeamSession) -> String {
-    session.mcp_stdio_config("lead-1").token
+/// Issue a live per-seat runtime MCP config for `(slot_id, conversation_id)`.
+fn runtime_mcp_stdio_config(
+    session: &TeamSession,
+    slot_id: &str,
+    conversation_id: &str,
+) -> aionui_api_types::TeamMcpStdioConfig {
+    let identity = session
+        .seats()
+        .rotate(slot_id, conversation_id, true)
+        .expect("active session must issue seat credential");
+    let persisted = session.mcp_stdio_config(slot_id);
+    session
+        .seats()
+        .runtime_mcp_config(&identity, &persisted, false)
+        .expect("seat must resolve runtime MCP config")
+}
+
+/// Issue and return a per-seat MCP auth token for `(slot_id, conversation_id)`.
+fn seat_token(session: &TeamSession, slot_id: &str, conversation_id: &str) -> String {
+    runtime_mcp_stdio_config(session, slot_id, conversation_id).token
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +689,7 @@ fn two_agents() -> Vec<TeamAgent> {
             slot_id: "lead-1".into(),
             name: "Leader".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "conv-lead".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -669,11 +697,14 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         },
         TeamAgent {
             slot_id: "worker-1".into(),
             name: "Worker".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "conv-worker".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -681,6 +712,8 @@ fn two_agents() -> Vec<TeamAgent> {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         },
     ]
 }
@@ -926,7 +959,7 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     let port = session_port(&session);
     assert!(port > 0, "MCP server must bind a non-zero port");
 
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
     let mut stream = mcp_connect(port, &token, "lead-1").await;
 
     let req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
@@ -934,7 +967,7 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     let resp = tcp_recv(&mut stream).await;
 
     let tools = resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 13, "expected exactly 13 MCP tools, got {}", tools.len());
+    assert_eq!(tools.len(), 14, "expected exactly 14 MCP tools, got {}", tools.len());
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"team_read_messages"), "missing team_read_messages");
@@ -950,10 +983,7 @@ async fn s1a_mcp_server_starts_and_tools_available() {
     session.stop();
 }
 
-/// Scenario 1b: mcp_stdio_config is generated correctly for each agent slot.
-///
-/// Verifies that the stdio config written to conversation.extra contains
-/// the correct port, token, and slot_id values.
+/// Scenario 1b: mcp_stdio_config omits plaintext tokens while runtime seat configs issue per-slot tokens.
 #[tokio::test]
 async fn s1b_mcp_stdio_config_per_agent() {
     let (session, _tm, _repo, _sent) = setup_session().await;
@@ -962,14 +992,23 @@ async fn s1b_mcp_stdio_config_per_agent() {
     assert_eq!(cfg_lead.team_id, "e2e-team");
     assert_eq!(cfg_lead.slot_id, "lead-1");
     assert_eq!(cfg_lead.port, session_port(&session));
-    assert!(!cfg_lead.token.is_empty());
+    assert!(cfg_lead.token.is_empty(), "persisted stdio config must omit token");
 
     let cfg_worker = session.mcp_stdio_config("worker-1");
     assert_eq!(cfg_worker.team_id, "e2e-team");
     assert_eq!(cfg_worker.slot_id, "worker-1");
     assert_eq!(cfg_worker.port, cfg_lead.port, "same server port");
-    assert_eq!(cfg_worker.token, cfg_lead.token, "same auth token for same session");
+    assert!(cfg_worker.token.is_empty(), "persisted stdio config must omit token");
     assert_ne!(cfg_worker.slot_id, cfg_lead.slot_id);
+
+    let runtime_lead = runtime_mcp_stdio_config(&session, "lead-1", "conv-lead");
+    let runtime_worker = runtime_mcp_stdio_config(&session, "worker-1", "conv-worker");
+    assert!(!runtime_lead.token.is_empty());
+    assert!(!runtime_worker.token.is_empty());
+    assert_ne!(
+        runtime_worker.token, runtime_lead.token,
+        "distinct per-seat auth tokens"
+    );
 
     session.stop();
 }
@@ -983,7 +1022,7 @@ async fn s1b_mcp_stdio_config_per_agent() {
 async fn s2a_mcp_team_send_message_rejects_without_live_service() {
     let (session, _tm, repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
 
     let mut stream = mcp_connect(port, &token, "lead-1").await;
     let resp = mcp_call_tool(
@@ -1014,7 +1053,7 @@ async fn s2a_mcp_team_send_message_rejects_without_live_service() {
 async fn s2b_mcp_broadcast_rejects_without_live_service() {
     let (session, _tm, repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
 
     let mut stream = mcp_connect(port, &token, "lead-1").await;
     let resp = mcp_call_tool(
@@ -1042,7 +1081,7 @@ async fn s2b_mcp_broadcast_rejects_without_live_service() {
 async fn s2c_rejected_send_message_does_not_reach_repo() {
     let (session, _tm, repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
 
     // Verify repo is initially empty
     {
@@ -1234,6 +1273,7 @@ async fn s4_dynamic_agent_added_then_finish_propagates() {
         slot_id: "helper-1".into(),
         name: "Helper".into(),
         role: TeammateRole::Teammate,
+        deputy: false,
         conversation_id: "conv-helper".into(),
         backend: "acp".into(),
         model: "claude".into(),
@@ -1241,6 +1281,8 @@ async fn s4_dynamic_agent_added_then_finish_propagates() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        driver_override: None,
+        context_governance: Default::default(),
     };
 
     // Insert a recording agent for the new conversation
@@ -1446,7 +1488,7 @@ async fn s5b_dedup_window_blocks_rapid_duplicate_finish() {
 async fn s6_mcp_task_create_and_list() {
     let (session, _tm, repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
 
     let mut stream = mcp_connect(port, &token, "lead-1").await;
 
@@ -1491,7 +1533,7 @@ async fn s6_mcp_task_create_and_list() {
 async fn s7_team_members_reflects_dynamic_roster() {
     let (session, _tm, _repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "lead-1", "conv-lead");
 
     let mut stream = mcp_connect(port, &token, "lead-1").await;
 
@@ -1506,6 +1548,7 @@ async fn s7_team_members_reflects_dynamic_roster() {
         slot_id: "extra-1".into(),
         name: "ExtraAgent".into(),
         role: TeammateRole::Teammate,
+        deputy: false,
         conversation_id: "conv-extra".into(),
         backend: "acp".into(),
         model: "claude".into(),
@@ -1513,6 +1556,8 @@ async fn s7_team_members_reflects_dynamic_roster() {
         status: None,
         conversation_type: None,
         cli_path: None,
+        driver_override: None,
+        context_governance: Default::default(),
     };
     session.add_agent(&new_agent).await;
 
@@ -1538,6 +1583,7 @@ async fn s7_team_members_reflects_dynamic_roster() {
 async fn s8a_wrong_auth_token_rejected() {
     let (session, _tm, _repo, _sent) = setup_session().await;
     let port = session_port(&session);
+    let _ = seat_token(&session, "lead-1", "conv-lead");
 
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
@@ -1572,7 +1618,7 @@ async fn s8a_wrong_auth_token_rejected() {
 async fn s8b_worker_cannot_call_spawn_agent() {
     let (session, _tm, _repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "worker-1", "conv-worker");
 
     let mut stream = mcp_connect(port, &token, "worker-1").await;
     let resp = mcp_call_tool(
@@ -1678,6 +1724,35 @@ async fn s9_session_send_message_wakes_lead() {
     assert_eq!(request.user_id, "user-e2e");
     assert!(request.content.contains("user input to team"));
 
+    session.stop();
+}
+
+#[tokio::test]
+async fn silent_worker_keeps_run_until_lead_finishes() {
+    let broadcaster = Arc::new(RecordingBroadcaster::new());
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut port = HoldFirstRunningTurnPort::new(started_tx, release_rx);
+    port.hold_slot = Some("lead-1");
+    let requests = port.requests();
+    let session =
+        setup_session_with_runtime_ports(Arc::new(port), Arc::new(NoopCancellationPort), broadcaster.clone()).await;
+    let ack = session.send_message_to_agent("worker-1", "work", None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[1].slot_id, "lead-1");
+        assert_eq!(requests[1].team_run_id.as_ref(), Some(&ack.run.team_run_id));
+    }
+    assert!(broadcaster.events_named("team.runCompleted").is_empty());
+    release_tx.send(()).unwrap();
+    wait_for_event(&broadcaster, "team.runCompleted").await;
+    assert_eq!(broadcaster.events_named("team.runAccepted").len(), 1);
+    assert_eq!(broadcaster.events_named("team.runCompleted").len(), 1);
+    assert!(session.team_run_manager().current_active_run_id().is_none());
     session.stop();
 }
 
@@ -1973,7 +2048,7 @@ async fn s10_error_finish_sets_agent_status_to_error() {
 async fn s11_shutdown_approved_interception() {
     let (session, _tm, repo, _sent) = setup_session().await;
     let port = session_port(&session);
-    let token = session_token(&session);
+    let token = seat_token(&session, "worker-1", "conv-worker");
 
     let mut stream = mcp_connect(port, &token, "worker-1").await;
     let resp = mcp_call_tool(

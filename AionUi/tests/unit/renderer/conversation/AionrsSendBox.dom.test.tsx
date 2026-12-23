@@ -22,10 +22,16 @@ const {
   draftMutateMock,
   draftContentRef,
   runtimeViewIsProcessingRef,
+  aionrsTokenUsageRef,
+  aionrsContextLimitRef,
 } = vi.hoisted(() => ({
   ensureConversationRuntimeMock: vi.fn().mockResolvedValue({ recovered: false, config_options: [], runtime: null }),
   sendMessageInvokeMock: vi.fn().mockResolvedValue(undefined),
-  translateMock: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key,
+  translateMock: (key: string, options?: { defaultValue?: string } | string, interp?: Record<string, unknown>) => {
+    const text = typeof options === 'string' ? options : (options?.defaultValue ?? key);
+    if (!interp) return text;
+    return Object.entries(interp).reduce((acc, [name, value]) => acc.replaceAll(`{{${name}}}`, String(value)), text);
+  },
   useTeamPermissionMock: vi.fn(),
   setSendBoxHandlerMock: vi.fn(),
   markSendFailedMock: vi.fn(),
@@ -37,6 +43,8 @@ const {
   draftMutateMock: vi.fn(),
   draftContentRef: { current: '' },
   runtimeViewIsProcessingRef: { current: false },
+  aionrsTokenUsageRef: { current: null as { total_tokens: number; source?: string; estimated?: boolean } | null },
+  aionrsContextLimitRef: { current: 0 },
 }));
 
 vi.mock('@/common', () => ({
@@ -261,6 +269,12 @@ vi.mock('@arco-design/web-react', () => ({
     error: vi.fn(),
     success: vi.fn(),
   },
+  Popover: ({ children, content }: { children?: React.ReactNode; content?: React.ReactNode }) => (
+    <>
+      {children}
+      <div data-testid='aionrs-usage-popover'>{content}</div>
+    </>
+  ),
   Tag: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
   Button: ({
     children,
@@ -278,16 +292,19 @@ vi.mock('@arco-design/web-react', () => ({
 }));
 vi.mock('@icon-park/react', () => ({
   Brain: () => null,
+  Lightning: () => null,
   MagicHat: () => null,
   Shield: () => null,
 }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: translateMock }),
+  useTranslation: () => ({ t: translateMock, i18n: { language: 'en-US' } }),
 }));
 vi.mock('@/renderer/pages/conversation/platforms/aionrs/useAionrsMessage', () => ({
   useAionrsMessage: () => ({
     thought: { subject: '', description: '' },
     running: false,
+    tokenUsage: aionrsTokenUsageRef.current,
+    context_limit: aionrsContextLimitRef.current,
     setActiveMsgId: vi.fn(),
     setWaitingResponse: vi.fn(),
     resetState: vi.fn(),
@@ -309,6 +326,8 @@ describe('AionrsSendBox', () => {
     useTeamPermissionMock.mockReturnValue(null);
     draftContentRef.current = '';
     runtimeViewIsProcessingRef.current = false;
+    aionrsTokenUsageRef.current = null;
+    aionrsContextLimitRef.current = 0;
   });
 
   it('does not warm up team session when draft content changes', async () => {
@@ -549,5 +568,63 @@ describe('AionrsSendBox', () => {
       expect(props.onAddToDraft).toBeDefined();
       expect(props.addToDraftDisabled).toBe(true);
     });
+  });
+
+  it('mounts ContextUsageIndicator in sendButtonPrefix when AionRS usage is available', async () => {
+    aionrsTokenUsageRef.current = { total_tokens: 40_000, source: 'local_projected', estimated: true };
+    aionrsContextLimitRef.current = 200_000;
+
+    const { container, getByTestId } = render(
+      <AionrsSendBox conversation_id='conv-aionrs-ring' modelSelection={modelSelection} />
+    );
+    await waitFor(() => expect(ensureConversationRuntimeMock).toHaveBeenCalledWith('conv-aionrs-ring'));
+
+    expect(container.querySelector('.context-usage-indicator')).not.toBeNull();
+    const popover = getByTestId('aionrs-usage-popover').textContent ?? '';
+    expect(popover).toContain('20.0% · 40.0K / 200K');
+    expect(popover).toContain('Estimated from local context tracking');
+  });
+
+  it('forwards team contextUsageMode and compactionCount to ContextUsageIndicator without red danger state', async () => {
+    aionrsTokenUsageRef.current = { total_tokens: 192_000, source: 'provider_exact', estimated: false };
+    aionrsContextLimitRef.current = 200_000;
+
+    const { container, rerender, getByTestId } = render(
+      <AionrsSendBox conversation_id='conv-aionrs-team-ring' modelSelection={modelSelection} />
+    );
+    await waitFor(() => expect(ensureConversationRuntimeMock).toHaveBeenCalledWith('conv-aionrs-team-ring'));
+
+    // Single chat default still uses danger red at 96%
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--danger-6))'
+    );
+
+    // Team mode with 1 compaction stays primary
+    rerender(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-team-ring'
+        modelSelection={modelSelection}
+        contextUsageMode='team'
+        compactionCount={1}
+      />
+    );
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--primary-6))'
+    );
+    expect(getByTestId('aionrs-usage-popover').textContent).toContain('Auto-compacted: 1 time(s)');
+
+    // Team mode with >= 2 compactions turns gentle amber and shows wrap-up guidance
+    rerender(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-team-ring'
+        modelSelection={modelSelection}
+        contextUsageMode='team'
+        compactionCount={2}
+      />
+    );
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--warning-6))'
+    );
+    expect(getByTestId('aionrs-usage-popover').textContent).toContain('Auto-compacted: 2 time(s)');
   });
 });

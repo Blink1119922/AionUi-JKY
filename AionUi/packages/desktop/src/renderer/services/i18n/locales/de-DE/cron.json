@@ -163,5 +163,33 @@
     "conversationNotFound": "Gespräch nicht gefunden",
     "scheduledTimePassed": "Geplante Zeit ist abgelaufen",
     "conversationBusy": "Gespräch nach {{count}} Versuchen noch beschäftigt"
+  },
+  "delivery": {
+    "title": "WeChat-Versand",
+    "notSentYet": "Noch nicht gesendet",
+    "redelivered": "Wiederholungsversuch",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "Code {{code}}",
+    "partialWithParts": "Teilweise gesendet ({{count}} Teil(e) akzeptiert)",
+    "partsCount": "{{count}} Teile",
+    "waitingRetryUntil": "Erneuter Versuch ausstehend (bei nächster WeChat-Nachricht), bis {{time}}",
+    "status": {
+      "sending": "Wird gesendet",
+      "accepted": "Von WeChat akzeptiert (Empfang auf dem Telefon prüfen)",
+      "failed": "Senden fehlgeschlagen",
+      "unknown": "Ergebnis unbekannt"
+    },
+    "reason": {
+      "rejected": "Von WeChat abgelehnt",
+      "http_error": "HTTP-Fehler",
+      "not_running": "WeChat-Kanal läuft nicht",
+      "unreachable": "WeChat-Dienst nicht erreichbar",
+      "no_context": "Kein WeChat-Gesprächskontext verfügbar",
+      "unauthorized": "Empfänger nicht autorisiert oder widerrufen",
+      "bot_changed": "WeChat-Bot-Konto wurde geändert",
+      "no_text": "Kein Nachrichtentext zum Senden",
+      "unconfirmed": "WeChat-Antwort unbestätigt",
+      "interrupted": "Senden unterbrochen"
+    }
   }
 }

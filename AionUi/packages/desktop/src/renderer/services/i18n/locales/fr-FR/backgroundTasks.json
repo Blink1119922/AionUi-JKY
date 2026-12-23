@@ -1,0 +1,181 @@
+{
+  "title": "Tâches en arrière-plan",
+  "description": "Surveillez et gérez les tâches locales de maintenance et de fond indépendamment des tâches planifiées IA.",
+  "addTask": "Ajouter une tâche",
+  "resetSeed": "Restaurer les préréglages",
+  "overallStatus": "État global",
+  "stale": "Obsolète",
+  "lastUpdated": "Mis à jour {{time}}",
+  "autoRefresh": "Actualisation auto",
+  "autoRefreshOff": "Désactivé",
+  "everyMinutes": "Toutes les {{minutes}} min",
+  "refreshing": "Actualisation...",
+  "loading": "Chargement...",
+  "lastRun": "Dernière exécution",
+  "nextRun": "Prochaine exécution",
+  "emptyTasks": "Aucune tâche en arrière-plan configurée.",
+  "emptyFiltered": "Aucune tâche ne correspond au filtre sélectionné.",
+  "readOnlyMonitor": "Surveillance uniquement (aucune action)",
+  "readOnlyOnDemand": "Surveillance à la demande uniquement",
+  "readOnlyTooltip": "Cette tâche est configurée en lecture seule pour la surveillance et le diagnostic.",
+  "filters": {
+    "all": "Toutes"
+  },
+  "levels": {
+    "red": "Critique",
+    "yellow": "Avertissement",
+    "green": "Sain",
+    "inactive": "Inactif"
+  },
+  "modes": {
+    "scheduled": "Planifiée",
+    "resident": "Résidente",
+    "onDemand": "À la demande"
+  },
+  "sider": {
+    "countRed": "{{count}} critique(s)",
+    "countYellow": "{{count}} alerte(s)",
+    "countGreen": "{{count}} saine(s)",
+    "countInactive": "{{count}} inactive(s)",
+    "allHealthy": "Toutes les tâches actives fonctionnent normalement.",
+    "allInactive": "Aucune tâche active en arrière-plan.",
+    "loadFailed": "Impossible de lire l’état des tâches en arrière-plan.",
+    "clickToView": "Cliquez pour ouvrir le moniteur de tâches."
+  },
+  "actions": {
+    "runNow": "Exécuter",
+    "pause": "Mettre en pause",
+    "resume": "Activer",
+    "edit": "Modifier",
+    "detailAndTroubleshoot": "Détails et diagnostic",
+    "actionSuccess": "{{task}} : {{action}} terminé."
+  },
+  "confirmModal": {
+    "title": "Confirmer l’action",
+    "subtitle": "Vérifiez l’impact avant d’exécuter « {{action}} » sur « {{task}} » :",
+    "confirmAction": "Confirmer {{action}}",
+    "defaultWarning": "Cette action peut affecter une tâche en cours. Continuer ?",
+    "currentState": "État actuel"
+  },
+  "deleteModal": {
+    "title": "Supprimer la tâche",
+    "content": "Supprimer « {{name}} » ({{id}}) du registre de surveillance ?",
+    "success": "« {{name}} » supprimée.",
+    "failed": "Échec de la suppression."
+  },
+  "resetSeedModal": {
+    "title": "Restaurer les préréglages",
+    "content": "Restaure les tâches par défaut manquantes tout en conservant vos tâches personnalisées.",
+    "success": "Préréglages restaurés.",
+    "failed": "Échec de la restauration."
+  },
+  "detail": {
+    "title": "Détails de la tâche",
+    "troubleshoot": "Diagnostiquer dans le chat",
+    "copyDiagnostic": "Copier le résumé",
+    "copySuccess": "Résumé de diagnostic copié.",
+    "copyFailed": "Échec de la copie.",
+    "loadFailed": "Impossible de charger les détails.",
+    "alerts": "Alertes",
+    "noAlerts": "Aucune alerte active.",
+    "probes": "Résultats des sondes",
+    "scheduledTasks": "Tâches planifiées",
+    "recentRuns": "Exécutions récentes",
+    "noRuns": "Aucune action récente enregistrée.",
+    "rawDetails": "Détails techniques",
+    "spec": "Spécification",
+    "emptySection": "Aucune donnée.",
+    "exitCode": "Dernier code",
+    "runSuccess": "Réussi",
+    "runFailed": "Échoué",
+    "runStarted": "Démarré"
+  },
+  "diagnostic": {
+    "heading": "Diagnostic de tâche en arrière-plan",
+    "taskId": "ID de tâche",
+    "level": "Niveau de santé",
+    "status": "Statut",
+    "mode": "Mode",
+    "summary": "Résumé",
+    "troubleshootIntro": "Aidez-moi à diagnostiquer cette tâche en arrière-plan à partir de cet instantané anonymisé :",
+    "troubleshootFooter": "Analysez la cause probable et proposez des étapes sûres de vérification et de résolution."
+  },
+  "editor": {
+    "createTitle": "Ajouter une tâche en arrière-plan",
+    "editTitle": "Modifier la tâche en arrière-plan",
+    "formMode": "Formulaire guidé",
+    "jsonMode": "JSON avancé",
+    "formatJson": "Formater JSON",
+    "jsonHint": "Modifiez directement le JSON BackgroundTaskSpec (requis : id, name, probes).",
+    "probeSection": "Sonde de santé principale",
+    "extraProbesNotice": "{{count}} sonde(s) supplémentaire(s) seront conservées. Passez en JSON avancé pour tout modifier.",
+    "actionsSection": "Actions de contrôle (optionnel)",
+    "createSuccess": "Tâche « {{name}} » ajoutée.",
+    "updateSuccess": "Tâche « {{name}} » mise à jour.",
+    "saveFailed": "Échec de l’enregistrement.",
+    "fields": {
+      "id": "ID de tâche",
+      "name": "Nom",
+      "description": "Description",
+      "mode": "Mode",
+      "enabled": "Activée",
+      "program": "Programme",
+      "args": "Arguments (un par ligne)",
+      "cwd": "Répertoire de travail (optionnel)",
+      "timeoutMs": "Délai max (ms)",
+      "scheduledTasks": "Chemins des tâches (un par ligne)",
+      "folder": "Dossier (optionnel)",
+      "namePrefix": "Préfixe de nom (optionnel)",
+      "cronJobId": "ID Cron (optionnel)",
+      "cronNameContains": "Nom contient",
+      "filePath": "Chemin de fichier / dossier",
+      "maxAgeMinutes": "Âge maximal (minutes)",
+      "reportSource": "Source de rapport partagée",
+      "reportSelectId": "ID de sélection"
+    },
+    "placeholders": {
+      "name": "ex. Vérification sauvegarde nocturne",
+      "description": "Décrivez brièvement ce que surveille cette tâche",
+      "confirmWarning": "Avertissement optionnel avant exécution"
+    },
+    "probeKinds": {
+      "command": "Commande personnalisée (JSON)",
+      "scheduledTask": "Tâche planifiée Windows",
+      "aionuiCron": "Tâche Cron AionUi",
+      "fileFreshness": "Fraîcheur de fichier",
+      "reportSelect": "Sélection de rapport partagé"
+    },
+    "actionKinds": {
+      "none": "Non liée",
+      "scheduledTask": "Tâche planifiée Windows",
+      "aionuiCron": "Tâche Cron AionUi",
+      "command": "Commande personnalisée"
+    },
+    "errors": {
+      "invalidJson": "Syntaxe JSON invalide.",
+      "invalidObject": "La spécification doit être un objet JSON.",
+      "missingId": "L’ID de tâche est requis.",
+      "missingName": "Le nom de tâche est requis.",
+      "missingProbes": "Au moins une sonde est requise.",
+      "missingProgram": "Le programme est requis.",
+      "missingFilePath": "Le chemin de fichier est requis.",
+      "missingReportSelect": "La source et l’ID de sélection sont requis.",
+      "missingScheduledTarget": "Indiquez un chemin, dossier ou préfixe.",
+      "missingCronTarget": "Indiquez un ID Cron ou un mot-clé.",
+      "missingActionProgram": "Un programme est requis pour une commande."
+    },
+    "commandCliHint": "Pour enregistrer une sonde ou action command personnalisée, utilisez la CLI locale :",
+    "existingCommandReadOnly": "La configuration command existante reste en lecture seule ; vous pouvez modifier les champs de base.",
+    "reloadLatest": "Recharger la dernière version"
+  },
+  "errors": {
+    "alreadyRunning": "Cette tâche est déjà en cours d’exécution.",
+    "actionNotBound": "Cette action n’est pas liée à cette tâche.",
+    "isolatedForbidden": "Le contrôle hôte est désactivé en environnement isolé.",
+    "revisionConflict": "Le registre a été modifié ailleurs. Actualisez et réessayez.",
+    "actionFailed": "Échec de l’action.",
+    "loadFailed": "Impossible de charger les tâches en arrière-plan.",
+    "refreshFailedCached": "Échec de l’actualisation ; affichage du dernier état connu.",
+    "commandRequiresLocalCli": "Les tâches command personnalisées doivent être ajoutées via la CLI locale : aioncore config background-tasks add --spec <file.json>"
+  }
+}

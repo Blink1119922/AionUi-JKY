@@ -32,12 +32,7 @@ pub struct SkillDefinition {
     pub body: Option<String>,
 }
 
-/// Lightweight skill reference for index listings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkillIndex {
-    pub name: String,
-    pub description: String,
-}
+pub use aionui_extension::skill_budget::SkillIndex;
 
 /// Manages skill discovery, indexing, and on-demand loading.
 ///

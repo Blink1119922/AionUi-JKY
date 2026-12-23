@@ -7,6 +7,17 @@ use crate::models::{
     UpsertConversationAssistantSnapshotParams,
 };
 
+#[derive(Debug)]
+pub struct TeamDriverRebind {
+    pub extra: serde_json::Value,
+    pub agent_type: String,
+    pub agent_id: String,
+    pub agent_source: String,
+    pub model: Option<String>,
+    pub rules: String,
+    pub roster_slot: serde_json::Value,
+}
+
 /// Conversation + message data access abstraction.
 ///
 /// Covers conversation CRUD, extended queries (source/chat, cron-job,
@@ -29,6 +40,27 @@ pub trait IConversationRepository: Send + Sync {
 
     /// Partially updates a conversation. Returns `DbError::NotFound` if ID is missing for the user.
     async fn update(&self, user_id: &str, id: &str, updates: &ConversationRowUpdate) -> Result<(), DbError>;
+
+    /// Persist a backfill only if the original JSON still matches. Shared
+    /// stores must override this single-writer fallback for atomicity.
+    async fn update_extra_if_unchanged(
+        &self,
+        user_id: &str,
+        id: &str,
+        _expected_extra: &str,
+        new_extra: &str,
+    ) -> Result<bool, DbError> {
+        self.update(
+            user_id,
+            id,
+            &ConversationRowUpdate {
+                extra: Some(new_extra.into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(true)
+    }
 
     /// Deletes a conversation (messages cascade via FK).
     /// Returns `DbError::NotFound` if ID is missing for the user.
@@ -108,6 +140,45 @@ pub trait IConversationRepository: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Prepare, replace and settle are separated by a durable before-image.
+    async fn prepare_team_driver_switch(&self, _user: &str, _id: &str, _request: &str) -> Result<(), DbError> {
+        Err(DbError::Init("Team driver switch unavailable".into()))
+    }
+    async fn rebind_team_driver(
+        &self,
+        _user: &str,
+        _id: &str,
+        _request: &str,
+        _binding: &TeamDriverRebind,
+    ) -> Result<crate::AcpAnchorTicket, DbError> {
+        Err(DbError::Init("Team driver switch unavailable".into()))
+    }
+    async fn interrupted_team_driver_switches(&self) -> Result<Vec<(String, String)>, DbError> {
+        Ok(Vec::new())
+    }
+    async fn finish_team_driver_switch(
+        &self,
+        _user: &str,
+        _id: &str,
+        _request: Option<&str>,
+        _rollback: bool,
+    ) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    /// Change the frozen rule and its injection together; for an in-place
+    /// refresh also mark the owning slot for delivery in this transaction.
+    async fn update_team_assistant_rules(
+        &self,
+        _user_id: &str,
+        _id: &str,
+        _content: &str,
+        _meta: &serde_json::Value,
+        _pending: Option<&serde_json::Value>,
+    ) -> Result<(), DbError> {
+        Err(DbError::Init("team rule updates unavailable".into()))
+    }
+
     /// Returns the persisted assistant snapshot for a conversation, if any.
     async fn get_assistant_snapshot(
         &self,
@@ -115,6 +186,20 @@ pub trait IConversationRepository: Send + Sync {
         _conversation_id: &str,
     ) -> Result<Option<ConversationAssistantSnapshotRow>, DbError> {
         Ok(None)
+    }
+
+    async fn get_assistant_snapshots_batch(
+        &self,
+        user_id: &str,
+        conv_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, ConversationAssistantSnapshotRow>, DbError> {
+        let mut rows = std::collections::HashMap::new();
+        for id in conv_ids {
+            if let Some(row) = self.get_assistant_snapshot(user_id, id).await? {
+                rows.insert(id.clone(), row);
+            }
+        }
+        Ok(rows)
     }
 
     /// Inserts or updates a persisted assistant snapshot for a conversation.

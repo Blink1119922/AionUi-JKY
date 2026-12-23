@@ -308,7 +308,12 @@ vi.mock('@arco-design/web-react', () => ({
     warning: messageWarningMock,
   },
   Tag: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
-  Popover: ({ children }: { children?: React.ReactNode }) => <>{children}</>,
+  Popover: ({ children, content }: { children?: React.ReactNode; content?: React.ReactNode }) => (
+    <>
+      {children}
+      <div data-testid='acp-usage-popover'>{content}</div>
+    </>
+  ),
   Button: ({
     children,
     onClick,
@@ -431,6 +436,50 @@ describe('AcpSendBox', () => {
       />
     );
     expect(container.querySelector('.context-usage-indicator')).toBeNull();
+  });
+
+  it('forwards team contextUsageMode and compactionCount so team ring never turns red', () => {
+    const highUsageState = {
+      ...makeMessageState(),
+      tokenUsage: { total_tokens: 950_000 },
+      context_limit: 1_000_000,
+    };
+
+    const { container, rerender } = render(
+      <AcpSendBox conversation_id='conv-1' backend='claude' messageState={highUsageState} />
+    );
+    // Single chat default still highlights >90% in danger red
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--danger-6))'
+    );
+
+    // Team mode with 0 compactions stays primary even at 95%
+    rerender(
+      <AcpSendBox
+        conversation_id='conv-1'
+        backend='claude'
+        messageState={highUsageState}
+        contextUsageMode='team'
+        compactionCount={0}
+      />
+    );
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--primary-6))'
+    );
+
+    // Team mode with >= 2 compactions switches to gentle amber (never red)
+    rerender(
+      <AcpSendBox
+        conversation_id='conv-1'
+        backend='claude'
+        messageState={highUsageState}
+        contextUsageMode='team'
+        compactionCount={2}
+      />
+    );
+    expect(container.querySelectorAll('.context-usage-indicator circle')[1]?.getAttribute('stroke')).toBe(
+      'rgb(var(--warning-6))'
+    );
   });
 
   it('suppresses internal error cards and loading reset for active-turn busy conflicts', async () => {

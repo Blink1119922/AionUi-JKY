@@ -127,7 +127,7 @@ fn select_summary_tasks<'a>(agent: &TeamAgent, tasks: &[&'a TeamTask]) -> Summar
             .map(|task| task.id.as_str()),
     );
 
-    if agent.role == TeammateRole::Teammate {
+    if agent.role == TeammateRole::Teammate && !agent.deputy {
         return select_teammate_summary_tasks(tasks, &own_active_ids, &blocker_ids, &blocked_by_own_ids, agent);
     }
 
@@ -336,6 +336,7 @@ mod tests {
             slot_id: slot_id.to_owned(),
             name: "Worker".to_owned(),
             role,
+            deputy: false,
             conversation_id: "conv-1".to_owned(),
             backend: "acp".to_owned(),
             model: "claude".to_owned(),
@@ -343,6 +344,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         }
     }
 

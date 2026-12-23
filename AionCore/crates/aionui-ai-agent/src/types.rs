@@ -128,7 +128,7 @@ pub struct AionrsCompatOverrides {
 }
 
 /// Fully resolved Aionrs configuration passed to the agent manager.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AionrsResolvedConfig {
     /// LLM provider name (anthropic, openai, bedrock, vertex).
     pub provider: String,
@@ -143,6 +143,9 @@ pub struct AionrsResolvedConfig {
     /// Internal response cap for specialized flows such as provider health probes.
     /// Normal AionUi conversations leave this unset.
     pub max_tokens: Option<u32>,
+    /// Optional provider/model context window override in tokens. When `None`,
+    /// `aion-agent` uses its default `CompactConfig::context_window` (`200_000`).
+    pub context_window: Option<usize>,
     /// Max agentic turns.
     pub max_turns: Option<usize>,
     /// Max repeated malformed tool-call turns before stopping.
@@ -165,6 +168,19 @@ pub struct AionrsResolvedConfig {
     pub runtime_env: Vec<(String, String)>,
     /// Prompt dump directory when development prompt dumps are enabled.
     pub prompt_dump_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AionrsResolvedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AionrsResolvedConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .field("extra_mcp_servers", &"<redacted>")
+            .field("bedrock_config", &"<redacted>")
+            .field("runtime_env", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +234,7 @@ mod tests {
                 belongs_to_team: false,
                 session_id: None,
                 session_snapshot: None,
+                anchor_ticket: None,
             })),
         };
         let mut options = BuildTaskOptions::new(context);
@@ -320,8 +337,13 @@ mod tests {
         let cfg = parsed.team_mcp_stdio_config.expect("config present");
         assert_eq!(cfg.team_id, "team-42");
         assert_eq!(cfg.port, 54321);
-        assert_eq!(cfg.token, "tok-abc");
+        assert!(
+            cfg.token.is_empty(),
+            "persisted extra JSON must never hydrate legacy shared token into runtime config"
+        );
         assert_eq!(cfg.slot_id, "slot-lead");
+        assert_eq!(cfg.binary_path, "/bin/backend");
+        assert!(serde_json::to_value(&cfg).unwrap().get("token").is_none());
     }
 
     #[test]

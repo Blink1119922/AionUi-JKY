@@ -22,6 +22,7 @@ use tokio::time::sleep_until;
 use tracing::{debug, warn};
 
 use crate::manager::acp::agent_event_tracker::AcpSessionEvent;
+use crate::session_agent::SessionAnchorGuard;
 use crate::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, PersistedSessionState};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
@@ -133,10 +134,16 @@ impl AcpSessionSyncService {
     /// the per-conversation persistence consumer. Lifetime of the
     /// spawned task is tied to the sender being dropped when the manager
     /// is destroyed.
-    pub async fn attach(&self, user_id: String, conversation_id: String, domain_rx: mpsc::Receiver<AcpSessionEvent>) {
+    pub(crate) async fn attach(
+        &self,
+        user_id: String,
+        conversation_id: String,
+        domain_rx: mpsc::Receiver<AcpSessionEvent>,
+        anchor: Arc<SessionAnchorGuard>,
+    ) {
         let repo = self.repo.clone();
         let cid = conversation_id.clone();
-        let task = tokio::spawn(domain_event_consumer(user_id, cid, domain_rx, repo));
+        let task = tokio::spawn(domain_event_consumer(user_id, cid, domain_rx, repo, anchor));
 
         let mut guard = self.active.write().await;
         if let Some(prev) = guard.insert(conversation_id, task) {
@@ -168,6 +175,7 @@ impl PendingUpdate {
             current_model_id: self.current_model_id.as_ref().map(Option::as_deref),
             config_selections_json: self.config_selections_json.as_ref().map(Option::as_deref),
             context_usage_json: self.context_usage_json.as_ref().map(Option::as_deref),
+            config_selection: None,
         }
     }
 
@@ -199,17 +207,13 @@ impl PendingUpdate {
     }
 }
 
-/// Consume domain events from the session aggregate and persist user
-/// intent changes with a debounce window.
-///
-/// `SessionAssigned` bypasses the debounce: the CLI-issued id must be
-/// written immediately so the next turn can take the resume path even
-/// if the process crashes before any other event fires.
+/// Save observed state using the ticket shared with the binding path.
 async fn domain_event_consumer(
     user_id: String,
     conversation_id: String,
     mut rx: mpsc::Receiver<AcpSessionEvent>,
     repo: Arc<dyn IAcpSessionRepository>,
+    anchor: Arc<SessionAnchorGuard>,
 ) {
     let mut pending = PendingUpdate::default();
     let mut flush_at: Option<Instant> = None;
@@ -221,7 +225,7 @@ async fn domain_event_consumer(
                     biased;
                     maybe_event = rx.recv() => maybe_event,
                     () = sleep_until(deadline.into()) => {
-                        flush(&repo, &user_id, &conversation_id, &mut pending).await;
+                        flush(&repo, &user_id, &conversation_id, &mut pending, &anchor).await;
                         flush_at = None;
                         continue;
                     }
@@ -232,31 +236,14 @@ async fn domain_event_consumer(
 
         match recv {
             Some(event) => {
-                if let AcpSessionEvent::SessionAssigned { session_id } = &event {
-                    match repo
-                        .update_session_id_for_user(&user_id, &conversation_id, session_id.as_str())
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => debug!(
-                            user_id,
-                            conversation_id, "session-sync: acp_session row missing; session_id not written"
-                        ),
-                        Err(err) => warn!(
-                            user_id,
-                            conversation_id,
-                            error = %err,
-                            "session-sync: update_session_id failed"
-                        ),
-                    }
-                    continue;
-                }
+                // The manager commits session assignment before advancing its
+                // aggregate, so a queued observation never owns an anchor write.
                 if pending.merge_from_domain_event(&event) {
                     flush_at = Some(Instant::now() + DEBOUNCE_WINDOW);
                 }
             }
             None => {
-                flush(&repo, &user_id, &conversation_id, &mut pending).await;
+                flush(&repo, &user_id, &conversation_id, &mut pending, &anchor).await;
                 debug!(user_id, conversation_id, "session-sync domain consumer exiting");
                 return;
             }
@@ -269,40 +256,30 @@ async fn flush(
     user_id: &str,
     conversation_id: &str,
     pending: &mut PendingUpdate,
+    anchor: &SessionAnchorGuard,
 ) {
     if pending.is_empty() {
         return;
     }
     let params = pending.as_save_params();
-    match repo
-        .save_runtime_state_for_user(user_id, conversation_id, &params)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            debug!(
-                user_id,
-                conversation_id, "session sync: acp_session row missing; update dropped"
-            );
-        }
-        Err(err) => {
-            warn!(
-                user_id,
-                conversation_id,
-                error = %err,
-                "session sync: save_runtime_state failed"
-            );
-        }
-    }
+    let _ = anchor
+        .save_runtime_state(repo.as_ref(), user_id, conversation_id, params)
+        .await;
     *pending = PendingUpdate::default();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared_kernel::SessionId;
     use aionui_db::{CreateAcpSessionParams, SqliteAcpSessionRepository, init_database_memory};
     use tokio::time::sleep;
+
+    fn standalone_anchor() -> Arc<SessionAnchorGuard> {
+        Arc::new(SessionAnchorGuard::new_for_conversation(
+            "conv-1",
+            crate::session_agent::SessionAnchorOrigin::LegacySnapshot,
+        ))
+    }
 
     async fn setup() -> (Arc<AcpSessionSyncService>, Arc<dyn IAcpSessionRepository>) {
         let db = init_database_memory().await.unwrap();
@@ -361,7 +338,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::ObservedModeSynced { mode: "plan".into() })
             .await
@@ -391,7 +374,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         for label in ["code", "plan", "ask"] {
             tx.send(AcpSessionEvent::ObservedModeSynced { mode: label.into() })
@@ -416,7 +405,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::SessionOpened).await.unwrap();
         sleep(Duration::from_millis(600)).await;
@@ -436,7 +431,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::ObservedModeSynced { mode: "plan".into() })
             .await
@@ -467,7 +468,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::ObservedModelSynced {
             model: "claude-opus-4".into(),
@@ -490,7 +497,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::DesiredModelChanged {
             model: "claude-opus-4".into(),
@@ -516,7 +529,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::DesiredModeChanged { mode: "plan".into() })
             .await
@@ -543,7 +562,13 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
 
         let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
+        tokio::spawn(domain_event_consumer(
+            "user-1".to_owned(),
+            cid,
+            rx,
+            repo.clone(),
+            standalone_anchor(),
+        ));
 
         tx.send(AcpSessionEvent::ObservedContextUsageChanged {
             usage_json: r#"{"used":12345,"size":200000}"#.to_owned(),
@@ -563,28 +588,94 @@ mod tests {
         assert_eq!(parsed["size"], 200000);
     }
 
-    /// SessionAssigned must write the session_id immediately, bypassing
-    /// the debounce window used for runtime-state updates.
-    #[tokio::test(flavor = "current_thread")]
-    async fn session_assigned_writes_session_id_immediately() {
+    #[tokio::test]
+    async fn delayed_sync_events_cannot_overwrite_the_active_attempts_config() {
+        use aionui_db::{
+            AcpAnchorControl, AcpAnchorTicket, AcpAnchorWrite, AcpResetConfigSeed, lock_acp_session_anchor,
+        };
         let (_svc, repo) = setup().await;
-        let (tx, rx) = mpsc::channel(64);
-
-        let cid = "conv-1".to_owned();
-        tokio::spawn(domain_event_consumer("user-1".to_owned(), cid, rx, repo.clone()));
-
-        tx.send(AcpSessionEvent::SessionAssigned {
-            session_id: SessionId::new("sess-42"),
+        let (user, cid) = ("user-1", "conv-1");
+        let mut control = AcpAnchorControl {
+            active_reset_request_id: Some("sync-fence".into()),
+            anchor_epoch: 1,
+            active_attach_attempt: 1,
+            ..Default::default()
+        };
+        let old = control.ticket(None);
+        let anchor = Arc::new(SessionAnchorGuard::new_for_conversation(
+            cid,
+            crate::session_agent::SessionAnchorOrigin::Captured {
+                ticket: old.clone(),
+                resume_session_id: None,
+                requires_first_turn: false,
+            },
+        ));
+        {
+            let _commit = lock_acp_session_anchor(cid).await;
+            assert!(
+                repo.compare_and_swap_anchor_for_user(
+                    user,
+                    cid,
+                    &AcpAnchorTicket::default(),
+                    AcpAnchorWrite::ClearForReset {
+                        control: &control,
+                        seed: &AcpResetConfigSeed::default()
+                    }
+                )
+                .await
+                .unwrap()
+            );
+            control.active_attach_attempt = 2;
+            assert!(
+                repo.compare_and_swap_anchor_for_user(user, cid, &old, AcpAnchorWrite::AdvanceAttempt(&control))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                repo.compare_and_swap_anchor_for_user(
+                    user,
+                    cid,
+                    &control.ticket(None),
+                    AcpAnchorWrite::SaveRuntime(SaveRuntimeStateParams {
+                        current_model_id: Some(Some("active-model")),
+                        ..Default::default()
+                    })
+                )
+                .await
+                .unwrap()
+            );
+        }
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(AcpSessionEvent::ObservedModelSynced {
+            model: ModelId::new("old-model"),
         })
         .await
         .unwrap();
+        drop(tx);
+        domain_event_consumer(user.into(), cid.into(), rx, repo.clone(), anchor).await;
+        let row = repo.get_for_user(user, cid).await.unwrap().unwrap();
+        assert_eq!(AcpAnchorControl::decode(&row.session_config).unwrap(), control);
+        assert_eq!(
+            aionui_db::PersistedSessionState::decode(&row.session_config)
+                .unwrap()
+                .current_model_id
+                .as_deref(),
+            Some("active-model")
+        );
+    }
 
-        // Well under the debounce window — the event must have already
-        // been written.
-        sleep(Duration::from_millis(100)).await;
+    #[tokio::test]
+    async fn session_assignment_commits_before_the_consumer_or_watch_can_report_success() {
+        let (_svc, repo) = setup().await;
+        let binding = crate::anchor_binding::BindingPublication::default();
+        standalone_anchor()
+            .try_bind_session_id(Some(repo.as_ref()), "user-1", "conv-1", "sess-42", Some(&binding))
+            .await
+            .unwrap();
         let row = repo.get_for_user("user-1", "conv-1").await.unwrap().unwrap();
         assert_eq!(row.session_id.as_deref(), Some("sess-42"));
-        drop(tx);
-        sleep(Duration::from_millis(50)).await;
+        let info = binding.bound_watch().borrow().clone().unwrap();
+        assert_eq!(info.backend_session_id, "sess-42");
+        assert!(info.persisted);
     }
 }

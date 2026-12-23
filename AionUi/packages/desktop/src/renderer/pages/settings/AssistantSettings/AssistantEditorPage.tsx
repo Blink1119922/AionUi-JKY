@@ -13,9 +13,12 @@ type AssistantEditorPageProps = {
 
 const AssistantEditorPage: React.FC<AssistantEditorPageProps> = ({ editor, activeAssistant, onBack }) => {
   const { t } = useTranslation();
-  const { isCreating, actions, profile } = editor;
+  const { isCreating, isSaving = false, loadState, actions, profile } = editor;
   const canDelete = !isCreating && activeAssistant?.source === 'user';
-  const canSave = isCreating || Boolean(activeAssistant);
+  const isEditorReady = loadState ? loadState.isReady && !loadState.error : true;
+  const hasSaveTarget =
+    loadState?.hasVerifiedTarget !== undefined ? loadState.hasVerifiedTarget : isCreating || Boolean(activeAssistant);
+  const canSave = hasSaveTarget && isEditorReady && !isSaving;
 
   return (
     <div data-testid='assistant-editor-page' className='flex h-full min-h-0 flex-col overflow-hidden bg-transparent'>
@@ -60,6 +63,7 @@ const AssistantEditorPage: React.FC<AssistantEditorPageProps> = ({ editor, activ
             onClick={actions.save}
             data-testid='btn-save-assistant'
             className='!rounded-8px'
+            loading={isSaving}
             disabled={!canSave}
           >
             {isCreating ? t('common.create', { defaultValue: 'Create' }) : t('common.save', { defaultValue: 'Save' })}
@@ -73,6 +77,15 @@ const AssistantEditorPage: React.FC<AssistantEditorPageProps> = ({ editor, activ
         className='relative min-h-0 flex-1 overflow-auto px-18px py-18px pb-24px'
       >
         <div className='mx-auto w-full max-w-760px'>
+          {loadState?.error ? (
+            <div
+              role='alert'
+              data-testid='assistant-editor-load-error'
+              className='mb-16px rounded-12px border border-[rgb(var(--danger-3))] bg-[rgb(var(--danger-1))] px-14px py-12px text-13px leading-20px text-[rgb(var(--danger-6))]'
+            >
+              {t('common.failed', { defaultValue: 'Failed' })}: {loadState.error}
+            </div>
+          ) : null}
           <AssistantEditorSections editor={editor} activeAssistant={activeAssistant} />
         </div>
       </div>

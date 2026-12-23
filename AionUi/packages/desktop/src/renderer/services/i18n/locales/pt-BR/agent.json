@@ -55,5 +55,42 @@
     "failed": "Falha ao reconectar o agente",
     "initializingTooltip": "O agente está sendo inicializado. Reconecte quando estiver pronto",
     "processingTooltip": "Aguarde a resposta atual terminar antes de reconectar"
+  },
+  "contextReset": {
+    "button": "Iniciar novo contexto",
+    "tooltip": "Iniciar novo contexto (mantém histórico, artefatos e espaço de trabalho)",
+    "busyTooltip": "Aguarde a resposta atual terminar antes de iniciar um novo contexto",
+    "confirmTitle": "Iniciar um novo contexto?",
+    "confirmContent": "Inicia uma nova conexão de contexto para esta conversa. O histórico, os artefatos, os anexos, o modelo selecionado, o modo de permissão, o nível de raciocínio e o espaço de trabalho serão mantidos, limpando a memória da sessão anterior.",
+    "confirmOk": "Iniciar novo contexto",
+    "handoffLabel": "Caminho do arquivo de transição (opcional)",
+    "handoffPlaceholder": "ex.: .scratch/handoff.md (deixe em branco para iniciar sem transição)",
+    "handoffHint": "Quando informado, o novo contexto lê primeiro este arquivo de transição antes de liberar mensagens na fila.",
+    "toastBound": "Novo contexto vinculado (ID: {{sessionId}})",
+    "toastAwaitingFirstTurn": "Contexto anterior limpo — aguardando a primeira mensagem para vincular novo ID",
+    "failed": "Falha ao iniciar um novo contexto. O contexto atual foi mantido.",
+    "outcomeUncertain": "Não foi possível confirmar se o novo contexto entrou em vigor. Sincronizando o status mais recente…",
+    "status": {
+      "boundWithId": "Novo contexto vinculado (ID: {{sessionId}})",
+      "awaitingFirstTurn": "Contexto anterior limpo — aguardando primeira mensagem para vincular novo ID",
+      "dormantCleared": "Contexto anterior limpo silenciosamente — o membro permanece adormecido até o próximo despertar",
+      "preservedUnread": "{{count}} mensagem(ns) não lida(s) preservada(s)",
+      "handoffDispatched": "Mensagem de transição enviada — lendo documento…",
+      "handoffVersionRead": "Versão especificada do documento de transição lida",
+      "handoffPendingProbe": "Turno de transição concluído — aguardando confirmação (mensagens retidas)",
+      "handoffFailed": "Transição incompleta: {{reason}}",
+      "handoffFailedNoReason": "Transição incompleta. Tente novamente no contexto atual ou pule para continuar.",
+      "handoffSkipped": "Transição ignorada — mensagens na fila liberadas",
+      "retryHandoff": "Tentar transição novamente neste contexto",
+      "retryPathPlaceholder": "Editar caminho do arquivo antes de tentar novamente (opcional)",
+      "skipHandoff": "Pular transição e liberar mensagens",
+      "startupFailed": "O contexto anterior foi limpo. Não foi possível iniciar o assistente ({{reason}}). Clique em “{{retryAction}}”.",
+      "resumeHandoff": "Retomar a transição",
+      "resumeHandoffHint": "Se o documento de transição foi alterado, restaure primeiro a versão original.",
+      "resumeHandoffFailed": "Não foi possível retomar a transição. Confira o motivo e tente novamente.",
+      "retryFailed": "Falha ao repetir a transição. Verifique o caminho e tente novamente.",
+      "skipSuccess": "Transição ignorada e mensagens liberadas",
+      "skipFailed": "Falha ao pular a transição. Tente novamente."
+    }
   }
 }

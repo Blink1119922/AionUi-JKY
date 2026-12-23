@@ -958,22 +958,23 @@ async fn team_owned_conversation_rejects_ordinary_send_but_allows_history_reads(
     let (mut app, services) = build_app_with_mock_agents().await;
     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
 
-    let req = json_with_token(
-        "POST",
-        "/api/conversations",
-        create_body_with_extra("Team Owned", json!({ "teamId": "team-1" })),
-        &token,
-        &csrf,
-    );
-    let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
-    let json = body_json(resp).await;
-    let id = json["data"]["id"].as_str().unwrap().to_owned();
+    let id = "team-owned-conversation";
+    let user_id = services.user_repo.find_by_username("admin").await.unwrap().unwrap().id;
+    sqlx::query(
+        "INSERT INTO conversations (id, user_id, name, type, extra, status, created_at, updated_at)
+         VALUES (?, ?, 'Team Owned', 'acp', ?, 'pending', 1, 1)",
+    )
+    .bind(id)
+    .bind(&user_id)
+    .bind(r#"{"teamId":"team-1"}"#)
+    .execute(services.database.pool())
+    .await
+    .unwrap();
 
     let repo = aionui_db::SqliteConversationRepository::new(services.database.pool().clone());
     let msg = aionui_db::models::MessageRow {
         id: "team-history-msg-1".into(),
-        conversation_id: id.clone(),
+        conversation_id: id.into(),
         msg_id: Some("team-history-msg-1".into()),
         r#type: "text".into(),
         content: r#"{"content":"history remains readable"}"#.into(),
@@ -983,7 +984,6 @@ async fn team_owned_conversation_rejects_ordinary_send_but_allows_history_reads(
         created_at: 1000,
         backend_turn_id: None,
     };
-    let user_id = repo.owner_user_id(&id).await.unwrap().unwrap();
     aionui_db::IConversationRepository::insert_message(&repo, &user_id, &msg)
         .await
         .unwrap();

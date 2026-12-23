@@ -55,5 +55,42 @@
     "failed": "代理重新連接失敗",
     "initializingTooltip": "代理正在初始化，請稍後再重新連接",
     "processingTooltip": "請等目前回覆結束後再重新連接"
+  },
+  "contextReset": {
+    "button": "開始新上下文",
+    "tooltip": "開始新上下文（保留聊天記錄、產物與工作區設定）",
+    "busyTooltip": "請等待目前回覆結束後再開始新上下文",
+    "confirmTitle": "開始新上下文？",
+    "confirmContent": "將為目前對話開啟全新的上下文連線。聊天記錄、產物、附件、所選模型、權限模式、思考強度與工作區都會保留，但助手不再擁有上一輪工作階段的推理記憶。",
+    "confirmOk": "開始新上下文",
+    "handoffLabel": "交接文件路徑（選填）",
+    "handoffPlaceholder": "例如：.scratch/handoff.md（留空則直接開啟新上下文）",
+    "handoffHint": "填寫後，新上下文首輪將優先讀取該交接文件，確認讀取後再處理排隊訊息。",
+    "toastBound": "已開啟新上下文（ID: {{sessionId}}）",
+    "toastAwaitingFirstTurn": "舊上下文已清空，待首則訊息綁定新 ID",
+    "failed": "開始新上下文失敗，目前上下文已保留，請再試一次。",
+    "outcomeUncertain": "未能確認新上下文是否已生效，正在同步最新狀態，請稍候或再試。",
+    "status": {
+      "boundWithId": "新上下文已綁定（ID: {{sessionId}}）",
+      "awaitingFirstTurn": "舊上下文已清空，待首則訊息綁定新 ID",
+      "dormantCleared": "舊上下文已靜默清空，成員保持休眠，將在下次喚醒時開啟新上下文",
+      "preservedUnread": "已保留 {{count}} 則未讀訊息",
+      "handoffDispatched": "交接訊息已投遞，正在讀取交接文件…",
+      "handoffVersionRead": "指定版本已讀取，後續訊息已放行",
+      "handoffPendingProbe": "交接回合已完成，待確認已讀取指定版本（排隊訊息暫緩放行）",
+      "handoffFailed": "交接未完成：{{reason}}",
+      "handoffFailedNoReason": "交接未完成，請在目前新上下文重試交接或略過交接",
+      "handoffSkipped": "已略過交接，後續排隊訊息已放行",
+      "retryHandoff": "在目前新上下文重試交接",
+      "retryPathPlaceholder": "可修改交接文件路徑後重試",
+      "skipHandoff": "略過交接放行後續訊息",
+      "startupFailed": "舊上下文已清除。助理啟動失敗（{{reason}}）。請點選「{{retryAction}}」。",
+      "resumeHandoff": "繼續交接",
+      "resumeHandoffHint": "如果交接文件有變更，請先還原原始版本。",
+      "resumeHandoffFailed": "無法繼續交接，請查看原因後重試。",
+      "retryFailed": "重試交接失敗，請檢查交接路徑後再試",
+      "skipSuccess": "已略過交接，後續訊息已放行",
+      "skipFailed": "略過交接失敗，請稍後再試"
+    }
   }
 }

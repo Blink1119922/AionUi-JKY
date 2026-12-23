@@ -11,10 +11,12 @@ pub(crate) enum WorkSource {
     UserCommand,
     UserIntervention,
     LeadIntervention,
+    CrossTeam,
     McpSendMessage,
     McpShutdownRequest,
     SpawnWelcome,
     TeamMembershipChanged,
+    ContextGovernanceNotice,
     SpawnAttachFailure,
     /// A teammate exhausted its mailbox delivery retries and was paused. Wakes
     /// the lead so a stalled teammate cannot go unnoticed. Deliberately does not
@@ -33,9 +35,10 @@ impl WorkSource {
                 WorkPriority::Foreground
             }
             Self::McpShutdownRequest | Self::ShutdownRejected => WorkPriority::Control,
-            Self::McpSendMessage => WorkPriority::Directed,
+            Self::CrossTeam | Self::McpSendMessage => WorkPriority::Directed,
             Self::SpawnWelcome
             | Self::TeamMembershipChanged
+            | Self::ContextGovernanceNotice
             | Self::SpawnAttachFailure
             | Self::DeliveryFailureNotification
             | Self::IdleNotification
@@ -61,6 +64,7 @@ impl WorkSource {
                 | Self::McpSendMessage
                 | Self::McpShutdownRequest
                 | Self::SpawnWelcome
+                | Self::ContextGovernanceNotice
                 | Self::SpawnAttachFailure
                 | Self::DeliveryFailureNotification
                 | Self::InterruptedNotification
@@ -77,10 +81,12 @@ impl fmt::Display for WorkSource {
             Self::UserCommand => "user_command",
             Self::UserIntervention => "user_intervention",
             Self::LeadIntervention => "lead_intervention",
+            Self::CrossTeam => "cross_team",
             Self::McpSendMessage => "mcp_send_message",
             Self::McpShutdownRequest => "mcp_shutdown_request",
             Self::SpawnWelcome => "spawn_welcome",
             Self::TeamMembershipChanged => "team_membership_changed",
+            Self::ContextGovernanceNotice => "context_governance_notice",
             Self::SpawnAttachFailure => "spawn_attach_failure",
             Self::DeliveryFailureNotification => "delivery_failure_notification",
             Self::IdleNotification => "idle_notification",

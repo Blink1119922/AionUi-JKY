@@ -55,5 +55,42 @@
     "failed": "Agent konnte nicht neu verbunden werden",
     "initializingTooltip": "Der Agent wird initialisiert. Verbinden Sie ihn erneut, sobald er bereit ist",
     "processingTooltip": "Warten Sie auf das Ende der aktuellen Antwort, bevor Sie neu verbinden"
+  },
+  "contextReset": {
+    "button": "Neuen Kontext starten",
+    "tooltip": "Neuen Kontext starten (Chatverlauf, Artefakte und Arbeitsbereich bleiben erhalten)",
+    "busyTooltip": "Warten Sie das Ende der aktuellen Antwort ab, bevor Sie einen neuen Kontext starten",
+    "confirmTitle": "Neuen Kontext starten?",
+    "confirmContent": "Startet eine frische Kontextverbindung für diesen Chat. Chatverlauf, Artefakte, Anhänge, gewähltes Modell, Berechtigungsmodus, Denkstufe und Arbeitsbereich bleiben erhalten, während der vorherige Sitzungskontext geleert wird.",
+    "confirmOk": "Neuen Kontext starten",
+    "handoffLabel": "Pfad zur Übergabedatei (optional)",
+    "handoffPlaceholder": "z. B. .scratch/handoff.md (leer lassen, um direkt zu starten)",
+    "handoffHint": "Wenn angegeben, liest der neue Kontext zuerst diese Übergabedatei, bevor wartende Nachrichten freigegeben werden.",
+    "toastBound": "Neuer Kontext verbunden (ID: {{sessionId}})",
+    "toastAwaitingFirstTurn": "Alter Kontext geleert — neue ID wird mit der ersten Nachricht verbunden",
+    "failed": "Neuer Kontext konnte nicht gestartet werden. Der aktuelle Kontext blieb erhalten.",
+    "outcomeUncertain": "Es konnte nicht bestätigt werden, ob der neue Kontext aktiv wurde. Aktueller Status wird synchronisiert…",
+    "status": {
+      "boundWithId": "Neuer Kontext verbunden (ID: {{sessionId}})",
+      "awaitingFirstTurn": "Alter Kontext geleert — wartet auf erste Nachricht zur ID-Bindung",
+      "dormantCleared": "Vorheriger Kontext still gelöscht — Mitglied bleibt bis zum nächsten Aufwecken im Ruhezustand",
+      "preservedUnread": "{{count}} ungelesene Nachricht(en) erhalten",
+      "handoffDispatched": "Übergabenachricht gesendet — Übergabedokument wird gelesen…",
+      "handoffVersionRead": "Angegebene Version der Übergabedatei wurde gelesen",
+      "handoffPendingProbe": "Übergaberunde abgeschlossen — Lesebestätigung ausstehend (Warteschlange pausiert)",
+      "handoffFailed": "Übergabe unvollständig: {{reason}}",
+      "handoffFailedNoReason": "Übergabe unvollständig. Im aktuellen Kontext wiederholen oder überspringen.",
+      "handoffSkipped": "Übergabe übersprungen — wartende Nachrichten freigegeben",
+      "retryHandoff": "Übergabe im aktuellen Kontext wiederholen",
+      "retryPathPlaceholder": "Übergabepfad vor Wiederholung anpassen (optional)",
+      "skipHandoff": "Übergabe überspringen & Nachrichten freigeben",
+      "startupFailed": "Der alte Kontext wurde gelöscht. Der Assistent konnte nicht starten ({{reason}}). Klicken Sie auf „{{retryAction}}“.",
+      "resumeHandoff": "Übergabe fortsetzen",
+      "resumeHandoffHint": "Wenn das Übergabedokument geändert wurde, stellen Sie zuerst die Originalversion wieder her.",
+      "resumeHandoffFailed": "Die Übergabe konnte nicht fortgesetzt werden. Prüfen Sie den Grund und versuchen Sie es erneut.",
+      "retryFailed": "Wiederholung der Übergabe fehlgeschlagen. Bitte Pfad prüfen.",
+      "skipSuccess": "Übergabe übersprungen und Nachrichten freigegeben",
+      "skipFailed": "Überspringen der Übergabe fehlgeschlagen. Bitte erneut versuchen."
+    }
   }
 }

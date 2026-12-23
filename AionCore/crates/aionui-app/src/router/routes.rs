@@ -6,22 +6,21 @@ use std::time::Instant;
 use axum::Json;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
-use axum::http::{HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Router, middleware};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-use aionui_ai_agent::{
-    RuntimeTokenScope, RuntimeTokenService, TEAM_RUNTIME_TOKEN_SESSION_GENERATION, agent_routes, remote_agent_routes,
-};
+use aionui_ai_agent::{RuntimeTokenScope, RuntimeTokenService, agent_routes, remote_agent_routes};
 use aionui_api_types::{ErrorResponse, WebSocketMessage};
 use aionui_assets::{AssetRouterState, asset_routes};
 use aionui_assistant::assistant_routes;
 use aionui_auth::{
     AuthIdentityMode, AuthRouterState, AuthState, IRuntimeTokenVerifier, RefreshCoalescer,
-    SystemDefaultFilesystemAdopter, auth_middleware, auth_routes, csrf_middleware, security_headers_middleware,
+    SystemDefaultFilesystemAdopter, auth_middleware, auth_routes, csrf_middleware, reject_quota_runtime_helper,
+    require_quota_owner, runtime_helper_owner_route_guard, security_headers_middleware,
 };
 use aionui_channel::channel_routes;
 #[cfg(feature = "weixin")]
@@ -39,7 +38,7 @@ use aionui_project::project_routes;
 use aionui_realtime::{NoopMessageRouter, WebSocketManager, WsHandlerState, ws_upgrade_handler};
 use aionui_shell::shell_routes;
 use aionui_sidebar::sidebar_routes;
-use aionui_system::{ClientPrefService, connection_test_routes, system_routes};
+use aionui_system::{ClientPrefService, connection_test_routes, quota_routes, system_routes};
 use aionui_team::{TeamSessionService, team_routes};
 
 use crate::services::AppServices;
@@ -54,7 +53,13 @@ use super::scm_monitor::{CompositeMessageRouter, spawn_scm_monitor};
 use super::state::{ModuleStates, RouterBuildError, build_module_states, build_ws_state};
 use super::trace::with_access_log;
 
+impl RouterRuntime {
+    pub async fn flush_skill_usage(&self) {
+        self.governance.flush_all(true).await;
+    }
+}
 pub struct RouterRuntime {
+    governance: Arc<super::skill_governance::SkillGovernanceService>,
     pub client_pref_service: ClientPrefService,
     pub team_service: Arc<TeamSessionService>,
 }
@@ -120,6 +125,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
     let (states, channel_components) = build_module_states(services).await?;
     let client_pref_service = states.system.client_pref_service.clone();
     let team_service = states.team.service.clone();
+    let governance = states.governance.clone();
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: module states built");
 
     // Start channel orchestrator (message loop)
@@ -184,6 +190,7 @@ pub async fn create_router_with_runtime(services: &AppServices) -> Result<(Route
     Ok((
         router,
         RouterRuntime {
+            governance,
             client_pref_service,
             team_service,
         },
@@ -230,20 +237,21 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
             let office_watch_manager = states.office.watch_manager.clone();
             Some(Arc::new(move |user_id: &str| {
                 ws_manager.disconnect_user(user_id, "session revoked");
-                let stopped_team_sessions = team_service.stop_sessions_for_user(user_id);
-                if stopped_team_sessions > 0 {
-                    tracing::info!(
-                        user_id = %user_id,
-                        stopped_team_sessions,
-                        "stopped team sessions after session revocation"
-                    );
-                }
+                let stop_team_sessions = team_service.stop_sessions_for_user(user_id);
                 let user_id = user_id.to_owned();
                 let conversation_service = conversation_service.clone();
                 let channel_manager = channel_manager.clone();
                 let channel_session_manager = channel_session_manager.clone();
                 let office_watch_manager = office_watch_manager.clone();
                 tokio::spawn(async move {
+                    let stopped_team_sessions = stop_team_sessions.await;
+                    if stopped_team_sessions > 0 {
+                        tracing::info!(
+                            user_id = %user_id,
+                            stopped_team_sessions,
+                            "stopped team sessions after session revocation"
+                        );
+                    }
                     channel_manager.shutdown_for_user(&user_id).await;
                     office_watch_manager.stop_all_for_user(&user_id);
                     if let Err(err) = channel_session_manager.clear_all_sessions(&user_id).await {
@@ -280,11 +288,33 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     let system_authenticated =
         system_routes(states.system).route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
+    let background = super::state::build_background_tasks(services, states.cron.clone());
+    let background_runtime =
+        super::runtime_background::routes(background.registry.clone(), services.runtime_token_service.clone());
+    let background_authenticated = aionui_system::background_tasks::routes::background_task_routes(background)
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), require_quota_owner))
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
+
+    let skill_governance_authenticated = super::skill_governance::routes(states.governance)
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), require_quota_owner))
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware))
+        .route_layer(middleware::from_fn(reject_quota_runtime_helper));
+
+    let quota_authenticated = quota_routes(states.quota)
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), require_quota_owner))
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware))
+        .route_layer(middleware::from_fn(reject_quota_runtime_helper));
+
     // Conversation routes protected by auth middleware
     let conversation_authenticated = conversation_routes(states.conversation.clone())
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
         .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
     let conversation_ops_authenticated = conversation_ops_routes(states.conversation)
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
         .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
     // Remote agent routes protected by auth middleware
@@ -335,8 +365,10 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         channel_routes(states.channel).route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
     // Team routes protected by auth middleware
-    let team_authenticated =
-        team_routes(states.team.clone()).route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
+    let team_authenticated = team_routes(states.team.clone())
+        .merge(super::cross_team::owner_routes(states.team.service.clone()))
+        .route_layer(middleware::from_fn(runtime_helper_owner_route_guard))
+        .route_layer(from_fn_with_state(auth_mw_state.clone(), auth_middleware));
 
     // Cron routes protected by auth middleware
     let cron_authenticated =
@@ -400,6 +432,9 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         .route("/health", get(health_check))
         .merge(auth_routes(auth_state))
         .merge(system_authenticated)
+        .merge(skill_governance_authenticated)
+        .merge(quota_authenticated)
+        .merge(background_authenticated)
         .merge(conversation_authenticated)
         .merge(conversation_ops_authenticated)
         .merge(remote_agent_authenticated)
@@ -437,6 +472,7 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     .merge(runtime_team_tools)
     .merge(session_message_runtime)
     .merge(conversation_runtime)
+    .merge(background_runtime)
     .merge(office_proxy)
     .merge(public_assets)
     .layer(middleware::from_fn(security_headers_middleware));
@@ -445,7 +481,9 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
     // `BODY_LIMIT` (10MB). Routes that need a larger cap (e.g. `/api/fs/upload`)
     // disable this default and install their own `RequestBodyLimitLayer`.
     let router = router.layer(DefaultBodyLimit::max(aionui_common::constants::BODY_LIMIT));
-    let router = router.layer(middleware::from_fn(normalize_boundary_error_response));
+    let router = router
+        .layer(middleware::from_fn(normalize_boundary_error_response))
+        .layer(middleware::from_fn(close_failed_websocket_upgrade));
 
     let router = with_access_log(router);
     tracing::info!(
@@ -453,7 +491,7 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
         "startup: route tree build with states completed"
     );
 
-    if services.identity_mode.is_local() {
+    let router = if services.identity_mode.is_local() {
         let cors = CorsLayer::new()
             .allow_origin(Any)
             .allow_methods([
@@ -490,7 +528,30 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
                 HeaderName::from_static("x-csrf-token"),
             ]);
         router.layer(cors)
+    };
+    // Check the actual prefix outside CORS/method dispatch, including OPTIONS and unknown paths.
+    router.layer(middleware::from_fn(reject_background_task_helpers))
+}
+
+async fn reject_background_task_helpers(request: Request, next: Next) -> Response {
+    if aionui_auth::RuntimeHelperRoutePolicy::background_task_path(request.uri().path()) {
+        return match reject_quota_runtime_helper(request, next).await {
+            Ok(response) => response,
+            Err(error) => error.into_response(),
+        };
     }
+    next.run(request).await
+}
+
+async fn close_failed_websocket_upgrade(request: Request, next: Next) -> Response {
+    let splice_path = matches!(request.uri().path(), "/ws" | "/api/stt/stream");
+    let mut response = next.run(request).await;
+    if splice_path && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// Adapter running the on-disk side of AionUi → AionPro adoption over the
@@ -522,12 +583,11 @@ struct ConversationHelperTokenVerifier {
 impl IRuntimeTokenVerifier for ConversationHelperTokenVerifier {
     fn verify_conversation_helper(&self, token: &str, user_id: &str, conversation_id: &str) -> bool {
         self.runtime_token_service
-            .validate(
+            .validate_for_runtime(
                 Some(token),
                 user_id,
                 conversation_id,
                 RuntimeTokenScope::ConversationHelper,
-                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
             )
             .is_ok()
     }

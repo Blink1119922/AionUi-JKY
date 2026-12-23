@@ -104,9 +104,19 @@ const AssistantSettings: React.FC = () => {
 
   const editAvatarImage = editor.editAvatarPreview || resolveAvatarImageSrc(editor.editAvatar);
   const hasConsumedNavigationIntentRef = useRef(false);
-  const showEditor = editor.editVisible && (editor.isCreating || activeAssistantId !== null);
+  const effectiveEditorAssistant =
+    editor.createdAssistantId && activeAssistant?.id !== editor.createdAssistantId ? null : activeAssistant;
+  const showEditor =
+    editor.editVisible && (editor.isCreating || activeAssistantId !== null || Boolean(editor.hasVerifiedSaveTarget));
   const editorViewModel: AssistantEditorViewModel = {
     isCreating: editor.isCreating,
+    isSaving: editor.isSaving,
+    loadState: {
+      isReady: editor.isEditorReady,
+      isLoading: editor.isLoadingEditorResources,
+      error: editor.editorLoadError,
+      hasVerifiedTarget: editor.hasVerifiedSaveTarget,
+    },
     profile: {
       name: editor.editName,
       setName: editor.setEditName,
@@ -164,6 +174,14 @@ const AssistantSettings: React.FC = () => {
       viewMode: editor.promptViewMode,
       setViewMode: editor.setPromptViewMode,
     },
+    driverProfiles: {
+      defaultDriver: editor.driverDefaultDriver,
+      profiles: editor.driverProfiles,
+      setRuleContent: editor.setDriverProfileRule,
+      setModelMode: editor.setDriverProfileModelMode,
+      setModelValue: editor.setDriverProfileModelValue,
+      resetDriver: editor.resetDriverProfile,
+    },
     skills: {
       availableSkills: editor.availableSkills,
       selectedSkills: editor.selectedSkills,
@@ -175,6 +193,16 @@ const AssistantSettings: React.FC = () => {
       disabledBuiltinSkills: editor.disabledBuiltinSkills,
       setDisabledBuiltinSkills: editor.setDisabledBuiltinSkills,
     },
+    skillGovernance: editor.skillGovernanceAvailable
+      ? {
+          available: true,
+          role: editor.assistantRole,
+          setRole: editor.setAssistantRole,
+          roleTemplate: editor.assistantRoleTemplate,
+          roleTemplateEffectiveSkills: editor.assistantRoleTemplateEffectiveSkills,
+          alignToRoleTemplate: editor.alignToRoleTemplate,
+        }
+      : undefined,
     actions: {
       save: editor.handleSave,
       requestDelete: editor.handleDeleteClick,
@@ -224,7 +252,7 @@ const AssistantSettings: React.FC = () => {
           {showEditor ? (
             <AssistantEditorPage
               editor={editorViewModel}
-              activeAssistant={activeAssistant}
+              activeAssistant={effectiveEditorAssistant}
               onBack={() => editor.setEditVisible(false)}
             />
           ) : (

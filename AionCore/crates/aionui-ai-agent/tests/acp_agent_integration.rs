@@ -76,6 +76,7 @@ async fn make_mock_agent(script: &str, backend: &str) -> (Arc<AcpAgentManager>, 
         session_mcp_servers: vec![],
         user_id: None,
         fork: None,
+        legacy_snapshot_model_id: None,
     };
 
     let tmp_skills = tempfile::TempDir::new().unwrap();
@@ -189,6 +190,7 @@ fn event_type_name(event: &AgentStreamEvent) -> &'static str {
         AgentStreamEvent::AcpConfigOption(_) => "AcpConfigOption",
         AgentStreamEvent::AcpSessionInfo(_) => "AcpSessionInfo",
         AgentStreamEvent::AcpContextUsage(_) => "AcpContextUsage",
+        AgentStreamEvent::ContextCompacted(_) => "ContextCompacted",
         AgentStreamEvent::AcpTerminalOutput(_) => "AcpTerminalOutput",
         AgentStreamEvent::AcpPromptHookWarning(_) => "AcpPromptHookWarning",
         AgentStreamEvent::Finish(_) => "Finish",

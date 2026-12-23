@@ -476,4 +476,35 @@ describe('TeamChatView', () => {
     const props = acpChatMock.mock.calls[0]?.[0] as { teamRuntime?: { isActive?: boolean } };
     expect(props.teamRuntime?.isActive).toBe(false);
   });
+
+  it('forwards contextResetEpoch, lastAutoIdleResetAtMs, and teamSnapshotSeq to AcpChat', async () => {
+    usePresetAssistantInfoMock.mockReturnValue({ info: null });
+
+    render(
+      <TeamChatView
+        team_id='team-1'
+        slot_id='lead-slot'
+        contextResetEpoch={2}
+        lastAutoIdleResetAtMs={1_760_000_100_000}
+        teamSnapshotSeq={5}
+        conversation={{
+          id: 'conv-lead',
+          type: 'antigravity',
+          name: 'Team - Leader',
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          extra: { workspace: '/tmp' },
+        }}
+      />
+    );
+
+    expect(await screen.findByTestId('mock-acp-chat')).toBeInTheDocument();
+    expect(acpChatMock.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        contextResetEpoch: 2,
+        lastAutoIdleResetAtMs: 1_760_000_100_000,
+        teamSnapshotSeq: 5,
+      })
+    );
+  });
 });

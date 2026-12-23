@@ -9,8 +9,10 @@ import { useTranslation } from 'react-i18next';
 import { Tooltip } from '@arco-design/web-react';
 import { ArrowCircleLeft, CloseOne, Moon, SettingTwo, SunOne } from '@icon-park/react';
 import classNames from 'classnames';
+import { useLayoutContext } from '@renderer/hooks/context/LayoutContext';
 import { iconColors } from '@renderer/styles/colors';
 import type { SiderTooltipProps } from '@renderer/utils/ui/siderTooltip';
+import SiderQuotaSummary from './SiderQuotaSummary';
 
 interface SiderFooterProps {
   isMobile: boolean;
@@ -22,6 +24,8 @@ interface SiderFooterProps {
   onThemeToggle: () => void;
   showLogout?: boolean;
   onLogoutClick?: () => void;
+  onQuotaClick?: () => void;
+  isQuotaActive: boolean;
 }
 
 const SiderFooter: React.FC<SiderFooterProps> = ({
@@ -34,8 +38,12 @@ const SiderFooter: React.FC<SiderFooterProps> = ({
   onThemeToggle,
   showLogout = false,
   onLogoutClick,
+  onQuotaClick,
+  isQuotaActive,
 }) => {
   const { t } = useTranslation();
+  const layout = useLayoutContext();
+  const delegatedCollapsedQuotaToLayout = Boolean(layout) && collapsed && !isMobile;
 
   const settingsIcon = isSettings ? (
     <ArrowCircleLeft
@@ -59,6 +67,15 @@ const SiderFooter: React.FC<SiderFooterProps> = ({
 
   return (
     <div className='shrink-0 sider-footer mt-auto pt-8px pb-8px border-t border-solid border-[var(--color-border-2)] border-s-0 border-e-0 border-b-0'>
+      {!isSettings && onQuotaClick && !delegatedCollapsedQuotaToLayout && (
+        <SiderQuotaSummary
+          collapsed={collapsed}
+          isMobile={isMobile}
+          isQuotaActive={isQuotaActive}
+          siderTooltipProps={siderTooltipProps}
+          onQuotaClick={onQuotaClick}
+        />
+      )}
       <div className={classNames('flex', collapsed ? 'flex-col gap-2px' : 'items-center gap-2px')}>
         <Tooltip {...siderTooltipProps} content={isSettings ? t('common.back') : t('common.settings')} position='right'>
           <div

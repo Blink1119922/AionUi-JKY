@@ -165,3 +165,10 @@ fn aionrs_tool_call_failures_are_unknown_upstream_error() {
     assert_eq!(send_error.ownership(), Some(AgentErrorOwnership::UnknownUpstream));
     assert_eq!(send_error.stream_error().retryable, Some(true));
 }
+
+#[test]
+fn endpoint_404_is_not_a_model_rejection() {
+    let error = aionrs_provider_status_to_send_error(404, "route missing".into());
+    assert_eq!(error.code(), Some(AgentErrorCode::UserLlmProviderEndpointNotFound));
+    assert!(error.stream_error().message.contains("endpoint"));
+}

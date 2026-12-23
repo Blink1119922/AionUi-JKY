@@ -1,4 +1,6 @@
 {
+  "notFound": "Команда не найдена или нет доступа.",
+  "loadError": "Не удалось загрузить команду.",
   "sider": {
     "title": "Команды",
     "createTeam": "Новая команда",
@@ -18,7 +20,11 @@
     "deleteSuccess": "Команда удалена",
     "archive": "Archive",
     "archiveSuccess": "Team archived",
-    "archiveFailed": "Failed to archive team"
+    "archiveFailed": "Failed to archive team",
+    "markAllViewed": "Отметить всё просмотренным",
+    "unreadCompleted": "Завершено, не просмотрено",
+    "unreadFailed": "Ошибка, не просмотрено",
+    "unreadCancelled": "Прервано, не просмотрено"
   },
   "newAgent": "Новый ассистент",
   "noMessages": "Пока нет сообщений.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "Selected members {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "Choose team members and assign one Leader. The same assistant can be selected multiple times.",
-    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat."
+    "memberHint": "No suitable assistant as a member? After creation, let the Leader create temporary team members in chat.",
+    "driverLabel": "Драйвер",
+    "modelLabel": "Модель",
+    "modelAuto": "Авто (по умолчанию)",
+    "driverAssistantDefault": "По умолчанию ассистента ({{driver}})",
+    "driverAssistantDefaultPlain": "По умолчанию ассистента"
   },
   "removeAgent": {
     "confirmTitle": "Удалить участника команды",
@@ -99,7 +110,8 @@
     "noSearchResults": "No results found",
     "tellLeaderHint": "Not a good fit? You can also ask the Leader to arrange it.",
     "tellLeaderCta": "Tell the Leader →",
-    "tellLeaderPrefill": "Help me add a member good at ___ to the team"
+    "tellLeaderPrefill": "Help me add a member good at ___ to the team",
+    "confirmAdd": "Добавить в команду"
   },
   "view": {
     "label": "View",
@@ -118,7 +130,9 @@
     "unknownError": "failed to start",
     "memberFailedHint": "Switch its model above, or remove it from the bar on top, then retry.",
     "leaderFailedHint": "Switch its model above, then retry.",
-    "retry": "Retry"
+    "retry": "Retry",
+    "deputyFailedTitle": "Не удалось запустить заместителя {{name}}",
+    "deputySuffix": " (Зам.)"
   },
   "reorderMember": "Перетащите, чтобы изменить порядок участников",
   "interruptAndSend": "Прервать и отправить",
@@ -143,15 +157,23 @@
       "confirmContent": "Текущий сеанс агента будет остановлен, а со следующим сообщением будет создан новый сеанс бэкенда. История чата, задачи, файлы, модель и настройки участника сохранятся, но агент потеряет контекст рассуждений предыдущего сеанса.",
       "confirm": "Начать новый контекст",
       "success": "Для {{memberName}} начат новый контекст.",
+      "dormantSuccess": "Предыдущий контекст для {{memberName}} очищен. Новый контекст откроется при следующем пробуждении.",
       "partialSuccess": "Контекст {{memberName}} сброшен, но агент не запустился повторно. Используйте «Повторить запуск».",
       "notApplied": "Не удалось начать новый контекст. Текущий контекст сохранён.",
-      "failed": "Не удалось начать новый контекст. Повторите попытку."
-    }
+      "failed": "Не удалось начать новый контекст. Повторите попытку.",
+      "leaderConfirmTitle": "Начать новый контекст для лидера {{memberName}}?",
+      "leaderConfirmContent": "Открывает новое контекстное подключение для лидера команды. История чата, задачи, настройки участников, выбранная модель и рабочая область сохранятся, а память рассуждений прошлой сессии будет очищена."
+    },
+    "leaderResetTitle": "Начать новый контекст лидера",
+    "leaderResetTooltip": "Начать новый контекст для лидера команды (сохраняет историю, задачи и настройки)",
+    "leaderUnsupportedTooltip": "Этот лидер команды не поддерживает запуск нового контекста (только для лидеров Antigravity, Codex и Claude)."
   },
   "systemNotice": {
     "sender": "Команда",
     "contextResetSuccess": "Для {{memberName}} начат новый контекст.",
-    "contextResetRuntimeFailed": "Контекст {{memberName}} сброшен, но агент не запустился повторно."
+    "contextResetDormant": "Предыдущий контекст для {{memberName}} тихо очищен (в спящем режиме; новый контекст откроется при пробуждении).",
+    "contextResetRuntimeFailed": "Контекст {{memberName}} сброшен, но агент не запустился повторно.",
+    "contextResetAutoIdle": "Предыдущий контекст {{memberName}} автоматически очищен в {{time}} после {{hours}} ч простоя (в спящем режиме; новый контекст начнётся при следующем пробуждении)."
   },
   "activity": {
     "control": {
@@ -190,6 +212,171 @@
       "message": "Сообщение",
       "idle_notification": "Уведомление о простое",
       "shutdown_request": "Запрос на остановку"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "Предыдущий модуль «{{subject}}» завершён. Начните новый контекст перед переходом к следующему модулю.",
+    "awaitingResetGeneric": "Задача предыдущего модуля завершена. Начните новый контекст перед переходом к следующему модулю.",
+    "startNewContext": "Начать новый контекст",
+    "tabAwaitingResetTooltip": "Предыдущий модуль завершён — рекомендуется начать новый контекст",
+    "compactionYellowBanner": "Сжатие контекста сработало уже {{count}} раз(а). Сосредоточьтесь на завершении и слиянии текущего модуля, а затем начните новый контекст после закрытия задачи (текущая совместная работа не будет прервана).",
+    "tabCompactionYellowTooltip": "Сжатие контекста: {{count}} раз(а) — завершите текущий модуль и начните новый контекст после закрытия",
+    "compactionYellowBannerDeputy": "Сжатие контекста сработало уже {{count}} раз(а) (заместитель лидера не сбрасывает контекст автоматически после отдельного модуля). Сохраните документ передачи по завершении текущей волны задач, затем начните новый контекст.",
+    "tabCompactionYellowTooltipDeputy": "Сжатие контекста: {{count}} раз(а) — сохраните документ передачи по завершении текущей волны и начните новый контекст",
+    "compactionYellowBannerLeader": "Сжатие контекста сработало уже {{count}} раз(а). Сохраните документ передачи на границе этапа, затем начните новый контекст.",
+    "tabCompactionYellowTooltipLeader": "Сжатие контекста: {{count}} раз(а) — сохраните документ передачи на границе этапа и начните новый контекст",
+    "autoResetBlockedMissingPath": "Обнаружена метка передачи без корректного пути к .md-файлу; текущий контекст сохранён. Укажите путь, чтобы начать новый контекст.",
+    "autoResetBlockedAmbiguousPaths": "Обнаружено несколько противоречивых путей к файлу передачи; текущий контекст сохранён. Подтвердите путь, чтобы начать новый контекст.",
+    "autoResetBlockedUnreadableFile": "Указанный файл передачи отсутствует или недоступен для чтения; текущий контекст сохранён. Проверьте путь, чтобы начать новый контекст.",
+    "autoResetBlockedAction": "Указать файл передачи и начать новый контекст",
+    "leaderAutoIdleResetBanner": "В {{time}} после {{hours}} ч простоя автоматически начат новый контекст"
+  },
+  "driver": {
+    "customRuleBadge": "Правило"
+  },
+  "switchDriver": {
+    "actionTitle": "Сменить драйвер…",
+    "actionDescription": "Переключить драйвер на месте с сохранением слота и истории.",
+    "unsupportedTooltip": "Смена драйвера на месте поддерживается только для Codex, Antigravity и Claude.",
+    "modalTitle": "Сменить драйвер для {{memberName}}",
+    "preservedHint": "Сохраняется: слот, привязка задач и вся видимая история сообщений.",
+    "freshSessionHint": "Новое: целевой драйвер начнёт новую сессию модели. Ниже можно указать путь к файлу handoff.",
+    "targetDriverLabel": "Целевой драйвер",
+    "currentDriverLabel": "Текущий: {{driver}}",
+    "currentBadge": "Текущий",
+    "handoffLabel": "Путь к файлу handoff (необязательно)",
+    "handoffPlaceholder": "напр. .scratch/handoff.md",
+    "handoffHint": "Необязательный Markdown-файл передачи контекста для первого хода новой сессии.",
+    "confirm": "Сменить драйвер",
+    "interruptAndSwitch": "Прервать ход и сменить",
+    "busyConfirmMessage": "Слот сейчас выполняет ход. Прервать текущий ход и переключить драйвер?",
+    "rolledBackMessage": "Не удалось переключить драйвер; слот автоматически возвращён на {{driver}}. История и задачи сохранены.",
+    "unsupportedMessage": "Выбранный драйвер не поддерживает смену на месте.",
+    "failedMessage": "Не удалось сменить драйвер. Проверьте настройки и попробуйте снова.",
+    "unchangedNotice": "{{memberName}} уже работает на {{driver}}.",
+    "switchedNotice": "{{memberName}} переключён на месте с {{fromDriver}} на {{toDriver}}.",
+    "switchedWithConflictsNotice": "{{memberName}} переключён с {{fromDriver}} на {{toDriver}}. Конфликты ревью: {{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "Применить новые правила",
+    "applyLatestShort": "Обновить правила",
+    "applyDescription": "Применить актуальные правила ассистента со следующего хода без сброса контекста.",
+    "staleMenuDescription": "Правила ассистента обновились. Применить без сброса контекста.",
+    "staleTooltip": "Есть обновления правил ассистента",
+    "pendingDeliveryDescription": "Новые правила в очереди и вступят в силу на следующем ходу.",
+    "syncAll": "Синхронизировать правила команды",
+    "syncAllTooltip": "Применить актуальные правила ко всем слотам команды без прерывания контекста.",
+    "slotApplied": "Актуальные правила применены к {{memberName}} (вступят в силу со следующего хода).",
+    "slotUnchanged": "{{memberName}} уже использует актуальные правила.",
+    "slotSkippedNoAssistant": "{{memberName}} пропущен: не привязан ассистент.",
+    "slotSkippedAssistantDeleted": "{{memberName}} пропущен: связанный ассистент удалён.",
+    "teamSummary": "Правила команды синхронизированы: применено {{applied}} (со след. хода), без изменений {{unchanged}}, пропущено {{skipped}}.",
+    "applyFailed": "Не удалось применить новые правила ассистента."
+  },
+  "deputy": {
+    "badge": "Зам.",
+    "badgeShort": "З",
+    "badgeTooltip": "Заместитель лидера",
+    "setAction": "Назначить заместителем",
+    "setDescription": "Координирует ежедневные задачи и отчитывается лидеру по ключевым этапам.",
+    "unsetAction": "Снять заместителя",
+    "unsetDescription": "Возвращает в обычные участники; ежедневные отчёты снова пойдут лидеру команды.",
+    "replaceConfirmTitle": "Сменить заместителя лидера",
+    "replaceConfirmContent": "Сейчас заместитель — {{currentName}}. Передать роль заместителя {{nextName}}? {{currentName}} вернётся к роли обычного участника.",
+    "replaceConfirmOk": "Передать роль",
+    "setSuccess": "{{memberName}} назначен заместителем лидера.",
+    "replaceSuccess": "Заместителем назначен {{memberName}} ({{previousName}} стал обычным участником).",
+    "unsetSuccess": "Роль заместителя снята с {{memberName}}.",
+    "errorAwaitingReset": "{{memberName}} ожидает нового контекста после завершения модуля. Сначала начните новый контекст, затем назначьте заместителем.",
+    "errorTargetInvalid": "Этого участника нельзя назначить заместителем (возможно, это лидер команды, участник не найден или удаляется).",
+    "errorFailed": "Не удалось обновить заместителя лидера. Повторите попытку."
+  },
+  "leaderIdleReset": {
+    "menuTitle": "Настройки автосброса команды",
+    "menuDescription": "Настроить автоматическую очистку контекста при простое для лидера этой команды.",
+    "modalTitle": "Настройки автосброса лидера команды",
+    "modalHint": "Тихо очищает только предыдущий контекст лидера в спящем режиме (ноль токенов LLM), когда вся команда неактивна и нет непрочитанных сообщений. История чата и задачи сохраняются.",
+    "unsupportedNotice": "Текущий драйвер лидера (Aion CLI или неподдерживаемый драйвер) не поддерживает автосброс при простое. Поддерживаются только лидеры Antigravity, Codex и Claude.",
+    "modeLabel": "Режим политики",
+    "modeInherit": "Наследовать глобальную настройку",
+    "modeInheritDesc": "Следовать политике по умолчанию из системных настроек.",
+    "globalEnabledSummary": "Глобально: Вкл · {{hours}} ч",
+    "globalDisabledSummary": "Глобально: Выкл",
+    "modeDisabled": "Отключить для этой команды",
+    "modeDisabledDesc": "Никогда не очищать контекст этого лидера автоматически при простое.",
+    "modeCustom": "Настроить для этой команды",
+    "modeCustomDesc": "Включить автосброс при простое с индивидуальным порогом часов и защитой активных задач.",
+    "idleHours": "Порог простоя",
+    "idleHoursHint": "Целое число от 1 до 720 часов.",
+    "hoursSuffix": "ч",
+    "requireNoActiveTasks": "Сбрасывать только без активных задач",
+    "requireNoActiveTasksDesc": "Пропускать автосброс, пока на доске есть ожидающие или выполняемые задачи.",
+    "save": "Сохранить",
+    "saveSuccess": "Настройки автосброса лидера команды сохранены.",
+    "saveFailed": "Не удалось сохранить настройки автосброса лидера команды.",
+    "loadFailed": "Не удалось загрузить настройки автосброса лидера команды."
+  },
+  "notification": {
+    "runCompleted": "Команда завершила задачу",
+    "runCompletedNamed": "«{{name}}» завершила задачу",
+    "runFailed": "Запуск команды завершился с ошибкой",
+    "runFailedNamed": "Запуск «{{name}}» завершился с ошибкой",
+    "runCancelled": "Запуск команды прерван",
+    "runCancelledNamed": "Запуск «{{name}}» прерван"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "Межкомандные уведомления",
+    "siderTooltip": "Межкомандные уведомления: {{unread}} непрочит. · {{pending}} в очереди · {{failed}} с ошибкой",
+    "siderTooltipStale": "Межкомандные уведомления (устарели): {{unread}} непрочит. · {{pending}} в очереди · {{failed}} с ошибкой",
+    "siderStaleTooltip": "Не удалось обновить межкомандные уведомления. Показан кэш; нажмите, чтобы повторить.",
+    "countUnread": "{{count}} непрочит.",
+    "countPending": "{{count}} в очереди",
+    "countFailed": "{{count}} с ошибкой",
+    "persisted": "Сохранено",
+    "markRead": "Отметить прочитанным",
+    "markReadFailed": "Не удалось отметить межкомандное уведомление как прочитанное. Попробуйте снова.",
+    "read": "Прочитано",
+    "unread": "Не прочитано",
+    "fromTeam": "От {{source}}",
+    "resource": "Ресурс: {{resource}}",
+    "coordRef": "Журнал #{{id}}",
+    "acceptedAt": "Принято {{time}}",
+    "startedAt": "Запущено {{time}}",
+    "readAt": "Прочитано {{time}}",
+    "staleBanner": "Не удалось обновить межкомандные уведомления. Показаны кэшированные данные (устарели).",
+    "staleBannerWithCode": "Не удалось обновить межкомандные уведомления ({{code}}). Показаны кэшированные данные (устарели).",
+    "staleTag": "Устарело",
+    "retry": "Повторить",
+    "expand": "Развернуть",
+    "collapse": "Свернуть",
+    "executionError": "Ошибка выполнения после запуска: {{detail}}",
+    "reason": {
+      "exception": "Исключение",
+      "urgent": "Срочно"
+    },
+    "status": {
+      "queued_busy": "В очереди · Команда занята",
+      "queued_dormant": "В очереди · Команда неактивна",
+      "queued_resetting": "В очереди · Сброс контекста",
+      "woken": "Запущено",
+      "failed": "Ошибка доставки"
+    },
+    "errorCode": {
+      "TARGET_GONE": "Целевая команда удалена или недоступна",
+      "REVOKED": "Права отправителя отозваны",
+      "LEAD_CHANGED": "Лидер целевой команды изменился",
+      "REVIEW_BLOCKED": "Заблокировано проверкой ревью",
+      "ATTACH_FAILED": "Не удалось подключить лидера целевой команды",
+      "DISPATCH_UNKNOWN": "Результат отправки не подтверждён; требуется ручная проверка",
+      "STORE_UNAVAILABLE": "Хранилище межкомандных уведомлений временно недоступно",
+      "STORE_CORRUPT": "Данные хранилища межкомандных уведомлений повреждены",
+      "NETWORK_ERROR": "Не удалось подключиться к серверной службе",
+      "UNKNOWN": "Код ошибки: {{code}}"
+    },
+    "notification": {
+      "pending": "Новое межкомандное уведомление ожидает доставки",
+      "failed": "Не удалось доставить межкомандное уведомление"
     }
   }
 }

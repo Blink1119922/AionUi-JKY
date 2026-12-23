@@ -10,6 +10,7 @@ use crate::targets::MentionableTargets;
 
 #[derive(Clone)]
 pub struct SessionMessageRouterState {
+    pub reader: Arc<crate::read::SessionReader>,
     pub service: Arc<SessionMessageService>,
     pub targets: Arc<MentionableTargets>,
     pub runtime_token_service: Arc<RuntimeTokenService>,

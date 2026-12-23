@@ -240,6 +240,13 @@ pub enum BackendError {
     CommandNotSupported { command: &'static str },
     #[error("backend transport error: {0}")]
     Transport(String),
+    #[error("{0}")]
+    ModelRejected(String),
+    #[error("{message}")]
+    UpstreamUnavailable {
+        message: String,
+        inner_attempts: aionui_api_types::InnerAttemptCount,
+    },
     /// The session workspace (spawn cwd) is missing, not a directory, or not
     /// accessible. Carried as its own class (not `Transport`) so the app layer
     /// can keep the legacy #410 workspace-unavailable UX instead of an opaque

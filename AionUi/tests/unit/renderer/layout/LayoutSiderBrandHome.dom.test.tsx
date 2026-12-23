@@ -50,6 +50,7 @@ vi.mock('@/common/config/constants', () => ({
     return featureMocks.teamModeEnabled;
   },
 }));
+vi.mock('@renderer/hooks/context/AuthContext', () => ({ useAuth: () => ({ user: { id: 'system_default_user' } }) }));
 vi.mock('@/renderer/components/layout/PwaPullToRefresh', () => ({ default: () => null }));
 vi.mock('@/renderer/components/layout/Titlebar', () => ({ default: () => null }));
 vi.mock('@/renderer/components/settings/UpdateModal', () => ({ default: () => null }));

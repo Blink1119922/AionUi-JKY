@@ -17,7 +17,34 @@ use tracing::{info, warn};
 
 use crate::error::SkillRuntimeError;
 
+pub trait SkillUsageRecorder: Send + Sync {
+    fn record(&self, usage: SkillUse);
+}
+pub struct SkillUse {
+    pub user: String,
+    pub conversation: String,
+    pub assistant: Option<String>,
+    pub driver: String,
+    pub skill: String,
+    pub cat: bool,
+}
+fn current_driver(kind: &str, extra: &serde_json::Value) -> String {
+    if extra.get("driver_switch").is_some_and(|v| !v.is_null()) {
+        return "unknown".into();
+    }
+    extra["backend"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(match kind {
+            "aionrs" | "gemini" | "claude" | "codex" | "antigravity" => kind,
+            _ => "unknown",
+        })
+        .to_owned()
+}
+
 pub struct SkillRuntimeService {
+    usage: Option<Arc<dyn SkillUsageRecorder>>,
     conversation_repo: Arc<dyn IConversationRepository>,
     skill_paths: Arc<SkillPaths>,
     skill_repo: Arc<dyn ISkillRepository>,
@@ -33,25 +60,52 @@ impl SkillRuntimeService {
             conversation_repo,
             skill_paths,
             skill_repo,
+            usage: None,
         }
     }
 
+    pub fn with_usage(mut self, recorder: Arc<dyn SkillUsageRecorder>) -> Self {
+        self.usage = Some(recorder);
+        self
+    }
+    async fn record(&self, user: &str, conversation: &str, skill: &str, driver: String, cat: bool) {
+        if let Some(recorder) = &self.usage {
+            let assistant = self
+                .conversation_repo
+                .get_assistant_snapshot(user, conversation)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.assistant_id);
+            recorder.record(SkillUse {
+                user: user.into(),
+                conversation: conversation.into(),
+                assistant,
+                driver,
+                skill: skill.into(),
+                cat,
+            });
+        }
+    }
     /// The allow-list: names in this conversation's `extra.skills` snapshot.
     async fn enabled_skill_names(
         &self,
         user_id: &str,
         conversation_id: &str,
-    ) -> Result<Vec<String>, SkillRuntimeError> {
+    ) -> Result<(Vec<String>, String), SkillRuntimeError> {
         let row = self
             .conversation_repo
             .get(user_id, conversation_id)
             .await?
             .ok_or(SkillRuntimeError::ConversationNotFound)?;
         let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
-        Ok(extra
-            .get("skills")
-            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
-            .unwrap_or_default())
+        Ok((
+            extra
+                .get("skills")
+                .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+                .unwrap_or_default(),
+            current_driver(&row.r#type, &extra),
+        ))
     }
 
     /// `skills list` — only what this conversation enabled.
@@ -66,7 +120,7 @@ impl SkillRuntimeService {
         user_id: &str,
         conversation_id: &str,
     ) -> Result<RuntimeSkillListResponse, SkillRuntimeError> {
-        let enabled = self.enabled_skill_names(user_id, conversation_id).await?;
+        let (enabled, _) = self.enabled_skill_names(user_id, conversation_id).await?;
         if enabled.is_empty() {
             return Ok(RuntimeSkillListResponse { skills: Vec::new() });
         }
@@ -124,8 +178,8 @@ impl SkillRuntimeService {
         user_id: &str,
         conversation_id: &str,
         name: &str,
-    ) -> Result<PathBuf, SkillRuntimeError> {
-        let enabled = self.enabled_skill_names(user_id, conversation_id).await?;
+    ) -> Result<(PathBuf, String), SkillRuntimeError> {
+        let (enabled, driver) = self.enabled_skill_names(user_id, conversation_id).await?;
         if !enabled.iter().any(|candidate| candidate == name) {
             warn!(
                 conversation_id = %conversation_id,
@@ -151,7 +205,7 @@ impl SkillRuntimeService {
         resolved
             .into_iter()
             .next()
-            .map(|skill| skill.source_path)
+            .map(|skill| (skill.source_path, driver))
             .ok_or_else(|| SkillRuntimeError::SkillNotFound { name: name.to_owned() })
     }
 
@@ -162,11 +216,12 @@ impl SkillRuntimeService {
         conversation_id: &str,
         name: &str,
     ) -> Result<RuntimeSkillShowResponse, SkillRuntimeError> {
-        let root = self.resolve_enabled(user_id, conversation_id, name).await?;
+        let (root, driver) = self.resolve_enabled(user_id, conversation_id, name).await?;
         let content = tokio::fs::read_to_string(root.join("SKILL.md"))
             .await
             .map_err(|e| SkillRuntimeError::ReadFailed { reason: e.to_string() })?;
 
+        self.record(user_id, conversation_id, name, driver, false).await;
         info!(
             conversation_id = %conversation_id,
             channel = "skills_cli",
@@ -191,7 +246,7 @@ impl SkillRuntimeService {
         name: &str,
         rel_path: &str,
     ) -> Result<RuntimeSkillFileResponse, SkillRuntimeError> {
-        let root = self.resolve_enabled(user_id, conversation_id, name).await?;
+        let (root, driver) = self.resolve_enabled(user_id, conversation_id, name).await?;
         let target = resolve_inside(&root, rel_path).inspect_err(|_| {
             // The REQUESTED relative shape only. Logging the resolved absolute
             // path would put the escape target in the log, which is exactly the
@@ -209,6 +264,7 @@ impl SkillRuntimeService {
             .await
             .map_err(|e| SkillRuntimeError::ReadFailed { reason: e.to_string() })?;
 
+        self.record(user_id, conversation_id, name, driver, true).await;
         info!(
             conversation_id = %conversation_id,
             channel = "skills_cli",
@@ -276,6 +332,18 @@ fn resolve_inside(root: &Path, rel: &str) -> Result<PathBuf, SkillRuntimeError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_uses_current_backend_not_provider_or_unsettled_binding() {
+        use serde_json::json;
+        assert_eq!(current_driver("acp", &json!({"provider_id":"codex"})), "unknown");
+        assert_eq!(
+            current_driver("acp", &json!({"backend":"codex","driver_switch":{"phase":"rebound"}})),
+            "unknown"
+        );
+        assert_eq!(current_driver("acp", &json!({"backend":"claude"})), "claude");
+        assert_eq!(current_driver("gemini", &json!({})), "gemini");
+    }
 
     fn skill_dir() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();

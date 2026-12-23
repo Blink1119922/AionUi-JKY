@@ -38,10 +38,13 @@ export type GuidSendDeps = {
 
   guidDisabledBuiltinSkills: string[] | undefined;
   guidEnabledSkills: string[] | undefined;
+  assistantDefaultSkillsMode?: 'auto' | 'fixed';
   assistantDefaultSkillIds?: string[];
   assistantDefaultDisabledBuiltinSkillIds?: string[];
   availableMcpServers: IMcpServer[];
+  mcpCatalogReady?: boolean;
   selectedMcpServerIds: string[] | undefined;
+  assistantDefaultMcpMode?: 'auto' | 'fixed';
   assistantDefaultMcpIds?: string[];
   isGoogleAuth: boolean;
 
@@ -87,6 +90,7 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
     assistantDefaultSkillIds,
     assistantDefaultDisabledBuiltinSkillIds,
     availableMcpServers,
+    mcpCatalogReady,
     selectedMcpServerIds,
     assistantDefaultMcpIds,
     setMentionOpen,
@@ -109,8 +113,14 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
 
     const assistantConversationId = selectedAssistantId;
     const assistantBackend = selectedAssistantBackend;
-    const enabled_skills_to_send = guidEnabledSkills ?? assistantDefaultSkillIds;
-    const excludeBuiltinSkills = guidDisabledBuiltinSkills ?? assistantDefaultDisabledBuiltinSkillIds;
+    const hasExplicitSkillOverride = guidEnabledSkills !== undefined || guidDisabledBuiltinSkills !== undefined;
+    const enabled_skills_to_send = hasExplicitSkillOverride
+      ? (guidEnabledSkills ?? assistantDefaultSkillIds)
+      : undefined;
+    const excludeBuiltinSkills = hasExplicitSkillOverride
+      ? (guidDisabledBuiltinSkills ?? assistantDefaultDisabledBuiltinSkillIds)
+      : undefined;
+    const hasExplicitMcpOverride = selectedMcpServerIds !== undefined;
     const selectedAllMcpServerIds = selectedMcpServerIds ?? [];
     const selectedMcpServerIdSet = new Set(selectedAllMcpServerIds);
     const selectedUserMcpServerIds = availableMcpServers
@@ -122,20 +132,24 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
     const selectedSessionMcpServers = availableMcpServers
       .filter((server) => selectedMcpServerIdSet.has(server.id) && server.builtin === true)
       .map((server) => toSessionMcpServer(server));
-    const defaultSelectedMcpServerIds = assistantDefaultMcpIds;
-    const defaultSelectedUserMcpServerIds = availableMcpServers
-      .filter((server) => (defaultSelectedMcpServerIds ?? []).includes(server.id) && server.builtin !== true)
-      .map((server) => server.id);
-    const assistantOverrideMcpIds =
-      selectedMcpServerIds !== undefined ? selectedAllMcpServerIds : defaultSelectedMcpServerIds;
-    const selectedUserMcpServerIdsToSend =
-      selectedMcpServerIds !== undefined ? selectedUserMcpServerIds : defaultSelectedUserMcpServerIds;
-    const selectedSessionMcpServersToSend =
-      selectedMcpServerIds !== undefined
-        ? selectedAllSessionMcpServers
-        : availableMcpServers
-            .filter((server) => (defaultSelectedMcpServerIds ?? []).includes(server.id))
-            .map((server) => toSessionMcpServer(server));
+    const isMcpCatalogReady = mcpCatalogReady ?? availableMcpServers.length > 0;
+    const defaultSelectedMcpServerIds = assistantDefaultMcpIds ?? [];
+    const defaultBuiltinSessionMcpServers =
+      isMcpCatalogReady && defaultSelectedMcpServerIds.length > 0
+        ? availableMcpServers
+            .filter((server) => defaultSelectedMcpServerIds.includes(server.id) && server.builtin === true)
+            .map((server) => toSessionMcpServer(server))
+        : [];
+    const assistantOverrideMcpIds = hasExplicitMcpOverride ? selectedAllMcpServerIds : undefined;
+    const selectedUserMcpServerIdsToSend = hasExplicitMcpOverride ? selectedUserMcpServerIds : undefined;
+    const defaultSessionMcpServersToSend =
+      defaultBuiltinSessionMcpServers.length > 0 ? defaultBuiltinSessionMcpServers : undefined;
+    const selectedAionrsSessionMcpServersToSend = hasExplicitMcpOverride
+      ? selectedAllSessionMcpServers
+      : defaultSessionMcpServersToSend;
+    const selectedAcpSessionMcpServersToSend = hasExplicitMcpOverride
+      ? selectedSessionMcpServers
+      : defaultSessionMcpServersToSend;
 
     // `current_model` is the aionrs provider selection and means nothing to a
     // CLI agent, which owns its own model list. Used as a blanket fallback it
@@ -189,7 +203,7 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
             workspace: finalWorkspace,
             custom_workspace: isCustomWorkspace,
             selected_mcp_server_ids: selectedUserMcpServerIdsToSend,
-            selected_session_mcp_servers: selectedSessionMcpServersToSend,
+            selected_session_mcp_servers: selectedAionrsSessionMcpServersToSend,
           },
         });
 
@@ -243,8 +257,7 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
           custom_workspace: isCustomWorkspace,
           default_files: files.map(chatFileRefPath),
           selected_mcp_server_ids: selectedUserMcpServerIdsToSend,
-          selected_session_mcp_servers:
-            selectedMcpServerIds !== undefined ? selectedSessionMcpServers : selectedSessionMcpServersToSend,
+          selected_session_mcp_servers: selectedAcpSessionMcpServersToSend,
         },
       });
       if (!conversation || !conversation.id) {
@@ -296,6 +309,7 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
     assistantDefaultSkillIds,
     assistantDefaultDisabledBuiltinSkillIds,
     availableMcpServers,
+    mcpCatalogReady,
     selectedMcpServerIds,
     assistantDefaultMcpIds,
     navigate,

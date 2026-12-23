@@ -544,7 +544,11 @@
     "output": "출력",
     "thought": "사고",
     "cachedRead": "캐시 읽기",
-    "cachedWrite": "캐시 쓰기"
+    "cachedWrite": "캐시 쓰기",
+    "estimatedHint": "로컬 컨텍스트 추적 기준 추정치",
+    "compactionCount": "자동 압축: {{count}}회",
+    "teamNormalHint": "현재 모듈을 계속 마무리할 수 있으며, 한도에 가까워지면 자동으로 압축됩니다.",
+    "teamCompactionWarningHint": "자동 압축이 여러 번 수행되었습니다. 현재 모듈을 깔끔하게 마무리한 뒤 완료 후 새 컨텍스트를 시작하세요."
   },
   "skill_generator": {
     "title": "스킬/규칙 생성",

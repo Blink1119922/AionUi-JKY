@@ -4,16 +4,20 @@ import type { RefInputType } from '@arco-design/web-react/es/Input/interface';
 import { Plus } from '@icon-park/react';
 import { useTranslation } from 'react-i18next';
 import { ipcBridge } from '@/common';
-import type { TTeam } from '@/common/types/team/teamTypes';
+import type { TeamDriverOption, TTeam } from '@/common/types/team/teamTypes';
 import type { TeamAssistantInput } from '@/common/adapter/teamMapper';
 import { useAuth } from '@renderer/hooks/context/AuthContext';
 import { useLayoutContext } from '@/renderer/hooks/context/LayoutContext';
 import AionModal from '@renderer/components/base/AionModal';
 import { WorkspaceFolderSelect } from '@renderer/components/workspace';
 import { getConversationCreateErrorMessage } from '@renderer/pages/conversation/utils/conversationCreateError';
+import {
+  buildFallbackTeamDriverOptions,
+  resolveDefaultTeamDriverSelection,
+  resolveTeamBackendOverride,
+} from '@/renderer/utils/model/driverModelOptions';
 import { useTeamAssistantOptions } from '../hooks/useTeamAssistantOptions';
 import type { TeamAssistantOption } from './assistantSelectUtils';
-import { resolveDefaultTeamAgentModel } from './teamCreateModelResolver';
 import TeamAssistantPicker from './memberPicker/TeamAssistantPicker';
 import TeamAssistantPickerDropdown from './memberPicker/TeamAssistantPickerDropdown';
 import TeamMemberDraftList, { type TeamMemberDraft } from './memberPicker/TeamMemberDraftList';
@@ -46,10 +50,17 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
   // 窄屏专用：助手选择器以下拉列表形式，锚在“添加成员”按钮上按需唤出。
   const [assistantDropdownOpen, setAssistantDropdownOpen] = useState(false);
   const nameInputRef = useRef<RefInputType | null>(null);
+  const driverOptionsCacheRef = useRef<Map<string, TeamDriverOption[]>>(new Map());
+  const driverSelectionModifiedRef = useRef<Set<string>>(new Set());
 
   const hasOneLeader = useMemo(
     () => Boolean(leaderSelectionId && selectedMembers.some((member) => member.selectionId === leaderSelectionId)),
     [leaderSelectionId, selectedMembers]
+  );
+
+  const hasLoadingDrivers = useMemo(
+    () => selectedMembers.some((member) => Boolean(member.loadingDrivers)),
+    [selectedMembers]
   );
 
   const handleClose = () => {
@@ -58,19 +69,120 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
     setLeaderSelectionId(undefined);
     setWorkspace('');
     setAssistantDropdownOpen(false);
+    driverOptionsCacheRef.current.clear();
+    driverSelectionModifiedRef.current.clear();
     onClose();
   };
 
   const handleSelectAssistant = (assistant: TeamAssistantOption) => {
-    const draft = {
-      selectionId: `${assistant.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    const selectionId = `${assistant.id}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const cachedOptions = driverOptionsCacheRef.current.get(assistant.id);
+    const hasDriverOptionsApi = Boolean(ipcBridge.team.getDriverOptions?.invoke);
+
+    if (cachedOptions) {
+      const defaultSelection = resolveDefaultTeamDriverSelection(cachedOptions, assistant.backend);
+      const matchedOpt = defaultSelection.matchedOption;
+      const draft: TeamMemberDraft = {
+        selectionId,
+        assistant,
+        driverOptions: cachedOptions,
+        backend: defaultSelection.selectedValue,
+        model:
+          matchedOpt?.defaultModelMode === 'fixed' && matchedOpt.defaultModelValue ? matchedOpt.defaultModelValue : '',
+        loadingDrivers: false,
+      };
+      setSelectedMembers((members) => [...members, draft]);
+      setLeaderSelectionId((current) => current ?? draft.selectionId);
+      return;
+    }
+
+    const draft: TeamMemberDraft = {
+      selectionId,
       assistant,
+      loadingDrivers: hasDriverOptionsApi,
     };
     setSelectedMembers((members) => [...members, draft]);
     setLeaderSelectionId((current) => current ?? draft.selectionId);
+
+    if (!hasDriverOptionsApi) {
+      return;
+    }
+
+    void ipcBridge.team.getDriverOptions
+      .invoke({ assistant_id: assistant.id })
+      .then((response) => {
+        const supported = (response?.drivers ?? []).filter((item) => item.teamSupported);
+        const resolved = supported.length > 0 ? supported : buildFallbackTeamDriverOptions(assistant.backend);
+        driverOptionsCacheRef.current.set(assistant.id, resolved);
+        const defaultSelection = resolveDefaultTeamDriverSelection(resolved, assistant.backend);
+        const matchedOpt = defaultSelection.matchedOption;
+        setSelectedMembers((members) =>
+          members.map((member) => {
+            if (member.selectionId !== selectionId) return member;
+            if (driverSelectionModifiedRef.current.has(selectionId)) {
+              return { ...member, driverOptions: resolved, loadingDrivers: false };
+            }
+            return {
+              ...member,
+              driverOptions: resolved,
+              backend: defaultSelection.selectedValue,
+              model:
+                matchedOpt?.defaultModelMode === 'fixed' && matchedOpt.defaultModelValue
+                  ? matchedOpt.defaultModelValue
+                  : '',
+              loadingDrivers: false,
+            };
+          })
+        );
+      })
+      .catch(() => {
+        const fallback = buildFallbackTeamDriverOptions(assistant.backend);
+        const defaultSelection = resolveDefaultTeamDriverSelection(fallback, assistant.backend);
+        setSelectedMembers((members) =>
+          members.map((member) =>
+            member.selectionId === selectionId
+              ? {
+                  ...member,
+                  driverOptions: fallback,
+                  backend: driverSelectionModifiedRef.current.has(selectionId)
+                    ? member.backend
+                    : defaultSelection.selectedValue,
+                  loadingDrivers: false,
+                }
+              : member
+          )
+        );
+      });
+  };
+
+  const handleDriverChange = (selectionId: string, nextBackend: string) => {
+    driverSelectionModifiedRef.current.add(selectionId);
+    setSelectedMembers((members) =>
+      members.map((member) => {
+        if (member.selectionId !== selectionId) return member;
+        const matchedOption = member.driverOptions?.find((item) => item.backend === nextBackend);
+        const defaultModel =
+          matchedOption?.defaultModelMode === 'fixed' && matchedOption.defaultModelValue
+            ? matchedOption.defaultModelValue
+            : '';
+        return {
+          ...member,
+          backend: nextBackend,
+          model: defaultModel,
+        };
+      })
+    );
+  };
+
+  const handleModelChange = (selectionId: string, nextModel: string) => {
+    driverSelectionModifiedRef.current.add(selectionId);
+    setSelectedMembers((members) =>
+      members.map((member) => (member.selectionId === selectionId ? { ...member, model: nextModel } : member))
+    );
   };
 
   const handleRemoveDraft = (selectionId: string) => {
+    driverSelectionModifiedRef.current.delete(selectionId);
     const nextMembers = selectedMembers.filter((member) => member.selectionId !== selectionId);
     setSelectedMembers(nextMembers);
     if (leaderSelectionId === selectionId) {
@@ -95,28 +207,21 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
     const user_id = user?.id ?? 'system_default_user';
     setLoading(true);
     try {
-      const resolvedModels = await Promise.all(
-        selectedMembers.map(async (member) => {
-          try {
-            const model = await resolveDefaultTeamAgentModel({
-              assistant_id: member.assistant.id,
-              assistant_backend: member.assistant.backend,
-            });
-            return [member.selectionId, model] as const;
-          } catch (error) {
-            throw new Error(`${member.assistant.name}: ${getConversationCreateErrorMessage(error, t)}`, {
-              cause: error,
-            });
-          }
-        })
-      );
-      const modelBySelectionId = new Map(resolvedModels);
-      const agents: TeamAssistantInput[] = selectedMembers.map((member) => ({
-        role: member.selectionId === leaderSelectionId ? 'leader' : 'teammate',
-        assistant_name: member.assistant.name,
-        assistant_id: member.assistant.id,
-        model: modelBySelectionId.get(member.selectionId),
-      }));
+      const agents: TeamAssistantInput[] = selectedMembers.map((member) => {
+        const explicitModel = member.model?.trim() || undefined;
+        const backendOverride = resolveTeamBackendOverride({
+          selectedDriverValue: member.backend,
+          driverOptions: member.driverOptions,
+          assistantBackend: member.assistant.backend,
+        });
+        return {
+          role: member.selectionId === leaderSelectionId ? 'leader' : 'teammate',
+          assistant_name: member.assistant.name,
+          assistant_id: member.assistant.id,
+          ...(explicitModel ? { model: explicitModel } : {}),
+          ...(backendOverride ? { backend: backendOverride } : {}),
+        };
+      });
 
       const team = await ipcBridge.team.create.invoke({
         user_id,
@@ -222,6 +327,8 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
           leaderSelectionId={leaderSelectionId}
           onLeaderChange={setLeaderSelectionId}
           onRemove={handleRemoveDraft}
+          onDriverChange={handleDriverChange}
+          onModelChange={handleModelChange}
         />
         <div className='mt-14px shrink-0 border-t border-border-2 pt-14px'>{teamFields}</div>
       </section>
@@ -265,6 +372,8 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
           leaderSelectionId={leaderSelectionId}
           onLeaderChange={setLeaderSelectionId}
           onRemove={handleRemoveDraft}
+          onDriverChange={handleDriverChange}
+          onModelChange={handleModelChange}
           headerAction={addMemberDropdown}
           listBoxClassName='!max-h-[38vh]'
         />
@@ -309,7 +418,7 @@ const TeamCreateModal: React.FC<Props> = ({ visible, onClose, onCreated }) => {
               type='primary'
               onClick={handleCreate}
               loading={loading}
-              disabled={!name.trim() || selectedMembers.length === 0 || !hasOneLeader}
+              disabled={!name.trim() || selectedMembers.length === 0 || !hasOneLeader || hasLoadingDrivers}
               className='!h-38px min-w-100px !rounded-8px !px-18px !text-13px'
             >
               {t('team.create.confirm', { defaultValue: 'Confirm Create' })}

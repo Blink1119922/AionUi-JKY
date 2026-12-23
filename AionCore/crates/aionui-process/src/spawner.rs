@@ -6,14 +6,58 @@
 //! recorded is simply not reaped on the next run (it leaks at most one), which is
 //! strictly safer than recording a placeholder we might group-kill.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aionui_common::CommandSpec;
 use uuid::Uuid;
 
 use crate::registry_store::{ProcessIdentity, RegisteredProcess, RegistryStore};
 use crate::{ManagedProcess, ProcessError};
+
+type TerminationFuture = Pin<Box<dyn Future<Output = Result<(), ProcessError>> + Send>>;
+type TerminateStartup = dyn Fn(Arc<ManagedProcess>, Duration) -> TerminationFuture + Send + Sync;
+
+/// Retained handle for confirming a child's exit before startup completes.
+#[derive(Clone)]
+pub struct SpawnedProcess {
+    process: Arc<ManagedProcess>,
+    terminate_startup: Option<Arc<TerminateStartup>>,
+}
+
+impl SpawnedProcess {
+    pub fn process(&self) -> &Arc<ManagedProcess> {
+        &self.process
+    }
+
+    pub async fn confirm_exit(&self, grace: Duration) -> Result<(), ProcessError> {
+        if let Some(terminate) = &self.terminate_startup {
+            terminate(Arc::clone(&self.process), grace).await
+        } else {
+            self.process.kill(grace).await
+        }
+    }
+}
+
+pub trait StartupProcessObserver: Send + Sync {
+    fn register(&self, process: SpawnedProcess);
+    fn record_confirmation(&self, outcome: Result<(), String>);
+}
+
+tokio::task_local! {
+    static STARTUP_PROCESS_OBSERVER: Arc<dyn StartupProcessObserver>;
+}
+
+/// Scope startup process ownership to the future driving one startup.
+pub async fn with_startup_process_observer<F: Future>(
+    observer: Arc<dyn StartupProcessObserver>,
+    startup: F,
+) -> F::Output {
+    STARTUP_PROCESS_OBSERVER.scope(observer, startup).await
+}
 
 /// Spawns subprocesses and registers them so the supervisor can reap our own
 /// orphans after a crash.
@@ -36,6 +80,7 @@ pub struct RealSpawner<S: RegistryStore> {
     registry: Arc<S>,
     instance_epoch: Uuid,
     machine_id: String,
+    terminate_startup: Option<Arc<TerminateStartup>>,
 }
 
 impl<S: RegistryStore> RealSpawner<S> {
@@ -44,7 +89,19 @@ impl<S: RegistryStore> RealSpawner<S> {
             registry,
             instance_epoch,
             machine_id: machine_id.into(),
+            terminate_startup: None,
         }
+    }
+
+    /// Fault injection for cross-crate startup lifecycle tests.
+    #[doc(hidden)]
+    pub fn with_startup_termination<F, Fut>(mut self, terminate: F) -> Self
+    where
+        F: Fn(Arc<ManagedProcess>, Duration) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ProcessError>> + Send + 'static,
+    {
+        self.terminate_startup = Some(Arc::new(move |process, grace| Box::pin(terminate(process, grace))));
+        self
     }
 }
 
@@ -58,7 +115,15 @@ impl<S: RegistryStore + 'static> Spawner for RealSpawner<S> {
     ) -> Result<Arc<ManagedProcess>, ProcessError> {
         // Spawn first — the child is already its own process-group leader
         // (Builder process_group(0)), so it is contained from birth.
-        let proc = ManagedProcess::spawn(spec, extra_env).await?;
+        let proc = Arc::new(ManagedProcess::spawn(spec, extra_env).await?);
+        let startup = SpawnedProcess {
+            process: Arc::clone(&proc),
+            terminate_startup: self.terminate_startup.clone(),
+        };
+        let observer = STARTUP_PROCESS_OBSERVER.try_with(Arc::clone).ok();
+        if let Some(observer) = &observer {
+            observer.register(startup.clone());
+        }
         let pid = proc.pid();
         let pgid = proc.process_group_id();
 
@@ -87,8 +152,12 @@ impl<S: RegistryStore + 'static> Spawner for RealSpawner<S> {
             // (no live-child-without-durable-row). Surface a kill failure rather
             // than silently swallowing it (F59) — but still return the original
             // record error (that is the root cause the caller must see).
-            if let Err(kill_err) = proc.kill(std::time::Duration::from_millis(200)).await {
+            let outcome = startup.confirm_exit(Duration::from_millis(200)).await;
+            if let Err(kill_err) = &outcome {
                 tracing::warn!(pid, error = %kill_err, "record failed AND teardown of the un-recorded child failed");
+            }
+            if let Some(observer) = observer {
+                observer.record_confirmation(outcome.map_err(|error| error.to_string()));
             }
             return Err(e);
         }
@@ -124,7 +193,7 @@ impl<S: RegistryStore + 'static> Spawner for RealSpawner<S> {
             }
         }));
 
-        Ok(Arc::new(proc))
+        Ok(proc)
     }
 }
 

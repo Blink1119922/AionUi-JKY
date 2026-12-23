@@ -1,4 +1,4 @@
-use aionui_api_types::{TEAM_TOOLS_SCHEMA_VERSION, team_tool_descriptors};
+use aionui_api_types::{TEAM_TOOLS_SCHEMA_VERSION, TeamToolPermission, team_tool_descriptors};
 use serde_json::{Value, json};
 
 pub(crate) fn data() -> Value {
@@ -37,6 +37,7 @@ pub(crate) fn data() -> Value {
             "unknown_tool",
             "schema_validation_failed",
             "permission_denied",
+            "TEAM_TOOL_SELF_TARGET_FORBIDDEN",
             "team_not_found",
             "conversation_not_found",
             "agent_not_found",
@@ -52,10 +53,10 @@ pub(crate) fn help_markdown() -> String {
     let mut text = String::from("# AionCore Team CLI\n\nUse `aioncore team capabilities` for exact schemas.\n\n");
     for tool in team_tool_descriptors() {
         let command = tool.cli_command.join(" ");
-        let permission = if tool.lead_only() {
-            "lead only"
-        } else {
-            "any team agent"
+        let permission = match tool.permission {
+            TeamToolPermission::LeadOnly => "lead only",
+            TeamToolPermission::LeadOrDeputy => "lead or deputy",
+            TeamToolPermission::AnyTeamAgent => "any team agent",
         };
         text.push_str(&format!(
             "- `aioncore team {command}` -> `{}` ({permission}): {}\n",

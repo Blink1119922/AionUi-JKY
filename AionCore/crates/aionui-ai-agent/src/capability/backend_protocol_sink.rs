@@ -90,6 +90,8 @@ impl ProtocolEmitter for BackendProtocolSink {
                 }
 
                 let _ = self.event_tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                    started_at: None,
+                    completed_at: None,
                     call_id: call_id.clone(),
                     name: format!("cancelled: {reason}"),
                     args: serde_json::Value::Null,

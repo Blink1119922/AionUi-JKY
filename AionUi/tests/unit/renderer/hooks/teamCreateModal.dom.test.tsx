@@ -230,15 +230,14 @@ describe('TeamCreateModal', () => {
     await waitFor(() => expect(createTeamInvokeMock).toHaveBeenCalledTimes(1));
 
     const payload = createTeamInvokeMock.mock.calls[0][0];
-    expect(resolveDefaultTeamAgentModelMock).toHaveBeenCalledWith({
-      assistant_id: 'bare-aionrs',
-      assistant_backend: 'aionrs',
-    });
+    expect(resolveDefaultTeamAgentModelMock).not.toHaveBeenCalled();
     expect(payload.agents[0]).toMatchObject({
       role: 'leader',
       assistant_id: 'bare-aionrs',
       assistant_name: 'Aion 命令行',
     });
+    expect(payload.agents[0]).not.toHaveProperty('model');
+    expect(payload.agents[0]).not.toHaveProperty('backend');
     // Runtime backend / conversation type are derived server-side from the
     // assistant, so the create payload no longer carries legacy agent fields.
     expect(payload.agents[0]).not.toHaveProperty('assistant_backend');
@@ -348,14 +347,10 @@ describe('TeamCreateModal', () => {
     ]);
   });
 
-  it('model_resolution_failure_blocks_create_and_names_assistant', async () => {
-    resolveDefaultTeamAgentModelMock.mockImplementation(({ assistant_id }: { assistant_id: string }) => {
-      if (assistant_id === 'remote-runner') {
-        return Promise.reject(new Error('model unavailable'));
-      }
-      return Promise.resolve('model-ok');
-    });
-    render(<TeamCreateModal visible onClose={vi.fn()} onCreated={vi.fn()} />);
+  it('team_create_failure_surfaces_error_message_without_closing', async () => {
+    createTeamInvokeMock.mockRejectedValueOnce(new Error('model unavailable'));
+    const onClose = vi.fn();
+    render(<TeamCreateModal visible onClose={onClose} onCreated={vi.fn()} />);
 
     fireEvent.change(screen.getByPlaceholderText('Team name'), {
       target: { value: 'Model Failure Team' },
@@ -366,8 +361,8 @@ describe('TeamCreateModal', () => {
 
     await waitFor(() => expect(messageErrorMock).toHaveBeenCalled());
 
-    expect(createTeamInvokeMock).not.toHaveBeenCalled();
-    expect(String(messageErrorMock.mock.calls[0][0])).toContain('Remote Runner');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(String(messageErrorMock.mock.calls[0][0])).toContain('model unavailable');
   });
 });
 

@@ -104,6 +104,20 @@ pub trait IAssistantDefinitionRepository: Send + Sync {
         user_id: &str,
         assistant_id: &str,
     ) -> Result<Option<AssistantDefinitionRow>, DbError>;
+    async fn get_by_assistant_ids_for_user(
+        &self,
+        user_id: &str,
+        assistant_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, AssistantDefinitionRow>, DbError> {
+        let mut rows = std::collections::HashMap::new();
+        for id in assistant_ids {
+            if let Some(row) = self.get_by_assistant_id_for_user(user_id, id).await? {
+                rows.insert(id.clone(), row);
+            }
+        }
+        Ok(rows)
+    }
+
     async fn get_by_assistant_id_including_deleted(
         &self,
         assistant_id: &str,

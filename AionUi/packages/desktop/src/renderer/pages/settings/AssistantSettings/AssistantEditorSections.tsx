@@ -1,5 +1,5 @@
 import { ipcBridge } from '@/common';
-import type { AssistantEditorViewModel, AssistantListItem } from './types';
+import type { AssistantEditorViewModel, AssistantListItem, SkillSource } from './types';
 import { useManagedAgentRuntimeCatalog } from '@/renderer/hooks/agent/useManagedAgents';
 import { useModelProviderList } from '@/renderer/hooks/agent/useModelProviderList';
 import {
@@ -7,6 +7,7 @@ import {
   buildAgentRuntimeModelInfo,
   buildAgentRuntimeThoughtLevelOption,
 } from '@/renderer/utils/model/agentRuntimeCatalog';
+import { withCliSelection } from '@/renderer/utils/model/driverModelOptions';
 import type { AgentModeOption } from '@/renderer/utils/model/agentTypes';
 import { useAgentLogos, resolveAgentAvatar } from '@/renderer/utils/model/agentLogo';
 import ThemedLogo from '@/renderer/components/agent/ThemedLogo';
@@ -22,6 +23,7 @@ import IdentitySection from './editor/IdentitySection';
 import PromptsSection from './editor/PromptsSection';
 import DefaultsSection from './editor/DefaultsSection';
 import RulesSection from './editor/RulesSection';
+import DriverProfilesSection from './editor/DriverProfilesSection';
 
 export type AssistantEditorSectionsProps = {
   editor: AssistantEditorViewModel;
@@ -139,7 +141,7 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
   const isReadOnlyAssistant = isBuiltin;
   const isIdentityLocked = isBuiltin || isGenerated;
   const isDescriptionReadOnly = isBuiltin;
-  const showSkills = isCreating || activeAssistant !== null;
+  const showSkills = isCreating || activeAssistant !== null || Boolean(editor.loadState?.hasVerifiedTarget);
   const currentBackend = availableBackends.find((option) => option.id === editAgent);
   const editAgentRuntimeKey = currentBackend?.runtimeKey || '';
   const providerModelOptions = providers.flatMap((provider) =>
@@ -208,7 +210,6 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
   );
   const readOnlyLabel = t('common.readOnly', { defaultValue: 'Read only' });
   const rulesContainerHeight = rulesExpanded ? '440px' : promptViewMode === 'edit' ? '280px' : '240px';
-  const autoSkillNames = builtinAutoSkills.map((skill) => skill.name);
   const autoDefaultOptionLabel = t('settings.assistantSelectAutoRememberLastUsed', {
     defaultValue: 'Remember last used automatically',
   });
@@ -239,16 +240,27 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
     }
   };
   const editableSkillOptions = useMemo(() => {
-    const optionMap = new Map<string, { value: string; label: string; isAuto?: boolean; disabled?: boolean }>();
+    const optionMap = new Map<
+      string,
+      { value: string; label: string; source: SkillSource; isAuto?: boolean; disabled?: boolean }
+    >();
 
     pendingSkills.forEach((skill) => {
-      optionMap.set(skill.name, { value: skill.name, label: skill.name });
-    });
-
-    availableSkills.forEach((skill) => {
       optionMap.set(skill.name, {
         value: skill.name,
         label: skill.name,
+        source: 'custom',
+        isAuto: false,
+      });
+    });
+
+    availableSkills.forEach((skill) => {
+      const source: SkillSource = skill.source ?? (skill.is_custom ? 'custom' : 'builtin');
+      optionMap.set(skill.name, {
+        value: skill.name,
+        label: skill.name,
+        source,
+        isAuto: source === 'builtin' && Boolean(skill.is_auto_inject),
       });
     });
 
@@ -256,23 +268,26 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
       optionMap.set(skill.name, {
         value: skill.name,
         label: skill.name,
+        source: 'builtin',
         isAuto: true,
       });
     });
 
     return Array.from(optionMap.values());
-  }, [availableSkills, builtinAutoSkills, pendingSkills, t]);
+  }, [availableSkills, builtinAutoSkills, pendingSkills]);
+  const autoSkillNames = useMemo(
+    () => editableSkillOptions.filter((option) => option.isAuto).map((option) => option.value),
+    [editableSkillOptions]
+  );
   const selectedSkillValues = useMemo(
     () =>
       Array.from(
         new Set([
           ...selectedSkills,
-          ...builtinAutoSkills
-            .filter((skill) => !disabledBuiltinSkills.includes(skill.name))
-            .map((skill) => skill.name),
+          ...autoSkillNames.filter((skillName) => !disabledBuiltinSkills.includes(skillName)),
         ])
       ),
-    [builtinAutoSkills, disabledBuiltinSkills, selectedSkills]
+    [autoSkillNames, disabledBuiltinSkills, selectedSkills]
   );
 
   const applyPromptItems = (items: string[]) => {
@@ -353,7 +368,7 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
               <span>
                 {t('settings.assistantBuiltinReadonlyTip', {
                   defaultValue:
-                    'This is a builtin assistant. You can change Main Agent, Default Model, and Default Permission. To customize other fields, ',
+                    'This is an official assistant — you can change engine and default settings (including Skills and MCP). To customize anything else, ',
                 })}
               </span>
               <span
@@ -543,7 +558,11 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
         setDefaultSkillsMode={setDefaultSkillsMode}
         defaultMcpMode={defaultMcpMode}
         setDefaultMcpMode={setDefaultMcpMode}
-        modelOptions={modelOptions}
+        modelOptions={withCliSelection(
+          modelOptions,
+          defaultModelMode === 'fixed' ? defaultModelValue : undefined,
+          currentAgentRuntimeModelInfo ? currentAgentRuntimeCatalog : null
+        )}
         permissionOptions={permissionOptions}
         showThoughtLevelDefault={thoughtLevelOption !== null}
         thoughtLevelOptions={thoughtLevelOptions}
@@ -556,6 +575,14 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
         selectedItemsLabel={selectedItemsLabel}
         autoDefaultOptionLabel={autoDefaultOptionLabel}
         readonlySelectionSummary={readonlySelectionSummary}
+        skillRole={editor.skillGovernance?.available ? editor.skillGovernance.role : undefined}
+        setSkillRole={editor.skillGovernance?.available ? editor.skillGovernance.setRole : undefined}
+        roleTemplateEffectiveSkills={
+          editor.skillGovernance?.available ? editor.skillGovernance.roleTemplateEffectiveSkills : undefined
+        }
+        onAlignToRoleTemplate={
+          editor.skillGovernance?.available ? editor.skillGovernance.alignToRoleTemplate : undefined
+        }
       />
 
       <RulesSection
@@ -569,6 +596,22 @@ const AssistantEditorSections: React.FC<AssistantEditorSectionsProps> = ({ edito
         setEditContext={setEditContext}
         readOnlyLabel={readOnlyLabel}
       />
+
+      {editor.driverProfiles ? (
+        <DriverProfilesSection
+          defaultDriver={editor.driverProfiles.defaultDriver || editAgentRuntimeKey}
+          profiles={editor.driverProfiles.profiles}
+          setRuleContent={editor.driverProfiles.setRuleContent}
+          setModelMode={editor.driverProfiles.setModelMode}
+          setModelValue={editor.driverProfiles.setModelValue}
+          resetDriver={editor.driverProfiles.resetDriver}
+          disabled={Boolean(editor.isSaving)}
+          managedAgentRuntimeCatalog={managedAgentRuntimeCatalog}
+          providers={providers}
+          getAvailableModels={getAvailableModels}
+          availableBackends={availableBackends}
+        />
+      ) : null}
     </div>
   );
 };

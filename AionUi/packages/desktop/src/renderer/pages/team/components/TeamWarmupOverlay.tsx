@@ -70,6 +70,7 @@ const TeamWarmupOverlay: React.FC<Props> = ({ phase, assistants, runtimeStatus, 
   const isMulti = failedMembers.length > 1;
   const single = failedMembers[0];
   const singleIsLeader = single?.assistant.role === 'leader';
+  const singleIsDeputy = !singleIsLeader && Boolean(single?.assistant.deputy);
   // 引导：任一失败成员是可移除的 teammate 时，才提「移除」这条路（Leader 不可移除）。
   const anyRemovable = failedMembers.some((m) => m.assistant.role !== 'leader');
 
@@ -102,11 +103,14 @@ const TeamWarmupOverlay: React.FC<Props> = ({ phase, assistants, runtimeStatus, 
                 : isPending
                   ? `0 0 0 2px color-mix(in srgb, ${mc} 55%, transparent)`
                   : 'none';
+            const isDeputy = a.role !== 'leader' && a.deputy === true;
             return (
               <span
                 key={a.slot_id}
                 data-testid={`team-warmup-avatar-${a.slot_id}`}
                 data-status={status ?? 'idle'}
+                data-team-tab-role={a.role === 'leader' ? 'leader' : 'teammate'}
+                data-team-tab-duty={isDeputy ? 'deputy' : undefined}
                 className={`relative inline-flex rounded-full transition-all duration-300 ${isPending ? 'team-warmup-breathe' : ''}`}
                 style={{ opacity, boxShadow }}
               >
@@ -120,6 +124,17 @@ const TeamWarmupOverlay: React.FC<Props> = ({ phase, assistants, runtimeStatus, 
                   avatarClassName='w-34px h-34px rounded-full flex items-center justify-center text-15px leading-none bg-fill-2'
                   nameClassName='hidden'
                 />
+                {isDeputy && (
+                  <span
+                    data-testid={`team-warmup-deputy-${a.slot_id}`}
+                    title={t('team.deputy.badgeTooltip', { defaultValue: 'Deputy Leader' })}
+                    aria-label={t('team.deputy.badgeTooltip', { defaultValue: 'Deputy Leader' })}
+                    className='absolute -end-2px -top-2px h-14px px-3px rounded-full flex items-center justify-center text-8px font-700 leading-none text-white whitespace-nowrap'
+                    style={{ background: 'var(--brand)', border: '1.5px solid var(--bg-1)' }}
+                  >
+                    {t('team.deputy.badgeShort', { defaultValue: 'D' })}
+                  </span>
+                )}
                 {isFailed && (
                   <span
                     className='absolute -end-2px -bottom-2px w-14px h-14px rounded-full flex items-center justify-center text-9px font-700 text-white'
@@ -147,10 +162,15 @@ const TeamWarmupOverlay: React.FC<Props> = ({ phase, assistants, runtimeStatus, 
                         defaultValue: 'Lead {{name}} failed to start',
                         name: single.assistant.assistant_name,
                       })
-                    : t('team.warmup.memberFailedTitle', {
-                        defaultValue: 'Member {{name}} failed to start',
-                        name: single.assistant.assistant_name,
-                      })
+                    : singleIsDeputy
+                      ? t('team.warmup.deputyFailedTitle', {
+                          defaultValue: 'Deputy {{name}} failed to start',
+                          name: single.assistant.assistant_name,
+                        })
+                      : t('team.warmup.memberFailedTitle', {
+                          defaultValue: 'Member {{name}} failed to start',
+                          name: single.assistant.assistant_name,
+                        })
                   : t('team.warmup.genericFailedTitle', { defaultValue: 'The team could not start' })}
             </div>
             {isMulti ? (
@@ -167,7 +187,11 @@ const TeamWarmupOverlay: React.FC<Props> = ({ phase, assistants, runtimeStatus, 
                   >
                     <span className='shrink-0 font-600' style={{ color: 'var(--danger)' }}>
                       {m.assistant.assistant_name}
-                      {m.assistant.role === 'leader' ? t('team.warmup.leaderSuffix', { defaultValue: ' (Lead)' }) : ''}
+                      {m.assistant.role === 'leader'
+                        ? t('team.warmup.leaderSuffix', { defaultValue: ' (Lead)' })
+                        : m.assistant.deputy
+                          ? t('team.warmup.deputySuffix', { defaultValue: ' (Deputy)' })
+                          : ''}
                     </span>
                     <span className='min-w-0 break-words' style={{ color: 'var(--danger)' }}>
                       {simplifyWarmupError(m.error) ??

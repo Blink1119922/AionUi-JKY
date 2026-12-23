@@ -31,9 +31,9 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use super::types::BackendError;
@@ -50,51 +50,284 @@ pub struct ProcHandle {
     /// release) the last reference so the `ManagedProcess` is reaped (`kill_on_drop`).
     #[allow(dead_code)]
     pub io: Arc<dyn AgentIo>,
+    private_config: Option<super::private_mcp_config::PrivateMcpConfig>,
 }
 
 impl ProcHandle {
     pub fn new(reader: JoinHandle<()>, io: Arc<dyn AgentIo>) -> Self {
-        Self { reader, io }
+        Self {
+            reader,
+            io,
+            private_config: None,
+        }
+    }
+
+    pub(super) fn with_private_config(mut self, config: Option<super::private_mcp_config::PrivateMcpConfig>) -> Self {
+        self.private_config = config;
+        self
     }
 }
 
-/// Active (process live) ⇄ Dormant (closed; respawns on next dispatch).
+/// Active (process live) ⇄ Dormant (idle-suspended; respawns on next dispatch)
+/// → TeardownInFlight (uncancellable background teardown actively reaping previous process)
+/// → TeardownFailed (previous process kill unconfirmed; blocks respawn until reaped)
+/// → Terminated (irreversibly revoked; late background tasks MUST NOT respawn).
 enum Slot {
     Active(ProcHandle),
+    TeardownInFlight { process: ProcessTeardown, terminal: bool },
+    TeardownFailed { io: Arc<dyn AgentIo>, terminal: bool },
     Dormant,
+    Terminated,
 }
 
 impl Slot {
     fn is_active(&self) -> bool {
         matches!(self, Slot::Active(_))
     }
+
+    fn recover_interrupted_teardown(&mut self) {
+        if let Self::TeardownInFlight { process, terminal } = self
+            && process.done_rx.has_changed().is_err()
+        {
+            *self = Self::TeardownFailed {
+                io: Arc::clone(&process.io),
+                terminal: *terminal,
+            };
+        }
+    }
+}
+
+type TeardownResult = watch::Receiver<Option<Result<(), String>>>;
+
+// Keep the process in its slot even if the driver drops before its first poll.
+// A closed channel then makes that retained process eligible for retry.
+struct ProcessTeardown {
+    io: Arc<dyn AgentIo>,
+    done_rx: TeardownResult,
+}
+
+#[derive(Default)]
+struct WakingState {
+    terminated: bool,
+    taken_by_terminator: bool,
+    in_flight: Option<(Option<AbortHandle>, Arc<dyn AgentIo>)>,
+    active_early_teardown: Option<ProcessTeardown>,
+    failed_early_io: Option<Arc<dyn AgentIo>>,
+}
+
+impl WakingState {
+    fn recover_interrupted_teardown(&mut self) {
+        if self
+            .active_early_teardown
+            .as_ref()
+            .is_some_and(|process| process.done_rx.has_changed().is_err())
+        {
+            self.failed_early_io = self.active_early_teardown.take().map(|process| process.io);
+        }
+    }
+}
+
+struct SuspendInner {
+    slot: Mutex<Slot>,
+    terminated: AtomicBool,
+    term_tx: watch::Sender<bool>,
+    waking: std::sync::Mutex<WakingState>,
+    current_abort: std::sync::Mutex<Option<AbortHandle>>,
+}
+
+async fn await_teardown_rx(mut rx: watch::Receiver<Option<Result<(), String>>>) -> Result<(), BackendError> {
+    loop {
+        if let Some(res) = rx.borrow().clone() {
+            return res.map_err(BackendError::Transport);
+        }
+        if rx.changed().await.is_err() {
+            return Err(BackendError::Transport(
+                "process teardown task aborted unexpectedly".into(),
+            ));
+        }
+    }
+}
+
+fn spawn_slot_teardown(
+    inner: Arc<SuspendInner>,
+    slot: &mut Slot,
+    io: Arc<dyn AgentIo>,
+    terminal: bool,
+) -> TeardownResult {
+    let (done_tx, done_rx) = watch::channel(None);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        *slot = Slot::TeardownFailed { io, terminal };
+        let _ = done_tx.send(Some(
+            Err("tokio runtime unavailable to confirm process teardown".into()),
+        ));
+        return done_rx;
+    };
+    *slot = Slot::TeardownInFlight {
+        process: ProcessTeardown {
+            io: Arc::clone(&io),
+            done_rx: done_rx.clone(),
+        },
+        terminal,
+    };
+    rt.spawn(async move {
+        let result = io.terminate_checked().await;
+        let mut slot = inner.slot.lock().await;
+        let terminal = terminal || inner.terminated.load(Ordering::SeqCst);
+        *slot = match &result {
+            Ok(()) if terminal => Slot::Terminated,
+            Ok(()) => Slot::Dormant,
+            Err(_) => Slot::TeardownFailed { io, terminal },
+        };
+        let _ = done_tx.send(Some(result));
+    });
+    done_rx
+}
+
+fn spawn_early_waking_teardown(
+    inner: Arc<SuspendInner>,
+    waking: &mut WakingState,
+    io: Arc<dyn AgentIo>,
+) -> TeardownResult {
+    let (done_tx, done_rx) = watch::channel(None);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        waking.failed_early_io = Some(io);
+        let _ = done_tx.send(Some(Err(
+            "tokio runtime unavailable to confirm waking process teardown".into(),
+        )));
+        return done_rx;
+    };
+    waking.active_early_teardown = Some(ProcessTeardown {
+        io: Arc::clone(&io),
+        done_rx: done_rx.clone(),
+    });
+    rt.spawn(async move {
+        let result = io.terminate_checked().await;
+        let mut waking = inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+        if result.is_err() {
+            waking.failed_early_io = Some(io);
+        }
+        waking.active_early_teardown = None;
+        let _ = done_tx.send(Some(result));
+    });
+    done_rx
 }
 
 /// Self-suspending process lifecycle, shared (`Arc`) between the backend and its
 /// idle-timer task. Single-actor: suspend and wake both take `slot`'s lock, so a
 /// timer-driven close can never race a dispatch-driven wake (no TOCTOU).
 pub struct SuspendController {
-    slot: Mutex<Slot>,
+    inner: Arc<SuspendInner>,
     /// Last dispatch time (ms). Read by the idle check, written on every wake/note.
     last_activity: AtomicI64,
     /// None = never suspend (production default). Some(ttl) = close after `ttl` ms idle.
     idle_ttl_ms: Option<i64>,
-    /// The current reader's abort handle, mirrored here so the backend's sync
-    /// `Drop` can abort the reader WITHOUT awaiting `slot`'s async lock. Updated
-    /// under `slot`'s lock on every wake/suspend so it always tracks the live reader.
-    current_abort: std::sync::Mutex<Option<AbortHandle>>,
 }
 
 impl SuspendController {
+    /// Register a child created during wake even if the spawn that owns it is
+    /// cancelled or process registry persistence fails before returning.
+    pub(super) async fn spawn_waking<T>(
+        &self,
+        spawn: impl Future<Output = Result<T, aionui_process::ProcessError>>,
+    ) -> Result<T, aionui_process::ProcessError> {
+        struct WakeSpawnGuard<'a> {
+            cleanup: Arc<crate::StartupCleanup>,
+            suspend: &'a SuspendController,
+        }
+        impl Drop for WakeSpawnGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(io) = self.cleanup.take_spawned_io() {
+                    let _ = self.suspend.register_waking_process(None, io);
+                }
+            }
+        }
+        let guard = WakeSpawnGuard {
+            cleanup: Arc::default(),
+            suspend: self,
+        };
+        let result = guard.cleanup.scope(spawn).await;
+        if result.is_ok() {
+            guard.cleanup.release();
+        } else if let Some(io) = guard.cleanup.take_spawned_io() {
+            self.retain_failed_waking_process(io);
+        }
+        result
+    }
+
+    pub(crate) fn register_startup(self: &Arc<Self>) {
+        let controller = Arc::clone(self);
+        crate::StartupCleanup::register(move || {
+            let controller = Arc::clone(&controller);
+            async move { controller.terminate_checked().await.map_err(|error| error.to_string()) }
+        });
+    }
+
     /// Start Active with an already-spawned process pair.
     pub fn active(handle: ProcHandle, idle_ttl_ms: Option<i64>, now_ms: i64) -> Self {
         let abort = handle.reader.abort_handle();
+        let (term_tx, _) = watch::channel(false);
         Self {
-            slot: Mutex::new(Slot::Active(handle)),
+            inner: Arc::new(SuspendInner {
+                slot: Mutex::new(Slot::Active(handle)),
+                terminated: AtomicBool::new(false),
+                term_tx,
+                waking: std::sync::Mutex::new(WakingState::default()),
+                current_abort: std::sync::Mutex::new(Some(abort)),
+            }),
             last_activity: AtomicI64::new(now_ms),
             idle_ttl_ms,
-            current_abort: std::sync::Mutex::new(Some(abort)),
         }
+    }
+
+    /// Whether this controller has been irreversibly terminated.
+    pub fn is_terminated(&self) -> bool {
+        self.inner.terminated.load(Ordering::SeqCst)
+    }
+
+    /// Whether this controller currently holds a live `Slot::Active` process.
+    pub fn is_awake(&self) -> bool {
+        !self.inner.terminated.load(Ordering::SeqCst) && self.inner.slot.try_lock().is_ok_and(|slot| slot.is_active())
+    }
+
+    /// Register a newly spawned child process inside a `wake` closure BEFORE running
+    /// its wire handshake (`B08` + `R06`). If `terminate` already fired, aborts
+    /// `reader_abort`, hands `io` to the termination path, and fails closed immediately.
+    pub fn register_waking_process(
+        &self,
+        reader_abort: Option<AbortHandle>,
+        io: Arc<dyn AgentIo>,
+    ) -> Result<(), BackendError> {
+        let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.terminated || self.inner.terminated.load(Ordering::SeqCst) {
+            if let Some(abort) = reader_abort {
+                abort.abort();
+            }
+            guard.in_flight = Some((None, io));
+            return Err(BackendError::Transport("session backend has been terminated".into()));
+        }
+        guard.in_flight = Some((reader_abort, io));
+        Ok(())
+    }
+
+    /// Retain a failed spawn for the next checked teardown or wake attempt.
+    pub(crate) fn retain_failed_waking_process(&self, io: Arc<dyn AgentIo>) {
+        let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(guard.failed_early_io.is_none(), "wake already owns a failed process");
+        guard.failed_early_io = Some(io);
+    }
+
+    /// Attach the stdout reader's `AbortHandle` to an already-registered waking
+    /// process (`B08` + `R06`). If termination already fired, aborts the reader immediately.
+    pub fn attach_waking_reader(&self, reader_abort: AbortHandle) -> Result<(), BackendError> {
+        let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.terminated || self.inner.terminated.load(Ordering::SeqCst) {
+            reader_abort.abort();
+            return Err(BackendError::Transport("session backend has been terminated".into()));
+        }
+        if let Some((slot_abort, _)) = guard.in_flight.as_mut() {
+            *slot_abort = Some(reader_abort);
+        }
+        Ok(())
     }
 
     /// The configured idle TTL (None = never suspend). Test/diagnostic.
@@ -109,89 +342,432 @@ impl SuspendController {
         self.last_activity.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_slot_for_test(&self) -> impl Drop + '_ {
+        self.inner.slot.lock().await
+    }
+
     /// Ensure the process is live, spawning (resuming) it under the slot lock if
-    /// Dormant, then refresh `last_activity`. `wake` re-runs the backend's own
-    /// spawn+handshake (repopulating the shared stdin as a side effect) and
-    /// returns the fresh `{reader, io}`. Held across the wake so a concurrent
-    /// `suspend_if_idle` cannot interleave (single-actor). A wake `Err` leaves the
-    /// slot Dormant (no half-spawned state).
+    /// Dormant, then refresh `last_activity`.
+    ///
+    /// `R06`: Both external future cancellation during `wake()` and failed wakes
+    /// hand any registered waking process to an uncancellable slot-hosted
+    /// `Slot::TeardownInFlight` task so ownership is NEVER dropped and subsequent
+    /// wakes/terminations always wait for the previous process tree to drain.
     pub async fn ensure_awake<F, Fut>(&self, now_ms: i64, wake: F) -> Result<(), BackendError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ProcHandle, BackendError>>,
     {
-        let mut slot = self.slot.lock().await;
-        if !slot.is_active() {
-            let handle = wake().await?;
-            *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.reader.abort_handle());
-            *slot = Slot::Active(handle);
+        // Drain any in-flight teardown or retry a prior unconfirmed teardown before waking.
+        let slot_guard = loop {
+            if self.inner.terminated.load(Ordering::SeqCst) {
+                return Err(BackendError::Transport("session backend has been terminated".into()));
+            }
+            let mut slot = self.inner.slot.lock().await;
+            if self.inner.terminated.load(Ordering::SeqCst) || matches!(*slot, Slot::Terminated) {
+                return Err(BackendError::Transport("session backend has been terminated".into()));
+            }
+            slot.recover_interrupted_teardown();
+            match &*slot {
+                Slot::Active(_) => {
+                    self.last_activity.store(now_ms, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Slot::TeardownInFlight { process, .. } => {
+                    let rx = process.done_rx.clone();
+                    drop(slot);
+                    await_teardown_rx(rx).await?;
+                    continue;
+                }
+                Slot::TeardownFailed { .. } => {
+                    let Slot::TeardownFailed { io, terminal } = std::mem::replace(&mut *slot, Slot::Dormant) else {
+                        unreachable!();
+                    };
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, terminal);
+                    drop(slot);
+                    if let Err(err) = await_teardown_rx(rx).await {
+                        return Err(BackendError::Transport(format!(
+                            "cannot spawn replacement process while previous process teardown is unconfirmed: {err}"
+                        )));
+                    }
+                    continue;
+                }
+                Slot::Dormant => {
+                    // Safety net (`R06`): drain any in-flight or failed early waking teardown
+                    // and reap any stray orphan in `waking` before spawning a replacement.
+                    let early_rx = {
+                        let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recover_interrupted_teardown();
+                        if let Some(process) = guard.active_early_teardown.as_ref() {
+                            Some(process.done_rx.clone())
+                        } else {
+                            guard
+                                .failed_early_io
+                                .take()
+                                .map(|io| spawn_early_waking_teardown(Arc::clone(&self.inner), &mut guard, io))
+                        }
+                    };
+                    if let Some(rx) = early_rx {
+                        drop(slot);
+                        await_teardown_rx(rx).await?;
+                        continue;
+                    }
+                    let stray = {
+                        let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.taken_by_terminator {
+                            guard.in_flight.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((abort, io)) = stray {
+                        if let Some(a) = abort {
+                            a.abort();
+                        }
+                        let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, false);
+                        drop(slot);
+                        await_teardown_rx(rx).await?;
+                        continue;
+                    }
+                    break slot;
+                }
+                Slot::Terminated => {
+                    return Err(BackendError::Transport("session backend has been terminated".into()));
+                }
+            }
+        };
+
+        struct WakeCancelGuard<'a> {
+            inner: Arc<SuspendInner>,
+            slot: Option<tokio::sync::MutexGuard<'a, Slot>>,
+            armed: bool,
         }
-        self.last_activity.store(now_ms, Ordering::SeqCst);
-        Ok(())
+        impl Drop for WakeCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let Some(mut slot) = self.slot.take() else {
+                    return;
+                };
+                // Caller future was cancelled mid-`wake()` (`R06`): synchronously transition
+                // the slot we already hold to `Slot::TeardownInFlight` and spawn an
+                // uncancellable teardown task so the half-woken process is NEVER leaked!
+                let orphan = {
+                    let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.taken_by_terminator {
+                        None
+                    } else {
+                        guard.in_flight.take()
+                    }
+                };
+                if let Some((abort, io)) = orphan {
+                    if let Some(a) = abort {
+                        a.abort();
+                    }
+                    let is_term = self.inner.terminated.load(Ordering::SeqCst);
+                    let _ = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, is_term);
+                }
+            }
+        }
+
+        {
+            let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+            guard.taken_by_terminator = false;
+        }
+        let mut cancel_guard = WakeCancelGuard {
+            inner: Arc::clone(&self.inner),
+            slot: Some(slot_guard),
+            armed: true,
+        };
+        let mut term_rx = self.inner.term_tx.subscribe();
+        let wake_res = tokio::select! {
+            biased;
+            _ = term_rx.wait_for(|&t| t) => {
+                Err(BackendError::Transport("session backend has been terminated".into()))
+            }
+            res = wake() => res,
+        };
+        cancel_guard.armed = false;
+        let mut slot = cancel_guard.slot.take().expect("wake slot guard must still hold slot");
+        match wake_res {
+            Ok(handle) => {
+                let (was_terminated, taken_by_terminator) = {
+                    let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.in_flight.take();
+                    (
+                        guard.terminated || self.inner.terminated.load(Ordering::SeqCst),
+                        guard.taken_by_terminator,
+                    )
+                };
+                if was_terminated {
+                    if !taken_by_terminator {
+                        *slot = Slot::Active(handle);
+                    } else {
+                        handle.reader.abort();
+                    }
+                    return Err(BackendError::Transport("session backend has been terminated".into()));
+                }
+                *self.inner.current_abort.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(handle.reader.abort_handle());
+                *slot = Slot::Active(handle);
+                self.last_activity.store(now_ms, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(err) => {
+                let orphan = {
+                    let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.terminated || self.inner.terminated.load(Ordering::SeqCst) || guard.taken_by_terminator {
+                        None
+                    } else {
+                        guard.in_flight.take()
+                    }
+                };
+                if let Some((abort, io)) = orphan {
+                    if let Some(a) = abort {
+                        a.abort();
+                    }
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, false);
+                    drop(slot);
+                    if let Err(kill_err) = await_teardown_rx(rx).await {
+                        return Err(BackendError::Transport(format!(
+                            "{err}; failed to reap aborted wake process: {kill_err}"
+                        )));
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Force-close the current active process into `Slot::Dormant` via an
+    /// uncancellable `Slot::TeardownInFlight` task (`🔴 #4` / `B07` / `R06`).
+    /// Even if the caller future is cancelled mid-kill, the spawned teardown task
+    /// keeps ownership in `Slot::TeardownInFlight` until the old process tree is
+    /// confirmed dead, preventing any subsequent wake from racing a live process.
+    pub async fn force_dormant_for_respawn(&self) -> Result<(), BackendError> {
+        loop {
+            if self.inner.terminated.load(Ordering::SeqCst) {
+                return Err(BackendError::Transport("session backend has been terminated".into()));
+            }
+            let mut slot = self.inner.slot.lock().await;
+            if self.inner.terminated.load(Ordering::SeqCst) || matches!(*slot, Slot::Terminated) {
+                return Err(BackendError::Transport("session backend has been terminated".into()));
+            }
+            slot.recover_interrupted_teardown();
+            match &*slot {
+                Slot::Active(_) => {
+                    *self.inner.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) else {
+                        unreachable!();
+                    };
+                    handle.reader.abort();
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, handle.io, false);
+                    drop(slot);
+                    await_teardown_rx(rx).await.map_err(|err| {
+                        BackendError::Transport(format!("failed to terminate previous process before respawn: {err}"))
+                    })?;
+                    return Ok(());
+                }
+                Slot::TeardownInFlight { process, .. } => {
+                    let rx = process.done_rx.clone();
+                    drop(slot);
+                    await_teardown_rx(rx).await.map_err(|err| {
+                        BackendError::Transport(format!("failed to terminate previous process before respawn: {err}"))
+                    })?;
+                    continue;
+                }
+                Slot::TeardownFailed { .. } => {
+                    let Slot::TeardownFailed { io, terminal } = std::mem::replace(&mut *slot, Slot::Dormant) else {
+                        unreachable!();
+                    };
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, terminal);
+                    drop(slot);
+                    await_teardown_rx(rx).await.map_err(|err| {
+                        BackendError::Transport(format!("failed to terminate previous process before respawn: {err}"))
+                    })?;
+                    return Ok(());
+                }
+                Slot::Dormant => return Ok(()),
+                Slot::Terminated => {
+                    return Err(BackendError::Transport("session backend has been terminated".into()));
+                }
+            }
+        }
     }
 
     /// If Active, NOT in a live turn, AND idle past `idle_ttl_ms`, close the
     /// process (abort reader → drop io → `kill_on_drop`) and go Dormant. Returns
     /// whether it suspended. No-op when `idle_ttl_ms` is None.
-    ///
-    /// `turn_active` is the load-bearing safety gate: a turn can stream/run tools
-    /// for longer than the idle ttl (normal for a coding agent) without bumping
-    /// `last_activity` (which only moves on dispatch), so without this guard the
-    /// idle timer would abort the reader MID-TURN — severing the in-flight turn
-    /// with no terminal and stranding the FSM in Running forever. The backend sets
-    /// `turn_active` true on `dispatch(Send)` and the reader clears it at the
-    /// turn's terminal; the timer passes it here so an in-flight turn is never
-    /// suspended. (A hung/never-terminating turn therefore also stays resident —
-    /// idle-reap is for IDLE sessions; stuck-Running is an orthogonal concern.)
-    ///
-    /// Taking the SAME lock as `ensure_awake` is what makes close and wake
-    /// mutually exclusive: a dispatch that just refreshed `last_activity` fails the
-    /// idle check and nothing is closed.
     pub async fn suspend_if_idle(&self, now_ms: i64, turn_active: bool) -> bool {
         let Some(ttl) = self.idle_ttl_ms else {
             return false;
         };
-        if turn_active {
-            return false; // never suspend a live turn (the reader is producing output)
+        if turn_active || self.inner.terminated.load(Ordering::SeqCst) {
+            return false;
         }
-        let mut slot = self.slot.lock().await;
+        let mut slot = self.inner.slot.lock().await;
+        if self.inner.terminated.load(Ordering::SeqCst) || matches!(*slot, Slot::Terminated) {
+            return false;
+        }
         if slot.is_active() && now_ms - self.last_activity.load(Ordering::SeqCst) >= ttl {
-            if let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) {
-                handle.reader.abort(); // release the io clone the reader holds
-                // `handle.io` drops here → the ManagedProcess is reaped
-                // (kill_on_drop). The backend swaps in fresh stdin on the next wake,
-                // so the now-dangling old stdin is released when its process dies.
-            }
-            *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return true;
+            *self.inner.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) else {
+                unreachable!();
+            };
+            handle.reader.abort(); // release the io clone the reader holds
+            let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, handle.io, false);
+            drop(slot);
+            return await_teardown_rx(rx).await.is_ok();
         }
         false
     }
 
-    /// UNCONDITIONAL force-terminate (the `UserCancelTimeout` force-kill path):
-    /// tear the slot Active→Dormant regardless of `idle_ttl_ms`/`turn_active`
-    /// (that gating is what `suspend_if_idle` is for — here the caller has
-    /// already decided to kill). Ordering is load-bearing: abort the reader
-    /// FIRST, THEN group-kill the process. With the reader aborted it can no
-    /// longer observe the child's stdout EOF, so the kill does not surface a
-    /// `SessionEvent::Detached` that the pump would mis-read as a crash. Takes
-    /// the SAME `slot` lock as `ensure_awake`/`suspend_if_idle`, so it cannot
-    /// race a concurrent wake (single-actor, no TOCTOU).
-    pub async fn terminate(&self) {
-        let mut slot = self.slot.lock().await;
-        if let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Dormant) {
-            handle.reader.abort(); // stop the reader FIRST → no Detached emitted
-            handle.io.terminate().await; // group-kill the CLI process tree (Layer A)
-            // `handle.io` drops here → releases the slot's io clone.
-        }
-        *self.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// UNCONDITIONAL irreversible force-terminate with verified subtree teardown
+    /// (`B07` + `B08` + `R06`):
+    /// - Interrupts any in-flight `Dormant -> wake` handshake BEFORE locking `slot`;
+    /// - Hosts every teardown inside an uncancellable task (`active_early_teardown` /
+    ///   `Slot::TeardownInFlight`) so concurrent `terminate_checked()` callers ALL wait
+    ///   for the same process tree confirmation and external cancellation NEVER drops
+    ///   ownership;
+    /// - Retains `Slot::TeardownFailed` / `failed_early_io` on failure for retry.
+    pub async fn terminate_checked(&self) -> Result<(), BackendError> {
+        self.terminate_checked_inner(true).await
     }
 
-    /// Sync teardown for the backend's `Drop`: abort the live reader (if any) so
-    /// its `AgentIo` clone releases and the child is reaped. Does NOT touch the
-    /// async `slot` (Drop cannot await); the mirrored `AbortHandle` is enough.
+    pub(crate) fn terminate_in_background(
+        self: &Arc<Self>,
+        abort_reader: bool,
+    ) -> Result<JoinHandle<Result<(), BackendError>>, BackendError> {
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| BackendError::Transport("tokio runtime unavailable to confirm process teardown".into()))?;
+        self.inner.terminated.store(true, Ordering::SeqCst);
+        self.inner.term_tx.send_replace(true);
+        let controller = Arc::clone(self);
+        Ok(rt.spawn(async move { controller.terminate_checked_inner(abort_reader).await }))
+    }
+
+    async fn terminate_checked_inner(&self, abort_reader: bool) -> Result<(), BackendError> {
+        let mut early_err: Option<BackendError> = None;
+        loop {
+            let early_rx = {
+                let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                guard.terminated = true;
+                self.inner.terminated.store(true, Ordering::SeqCst);
+                self.inner.term_tx.send_replace(true);
+                guard.recover_interrupted_teardown();
+                if let Some(process) = guard.active_early_teardown.as_ref() {
+                    Some(process.done_rx.clone())
+                } else if let Some((abort, io)) = guard.in_flight.take() {
+                    guard.taken_by_terminator = true;
+                    if abort_reader && let Some(a) = abort {
+                        a.abort();
+                    }
+                    Some(spawn_early_waking_teardown(Arc::clone(&self.inner), &mut guard, io))
+                } else {
+                    guard
+                        .failed_early_io
+                        .take()
+                        .map(|io| spawn_early_waking_teardown(Arc::clone(&self.inner), &mut guard, io))
+                }
+            };
+            if let Some(rx) = early_rx
+                && let Err(e) = await_teardown_rx(rx).await
+            {
+                early_err = Some(e);
+            }
+
+            let mut slot = self.inner.slot.lock().await;
+            // A wake may publish its process or a failed spawn while the terminator waits for the slot.
+            let needs_early_retry = {
+                let guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_early_teardown.is_some()
+                    || guard.in_flight.is_some()
+                    || (early_err.is_none() && guard.failed_early_io.is_some())
+            };
+            if needs_early_retry {
+                drop(slot);
+                continue;
+            }
+
+            *self.inner.current_abort.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            slot.recover_interrupted_teardown();
+            match &*slot {
+                Slot::TeardownInFlight { process, .. } => {
+                    let rx = process.done_rx.clone();
+                    drop(slot);
+                    await_teardown_rx(rx).await?;
+                    continue;
+                }
+                Slot::Active(_) => {
+                    let Slot::Active(handle) = std::mem::replace(&mut *slot, Slot::Terminated) else {
+                        unreachable!();
+                    };
+                    if abort_reader {
+                        handle.reader.abort();
+                    }
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, handle.io, true);
+                    drop(slot);
+                    await_teardown_rx(rx).await?;
+                    return match early_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+                Slot::TeardownFailed { .. } => {
+                    let Slot::TeardownFailed { io, .. } = std::mem::replace(&mut *slot, Slot::Terminated) else {
+                        unreachable!();
+                    };
+                    let rx = spawn_slot_teardown(Arc::clone(&self.inner), &mut slot, io, true);
+                    drop(slot);
+                    await_teardown_rx(rx).await?;
+                    return match early_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+                Slot::Dormant | Slot::Terminated => {
+                    *slot = Slot::Terminated;
+                    return match early_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+            }
+        }
+    }
+
+    /// UNCONDITIONAL irreversible force-terminate: transition `Active | Dormant →
+    /// Terminated` so no subsequent `ensure_awake` from a late background task can
+    /// respawn an orphan process. Ordering is load-bearing: abort the reader FIRST,
+    /// THEN group-kill the process so the kill does not surface a spurious
+    /// `SessionEvent::Detached`.
+    pub async fn terminate(&self) {
+        if let Err(err) = self.terminate_checked().await {
+            tracing::warn!(error = %err, "SuspendController::terminate: process teardown unconfirmed");
+        }
+    }
+
+    /// Sync teardown for the backend's `Drop`: mark terminated and abort the live
+    /// reader (if any) so its `AgentIo` clone releases and the child is reaped.
     pub fn abort_on_drop(&self) {
-        if let Some(h) = self.current_abort.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        self.inner.terminated.store(true, Ordering::SeqCst);
+        self.inner.term_tx.send_replace(true);
+        {
+            let mut guard = self.inner.waking.lock().unwrap_or_else(|e| e.into_inner());
+            guard.terminated = true;
+            if let Some((Some(abort), _)) = guard.in_flight.take() {
+                abort.abort();
+            }
+        }
+        if let Some(h) = self
+            .inner
+            .current_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             h.abort();
         }
     }
@@ -199,14 +775,18 @@ impl SuspendController {
     /// Test/diagnostic: is the process currently live?
     #[cfg(test)]
     pub async fn is_active(&self) -> bool {
-        self.slot.lock().await.is_active()
+        self.inner.slot.lock().await.is_active()
     }
 
     /// Test-only: the live reader's abort handle (mirrors the slot's reader), so a
     /// backend test can assert drop/suspend actually aborted it.
     #[cfg(test)]
     pub fn current_abort_handle(&self) -> Option<AbortHandle> {
-        self.current_abort.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .current_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -266,6 +846,88 @@ mod tests {
         });
         let abort = reader.abort_handle();
         (ProcHandle::new(reader, io), abort)
+    }
+
+    #[tokio::test]
+    async fn panicking_teardown_under_slot_contention_retains_process_for_retry() {
+        struct PanicOnce {
+            calls: AtomicUsize,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl AgentIo for PanicOnce {
+            async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+                None
+            }
+            async fn wait_for_exit(&self) -> Option<crate::ExitStatusLite> {
+                None
+            }
+            async fn terminate_checked(&self) -> Result<(), String> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    panic!("simulated teardown panic");
+                }
+                Ok(())
+            }
+        }
+
+        let io = Arc::new(PanicOnce {
+            calls: AtomicUsize::new(0),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let handle = ProcHandle::new(tokio::spawn(std::future::pending()), io.clone());
+        let controller = SuspendController::active(handle, None, 0);
+        let mut first = Box::pin(controller.terminate_checked());
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        io.started.notified().await;
+        let slot = controller.inner.slot.lock().await;
+        io.release.notify_one();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("aborted unexpectedly"));
+        assert!(matches!(&*slot, Slot::TeardownInFlight { .. }));
+        drop(slot);
+        controller.terminate_checked().await.unwrap();
+        assert!(matches!(*controller.inner.slot.lock().await, Slot::Terminated));
+        assert_eq!(io.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn early_waking_teardown_without_runtime_returns_error_without_relocking() {
+        use futures_util::FutureExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let controller = runtime.block_on(async {
+            let (handle, _) = fake_handle();
+            let controller = SuspendController::active(handle, None, 0);
+            controller.force_dormant_for_respawn().await.unwrap();
+            controller
+                .register_waking_process(None, Arc::new(FakeAgentIo::never_exits(Vec::new())))
+                .unwrap();
+            controller
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = controller.terminate_checked().now_or_never();
+            tx.send(result).unwrap();
+            controller
+        });
+        let error = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("no-runtime teardown must return synchronously")
+            .unwrap_err();
+        assert!(error.to_string().contains("tokio runtime unavailable"));
+        let controller = thread.join().unwrap();
+        runtime.block_on(controller.terminate_checked()).unwrap();
     }
 
     #[tokio::test]
@@ -474,5 +1136,335 @@ mod tests {
             fired.load(Ordering::SeqCst),
             "009 R6: on_suspend fired on the idle-reap"
         );
+    }
+
+    #[tokio::test]
+    async fn terminated_controller_refuses_late_ensure_awake_without_spawning() {
+        let (ctrl, _abort, counter) = counting_ctrl();
+        ctrl.terminate().await;
+        assert!(ctrl.is_terminated());
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let w = woke.clone();
+        let err = ctrl
+            .ensure_awake(500, || async move {
+                w.store(true, Ordering::SeqCst);
+                let (h2, _) = fake_handle();
+                Ok(h2)
+            })
+            .await
+            .expect_err("terminated controller must reject late ensure_awake");
+        assert!(matches!(err, BackendError::Transport(ref m) if m.contains("terminated")));
+        assert!(
+            !woke.load(Ordering::SeqCst),
+            "late background task must NEVER respawn a terminated session"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_awake_racing_terminate_still_runs_io_terminate_once() {
+        let (ctrl, abort, counter) = counting_ctrl();
+        // Simulate `terminate()` setting `self.terminated = true` right before an
+        // already-queued `ensure_awake` acquires `self.slot.lock()`.
+        ctrl.inner.terminated.store(true, Ordering::SeqCst);
+        let err = ctrl
+            .ensure_awake(100, || async { unreachable!("must not wake") })
+            .await
+            .expect_err("ensure_awake must observe terminated latch");
+        assert!(matches!(err, BackendError::Transport(_)));
+        // `ensure_awake` MUST NOT have overwritten `Slot::Active(handle)` to `Slot::Terminated`:
+        // `terminate()` must still run `handle.io.terminate().await` and abort the reader!
+        ctrl.terminate().await;
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "terminate() must still invoke io.terminate() even when ensure_awake acquired the lock first"
+        );
+        for _ in 0..40 {
+            if abort.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(abort.is_finished());
+    }
+
+    struct FlakyTerminateIo {
+        fail_first: AtomicBool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentIo for FlakyTerminateIo {
+        async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+            None
+        }
+        async fn wait_for_exit(&self) -> Option<crate::event::ExitStatusLite> {
+            std::future::pending().await
+        }
+        async fn terminate_checked(&self) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first.swap(false, Ordering::SeqCst) {
+                Err("simulated Windows JobObject still has 1 active child".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminate_interrupts_blocked_dormant_wake_handshake_immediately() {
+        let (h0, _abort0) = fake_handle();
+        let ctrl = Arc::new(SuspendController::active(h0, Some(10), 0));
+        assert!(ctrl.suspend_if_idle(100, false).await, "must suspend to Dormant first");
+
+        let waking_io_obj = CountingTerminateIo::new();
+        let waking_kills = waking_io_obj.terminate_counter();
+        let waking_io: Arc<dyn AgentIo> = Arc::from(Box::new(waking_io_obj) as Box<dyn AgentIo>);
+
+        let (spawned_tx, spawned_rx) = tokio::sync::oneshot::channel();
+        let ctrl_wake = Arc::clone(&ctrl);
+        let wake_task = tokio::spawn(async move {
+            let ctrl_inner = Arc::clone(&ctrl_wake);
+            ctrl_wake
+                .ensure_awake(200, || async move {
+                    let reader = tokio::spawn(async {
+                        std::future::pending::<()>().await;
+                    });
+                    ctrl_inner.register_waking_process(Some(reader.abort_handle()), Arc::clone(&waking_io))?;
+                    let _ = spawned_tx.send(());
+                    // Simulate child refusing to read stdin so resume handshake blocks indefinitely!
+                    std::future::pending::<Result<ProcHandle, BackendError>>().await
+                })
+                .await
+        });
+
+        spawned_rx.await.expect("wake spawned child and blocked in handshake");
+
+        // `terminate_checked` MUST NOT deadlock behind `ensure_awake`'s `slot` lock (`B08`)!
+        tokio::time::timeout(std::time::Duration::from_secs(1), ctrl.terminate_checked())
+            .await
+            .expect("terminate_checked must interrupt blocked Dormant->wake within 1s")
+            .expect("terminate_checked must succeed");
+
+        let wake_err = tokio::time::timeout(std::time::Duration::from_secs(1), wake_task)
+            .await
+            .expect("blocked ensure_awake must exit promptly on terminate")
+            .unwrap()
+            .expect_err("interrupted ensure_awake must return Err");
+        assert!(matches!(wake_err, BackendError::Transport(ref m) if m.contains("terminated")));
+        assert_eq!(
+            waking_kills.load(Ordering::SeqCst),
+            1,
+            "terminate_checked must reap the half-woken child process exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_checked_propagates_teardown_failure_and_retains_handle_for_retry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let io: Arc<dyn AgentIo> = Arc::new(FlakyTerminateIo {
+            fail_first: AtomicBool::new(true),
+            calls: Arc::clone(&calls),
+        });
+        let reader = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let ctrl = SuspendController::active(ProcHandle::new(reader, io), None, 0);
+
+        let err = ctrl
+            .terminate_checked()
+            .await
+            .expect_err("first terminate_checked must surface JobObject teardown failure (B07)");
+        assert!(matches!(err, BackendError::Transport(ref m) if m.contains("JobObject")));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Retrying `terminate_checked` must re-attempt killing the retained `Slot::TeardownFailed` handle!
+        ctrl.terminate_checked()
+            .await
+            .expect("second terminate_checked must succeed once child drains");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_wake_and_respawn_retain_teardown_ownership_and_serialize_concurrent_terminators() {
+        struct GatedTerminateIo {
+            started: Arc<AtomicBool>,
+            started_notify: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            finished: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl AgentIo for GatedTerminateIo {
+            async fn take_stdio(&self) -> Option<(aionui_process::BoxedStdin, aionui_process::BoxedStdout)> {
+                None
+            }
+            async fn wait_for_exit(&self) -> Option<crate::event::ExitStatusLite> {
+                std::future::pending().await
+            }
+            async fn terminate_checked(&self) -> Result<(), String> {
+                self.started.store(true, Ordering::SeqCst);
+                self.started_notify.notify_waiters();
+                self.release.notified().await;
+                self.finished.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        async fn wait_started(flag: &AtomicBool, notify: &tokio::sync::Notify) {
+            while !flag.load(Ordering::SeqCst) {
+                let notified = notify.notified();
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+
+        // 1) `R06`: External cancellation of `force_dormant_for_respawn` MUST NOT lose
+        //    process ownership — subsequent `ensure_awake` MUST wait for the old process
+        //    to finish terminating before spawning the replacement!
+        let started1 = Arc::new(AtomicBool::new(false));
+        let started1_notify = Arc::new(tokio::sync::Notify::new());
+        let release1 = Arc::new(tokio::sync::Notify::new());
+        let finished1 = Arc::new(AtomicBool::new(false));
+        let io1: Arc<dyn AgentIo> = Arc::new(GatedTerminateIo {
+            started: Arc::clone(&started1),
+            started_notify: Arc::clone(&started1_notify),
+            release: Arc::clone(&release1),
+            finished: Arc::clone(&finished1),
+        });
+        let r1 = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let ctrl1 = Arc::new(SuspendController::active(ProcHandle::new(r1, io1), Some(10), 0));
+        let respawn_task = {
+            let c = Arc::clone(&ctrl1);
+            tokio::spawn(async move { c.force_dormant_for_respawn().await })
+        };
+        wait_started(&started1, &started1_notify).await;
+        // Cancel the caller future mid-teardown!
+        respawn_task.abort();
+        let _ = respawn_task.await;
+
+        let wake_spawned = Arc::new(AtomicBool::new(false));
+        let wake_task = {
+            let c = Arc::clone(&ctrl1);
+            let s = Arc::clone(&wake_spawned);
+            tokio::spawn(async move {
+                c.ensure_awake(50, || async move {
+                    s.store(true, Ordering::SeqCst);
+                    let (h, _) = fake_handle();
+                    Ok(h)
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !wake_spawned.load(Ordering::SeqCst),
+            "ensure_awake must NOT spawn replacement while cancelled respawn teardown is still running (R06)"
+        );
+        release1.notify_one();
+        wake_task.await.unwrap().expect("wake succeeds once teardown completes");
+        assert!(finished1.load(Ordering::SeqCst));
+        assert!(wake_spawned.load(Ordering::SeqCst));
+
+        // 2) `R06`: External cancellation of `ensure_awake` mid-wake MUST still reap the
+        //    half-woken child before a second `ensure_awake` spawns another process!
+        assert!(ctrl1.suspend_if_idle(200, false).await);
+        let started2 = Arc::new(AtomicBool::new(false));
+        let started2_notify = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        let finished2 = Arc::new(AtomicBool::new(false));
+        let io2: Arc<dyn AgentIo> = Arc::new(GatedTerminateIo {
+            started: Arc::clone(&started2),
+            started_notify: Arc::clone(&started2_notify),
+            release: Arc::clone(&release2),
+            finished: Arc::clone(&finished2),
+        });
+        let (reg_tx, reg_rx) = tokio::sync::oneshot::channel();
+        let cancelled_wake = {
+            let c = Arc::clone(&ctrl1);
+            tokio::spawn(async move {
+                let c_inner = Arc::clone(&c);
+                c.ensure_awake(300, || async move {
+                    c_inner.register_waking_process(None, Arc::clone(&io2))?;
+                    let _ = reg_tx.send(());
+                    std::future::pending::<Result<ProcHandle, BackendError>>().await
+                })
+                .await
+            })
+        };
+        reg_rx.await.unwrap();
+        cancelled_wake.abort();
+        let _ = cancelled_wake.await;
+        wait_started(&started2, &started2_notify).await;
+
+        let second_wake_spawned = Arc::new(AtomicBool::new(false));
+        let second_wake = {
+            let c = Arc::clone(&ctrl1);
+            let s = Arc::clone(&second_wake_spawned);
+            tokio::spawn(async move {
+                c.ensure_awake(400, || async move {
+                    s.store(true, Ordering::SeqCst);
+                    let (h, _) = fake_handle();
+                    Ok(h)
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !second_wake_spawned.load(Ordering::SeqCst),
+            "second ensure_awake must wait for cancelled wake's orphan process to be reaped (R06)"
+        );
+        release2.notify_one();
+        second_wake
+            .await
+            .unwrap()
+            .expect("second wake succeeds after orphan reaped");
+        assert!(finished2.load(Ordering::SeqCst));
+
+        // 3) `R06`: Two concurrent `terminate_checked()` callers MUST BOTH wait until
+        //    the underlying teardown completes (second caller never returns early).
+        let started3 = Arc::new(AtomicBool::new(false));
+        let started3_notify = Arc::new(tokio::sync::Notify::new());
+        let release3 = Arc::new(tokio::sync::Notify::new());
+        let finished3 = Arc::new(AtomicBool::new(false));
+        let io3: Arc<dyn AgentIo> = Arc::new(GatedTerminateIo {
+            started: Arc::clone(&started3),
+            started_notify: Arc::clone(&started3_notify),
+            release: Arc::clone(&release3),
+            finished: Arc::clone(&finished3),
+        });
+        let r3 = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        let ctrl3 = Arc::new(SuspendController::active(ProcHandle::new(r3, io3), None, 0));
+        let t1 = {
+            let c = Arc::clone(&ctrl3);
+            tokio::spawn(async move { c.terminate_checked().await })
+        };
+        wait_started(&started3, &started3_notify).await;
+        let t2_done = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let c = Arc::clone(&ctrl3);
+            let d = Arc::clone(&t2_done);
+            tokio::spawn(async move {
+                let res = c.terminate_checked().await;
+                d.store(true, Ordering::SeqCst);
+                res
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !t2_done.load(Ordering::SeqCst),
+            "concurrent second terminate_checked must wait for first teardown confirmation (R06)"
+        );
+        release3.notify_one();
+        t1.await.unwrap().expect("t1 ok");
+        t2.await.unwrap().expect("t2 ok");
+        assert!(finished3.load(Ordering::SeqCst));
     }
 }

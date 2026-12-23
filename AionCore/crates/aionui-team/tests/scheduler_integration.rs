@@ -46,6 +46,7 @@ fn make_agent(slot_id: &str, name: &str, role: TeammateRole) -> TeamAgent {
         slot_id: slot_id.into(),
         name: name.into(),
         role,
+        deputy: false,
         conversation_id: format!("conv-{slot_id}"),
         backend: "acp".into(),
         model: "claude".into(),
@@ -53,6 +54,8 @@ fn make_agent(slot_id: &str, name: &str, role: TeammateRole) -> TeamAgent {
         status: None,
         conversation_type: None,
         cli_path: None,
+        driver_override: None,
+        context_governance: Default::default(),
     }
 }
 

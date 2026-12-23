@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { isIsolatedDesktopRuntime } from '../utils/isolatedRuntime';
 
 const USER_PATH_REGISTRY_KEY = 'HKCU\\Environment';
 const MACHINE_PATH_REGISTRY_KEY = 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment';
@@ -16,6 +17,8 @@ type WindowsPathHydrationOptions = {
   userRegistryOutput: string;
   machineRegistryOutput: string;
   env: NodeJS.ProcessEnv;
+  argv?: readonly string[];
+  preserveCurrentPathPriority?: boolean;
   profileContents?: string[];
   fallbackPathEntries?: string[];
 };
@@ -59,7 +62,7 @@ function dedupeWindowsPathEntries(entries: string[]): string[] {
   const deduped: string[] = [];
 
   for (const entry of entries) {
-    const key = entry.toLowerCase();
+    const key = entry.replace(/[\\/]+$/, '').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(entry);
@@ -163,6 +166,18 @@ export function buildWindowsHydratedPath(options: WindowsPathHydrationOptions): 
   );
   const fallbackPaths = dedupeWindowsPathEntries(options.fallbackPathEntries ?? []);
   const currentPaths = splitWindowsPathEntries(options.currentPath);
+  const preserveCurrentPathPriority =
+    options.preserveCurrentPathPriority ?? isIsolatedDesktopRuntime(options.env, options.argv ?? []);
+
+  if (preserveCurrentPathPriority) {
+    return dedupeWindowsPathEntries([
+      ...currentPaths,
+      ...machinePaths,
+      ...userPaths,
+      ...profilePaths,
+      ...fallbackPaths,
+    ]).join(';');
+  }
 
   return dedupeWindowsPathEntries([
     ...machinePaths,
@@ -256,14 +271,22 @@ function getExistingWindowsFallbackPathEntries(env: NodeJS.ProcessEnv): string[]
   return dedupeWindowsPathEntries(candidates.filter(isExistingDirectory));
 }
 
-export function hydrateWindowsProcessPath(env: NodeJS.ProcessEnv = process.env): string {
+export function hydrateWindowsProcessPath(
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv
+): string {
+  // Skip reading user PowerShell/shell profile files unconditionally in isolated mode (closes Y1 / #1):
+  // controlled PATH entries (such as 04's <Root>\bin) are passed directly via process.env.PATH.
+  const profileContents = isIsolatedDesktopRuntime(env, argv) ? [] : readWindowsProfileContents(env);
+
   const hydratedPath = buildWindowsHydratedPath({
     currentPath: getCurrentWindowsPath(env),
     userRegistryOutput: readWindowsRegistryPath(USER_PATH_REGISTRY_KEY),
     machineRegistryOutput: readWindowsRegistryPath(MACHINE_PATH_REGISTRY_KEY),
-    profileContents: readWindowsProfileContents(env),
+    profileContents,
     fallbackPathEntries: getExistingWindowsFallbackPathEntries(env),
     env,
+    argv,
   });
 
   if (hydratedPath.length > 0) {

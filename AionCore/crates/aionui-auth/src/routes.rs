@@ -1,12 +1,13 @@
 #![allow(clippy::disallowed_types)]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Json, Path, State};
+use axum::extract::{ConnectInfo, Json, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{AppendHeaders, Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Router};
@@ -23,6 +24,7 @@ use aionui_common::ApiError;
 use aionui_common::constants::{COOKIE_MAX_AGE_DAYS, REFRESH_COOKIE_NAME};
 use aionui_db::{DbError, IUserRepository, UserStatus, UserType, models::User};
 
+use crate::account::SYSTEM_DEFAULT_USER_ID;
 use crate::error::AuthError;
 use crate::extract::{extract_cookie_value, extract_token_from_headers};
 use crate::middleware::{AuthIdentityMode, AuthState, CurrentUser, auth_middleware};
@@ -30,6 +32,9 @@ use crate::password::{dummy_password_hash, generate_password, hash_password, ver
 use crate::qr_token::QrTokenStore;
 use crate::rate_limit::{
     RateLimiter, api_rate_limit_middleware, auth_rate_limit_middleware, authenticated_action_rate_limit_middleware,
+};
+use crate::runtime_helper_policy::{
+    ContextOwnerRequired, RuntimeHelperCaller, WEB_HOST_PROXY_HEADER, check_context_owner,
 };
 use crate::service::{AuthProvisionService, ProvisionError};
 use crate::singleflight::{RefreshCoalescer, RefreshError, RefreshedTokens};
@@ -244,6 +249,7 @@ fn user_context_required() -> ApiError {
 /// - `GET /api/ws-token`
 /// - `POST /api/auth/qr-login`
 /// - `GET /qr-login`
+/// - `POST /api/webui/auto-session` (local-only)
 /// - `POST /api/webui/change-password` (local-only)
 /// - `POST /api/webui/change-username` (local-only)
 /// - `POST /api/webui/reset-password` (local-only)
@@ -324,12 +330,17 @@ pub fn auth_routes(state: AuthRouterState) -> Router {
             "/api/auth/internal/users/{id}/last-login",
             post(update_user_last_login_handler),
         )
-        // WebUI admin credential endpoints — local-only, enforced inside each handler.
+        .route_layer(from_fn_with_state(api_limiter.clone(), api_rate_limit_middleware))
+        .with_state(state.clone());
+
+    let local_webui = Router::new()
+        .route("/api/webui/auto-session", post(webui_auto_session_handler))
         .route("/api/webui/change-password", post(webui_change_password_handler))
         .route("/api/webui/change-username", post(webui_change_username_handler))
         .route("/api/webui/reset-password", post(webui_reset_password_handler))
         .route("/api/webui/generate-qr-token", post(webui_generate_qr_token_handler))
         .route_layer(from_fn_with_state(api_limiter.clone(), api_rate_limit_middleware))
+        .route_layer(from_fn_with_state(state.clone(), require_local_webui_owner))
         .with_state(state.clone());
 
     // Authenticated routes: api limiter -> auth -> action limiter
@@ -363,6 +374,7 @@ pub fn auth_routes(state: AuthRouterState) -> Router {
     Router::new()
         .merge(auth_rate_limited)
         .merge(api_public)
+        .merge(local_webui)
         .merge(authenticated)
         .merge(api_action_limited)
         .merge(static_routes)
@@ -1093,6 +1105,72 @@ const QR_LOGIN_HTML: &str = r#"<!DOCTYPE html>
 // WebUI admin credential endpoints (local-only)
 // ---------------------------------------------------------------------------
 
+async fn require_local_webui_owner(
+    State(state): State<AuthRouterState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    ensure_local_mode(state.local)?;
+    if state.aionpro_mode {
+        return Err(ApiError::Forbidden(
+            "WebUI management is unavailable in AionPro mode".into(),
+        ));
+    }
+    if request.headers().contains_key(WEB_HOST_PROXY_HEADER)
+        || request.extensions().get::<RuntimeHelperCaller>().is_some()
+        || request.extensions().get::<ConnectInfo<SocketAddr>>().is_none()
+    {
+        return Err(ContextOwnerRequired.into());
+    }
+    check_context_owner(true, &request)?;
+    Ok(next.run(request).await)
+}
+
+async fn webui_auto_session_handler(
+    State(state): State<AuthRouterState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // web-host opens its own loopback request. A browser's POST carries Origin.
+    if headers.contains_key(header::ORIGIN) {
+        return Err(ContextOwnerRequired.into());
+    }
+
+    let primary = state
+        .user_repo
+        .get_primary_webui_user()
+        .await
+        .map_err(db_error_to_api_error)?;
+    let user = match primary.filter(|user| user.status == UserStatus::Active && user.user_type == UserType::Local) {
+        Some(user) => user,
+        None => state
+            .user_repo
+            .find_active_by_id(SYSTEM_DEFAULT_USER_ID)
+            .await
+            .map_err(db_error_to_api_error)?
+            .filter(|user| user.user_type == UserType::Local)
+            .ok_or_else(|| ApiError::NotFound("No active WebUI user configured".into()))?,
+    };
+
+    let username = user.username.as_deref().unwrap_or("external_user");
+    let access = state
+        .jwt_service
+        .sign_with_session_generation(&user.id, username, user.session_generation)
+        .map_err(|e| ApiError::Internal(format!("Token signing error: {e}")))?;
+    let refresh = state
+        .jwt_service
+        .sign_refresh(&user.id, username, user.session_generation)
+        .map_err(|e| ApiError::Internal(format!("Token signing error: {e}")))?;
+
+    Ok((
+        AppendHeaders([
+            (header::SET_COOKIE, state.cookie_config.build_session_cookie(&access)),
+            (header::SET_COOKIE, state.cookie_config.build_refresh_cookie(&refresh)),
+        ]),
+        Json(ApiResponse::message("WebUI session created")),
+    )
+        .into_response())
+}
+
 /// Random password length for `/api/webui/reset-password`.
 const RESET_PASSWORD_LEN: usize = 16;
 
@@ -1113,7 +1191,6 @@ async fn webui_change_password_handler(
     State(state): State<AuthRouterState>,
     body: Result<Json<WebuiChangePasswordRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    ensure_local_mode(state.local)?;
     let Json(req) = body.map_err(ApiError::from)?;
 
     validate_password(&req.new_password)?;
@@ -1142,7 +1219,6 @@ async fn webui_change_username_handler(
     State(state): State<AuthRouterState>,
     body: Result<Json<WebuiChangeUsernameRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<WebuiChangeUsernameResponse>>, ApiError> {
-    ensure_local_mode(state.local)?;
     let Json(req) = body.map_err(ApiError::from)?;
 
     let trimmed = req.new_username.trim().to_owned();
@@ -1168,8 +1244,6 @@ async fn webui_change_username_handler(
 async fn webui_reset_password_handler(
     State(state): State<AuthRouterState>,
 ) -> Result<Json<ApiResponse<WebuiResetPasswordResponse>>, ApiError> {
-    ensure_local_mode(state.local)?;
-
     let user = resolve_webui_admin(&*state.user_repo).await?;
 
     let new_password = generate_password(RESET_PASSWORD_LEN);
@@ -1194,8 +1268,6 @@ async fn webui_reset_password_handler(
 async fn webui_generate_qr_token_handler(
     State(state): State<AuthRouterState>,
 ) -> Result<Json<ApiResponse<WebuiGenerateQrTokenResponse>>, ApiError> {
-    ensure_local_mode(state.local)?;
-
     let (token, expires_at_ms) = state.qr_token_store.generate_with_expiry();
 
     Ok(Json(ApiResponse::ok(WebuiGenerateQrTokenResponse {

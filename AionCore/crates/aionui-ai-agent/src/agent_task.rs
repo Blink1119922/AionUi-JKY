@@ -14,7 +14,9 @@
 use std::sync::Arc;
 
 use aionui_common::{AgentKillReason, AgentType, ConversationStatus, TimestampMs};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
+
+use crate::{AnchorBindingError, AnchorBindingResult, BoundSessionInfo, ContextBindingProgress};
 
 use crate::error::AgentError;
 use crate::manager::acp::{AcpAgentManager, RequiredFullAutoApplication};
@@ -31,6 +33,14 @@ use aionui_api_types::{
 #[cfg(any(test, feature = "test-support"))]
 use aionui_common::Confirmation;
 
+/// Synchronous probe returning a dropped terminal (`Finish` or `Error`) emitted
+/// strictly after a subscriber's baseline sequence.
+pub type LagTerminalProbe = Arc<dyn Fn() -> Option<AgentStreamEvent> + Send + Sync>;
+
+/// Synchronous probe returning `(terminal_seq, terminal_event)` for a dropped
+/// terminal (`Finish` or `Error`) emitted strictly after `min_exclusive_seq`.
+pub type SequencedLagTerminalProbe = Arc<dyn Fn(u64) -> Option<(u64, AgentStreamEvent)> + Send + Sync>;
+
 /// Ten-method public surface every agent type implements identically.
 ///
 /// Object-safe by construction (no generic methods, no `Self` by value).
@@ -40,6 +50,11 @@ use aionui_common::Confirmation;
 /// call the concrete manager's inherent methods.
 #[async_trait::async_trait]
 pub trait IAgentTask: Send + Sync {
+    /// A confirmed startup resume failure for this exact persisted anchor.
+    fn has_positive_resume_failure_proof(&self, _expected_session_id: &str) -> bool {
+        false
+    }
+
     /// The type of agent this task controls.
     fn agent_type(&self) -> AgentType;
 
@@ -65,8 +80,86 @@ pub trait IAgentTask: Send + Sync {
         0
     }
 
+    /// Canonical quota/account provider label for a local provider CLI credential.
+    fn runtime_provider_label(&self) -> Option<&str> {
+        match self.agent_type() {
+            AgentType::Antigravity => Some("antigravity"),
+            AgentType::Codex => Some("codex"),
+            _ => None,
+        }
+    }
+
+    /// Identity sampled when the provider task was created, when available.
+    fn provider_identity_fingerprint(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether an account switch marked this task for teardown at the next idle safe point.
+    fn reap_on_turn_end(&self) -> bool {
+        false
+    }
+
+    /// Mark this task for teardown once its active turn and background tasks settle.
+    fn mark_reap_on_turn_end(&self) {}
+
+    /// Wait for terminal publication and background settlement, or for task revocation.
+    fn wait_reap_ready(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        None
+    }
+
     /// Subscribe to the agent's stream event channel.
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent>;
+
+    /// Subscribe to the agent's stream event channel together with an optional
+    /// baseline-bound lag terminal probe (`Session` runtimes).
+    fn subscribe_with_lag_probe(&self) -> (broadcast::Receiver<AgentStreamEvent>, Option<LagTerminalProbe>) {
+        (self.subscribe(), None)
+    }
+
+    /// Subscribe to the agent's stream event channel for a per-turn `StreamRelay`,
+    /// returning `(rx, min_runtime_stream_gen, lag_probe)`.
+    fn subscribe_for_turn_relay(&self) -> (broadcast::Receiver<AgentStreamEvent>, u64, Option<LagTerminalProbe>) {
+        let (rx, probe) = self.subscribe_with_lag_probe();
+        (rx, 0, probe)
+    }
+
+    /// Subscribe to the agent's stream event channel together with the current
+    /// baseline terminal sequence and an optional sequenced lag terminal probe.
+    fn subscribe_with_sequenced_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        u64,
+        Option<SequencedLagTerminalProbe>,
+    ) {
+        (self.subscribe(), 0, None)
+    }
+
+    fn bound_session_watch(&self) -> watch::Receiver<Option<BoundSessionInfo>> {
+        watch::channel(None).1
+    }
+
+    fn binding_result_watch(&self) -> watch::Receiver<Option<AnchorBindingResult>> {
+        watch::channel(None).1
+    }
+
+    async fn matches_anchor_attempt(&self, _ticket: &aionui_db::AcpAnchorTicket) -> bool {
+        false
+    }
+
+    /// Ticket held by this task. Capture it from the task that accepts the command.
+    async fn acp_anchor_ticket(&self) -> Option<aionui_db::AcpAnchorTicket> {
+        None
+    }
+
+    fn binding_requires_first_turn(&self) -> bool {
+        false
+    }
+
+    /// Whether the just-finished turn reached a clean backend terminal.
+    fn turn_finished_normally(&self) -> bool {
+        true
+    }
 
     /// Prompt media capabilities the agent declared. Defaults to none —
     /// callers must then deliver attachments as file paths, not blocks.
@@ -212,6 +305,59 @@ pub enum AgentInstance {
 }
 
 impl AgentInstance {
+    pub fn is_same_task(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(self.as_task(), other.as_task())
+    }
+
+    pub async fn configuration_anchor_ticket(&self) -> Result<Option<aionui_db::AcpAnchorTicket>, AgentError> {
+        let mut ticket = self.as_task().acp_anchor_ticket().await;
+        if ticket.is_none()
+            && matches!(self, Self::Acp(_) | Self::Session(_))
+            && matches!(self.agent_type(), AgentType::Acp | AgentType::Antigravity)
+        {
+            return Err(AgentError::AnchorCasConflict);
+        }
+        if let Some(ticket) = &mut ticket
+            && ticket.expected_prev_session_id.is_none()
+            && let Some(bound) = self.bound_session_watch().borrow().as_ref()
+            && bound.persisted
+            && bound.matches_attempt(ticket)
+        {
+            ticket.expected_prev_session_id = Some(bound.backend_session_id.clone());
+        }
+        Ok(ticket)
+    }
+
+    pub fn bound_session_watch(&self) -> watch::Receiver<Option<BoundSessionInfo>> {
+        self.as_task().bound_session_watch()
+    }
+
+    /// Legacy AGY opens its backend on the first turn. Callers arranging an
+    /// exclusive first turn can inspect this outcome without waiting for it.
+    pub async fn wait_for_context_binding(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<ContextBindingProgress, AnchorBindingError> {
+        let task = self.as_task();
+        let mut result = task.binding_result_watch();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(result) = result.borrow_and_update().clone() {
+                    return match result? {
+                        info if info.persisted => Ok(ContextBindingProgress::BackendBound(info)),
+                        _ => Err(AnchorBindingError::Persistence),
+                    };
+                }
+                if task.binding_requires_first_turn() {
+                    return Ok(ContextBindingProgress::AnchorClearedAwaitingFirstTurn);
+                }
+                result.changed().await.map_err(|_| AnchorBindingError::Closed)?;
+            }
+        })
+        .await
+        .map_err(|_| AnchorBindingError::Timeout)?
+    }
+
     /// Common `IAgentTask` view, regardless of variant.
     pub fn as_task(&self) -> &dyn IAgentTask {
         match self {
@@ -260,9 +406,74 @@ impl AgentInstance {
         self.as_task().live_background_tasks()
     }
 
+    pub fn runtime_provider_label(&self) -> Option<&str> {
+        match self {
+            Self::Acp(m) if m.is_claude_backend() => Some("claude"),
+            Self::Acp(m) => m.as_ref().runtime_provider_label(),
+            _ => self.as_task().runtime_provider_label(),
+        }
+    }
+
+    pub fn provider_identity_fingerprint(&self) -> Option<String> {
+        self.as_task().provider_identity_fingerprint()
+    }
+
+    pub fn reap_on_turn_end(&self) -> bool {
+        self.as_task().reap_on_turn_end()
+    }
+
+    pub fn mark_reap_on_turn_end(&self) {
+        self.as_task().mark_reap_on_turn_end()
+    }
+
+    pub fn wait_reap_ready(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.as_task().wait_reap_ready()
+    }
+
+    pub(crate) fn idle_reap_work_pending(&self) -> bool {
+        matches!(self, Self::Session(task) if task.idle_reap_work_pending())
+    }
+
+    pub fn has_positive_resume_failure_proof(&self, expected_session_id: &str) -> bool {
+        self.as_task().has_positive_resume_failure_proof(expected_session_id)
+    }
+
     /// Subscribe to the stream event channel.
     pub fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.as_task().subscribe()
+    }
+
+    /// Subscribe to the stream event channel together with a baseline-bound lag
+    /// terminal probe when backed by [`AgentInstance::Session`].
+    pub fn subscribe_with_lag_probe(&self) -> (broadcast::Receiver<AgentStreamEvent>, Option<LagTerminalProbe>) {
+        match self {
+            Self::Session(task) => task.subscribe_with_lag_probe(),
+            _ => self.as_task().subscribe_with_lag_probe(),
+        }
+    }
+
+    /// Subscribe to the stream event channel for a per-turn `StreamRelay`,
+    /// returning `(rx, min_runtime_stream_gen, lag_probe)`.
+    pub fn subscribe_for_turn_relay(&self) -> (broadcast::Receiver<AgentStreamEvent>, u64, Option<LagTerminalProbe>) {
+        match self {
+            Self::Session(task) => task.subscribe_for_turn_relay(),
+            _ => self.as_task().subscribe_for_turn_relay(),
+        }
+    }
+
+    /// Subscribe to the stream event channel together with the baseline terminal
+    /// sequence and a sequenced lag terminal probe when backed by [`AgentInstance::Session`].
+    pub fn subscribe_with_sequenced_lag_probe(
+        &self,
+    ) -> (
+        broadcast::Receiver<AgentStreamEvent>,
+        u64,
+        Option<SequencedLagTerminalProbe>,
+    ) {
+        match self {
+            Self::Session(task) => task.subscribe_with_sequenced_lag_probe(),
+            _ => self.as_task().subscribe_with_sequenced_lag_probe(),
+        }
     }
 
     /// Whether a message sent right now reaches the agent without waiting
@@ -274,6 +485,18 @@ impl AgentInstance {
     /// Send a user message to the agent.
     pub async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
         self.as_task().send_message(data).await
+    }
+
+    /// Pin the first attempt's model while serializing admission against user model changes.
+    pub async fn send_with_stable_model(
+        &self,
+        data: SendMessageData,
+        turn_model: &std::sync::OnceLock<Option<String>>,
+    ) -> Result<(), AgentSendError> {
+        match self {
+            Self::Session(task) => task.send_with_stable_model(data, turn_model).await,
+            _ => self.send_message(data).await,
+        }
     }
 
     /// B5 mid-turn delivery: hand a message to the RUNNING turn instead of
@@ -322,6 +545,46 @@ impl AgentInstance {
                 let _ = m.kill(reason);
                 Box::pin(std::future::ready(()))
             }
+        }
+    }
+
+    /// Checked teardown (`B07`): resolves with `Err` if the underlying OS process /
+    /// JobObject termination could not be verified, retaining handles for retry.
+    pub fn kill_and_wait_checked(
+        &self,
+        reason: Option<AgentKillReason>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+        match self {
+            Self::Acp(m) => m.kill_and_wait_checked(reason),
+            Self::Aionrs(m) => {
+                let fut = m.kill_and_wait(reason);
+                Box::pin(async move {
+                    fut.await;
+                    Ok(())
+                })
+            }
+            Self::Session(m) => m.kill_and_wait_checked(reason),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(m) => {
+                let res = m.kill(reason).map_err(|e| e.to_string());
+                Box::pin(std::future::ready(res))
+            }
+        }
+    }
+
+    /// Atomically claim an idle-stop transition iff no send is in flight and
+    /// `predicate()` still holds (`B11`). Dropping the returned guard without
+    /// calling `commit()` rolls back the claim cleanly.
+    pub fn try_claim_idle_stop<F: FnOnce() -> bool>(
+        &self,
+        predicate: F,
+    ) -> Option<crate::agent_runtime::IdleStopClaimGuard> {
+        match self {
+            Self::Acp(m) => m.idle_gate().try_claim_idle_stop(predicate),
+            Self::Session(m) => m.idle_gate().try_claim_idle_stop(predicate),
+            Self::Aionrs(_) => predicate().then(crate::agent_runtime::IdleStopClaimGuard::noop),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Mock(_) => predicate().then(crate::agent_runtime::IdleStopClaimGuard::noop),
         }
     }
 
@@ -464,6 +727,69 @@ impl AgentInstance {
         }
     }
 
+    /// Use the driver directly, without recording a user preference.
+    pub async fn require_runtime_selection(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), AgentError> {
+        if let Self::Aionrs(manager) = self {
+            if let Some(level) = effort {
+                return Err(AgentError::bad_request(format!(
+                    "aionrs does not support explicit reasoning effort '{level}'"
+                )));
+            }
+            if let Some(expected) = model
+                && expected != manager.provider_model
+            {
+                return Err(AgentError::bad_request(format!(
+                    "aionrs provider selected '{}' instead of '{expected}'",
+                    manager.provider_model
+                )));
+            }
+            return Ok(());
+        }
+        for (category, value) in [("model", model), ("thought_level", effort)] {
+            let Some(value) = value else {
+                continue;
+            };
+            let catalog = self.get_config_options().await?;
+            let option = catalog.config_options.iter().find(|o| {
+                o.category.as_deref() == Some(category)
+                    || o.id == category
+                    || (category == "thought_level" && aionui_common::thought_level::is_thought_level_config_key(&o.id))
+            });
+            let id = option.map(|o| o.id.as_str()).unwrap_or(if category == "model" {
+                "model"
+            } else {
+                "reasoning_effort"
+            });
+            let response = if let Self::Session(session) = self {
+                // The Session driver validates its live catalog (a preload can be stale).
+                session.set_config_option_inner(id, value, true).await?
+            } else {
+                if let Some(o) = option
+                    && !o.options.is_empty()
+                    && !o.options.iter().any(|entry| entry.value == value)
+                {
+                    return Err(AgentError::bad_request(format!("{id} '{value}' is not selectable")));
+                }
+                self.set_config_option(id, value).await?
+            };
+            let observed = response
+                .config_options
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|o| o.id == id)
+                .and_then(|o| o.current_value.as_deref());
+            if response.confirmation != aionui_api_types::ConfigOptionConfirmation::Observed
+                || observed.is_some_and(|v| v != value)
+            {
+                return Err(AgentError::bad_request(format!(
+                    "driver did not confirm {id} '{value}' (observed {observed:?})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Apply cron's full-auto required-runtime-mode (a-pure, ELECTRON-3RQ) for
     /// metadata-bearing ACP agents (Kimi et al.). Returns `Ok(None)` for
     /// non-ACP variants (claude/codex `Session`, `Aionrs`, `Mock`) — the
@@ -494,7 +820,7 @@ impl AgentInstance {
                 aionui_common::normalize_keys_to_snake_case(&mut value);
                 Ok(Some(value))
             }
-            Self::Aionrs(_) => Ok(None),
+            Self::Aionrs(m) => Ok(m.get_usage()),
             Self::Session(m) => m.get_usage().await,
             #[cfg(any(test, feature = "test-support"))]
             Self::Mock(m) => m.get_usage().await,
@@ -653,6 +979,7 @@ mod aionrs_config_option_tests {
             base_url: None,
             system_prompt: None,
             max_tokens: None,
+            context_window: None,
             max_turns: None,
             max_tool_call_malformed_turns: None,
             max_tool_call_failure_turns: None,

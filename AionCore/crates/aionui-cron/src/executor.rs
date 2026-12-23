@@ -31,16 +31,50 @@ pub const MAX_RETRIES_DEFAULT: i64 = 3;
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionResult {
-    Success { conversation_id: String },
-    Retrying { attempt: i64 },
+    Success {
+        conversation_id: String,
+        delivery: Option<crate::delivery::RunArticle>,
+    },
+    Retrying {
+        attempt: i64,
+    },
     Skipped,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct PreparedExecution {
+    pub delivery: Option<crate::delivery::PreparedDelivery>,
     pub conversation_id: String,
     saved_skill: Option<SavedSkillContext>,
+    required_runtime_model: Option<String>,
+    required_runtime_thought_level: Option<String>,
+}
+
+const PENDING_REPLACEMENT: &str = "cron_pending_replacement";
+
+impl PreparedExecution {
+    fn new(
+        job: &CronJob,
+        conversation_id: String,
+        saved_skill: Option<SavedSkillContext>,
+        require_selection: bool,
+    ) -> Self {
+        let overrides = if require_selection {
+            task_overrides(job)
+        } else {
+            Default::default()
+        };
+        Self {
+            delivery: None,
+            conversation_id,
+            saved_skill,
+            required_runtime_model: overrides.model,
+            required_runtime_thought_level: overrides.thought_level,
+        }
+    }
 }
 
 pub(crate) enum PreparedRunNow {
@@ -56,7 +90,8 @@ struct SkillSuggestContext {
 }
 
 pub struct JobExecutor {
-    conversation_repo: Arc<dyn IConversationRepository>,
+    before_existing: Option<BeforeExisting>,
+    pub(crate) conversation_repo: Arc<dyn IConversationRepository>,
     conversation_service: Arc<ConversationService>,
     work_dir: PathBuf,
     data_dir: PathBuf,
@@ -65,7 +100,24 @@ pub struct JobExecutor {
     skill_suggest_detector: SkillSuggestDetector,
 }
 
+type CronFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// A prepared Team turn retains its slot until delivery finishes. Dropping
+/// the future on cancellation or error leaves the first-turn prompt pending.
+pub struct ExistingTurnContext {
+    pub role_prompt: Option<String>,
+    pub delivered: CronFuture<()>,
+}
+
+pub type BeforeExisting =
+    Arc<dyn Fn(String, String) -> CronFuture<Result<Option<ExistingTurnContext>, ConversationError>> + Send + Sync>;
+
 impl JobExecutor {
+    pub fn with_before_existing(mut self, hook: Option<BeforeExisting>) -> Self {
+        self.before_existing = hook;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         _task_manager: Arc<dyn IWorkerTaskManager>,
@@ -86,6 +138,7 @@ impl JobExecutor {
             broadcaster,
             agent_registry,
             skill_suggest_detector,
+            before_existing: None,
         }
     }
 
@@ -130,7 +183,7 @@ impl JobExecutor {
             }
         }
 
-        let conversation_id = match self.resolve_conversation(job, saved_skill.as_ref()).await {
+        let (conversation_id, require_selection) = match self.resolve_conversation(job, saved_skill.as_ref()).await {
             Ok(id) => id,
             Err(e) => {
                 error!(job_id = %job.id, error = %e, "Failed to resolve conversation");
@@ -147,10 +200,12 @@ impl JobExecutor {
             return Err(self.handle_busy(job));
         }
 
-        Ok(PreparedExecution {
+        Ok(PreparedExecution::new(
+            job,
             conversation_id,
             saved_skill,
-        })
+            require_selection,
+        ))
     }
 
     pub(crate) async fn prepare_run_now(&self, job: &CronJob) -> Result<PreparedRunNow, CronError> {
@@ -167,7 +222,7 @@ impl JobExecutor {
         };
 
         self.validate_runtime_job_workspace(job).await?;
-        let conversation_id = self.resolve_conversation(job, saved_skill.as_ref()).await?;
+        let (conversation_id, require_selection) = self.resolve_conversation(job, saved_skill.as_ref()).await?;
 
         if self.is_conversation_claimed(&conversation_id) {
             info!(
@@ -178,15 +233,16 @@ impl JobExecutor {
             return Ok(PreparedRunNow::AlreadyRunning { conversation_id });
         }
 
-        Ok(PreparedRunNow::Ready(PreparedExecution {
+        Ok(PreparedRunNow::Ready(PreparedExecution::new(
+            job,
             conversation_id,
             saved_skill,
-        }))
+            require_selection,
+        )))
     }
 
     pub(crate) async fn execute_prepared(&self, job: &CronJob, prepared: PreparedExecution) -> ExecutionResult {
-        self.execute_inner_with_busy_retry(job, &prepared.conversation_id, prepared.saved_skill.as_ref(), false)
-            .await
+        self.execute_inner_with_busy_retry(job, prepared, false).await
     }
 
     pub(crate) async fn execute_prepared_scheduled(
@@ -194,8 +250,7 @@ impl JobExecutor {
         job: &CronJob,
         prepared: PreparedExecution,
     ) -> ExecutionResult {
-        self.execute_inner_with_busy_retry(job, &prepared.conversation_id, prepared.saved_skill.as_ref(), true)
-            .await
+        self.execute_inner_with_busy_retry(job, prepared, true).await
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -205,8 +260,12 @@ impl JobExecutor {
         conversation_id: &str,
         saved_skill: Option<&SavedSkillContext>,
     ) -> ExecutionResult {
-        self.execute_inner_with_busy_retry(job, conversation_id, saved_skill, true)
-            .await
+        self.execute_inner_with_busy_retry(
+            job,
+            PreparedExecution::new(job, conversation_id.into(), saved_skill.cloned(), false),
+            true,
+        )
+        .await
     }
 
     pub async fn conversation_exists(&self, conversation_id: &str) -> Result<bool, CronError> {
@@ -262,6 +321,16 @@ impl JobExecutor {
         Ok(self
             .conversation_service
             .auto_workspace_to_delete_for_row(&row, conversation_id))
+    }
+
+    pub(crate) async fn confirmed_thought_level(&self, row: &aionui_db::models::ConversationRow) -> Option<String> {
+        self.conversation_service
+            .confirmed_thought_level(&row.user_id, &row.id)
+            .await
+            .unwrap_or_else(|err| {
+                warn!(conversation_id = %row.id, error = %err, "Failed to load runtime effort for cron job");
+                None
+            })
     }
 
     pub async fn get_assistant_snapshot(
@@ -528,7 +597,7 @@ impl JobExecutor {
         &self,
         job: &CronJob,
         saved_skill: Option<&SavedSkillContext>,
-    ) -> Result<String, CronError> {
+    ) -> Result<(String, bool), CronError> {
         match job.execution_mode {
             ExecutionMode::Existing => {
                 // A job created without an anchor conversation (the frontend
@@ -541,7 +610,8 @@ impl JobExecutor {
                 if conversation_id.is_empty() {
                     return self
                         .create_new_conversation(job, saved_skill, ConversationPurpose::ExistingReplacement)
-                        .await;
+                        .await
+                        .map(|id| (id, true));
                 }
                 let Some(owner_user_id) = self
                     .conversation_repo
@@ -556,7 +626,8 @@ impl JobExecutor {
                     );
                     return self
                         .create_new_conversation(job, saved_skill, ConversationPurpose::ExistingReplacement)
-                        .await;
+                        .await
+                        .map(|id| (id, true));
                 };
                 if !job.user_id.trim().is_empty() && owner_user_id != job.user_id {
                     warn!(
@@ -571,12 +642,19 @@ impl JobExecutor {
                         job.id, conversation_id
                     )));
                 }
-                Ok(job.conversation_id.clone())
+                // A failed first run already has a bound id. Preserve only its
+                // unfinished selection, never impose it on a normal existing chat.
+                let pending = self
+                    .get_conversation_row_for_user(&owner_user_id, conversation_id)
+                    .await?
+                    .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.extra).ok())
+                    .is_some_and(|extra| extra[PENDING_REPLACEMENT].as_str() == Some(job.id.as_str()));
+                Ok((job.conversation_id.clone(), pending))
             }
-            ExecutionMode::NewConversation => {
-                self.create_new_conversation(job, saved_skill, ConversationPurpose::NewConversationExecution)
-                    .await
-            }
+            ExecutionMode::NewConversation => self
+                .create_new_conversation(job, saved_skill, ConversationPurpose::NewConversationExecution)
+                .await
+                .map(|id| (id, true)),
         }
     }
 
@@ -612,11 +690,15 @@ impl JobExecutor {
             extra,
         };
 
-        let response = self
-            .conversation_service
-            .create(&user_id, req)
-            .await
-            .map_err(CronError::from_conversation_create)?;
+        let response = self.conversation_service.create(&user_id, req).await.map_err(|error| {
+            let cause = CronError::from_conversation_create(error);
+            match (cause, task_overrides(job).model) {
+                (CronError::Scheduler(reason), Some(model)) => {
+                    CronError::InvalidAgentConfig(format!("{} model '{model}': {reason}", job.agent_type))
+                }
+                (other, _) => other,
+            }
+        })?;
 
         let response_workspace = response
             .extra
@@ -678,10 +760,14 @@ impl JobExecutor {
     async fn execute_inner_with_busy_retry(
         &self,
         job: &CronJob,
-        conversation_id: &str,
-        saved_skill: Option<&SavedSkillContext>,
+        prepared: PreparedExecution,
         retry_on_busy: bool,
     ) -> ExecutionResult {
+        let conversation_id = prepared.conversation_id.as_str();
+        let saved_skill = prepared.saved_skill.as_ref();
+        let delivery = prepared.delivery;
+        let pending_replacement = job.execution_mode == ExecutionMode::Existing
+            && (prepared.required_runtime_model.is_some() || prepared.required_runtime_thought_level.is_some());
         match self.get_conversation_row(conversation_id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -708,7 +794,11 @@ impl JobExecutor {
             }
         };
 
-        let prompt = build_prompt(job, saved_skill);
+        let prompt = if delivery.is_some() {
+            crate::prompt::build_delivery_prompt(&job.name, &schedule_description_text(&job.schedule), &job.message)
+        } else {
+            build_prompt(job, saved_skill)
+        };
         let user_id = match self.resolve_target_conversation_user_id(conversation_id).await {
             Ok(user_id) => user_id,
             Err(e) => {
@@ -723,6 +813,7 @@ impl JobExecutor {
         };
 
         let on_started = {
+            let started_delivery = delivery.clone();
             let job = job.clone();
             let user_id = user_id.clone();
             let conversation_repo = Arc::clone(&self.conversation_repo);
@@ -732,7 +823,11 @@ impl JobExecutor {
                 let user_id = user_id.clone();
                 let conversation_repo = Arc::clone(&conversation_repo);
                 let broadcaster = Arc::clone(&broadcaster);
+                let started_delivery = started_delivery.clone();
                 let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+                    if let Some(run) = started_delivery {
+                        run.begin_run(&job).await;
+                    }
                     let created_at = now_ms();
                     let row = build_cron_trigger_artifact(&started.conversation_id, &job, created_at);
                     match conversation_repo.upsert_artifact(&user_id, &row).await {
@@ -760,19 +855,41 @@ impl JobExecutor {
             }) as ConversationAgentTurnStartedCallback)
         };
 
-        let turn_req = ConversationAgentTurnRequest {
+        let mut turn_req = ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
             user_id: user_id.clone(),
             conversation_id: conversation_id.to_owned(),
             content: prompt,
             files: vec![],
             inject_skills: skill_names.clone(),
             required_runtime_mode: cron_job_runtime_mode(job).map(ToOwned::to_owned),
+            required_runtime_model: prepared.required_runtime_model,
+            required_runtime_thought_level: prepared.required_runtime_thought_level,
             persist_user_message: true,
             user_message_hidden: true,
             on_started,
         };
 
-        match self.conversation_service.run_agent_turn(turn_req).await {
+        let dispatch = async {
+            let context = if job.execution_mode == ExecutionMode::Existing
+                && let Some(hook) = &self.before_existing
+            {
+                hook(user_id.clone(), conversation_id.to_owned()).await?
+            } else {
+                None
+            };
+            if let Some(prefix) = context.as_ref().and_then(|ctx| ctx.role_prompt.as_ref()) {
+                turn_req.content = format!("{prefix}\n\n{}", turn_req.content);
+            }
+            let outcome = self.conversation_service.run_agent_turn(turn_req).await?;
+            if outcome.status == ConversationAgentTurnStatus::Completed
+                && let Some(context) = context
+            {
+                context.delivered.await;
+            }
+            Ok::<_, ConversationError>(outcome)
+        };
+        match dispatch.await {
             Ok(outcome) => {
                 if outcome.status == ConversationAgentTurnStatus::Failed {
                     return ExecutionResult::Error {
@@ -781,7 +898,15 @@ impl JobExecutor {
                             .await,
                     };
                 }
-                if saved_skill.is_none() && matches!(job.execution_mode, ExecutionMode::NewConversation) {
+                if pending_replacement
+                    && let Err(err) = self.finish_replacement(&user_id, conversation_id, &job.id).await
+                {
+                    warn!(conversation_id, error = %err, "Unable to clear pending cron replacement");
+                }
+                if delivery.is_none()
+                    && saved_skill.is_none()
+                    && matches!(job.execution_mode, ExecutionMode::NewConversation)
+                {
                     let workspace = self
                         .resolve_execution_workspace(job, conversation_id)
                         .await
@@ -807,6 +932,7 @@ impl JobExecutor {
                     "Cron job message sent successfully"
                 );
                 ExecutionResult::Success {
+                    delivery: delivery.map(|d| d.finish(outcome.final_article_ref)),
                     conversation_id: conversation_id.to_owned(),
                 }
             }
@@ -829,6 +955,33 @@ impl JobExecutor {
                 ExecutionResult::Error { message: e.to_string() }
             }
         }
+    }
+
+    async fn finish_replacement(&self, user_id: &str, conversation_id: &str, job_id: &str) -> Result<(), CronError> {
+        // A concurrent usage or workspace update can move the extra JSON.
+        // Remove only this job's marker, without overwriting the newer fields.
+        for _ in 0..3 {
+            let Some(row) = self.get_conversation_row_for_user(user_id, conversation_id).await? else {
+                return Ok(());
+            };
+            let mut extra = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&row.extra)?;
+            if extra.remove(PENDING_REPLACEMENT).as_ref().and_then(|v| v.as_str()) != Some(job_id)
+                || self
+                    .conversation_repo
+                    .update_extra_if_unchanged(
+                        user_id,
+                        conversation_id,
+                        &row.extra,
+                        &serde_json::Value::Object(extra).to_string(),
+                    )
+                    .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(CronError::Scheduler(
+            "concurrent changes to replacement conversation".into(),
+        ))
     }
 
     async fn conversation_turn_failed_message(
@@ -1056,7 +1209,15 @@ fn resolve_model(job: &CronJob) -> Option<ProviderWithModel> {
     if job.agent_type != "aionrs" {
         return None;
     }
-    job.agent_config.as_ref()?.model.clone()
+    let mut provider = job.agent_config.as_ref()?.model.clone()?;
+    provider.use_model = provider
+        .use_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    provider.model = provider.model.trim().to_owned();
+    Some(provider)
 }
 
 /// Fill `extra` with the agent identity the factory should use.
@@ -1160,6 +1321,38 @@ fn cron_job_runtime_mode(job: &CronJob) -> Option<&str> {
         .filter(|mode| !mode.is_empty())
 }
 
+fn task_overrides(job: &CronJob) -> aionui_api_types::AssistantConversationOverridesRequest {
+    let config = job.agent_config.as_ref();
+
+    let model = resolve_model(job)
+        .and_then(|provider| {
+            provider
+                .use_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or_else(|| Some(provider.model.trim()).filter(|v| !v.is_empty()))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            config?
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        });
+    let thought_level = config
+        .and_then(|c| c.config_options.as_ref())
+        .and_then(aionui_common::thought_level::extract_thought_level_from_map);
+    aionui_api_types::AssistantConversationOverridesRequest {
+        model,
+        thought_level,
+        skip_preference_persistence: true,
+        ..Default::default()
+    }
+}
+
 fn build_assistant_request(job: &CronJob) -> Option<AssistantConversationRequest> {
     let config = job.agent_config.as_ref()?;
     let assistant_id = config
@@ -1178,7 +1371,7 @@ fn build_assistant_request(job: &CronJob) -> Option<AssistantConversationRequest
     Some(AssistantConversationRequest {
         id: assistant_id,
         locale: None,
-        conversation_overrides: None,
+        conversation_overrides: Some(task_overrides(job)),
     })
 }
 
@@ -1218,7 +1411,19 @@ async fn build_conversation_extra(
         );
     }
 
+    let overrides = task_overrides(job);
+    if purpose == ConversationPurpose::ExistingReplacement
+        && (overrides.model.is_some() || overrides.thought_level.is_some())
+    {
+        extra.insert(PENDING_REPLACEMENT.into(), job.id.clone().into());
+    }
     if !assistant_backed {
+        if let Some(model) = overrides.model {
+            extra.insert("current_model_id".into(), model.into());
+        }
+        if let Some(level) = overrides.thought_level {
+            extra.insert("thought_level".into(), level.into());
+        }
         inject_agent_identity(&mut extra, registry, job).await;
     }
 
@@ -1306,7 +1511,7 @@ async fn persist_legacy_skill_file(data_dir: &Path, job: &CronJob, raw_content: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::{CreatedBy, CronAgentConfig, CronSchedule};
     use aionui_ai_agent::AgentStreamEvent;
@@ -1330,7 +1535,7 @@ mod tests {
         workspace.to_string_lossy().to_string()
     }
 
-    fn sample_job() -> CronJob {
+    pub(crate) fn sample_job() -> CronJob {
         CronJob {
             id: "cron_test1".into(),
             user_id: "user1".into(),
@@ -1924,6 +2129,49 @@ mod tests {
         assert!(extra.get("agent_name").is_none());
     }
 
+    #[tokio::test]
+    async fn legacy_task_without_assistant_seeds_extra_for_both_creation_paths() {
+        let registry = hydrated_registry().await;
+        let mut job = sample_job();
+        let config = job.agent_config.as_mut().unwrap();
+        config.assistant_id = None;
+        config.config_options = Some([("thinking_budget".into(), " high ".into())].into());
+        for purpose in [
+            ConversationPurpose::NewConversationExecution,
+            ConversationPurpose::ExistingReplacement,
+        ] {
+            let extra = build_conversation_extra(&registry, &job, None, purpose).await;
+            assert_eq!(extra["current_model_id"], "claude-sonnet-4");
+            assert_eq!(extra["thought_level"], "high");
+        }
+    }
+
+    #[test]
+    fn aionrs_task_prefers_provider_selection_over_display_model() {
+        let mut job = sample_job();
+        job.agent_type = "aionrs".into();
+        job.agent_config.as_mut().unwrap().model = Some(ProviderWithModel {
+            provider_id: "p".into(),
+            model: "base".into(),
+            use_model: Some(" override ".into()),
+        });
+        let overrides = build_assistant_request(&job).unwrap().conversation_overrides.unwrap();
+        assert_eq!(overrides.model.as_deref(), Some("override"));
+        assert_eq!(resolve_model(&job).unwrap().use_model, overrides.model);
+    }
+
+    #[test]
+    fn cron_assistant_request_preserves_task_model_and_effort() {
+        let mut job = sample_job();
+        let config = job.agent_config.as_mut().unwrap();
+        config.assistant_id = Some("codex".into());
+        config.model_id = Some(" gpt-6.3-astra ".into());
+        config.config_options = Some([("effort".into(), " high ".into())].into());
+        let overrides = build_assistant_request(&job).unwrap().conversation_overrides.unwrap();
+        assert_eq!(overrides.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(overrides.thought_level.as_deref(), Some("high"));
+    }
+
     #[test]
     fn build_assistant_request_uses_legacy_custom_agent_id_when_assistant_id_missing() {
         let mut job = sample_job();
@@ -1935,7 +2183,21 @@ mod tests {
 
         assert_eq!(assistant.id, "custom-assistant");
         assert!(assistant.locale.is_none());
-        assert!(assistant.conversation_overrides.is_none());
+        let overrides = assistant.conversation_overrides.unwrap();
+        assert_eq!(overrides.model.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(overrides.thought_level, None);
+    }
+
+    #[test]
+    fn cron_assistant_without_values_inherits_both_defaults_without_writing_preferences() {
+        let mut job = sample_job();
+        let config = job.agent_config.as_mut().unwrap();
+        config.model_id = Some("  ".into());
+        config.config_options = Some([("effort".into(), " ".into())].into());
+        let overrides = build_assistant_request(&job).unwrap().conversation_overrides.unwrap();
+        assert_eq!(overrides.model, None);
+        assert_eq!(overrides.thought_level, None);
+        assert!(overrides.skip_preference_persistence);
     }
 
     #[tokio::test]
@@ -1976,11 +2238,13 @@ mod tests {
     #[test]
     fn execution_result_variants() {
         let success = ExecutionResult::Success {
+            delivery: None,
             conversation_id: "conv_1".into(),
         };
         assert_eq!(
             success,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2006,6 +2270,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2027,6 +2292,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2048,6 +2314,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2072,6 +2339,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2106,6 +2374,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2156,6 +2425,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2193,6 +2463,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2202,6 +2473,25 @@ mod tests {
         assert!(!sent_messages[0].content.contains("## Skill Instructions"));
         assert!(!sent_messages[0].content.contains("Do X"));
         assert!(sent_messages[0].inject_skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn leader_idle_cron_existing_hook_precedes_dispatch() {
+        let agent = Arc::new(RecordingAgent::new("conv_1", "default", true));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = observed.clone();
+        let executor = make_executor_with_agent(AgentInstance::Mock(agent.clone())).with_before_existing(Some(
+            Arc::new(move |user, id| {
+                assert!(!user.is_empty());
+                assert_eq!(id, "conv_1");
+                assert_eq!(agent.send_calls(), 0);
+                marker.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(None) })
+            }),
+        ));
+        let result = executor.execute_inner(&sample_job(), "conv_1", None).await;
+        assert!(matches!(result, ExecutionResult::Success { .. }));
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -2215,6 +2505,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2250,6 +2541,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2281,6 +2573,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2324,6 +2617,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2363,6 +2657,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -2406,6 +2701,7 @@ mod tests {
         assert_eq!(
             result,
             ExecutionResult::Success {
+                delivery: None,
                 conversation_id: "conv_1".into()
             }
         );
@@ -3339,6 +3635,17 @@ mod tests {
         }
     }
 
+    pub(crate) fn delivery_executor(
+        repo: Arc<dyn IConversationRepository>,
+    ) -> (JobExecutor, crate::events::CronEventEmitter) {
+        let executor =
+            make_executor_with_task_manager_and_repo(Arc::new(FailingTaskManager::new("must not rerun")), repo);
+        (
+            executor,
+            crate::events::CronEventEmitter::new(Arc::new(StubBroadcaster)),
+        )
+    }
+
     fn make_executor_with_agent(agent: AgentInstance) -> JobExecutor {
         make_executor_with_task_manager(Arc::new(FixedTaskManager { agent }))
     }
@@ -3405,6 +3712,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl aionui_db::IAcpSessionRepository for StubAcpSessionRepo {
+        async fn compare_and_swap_anchor_for_user(
+            &self,
+            _user_id: &str,
+            _conversation_id: &str,
+            _expected: &aionui_db::AcpAnchorTicket,
+            _write: aionui_db::AcpAnchorWrite<'_>,
+        ) -> Result<bool, aionui_db::DbError> {
+            Ok(false)
+        }
         async fn get_for_user(
             &self,
             _user_id: &str,

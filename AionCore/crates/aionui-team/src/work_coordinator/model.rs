@@ -1,5 +1,5 @@
 use aionui_api_types::TeamRunTargetRole;
-use aionui_common::TimestampMs;
+use aionui_common::{DeliveryAttemptOutcome, MAX_DELIVERY_ATTEMPTS, TimestampMs};
 
 use crate::work_source::WorkSource;
 
@@ -10,7 +10,7 @@ use crate::work_source::WorkSource;
 /// deliberate — a restart is exactly the kind of change that can make a
 /// previously failing delivery succeed, so carrying the count across it would
 /// abandon messages that would now go through.
-pub(crate) const MAX_MESSAGE_DELIVERY_FAILURES: u8 = 3;
+pub(crate) const MAX_MESSAGE_DELIVERY_FAILURES: u8 = MAX_DELIVERY_ATTEMPTS;
 
 /// What retiring a batch means for the delivery retry counters of the mailbox
 /// messages it claimed. The only behavioural difference between the terminal
@@ -23,7 +23,7 @@ pub(crate) enum DeliveryOutcome {
     /// Delivery was attempted and failed. Increments each claimed message's
     /// counter and reports the ones that have now exhausted
     /// `MAX_MESSAGE_DELIVERY_FAILURES`, whose slot is then paused.
-    Failed,
+    Failed(DeliveryAttemptOutcome),
 }
 
 /// Lane a queued work intent sits in. Declared highest-priority first; the
@@ -115,6 +115,7 @@ pub(crate) struct WorkIntent {
     pub(crate) role: TeamRunTargetRole,
     pub(crate) source: WorkSource,
     pub(crate) priority: WorkPriority,
+    pub(crate) cross_team_notice_id: Option<String>,
     pub(crate) mailbox_message_id: Option<String>,
     pub(crate) team_run_id: Option<String>,
     pub(crate) created_at_ms: TimestampMs,
@@ -169,6 +170,8 @@ pub(crate) struct WorkBatch {
     pub(crate) session_generation: String,
     pub(crate) slot_id: String,
     pub(crate) intent_ids: Vec<String>,
+    pub(crate) cross_team_notice_id: Option<String>,
+    pub(crate) sources: Vec<WorkSource>,
     pub(crate) mailbox_message_ids: Vec<String>,
     /// Unread mailbox rows exposed through `team_read_messages` while this
     /// batch owns the active turn. These rows are acknowledged only when the
@@ -184,6 +187,16 @@ pub(crate) struct WorkBatch {
     /// (ELECTRON-3RN). A command is always batched alone (never merged with
     /// other unread messages).
     pub(crate) is_command: bool,
+}
+
+impl WorkBatch {
+    pub(crate) fn delivery_keys(&self) -> &[String] {
+        if self.mailbox_message_ids.is_empty() {
+            std::slice::from_ref(&self.batch_id)
+        } else {
+            &self.mailbox_message_ids
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +309,11 @@ pub(crate) enum McpRefreshDisposition {
     Deferred,
 }
 
+pub(crate) struct McpRefreshClaim {
+    pub(crate) fingerprint: Option<String>,
+    pub(crate) includes_team_tools: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BatchInterruptMetadata {
     pub(crate) reason: Option<String>,
@@ -340,6 +358,36 @@ pub(crate) struct RunBinding {
     pub(crate) team_run_id: Option<String>,
     pub(crate) created_new_run: bool,
     pub(crate) user_intervention: bool,
+}
+
+/// Reason an atomic same-generation whole-team idle stop (`try_stop_if_idle`) was
+/// vetoed under the coordinator mutex (closed-loop R6 / M-R4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdleStopBusyReason {
+    GenerationMismatch,
+    PendingEnqueues {
+        count: usize,
+    },
+    ActiveBatch {
+        slot_id: String,
+    },
+    QueuedWork {
+        slot_id: String,
+        priority: WorkPriority,
+        pure_signal: bool,
+    },
+    SettlingBatch {
+        slot_id: String,
+        batch_id: String,
+    },
+    PendingHandoffFirstTurn {
+        slot_id: String,
+    },
+    McpRefreshInProgress {
+        slot_id: String,
+    },
+    MemberRuntimeActive,
+    NonTerminalIntent,
 }
 
 pub(crate) trait RunCausalityPort: Send + Sync {

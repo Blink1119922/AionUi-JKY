@@ -55,5 +55,42 @@
     "failed": "Error al reconectar el agente",
     "initializingTooltip": "El agente se está inicializando. Reconéctalo cuando esté listo",
     "processingTooltip": "Espera a que termine la respuesta actual antes de reconectar"
+  },
+  "contextReset": {
+    "button": "Iniciar contexto nuevo",
+    "tooltip": "Iniciar contexto nuevo (conserva el historial, los artefactos y el espacio de trabajo)",
+    "busyTooltip": "Espera a que termine la respuesta actual antes de iniciar un contexto nuevo",
+    "confirmTitle": "¿Iniciar un contexto nuevo?",
+    "confirmContent": "Inicia una conexión de contexto nueva para esta conversación. Se conservarán el historial, los artefactos, los adjuntos, el modelo seleccionado, el modo de permisos, el nivel de razonamiento y el espacio de trabajo, borrando la memoria de la sesión anterior.",
+    "confirmOk": "Iniciar contexto nuevo",
+    "handoffLabel": "Ruta del archivo de traspaso (opcional)",
+    "handoffPlaceholder": "p. ej., .scratch/handoff.md (déjalo vacío para iniciar directamente)",
+    "handoffHint": "Si se indica, el nuevo contexto leerá primero este documento de traspaso antes de liberar los mensajes en cola.",
+    "toastBound": "Contexto nuevo vinculado (ID: {{sessionId}})",
+    "toastAwaitingFirstTurn": "Contexto anterior borrado — esperando el primer mensaje para vincular nuevo ID",
+    "failed": "No se pudo iniciar un contexto nuevo. Se conservó el contexto actual.",
+    "outcomeUncertain": "No se pudo confirmar si el nuevo contexto surtió efecto. Sincronizando el estado más reciente…",
+    "status": {
+      "boundWithId": "Contexto nuevo vinculado (ID: {{sessionId}})",
+      "awaitingFirstTurn": "Contexto anterior borrado — pendiente del primer mensaje para vincular nuevo ID",
+      "dormantCleared": "Contexto anterior borrado silenciosamente — el miembro permanece inactivo hasta el próximo despertar",
+      "preservedUnread": "{{count}} mensaje(s) sin leer conservado(s)",
+      "handoffDispatched": "Mensaje de traspaso enviado — leyendo documento…",
+      "handoffVersionRead": "Se leyó la versión especificada del documento de traspaso",
+      "handoffPendingProbe": "Turno de traspaso completado — pendiente de confirmación (mensajes en espera)",
+      "handoffFailed": "Traspaso incompleto: {{reason}}",
+      "handoffFailedNoReason": "Traspaso incompleto. Reintenta en el contexto actual o sáltalo para continuar.",
+      "handoffSkipped": "Traspaso omitido — mensajes en cola liberados",
+      "retryHandoff": "Reintentar traspaso en el contexto actual",
+      "retryPathPlaceholder": "Editar ruta del archivo antes de reintentar (opcional)",
+      "skipHandoff": "Omitir traspaso y liberar mensajes",
+      "startupFailed": "Se borró el contexto anterior. El asistente no pudo iniciarse ({{reason}}). Pulsa «{{retryAction}}».",
+      "resumeHandoff": "Continuar el traspaso",
+      "resumeHandoffHint": "Si se modificó el documento de traspaso, restaura primero la versión original.",
+      "resumeHandoffFailed": "No se pudo continuar el traspaso. Revisa el motivo y vuelve a intentarlo.",
+      "retryFailed": "Error al reintentar el traspaso. Verifica la ruta e inténtalo de nuevo.",
+      "skipSuccess": "Traspaso omitido y mensajes liberados",
+      "skipFailed": "Error al omitir el traspaso. Inténtalo de nuevo."
+    }
   }
 }

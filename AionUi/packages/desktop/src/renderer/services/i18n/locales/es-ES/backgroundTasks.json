@@ -1,0 +1,181 @@
+{
+  "title": "Tareas en segundo plano",
+  "description": "Supervisa y gestiona tareas locales de mantenimiento y servicios independientemente de las tareas programadas de IA.",
+  "addTask": "Añadir tarea",
+  "resetSeed": "Restaurar preajustes",
+  "overallStatus": "Estado general",
+  "stale": "Desactualizado",
+  "lastUpdated": "Actualizado {{time}}",
+  "autoRefresh": "Autoactualización",
+  "autoRefreshOff": "Desactivado",
+  "everyMinutes": "Cada {{minutes}} min",
+  "refreshing": "Actualizando...",
+  "loading": "Cargando...",
+  "lastRun": "Última ejecución",
+  "nextRun": "Próxima ejecución",
+  "emptyTasks": "Aún no hay tareas en segundo plano configuradas.",
+  "emptyFiltered": "No hay tareas que coincidan con el filtro seleccionado.",
+  "readOnlyMonitor": "Solo supervisión (sin acciones vinculadas)",
+  "readOnlyOnDemand": "Solo supervisión bajo demanda (sin inicio/parada)",
+  "readOnlyTooltip": "Esta tarea está configurada solo para supervisión y diagnóstico sin inicio ni detención directa.",
+  "filters": {
+    "all": "Todas"
+  },
+  "levels": {
+    "red": "Crítico",
+    "yellow": "Aviso",
+    "green": "Saludable",
+    "inactive": "Inactiva"
+  },
+  "modes": {
+    "scheduled": "Programada",
+    "resident": "Residente",
+    "onDemand": "Bajo demanda"
+  },
+  "sider": {
+    "countRed": "{{count}} críticas",
+    "countYellow": "{{count}} avisos",
+    "countGreen": "{{count}} saludables",
+    "countInactive": "{{count}} inactivas",
+    "allHealthy": "Todas las tareas activas funcionan con normalidad.",
+    "allInactive": "No hay tareas en segundo plano activas.",
+    "loadFailed": "No se pudo leer el estado de las tareas en segundo plano.",
+    "clickToView": "Haz clic para abrir el monitor de tareas en segundo plano."
+  },
+  "actions": {
+    "runNow": "Ejecutar ahora",
+    "pause": "Pausar",
+    "resume": "Activar",
+    "edit": "Editar",
+    "detailAndTroubleshoot": "Detalles y diagnóstico",
+    "actionSuccess": "{{task}}: {{action}} completado."
+  },
+  "confirmModal": {
+    "title": "Confirmar acción",
+    "subtitle": "Revisa el impacto antes de ejecutar \"{{action}}\" en \"{{task}}\":",
+    "confirmAction": "Confirmar {{action}}",
+    "defaultWarning": "Esta acción puede afectar una tarea en ejecución. ¿Continuar?",
+    "currentState": "Estado actual"
+  },
+  "deleteModal": {
+    "title": "Eliminar tarea en segundo plano",
+    "content": "¿Eliminar \"{{name}}\" ({{id}}) del registro de supervisión?",
+    "success": "Se eliminó \"{{name}}\".",
+    "failed": "No se pudo eliminar la tarea."
+  },
+  "resetSeedModal": {
+    "title": "Restaurar preajustes",
+    "content": "Restaurará las tareas predeterminadas faltantes sin tocar tus tareas personalizadas.",
+    "success": "Preajustes predeterminados restaurados.",
+    "failed": "No se pudieron restaurar los preajustes."
+  },
+  "detail": {
+    "title": "Detalles de la tarea",
+    "troubleshoot": "Diagnosticar en chat",
+    "copyDiagnostic": "Copiar resumen de diagnóstico",
+    "copySuccess": "Resumen copiado.",
+    "copyFailed": "No se pudo copiar el resumen.",
+    "loadFailed": "No se pudieron cargar los detalles.",
+    "alerts": "Alertas",
+    "noAlerts": "Sin alertas activas.",
+    "probes": "Resultados de sondas",
+    "scheduledTasks": "Instantáneas de tareas programadas",
+    "recentRuns": "Ejecuciones recientes",
+    "noRuns": "Sin acciones recientes registradas.",
+    "rawDetails": "Detalles de diagnóstico",
+    "spec": "Especificación",
+    "emptySection": "Sin datos.",
+    "exitCode": "Último resultado",
+    "runSuccess": "Exitoso",
+    "runFailed": "Fallido",
+    "runStarted": "Iniciado"
+  },
+  "diagnostic": {
+    "heading": "Diagnóstico de tarea en segundo plano",
+    "taskId": "ID de tarea",
+    "level": "Nivel de salud",
+    "status": "Estado",
+    "mode": "Modo",
+    "summary": "Resumen",
+    "troubleshootIntro": "Ayúdame a diagnosticar este problema de tarea en segundo plano con la siguiente instantánea saneada:",
+    "troubleshootFooter": "Analiza la causa probable y sugiere pasos seguros de verificación y recuperación."
+  },
+  "editor": {
+    "createTitle": "Añadir tarea en segundo plano",
+    "editTitle": "Editar tarea en segundo plano",
+    "formMode": "Formulario guiado",
+    "jsonMode": "JSON avanzado",
+    "formatJson": "Formatear JSON",
+    "jsonHint": "Edita directamente el JSON de BackgroundTaskSpec (obligatorios: id, name, probes).",
+    "probeSection": "Sonda principal de salud",
+    "extraProbesNotice": "Se conservarán {{count}} sonda(s) adicional(es). Usa JSON avanzado para editar todas.",
+    "actionsSection": "Acciones de control (opcional)",
+    "createSuccess": "Tarea \"{{name}}\" añadida.",
+    "updateSuccess": "Tarea \"{{name}}\" actualizada.",
+    "saveFailed": "No se pudo guardar la tarea.",
+    "fields": {
+      "id": "ID de tarea",
+      "name": "Nombre",
+      "description": "Descripción",
+      "mode": "Modo",
+      "enabled": "Habilitada",
+      "program": "Programa",
+      "args": "Argumentos (uno por línea)",
+      "cwd": "Directorio de trabajo (opcional)",
+      "timeoutMs": "Tiempo límite (ms)",
+      "scheduledTasks": "Rutas de tareas (una por línea)",
+      "folder": "Carpeta (opcional)",
+      "namePrefix": "Prefijo de nombre (opcional)",
+      "cronJobId": "ID de Cron (opcional)",
+      "cronNameContains": "Nombre contiene",
+      "filePath": "Ruta de archivo o carpeta",
+      "maxAgeMinutes": "Antigüedad máx. (min)",
+      "reportSource": "Fuente de informe compartida",
+      "reportSelectId": "ID de selección"
+    },
+    "placeholders": {
+      "name": "p. ej. Verificación de copia nocturna",
+      "description": "Describe brevemente qué supervisa esta tarea",
+      "confirmWarning": "Aviso de confirmación opcional antes de ejecutar"
+    },
+    "probeKinds": {
+      "command": "Comando personalizado (JSON)",
+      "scheduledTask": "Tarea programada de Windows",
+      "aionuiCron": "Tarea Cron de AionUi",
+      "fileFreshness": "Antigüedad de archivo",
+      "reportSelect": "Selección de informe compartido"
+    },
+    "actionKinds": {
+      "none": "Sin vincular",
+      "scheduledTask": "Tarea programada de Windows",
+      "aionuiCron": "Tarea Cron de AionUi",
+      "command": "Comando personalizado"
+    },
+    "errors": {
+      "invalidJson": "Sintaxis JSON no válida.",
+      "invalidObject": "La especificación debe ser un objeto JSON.",
+      "missingId": "El ID de tarea es obligatorio.",
+      "missingName": "El nombre de tarea es obligatorio.",
+      "missingProbes": "Se requiere al menos una sonda.",
+      "missingProgram": "El programa es obligatorio.",
+      "missingFilePath": "La ruta del archivo es obligatoria.",
+      "missingReportSelect": "Se requieren la fuente y el ID de selección.",
+      "missingScheduledTarget": "Indica al menos una ruta, carpeta o prefijo.",
+      "missingCronTarget": "Indica un ID de Cron o palabra clave.",
+      "missingActionProgram": "La acción de comando requiere un programa."
+    },
+    "commandCliHint": "Para registrar sondas o acciones command personalizadas, usa la CLI local:",
+    "existingCommandReadOnly": "La configuración command existente se conserva en solo lectura; puedes editar los campos básicos.",
+    "reloadLatest": "Recargar última versión"
+  },
+  "errors": {
+    "alreadyRunning": "Esta tarea ya se está ejecutando.",
+    "actionNotBound": "Esta acción no está vinculada a la tarea.",
+    "isolatedForbidden": "El control del host está deshabilitado en modo aislado.",
+    "revisionConflict": "El registro cambió externamente. Actualiza e inténtalo de nuevo.",
+    "actionFailed": "La acción ha fallado.",
+    "loadFailed": "No se pudo cargar el estado de las tareas.",
+    "refreshFailedCached": "Error al actualizar; se muestra el último estado conocido.",
+    "commandRequiresLocalCli": "Las tareas command personalizadas deben registrarse con la CLI local: aioncore config background-tasks add --spec <file.json>"
+  }
+}

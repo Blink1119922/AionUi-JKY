@@ -101,3 +101,16 @@ describe('conversation scheduled-task menu item', () => {
     expect(screen.queryByText('conversation.history.createCronTask')).not.toBeInTheDocument();
   });
 });
+
+vi.mock('@renderer/utils/platform', () => ({ isElectronDesktop: () => false }));
+vi.mock('@arco-design/web-react', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@arco-design/web-react')>()),
+  Message: { success: vi.fn(), error: vi.fn() },
+}));
+vi.mock('@renderer/utils/ui/clipboard', () => ({ copyText: vi.fn() }));
+it('copies the selected conversation without its name', async () => {
+  const { copyText } = await import('@renderer/utils/ui/clipboard');
+  render(<ConversationRow {...makeProps()} />);
+  fireEvent.click(await screen.findByText('common.copyDeepLink'));
+  expect(copyText).toHaveBeenCalledWith(location.origin + location.pathname + '#/conversation/' + conversation.id);
+});

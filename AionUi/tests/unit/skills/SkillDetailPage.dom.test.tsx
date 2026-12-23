@@ -4,12 +4,15 @@ import React from 'react';
  * Copyright 2025 AionUi (aionui.com)
  * SPDX-License-Identifier: Apache-2.0
  *
- * Unit tests for SkillDetailPage: info card, used-by list, and the
- * attach-to-assistants multi-select (user assistants only).
+ * Unit tests for SkillDetailPage: info card (with governance tier, prompt cost,
+ * 30d usage), authoritative used-by list (including auto-mode assistants), and
+ * attach/detach via unified skillGovernance.apply for both custom & built-in assistants.
  */
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { SWRConfig } from 'swr';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import type { SkillGovernanceOverview } from '@/common/types/skillGovernance';
 
 const mocks = vi.hoisted(() => ({
   listAvailableSkills: vi.fn(),
@@ -17,9 +20,13 @@ const mocks = vi.hoisted(() => ({
   readSkillFile: vi.fn(),
   assistantsList: vi.fn(),
   assistantsUpdate: vi.fn(),
+  governanceOverview: vi.fn(),
+  governanceApply: vi.fn(),
+  governanceColdStandby: vi.fn(),
   talkToButler: vi.fn(),
   messageError: vi.fn(),
   messageSuccess: vi.fn(),
+  messageWarning: vi.fn(),
   navigate: vi.fn(),
   params: { skillName: 'demo-skill' } as { skillName: string },
   locationState: { skillsTab: 'custom' } as { skillsTab: 'custom' | 'official' },
@@ -36,6 +43,11 @@ vi.mock('@/common', () => ({
       list: { invoke: mocks.assistantsList },
       update: { invoke: mocks.assistantsUpdate },
     },
+    skillGovernance: {
+      overview: { invoke: mocks.governanceOverview },
+      apply: { invoke: mocks.governanceApply },
+      coldStandby: { invoke: mocks.governanceColdStandby },
+    },
   },
 }));
 
@@ -51,6 +63,7 @@ vi.mock('@arco-design/web-react', async (importOriginal) => {
       ...actual.Message,
       error: mocks.messageError,
       success: mocks.messageSuccess,
+      warning: mocks.messageWarning,
     },
     Tree: ({ treeData }: { treeData?: Array<{ name: string; relativePath: string }> }) => (
       <div data-testid='skill-file-tree'>
@@ -81,7 +94,6 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-// SettingsPageWrapper pulls in layout context + extension tabs; stub it out.
 vi.mock('@/renderer/pages/settings/components/SettingsPageWrapper', () => ({
   default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
@@ -123,14 +135,117 @@ const makeAssistant = (overrides: Record<string, unknown>) => ({
   ...overrides,
 });
 
+const baseOverview: SkillGovernanceOverview = {
+  revision: 9,
+  settings: { observationDays: 21 },
+  indexFixedChars: 312,
+  skills: [
+    {
+      name: 'demo-skill',
+      description: 'A demo skill.',
+      source: 'custom',
+      isBuiltin: false,
+      isAutoInject: false,
+      tier: 'role',
+      tierSource: 'default',
+      promptCost: {
+        rawDescriptionChars: 245,
+        injectedDescriptionChars: 200,
+        indexLineChars: 218,
+        truncated: true,
+      },
+      usage30d: {
+        status: 'ok',
+        runtimeSessions: 4,
+        runtimeShowCount: 5,
+        runtimeCatCount: 1,
+        memorySessions: 2,
+        observedActiveDays: 3,
+        lastUsedAt: 1797870000000,
+        ageDays: 40,
+        observationDays: 21,
+        silentReadsUnobserved: true,
+      },
+      // Includes a1 (fixed), b1 (builtin, auto mode with empty enabled_skills!)
+      usedByAssistantIds: ['a1', 'b1'],
+      usedByDisabledAssistantCount: 0,
+      canArchiveToExtra: false,
+      archiveBlockers: ['STILL_ATTACHED'],
+    },
+  ],
+  roleTemplates: {
+    controller: { skills: [], disabledAutoInjectSkills: [] },
+    executor: { skills: ['demo-skill'], disabledAutoInjectSkills: [] },
+    scout: { skills: [], disabledAutoInjectSkills: [] },
+    specialist: { skills: [], disabledAutoInjectSkills: [] },
+  },
+  assistants: [
+    {
+      assistantId: 'a1',
+      name: 'Writer',
+      source: 'user',
+      enabled: true,
+      role: 'executor',
+      skillsMode: 'fixed',
+      effectiveSkills: ['demo-skill'],
+      templateDiff: { added: [], removed: [] },
+    },
+    {
+      assistantId: 'a2',
+      name: 'Coder',
+      source: 'user',
+      enabled: true,
+      role: 'executor',
+      skillsMode: 'fixed',
+      effectiveSkills: [],
+      templateDiff: { added: [], removed: ['demo-skill'] },
+    },
+    {
+      assistantId: 'b1',
+      name: 'Butler',
+      source: 'builtin',
+      enabled: true,
+      role: 'controller',
+      skillsMode: 'auto',
+      effectiveSkills: ['demo-skill'],
+      templateDiff: { added: ['demo-skill'], removed: [] },
+    },
+    {
+      assistantId: 'b2',
+      name: 'Reviewer Builtin',
+      source: 'builtin',
+      enabled: true,
+      role: 'scout',
+      skillsMode: 'fixed',
+      effectiveSkills: [],
+      templateDiff: { added: [], removed: [] },
+    },
+  ],
+  auditSnapshot: null,
+  lastBackup: null,
+  dormantExtras: [],
+};
+
+const renderPage = () =>
+  render(
+    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+      <SkillDetailPage />
+    </SWRConfig>
+  );
+
 describe('getAssistantsUsingSkill', () => {
-  it('matches enabled_skills and custom_skill_names, ignores others', () => {
+  it('matches enabled_skills and custom_skill_names, and prefers authoritative IDs when provided', () => {
     const assistants = [
       makeAssistant({ id: 'a1', enabled_skills: ['demo-skill'] }),
       makeAssistant({ id: 'a2', custom_skill_names: ['demo-skill'] }),
       makeAssistant({ id: 'a3', enabled_skills: ['other'] }),
+      makeAssistant({ id: 'a-auto', enabled_skills: [] }),
     ] as never[];
     expect(getAssistantsUsingSkill('demo-skill', assistants).map((a) => a.id)).toEqual(['a1', 'a2']);
+    expect(getAssistantsUsingSkill('demo-skill', assistants, ['a1', 'a-auto']).map((a) => a.id)).toEqual([
+      'a1',
+      'a-auto',
+    ]);
   });
 });
 
@@ -152,9 +267,19 @@ describe('SkillDetailPage', () => {
     mocks.assistantsList.mockResolvedValue([
       makeAssistant({ id: 'a1', name: 'Writer', enabled_skills: ['demo-skill'] }),
       makeAssistant({ id: 'a2', name: 'Coder', enabled_skills: [] }),
-      makeAssistant({ id: 'b1', name: 'Butler', source: 'builtin', enabled_skills: ['demo-skill'] }),
+      // Built-in assistant in auto mode has empty enabled_skills on the legacy list
+      makeAssistant({ id: 'b1', name: 'Butler', source: 'builtin', enabled_skills: [] }),
+      makeAssistant({ id: 'b2', name: 'Reviewer Builtin', source: 'builtin', enabled_skills: [] }),
     ]);
-    mocks.assistantsUpdate.mockResolvedValue({});
+    mocks.governanceOverview.mockResolvedValue(baseOverview);
+    mocks.governanceApply.mockResolvedValue({
+      revision: 10,
+      operationId: 'op-1',
+      backupId: 'bk-1',
+      updatedAssistantIds: ['a2'],
+      skippedSuggestions: [],
+      warnings: [],
+    });
     mocks.listSkillFiles.mockResolvedValue([
       { name: 'SKILL.md', relativePath: 'SKILL.md', type: 'file' },
       { name: 'config.json', relativePath: 'config.json', type: 'file' },
@@ -162,21 +287,30 @@ describe('SkillDetailPage', () => {
     mocks.readSkillFile.mockResolvedValue('# Demo skill');
   });
 
-  it('renders skill info and used-by rows (builtin marked read-only)', async () => {
-    render(<SkillDetailPage />);
+  it('renders skill info, governance tier, prompt cost truncation badge, 30d usage badge, and authoritative auto-mode used-by rows', async () => {
+    renderPage();
 
     await waitFor(() => expect(screen.getByTestId('skill-detail-info')).toBeInTheDocument());
     expect(screen.getByText('A demo skill.')).toBeInTheDocument();
 
-    // Used by: Writer (user) + Butler (builtin)
+    // Prompt cost + truncated (>200) + 30d usage badge with silent reads tooltip
+    expect(await screen.findByTestId('skill-prompt-cost-demo-skill')).toHaveTextContent('218 chars');
+    expect(screen.getByTestId('skill-truncated-badge-demo-skill')).toHaveTextContent('Truncated (>200)');
+    const usageBadge = screen.getByTestId('skill-usage-badge-demo-skill');
+    expect(usageBadge).toHaveTextContent('Active (6)');
+    expect(usageBadge.getAttribute('title')).toContain('silent file reads');
+
+    // Authoritative used-by includes Butler (b1, builtin, auto mode with empty legacy enabled_skills)
     expect(screen.getByTestId('skill-used-by-row-a1')).toBeInTheDocument();
     expect(screen.getByTestId('skill-used-by-row-b1')).toBeInTheDocument();
     expect(screen.queryByTestId('skill-used-by-row-a2')).not.toBeInTheDocument();
     expect(screen.getByText('Built-in')).toBeInTheDocument();
+    // Built-in assistant now has an inline detach button alongside its light Built-in tag
+    expect(screen.getByTestId('btn-detach-b1')).toBeInTheDocument();
   });
 
   it('removes the duplicate skill name from the breadcrumb and auto-selects SKILL.md', async () => {
-    render(<SkillDetailPage />);
+    renderPage();
 
     await waitFor(() => expect(screen.getByTestId('markdown-viewer')).toHaveTextContent('# Demo skill'));
     expect(screen.getAllByText('demo-skill')).toHaveLength(1);
@@ -188,58 +322,84 @@ describe('SkillDetailPage', () => {
 
   it('shows not-found state for a missing skill', async () => {
     mocks.params.skillName = 'ghost-skill';
-    render(<SkillDetailPage />);
+    renderPage();
 
     await waitFor(() => expect(screen.getByTestId('skill-detail-not-found')).toBeInTheDocument());
   });
 
-  it('offers only unattached editable assistants in the add menu', async () => {
-    render(<SkillDetailPage />);
+  it('offers both unattached user and unattached built-in assistants in the add menu', async () => {
+    renderPage();
 
-    await waitFor(() => expect(screen.getByTestId('btn-add-assistant')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('skill-used-by-row-b1')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('btn-add-assistant'));
 
-    // Coder (user, not using) is addable; Writer already uses the skill and
-    // builtin Butler is never editable, so neither shows in the menu.
     await waitFor(() => expect(screen.getByTestId('menu-add-assistant-a2')).toBeInTheDocument());
+    expect(screen.getByTestId('menu-add-assistant-b2')).toBeInTheDocument();
     expect(screen.queryByTestId('menu-add-assistant-a1')).not.toBeInTheDocument();
     expect(screen.queryByTestId('menu-add-assistant-b1')).not.toBeInTheDocument();
   });
 
-  it('attaches the skill when an assistant is picked from the add menu', async () => {
-    render(<SkillDetailPage />);
+  it('attaches the skill to a built-in assistant via unified governance update_assistants instead of legacy assistants.update', async () => {
+    renderPage();
 
-    await waitFor(() => expect(screen.getByTestId('btn-add-assistant')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('skill-used-by-row-b1')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('btn-add-assistant'));
-    const item = await screen.findByTestId('menu-add-assistant-a2');
+    const item = await screen.findByTestId('menu-add-assistant-b2');
     fireEvent.click(item);
 
     await waitFor(() =>
-      expect(mocks.assistantsUpdate).toHaveBeenCalledWith({ id: 'a2', enabled_skills: ['demo-skill'] })
+      expect(mocks.governanceApply).toHaveBeenCalledWith({
+        expectedRevision: 9,
+        action: {
+          type: 'update_assistants',
+          operations: [{ assistantId: 'b2', mode: 'delta', addSkills: ['demo-skill'] }],
+        },
+      })
     );
+    expect(mocks.assistantsUpdate).not.toHaveBeenCalled();
   });
 
-  it('detaches via the inline remove button without navigating', async () => {
-    render(<SkillDetailPage />);
+  it('detaches a built-in assistant via unified governance update_assistants without navigating', async () => {
+    renderPage();
 
-    await waitFor(() => expect(screen.getByTestId('btn-detach-a1')).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId('btn-detach-a1'));
+    await waitFor(() => expect(screen.getByTestId('btn-detach-b1')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('btn-detach-b1'));
 
-    await waitFor(() => expect(mocks.assistantsUpdate).toHaveBeenCalledWith({ id: 'a1', enabled_skills: [] }));
-    // Row click navigation must not fire from the remove button.
+    await waitFor(() =>
+      expect(mocks.governanceApply).toHaveBeenCalledWith({
+        expectedRevision: 9,
+        action: {
+          type: 'update_assistants',
+          operations: [{ assistantId: 'b1', mode: 'delta', removeSkills: ['demo-skill'] }],
+        },
+      })
+    );
+    expect(mocks.assistantsUpdate).not.toHaveBeenCalled();
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
 
-  it('builtin users show a read-only tag instead of a remove button', async () => {
-    render(<SkillDetailPage />);
+  it('updates skill tier from the detail info header via Arco Select and set_config', async () => {
+    renderPage();
 
-    await waitFor(() => expect(screen.getByTestId('skill-used-by-row-b1')).toBeInTheDocument());
-    expect(screen.getByText('Built-in')).toBeInTheDocument();
-    expect(screen.queryByTestId('btn-detach-b1')).not.toBeInTheDocument();
+    const tierSelect = await screen.findByTestId('detail-select-skill-tier');
+    expect(tierSelect.tagName).not.toBe('SELECT');
+    fireEvent.click(tierSelect);
+    const coreOption = await screen.findByRole('option', { name: 'Core pinned' });
+    fireEvent.click(coreOption);
+
+    await waitFor(() =>
+      expect(mocks.governanceApply).toHaveBeenCalledWith({
+        expectedRevision: 9,
+        action: {
+          type: 'set_config',
+          skillTiers: { 'demo-skill': 'core' },
+        },
+      })
+    );
   });
 
   it('navigates to the assistant editor when a used-by row is clicked', async () => {
-    render(<SkillDetailPage />);
+    renderPage();
 
     await waitFor(() => expect(screen.getByTestId('skill-used-by-row-a1')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('skill-used-by-row-a1'));
@@ -250,7 +410,7 @@ describe('SkillDetailPage', () => {
 
   it('back button restores the originating skills tab', async () => {
     mocks.locationState.skillsTab = 'official';
-    render(<SkillDetailPage />);
+    renderPage();
 
     await waitFor(() => expect(screen.getByTestId('btn-back-skill-detail')).toBeInTheDocument());
     fireEvent.click(screen.getByTestId('btn-back-skill-detail'));
@@ -258,7 +418,7 @@ describe('SkillDetailPage', () => {
   });
 
   it('opens the skill editing flow in chat with the skill name prefilled', async () => {
-    render(<SkillDetailPage />);
+    renderPage();
 
     const button = await screen.findByTestId('btn-edit-skill-via-chat');
     fireEvent.click(button);

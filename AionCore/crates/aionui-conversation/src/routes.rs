@@ -1,20 +1,24 @@
 #![allow(clippy::disallowed_types)]
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::{get, patch, post};
 
 use aionui_api_types::{
     ActiveCountResponse, ApiResponse, ApprovalCheckQuery, ApprovalCheckResponse, CancelConversationRequest,
     CancelConversationResponse, CloneConversationRequest, ConfirmRequest, ConfirmationListResponse,
-    ConversationArtifactListResponse, ConversationArtifactResponse, ConversationListResponse, ConversationResponse,
-    CreateConversationRequest, EnsureConversationRuntimeResponse, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, MessageListResponse, MessageResponse, MessageSearchResponse, SearchMessagesQuery,
-    SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    ContextHandoffRetryRequest, ContextHandoffSkipRequest, ContextResetReceipt, ContextResetRequest,
+    ContextResetStatus, ConversationArtifactListResponse, ConversationArtifactResponse, ConversationListResponse,
+    ConversationResponse, CreateConversationRequest, EnsureConversationRuntimeResponse, ForkConversationRequest,
+    ListConversationsQuery, ListMessagesQuery, MessageListResponse, MessageResponse, MessageSearchResponse,
+    SearchMessagesQuery, SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest,
+    UpdateConversationRequest,
 };
-use aionui_auth::CurrentUser;
+use aionui_auth::{CurrentUser, RuntimeHelperCaller};
 use aionui_common::ApiError;
 
 use crate::ConversationError;
@@ -31,10 +35,31 @@ impl From<ConversationError> for ApiError {
             }
             ConversationError::Archived { reason, .. } => ApiError::ConversationArchived(reason),
             ConversationError::BadRequest { reason } => ApiError::BadRequest(reason),
+            ConversationError::ModelNotFound { reason } => ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                "USER_LLM_PROVIDER_MODEL_NOT_FOUND",
+                reason,
+                None,
+            ),
             ConversationError::Busy { reason } if reason.starts_with("CROSS_ACCOUNT_REFERENCE:") => {
                 ApiError::coded(StatusCode::CONFLICT, "CROSS_ACCOUNT_REFERENCE", reason, None)
             }
             ConversationError::Busy { reason } => ApiError::Conflict(reason),
+            ConversationError::ConversationBusy {
+                conversation_id,
+                reason,
+            } => ApiError::coded(
+                StatusCode::CONFLICT,
+                "CONVERSATION_BUSY",
+                reason,
+                Some(serde_json::json!({ "conversation_id": conversation_id })),
+            ),
+            ConversationError::ContextRequestInFlight => ApiError::coded(
+                StatusCode::CONFLICT,
+                "idempotency_in_flight",
+                "A context request with this idempotency key is already in progress.",
+                None,
+            ),
             ConversationError::Forbidden { reason } => ApiError::Forbidden(reason),
             ConversationError::NotFoundReason { reason } => ApiError::NotFound(reason),
             ConversationError::Unauthorized { reason } => ApiError::Unauthorized(reason),
@@ -89,6 +114,16 @@ impl From<ConversationError> for ApiError {
                     "team_id": team_id,
                 })),
             ),
+            ConversationError::ContextReset(code) => ApiError::coded(
+                if code == aionui_api_types::ContextResetDiagnostic::AnchorCasConflict {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                },
+                code.as_str(),
+                "The conversation context could not be reset",
+                None,
+            ),
             ConversationError::Unprocessable { reason } => ApiError::UnprocessableEntity(reason),
             ConversationError::Internal { reason } => ApiError::Internal(reason),
             ConversationError::WorkspacePathUnavailable { path } => ApiError::WorkspacePathUnavailable(path),
@@ -115,7 +150,26 @@ impl From<ConversationError> for ApiError {
 ///
 /// All routes require authentication (applied by the caller).
 pub fn conversation_routes(state: ConversationRouterState) -> Router {
+    let context_routes = Router::new()
+        .route("/api/conversations/{id}/context/reset", post(reset_context))
+        .route(
+            "/api/conversations/{id}/context/reset-status",
+            get(context_reset_status),
+        )
+        .route(
+            "/api/conversations/{id}/context/handoff/retry",
+            post(retry_context_handoff),
+        )
+        .route(
+            "/api/conversations/{id}/context/handoff/skip",
+            post(skip_context_handoff),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.service.local_context_routes(),
+            aionui_auth::require_context_owner,
+        ));
     Router::new()
+        .merge(context_routes)
         .route("/api/conversations", post(create).get(list))
         .route("/api/conversations/{id}", get(get_one).patch(update).delete(delete_one))
         .route("/api/conversations/{id}/reset", post(reset))
@@ -145,6 +199,91 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/clone", post(clone))
         .route("/api/messages/search", get(search_messages))
         .with_state(state)
+}
+
+fn context_route_error(error: ConversationError) -> ApiError {
+    match error {
+        ConversationError::TeamRuntimeRequired {
+            conversation_id,
+            team_id,
+        } => ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "TEAM_RUNTIME_REQUIRED",
+            "This conversation belongs to a team; use the team runtime session",
+            Some(serde_json::json!({
+                "conversation_id": conversation_id,
+                "team_id": team_id,
+            })),
+        ),
+        error => error.into(),
+    }
+}
+
+fn optional_context_json<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(ApiError::BadRequest("Expected a valid JSON object.".into()));
+    }
+    serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("Invalid context request fields.".into()))
+}
+
+async fn reset_context(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<ContextResetReceipt>>, ApiError> {
+    let request = optional_context_json::<ContextResetRequest>(&body)?;
+    // Keep the coordinator alive if the HTTP client times out while the backend binds or asks for approval.
+    let receipt = tokio::spawn(async move { state.service.reset_context(&user.id, &id, request).await })
+        .await
+        .map_err(|_| ApiError::Internal("The context reset was interrupted.".into()))?
+        .map_err(context_route_error)?;
+    Ok(Json(ApiResponse::ok(receipt)))
+}
+
+async fn context_reset_status(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<Option<ContextResetStatus>>>, ApiError> {
+    let status = state
+        .service
+        .context_reset_status(&user.id, &id)
+        .await
+        .map_err(context_route_error)?;
+    Ok(Json(ApiResponse::ok(status)))
+}
+
+async fn retry_context_handoff(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<ContextResetReceipt>>, ApiError> {
+    let request = optional_context_json::<ContextHandoffRetryRequest>(&body)?;
+    let receipt = tokio::spawn(async move { state.service.retry_context_handoff(&user.id, &id, request).await })
+        .await
+        .map_err(|_| ApiError::Internal("The handoff retry was interrupted.".into()))?
+        .map_err(context_route_error)?;
+    Ok(Json(ApiResponse::ok(receipt)))
+}
+
+async fn skip_context_handoff(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<ApiResponse<ContextResetReceipt>>, ApiError> {
+    let request = optional_context_json::<ContextHandoffSkipRequest>(&body)?;
+    let receipt = state
+        .service
+        .skip_context_handoff(&user.id, &id, request)
+        .await
+        .map_err(context_route_error)?;
+    Ok(Json(ApiResponse::ok(receipt)))
 }
 
 // ── Handlers ───────────────────────────────────────────────────────
@@ -182,11 +321,30 @@ async fn clone(
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(conversation))))
 }
 
+fn ensure_helper_bound_conversation(
+    caller: Option<&RuntimeHelperCaller>,
+    conversation_id: &str,
+) -> Result<(), ApiError> {
+    if let Some(caller) = caller
+        && caller.conversation_id != conversation_id
+    {
+        return Err(ApiError::coded(
+            StatusCode::FORBIDDEN,
+            "helper_forbidden_cross_conversation",
+            "This runtime token is only authorized for its bound conversation.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 async fn get_one(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
+    caller: Option<Extension<RuntimeHelperCaller>>,
     Path(id): Path<String>,
 ) -> Result<Json<ApiResponse<ConversationResponse>>, ApiError> {
+    ensure_helper_bound_conversation(caller.as_ref().map(|Extension(c)| c), &id)?;
     let conversation = state.service.get(&user.id, &id).await.map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(conversation)))
 }
@@ -194,9 +352,11 @@ async fn get_one(
 async fn update(
     State(state): State<ConversationRouterState>,
     Extension(user): Extension<CurrentUser>,
+    caller: Option<Extension<RuntimeHelperCaller>>,
     Path(id): Path<String>,
     body: Result<Json<UpdateConversationRequest>, JsonRejection>,
 ) -> Result<Json<ApiResponse<ConversationResponse>>, ApiError> {
+    ensure_helper_bound_conversation(caller.as_ref().map(|Extension(c)| c), &id)?;
     let Json(req) = body.map_err(ApiError::from)?;
     let conversation = state
         .service
@@ -555,6 +715,23 @@ async fn active_count(
 #[cfg(test)]
 mod error_mapping_tests {
     use super::*;
+
+    #[test]
+    fn single_chat_context_reset_preflight_errors_map_to_unprocessable_entity() {
+        use aionui_api_types::ContextResetDiagnostic;
+
+        for (diagnostic, code) in [
+            (ContextResetDiagnostic::MissingAcpSessionRow, "missing_acp_session_row"),
+            (
+                ContextResetDiagnostic::LegacyFallbackUnsupportedConfig,
+                "legacy_fallback_unsupported_config",
+            ),
+        ] {
+            let response = ApiError::from(ConversationError::ContextReset(diagnostic));
+            assert_eq!(response.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(matches!(response, ApiError::Coded { code: actual, .. } if actual == code));
+        }
+    }
 
     #[test]
     fn conversation_not_found_maps_to_app_not_found() {

@@ -99,6 +99,11 @@ pub struct AcpBuildExtra {
     /// the first session open when no backend session id is bound yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkSpec>,
+    /// Runtime-only fallback model resolved from `conversation_assistant_snapshots`
+    /// for standalone (non-team) conversations upgraded from versions prior to
+    /// `config_selections.model` persistence (`v2.2.2` / `15A`).
+    #[serde(skip)]
+    pub legacy_snapshot_model_id: Option<String>,
 }
 
 /// Aionrs-specific fields extracted from `extra` in build task options.

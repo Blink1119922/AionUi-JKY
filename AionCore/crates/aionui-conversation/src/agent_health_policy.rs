@@ -28,15 +28,29 @@ impl AgentHealthPolicy {
         ) {
             return AgentHealthAction::Keep;
         }
-        if agent_type != AgentType::Acp || !outcome.terminal.is_error() {
+        if !matches!(agent_type, AgentType::Acp | AgentType::Antigravity) || !outcome.terminal.is_error() {
             return AgentHealthAction::Keep;
         }
 
         let error_code = outcome.terminal.code();
+        if agent_type == AgentType::Antigravity
+            && (matches!(
+                error_code,
+                Some(AgentErrorCode::UserLlmProviderModelNotFound | AgentErrorCode::UserLlmProviderUnsupportedModel)
+            ) || outcome
+                .attempt
+                .terminal_error
+                .as_ref()
+                .and_then(|error| error.antigravity_attempt)
+                .is_some_and(|attempt| attempt.transient_503))
+        {
+            return AgentHealthAction::Keep;
+        }
         AgentHealthAction::EvictAcpTask {
             error_code,
             retryable: outcome.terminal.retryable(),
-            clear_model_seed: error_code == Some(AgentErrorCode::UserLlmProviderModelNotFound),
+            clear_model_seed: agent_type == AgentType::Acp
+                && error_code == Some(AgentErrorCode::UserLlmProviderModelNotFound),
         }
     }
 }
@@ -68,13 +82,15 @@ mod tests {
     #[test]
     fn acp_terminal_error_evicts_task() {
         let outcome = error_outcome(Some(AgentErrorCode::UnknownUpstreamError));
-        assert!(matches!(
-            AgentHealthPolicy::decide(AgentType::Acp, &outcome, RuntimeLifecycleState::Active),
-            AgentHealthAction::EvictAcpTask {
-                clear_model_seed: false,
-                ..
-            }
-        ));
+        for agent_type in [AgentType::Acp, AgentType::Antigravity] {
+            assert!(matches!(
+                AgentHealthPolicy::decide(agent_type, &outcome, RuntimeLifecycleState::Active),
+                AgentHealthAction::EvictAcpTask {
+                    clear_model_seed: false,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

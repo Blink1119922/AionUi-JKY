@@ -639,6 +639,7 @@ impl IConversationRepository for StubConvRepo {
     }
 
     async fn create(&self, row: &aionui_db::models::ConversationRow) -> Result<(), aionui_db::DbError> {
+        self.seed_sqlite_row(row).await?;
         self.rows.lock().unwrap().insert(row.id.clone(), row.clone());
         Ok(())
     }
@@ -743,6 +744,15 @@ impl IConversationRepository for StubConvRepo {
             has_more_before: false,
             has_more_after: false,
         })
+    }
+    async fn get_message(&self, user: &str, conv: &str, id: &str) -> Result<Option<MessageRow>, aionui_db::DbError> {
+        Ok(self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| user == "u1" && m.conversation_id == conv && m.id == id)
+            .cloned())
     }
     async fn insert_message(
         &self,
@@ -895,6 +905,20 @@ async fn setup_with_conv_runtime_and_agent_metadata() -> (
     Arc<dyn IAgentMetadataRepository>,
     Arc<dyn aionui_db::ISkillRepository>,
 ) {
+    setup_with_manager(Arc::new(StubTaskManager)).await
+}
+
+async fn setup_with_manager(
+    task_manager: Arc<dyn aionui_ai_agent::task_manager::IWorkerTaskManager>,
+) -> (
+    CronService,
+    Arc<dyn ICronRepository>,
+    Arc<MockBroadcaster>,
+    Arc<StubConvRepo>,
+    Arc<ConversationService>,
+    Arc<dyn IAgentMetadataRepository>,
+    Arc<dyn aionui_db::ISkillRepository>,
+) {
     let db = init_database_memory().await.unwrap();
     let pool = db.pool().clone();
     seed_sqlite_conversations(&db, &["conv_1"]).await;
@@ -929,7 +953,6 @@ async fn setup_with_conv_runtime_and_agent_metadata() -> (
 
     let stub_conv_repo = Arc::new(StubConvRepo::new(pool.clone()));
     let stub_conv_repo_trait: Arc<dyn IConversationRepository> = stub_conv_repo.clone();
-    let task_manager: Arc<dyn aionui_ai_agent::task_manager::IWorkerTaskManager> = Arc::new(StubTaskManager);
     let conv_service = Arc::new(ConversationService::new(
         std::env::temp_dir(),
         bc.clone() as Arc<dyn EventBroadcaster>,
@@ -1099,6 +1122,7 @@ async fn setup_with_assistant_repos() -> (
 
 fn make_create_req(name: &str, schedule: CronScheduleDto) -> CreateCronJobRequest {
     CreateCronJobRequest {
+        delivery: None,
         name: name.into(),
         description: Some("test description".into()),
         schedule,
@@ -1174,6 +1198,16 @@ async fn seed_assistant_definition(
     assistant_id: &str,
     agent_backend: &str,
 ) {
+    seed_assistant_defaults(repo, definition_id, assistant_id, agent_backend, None).await;
+}
+
+async fn seed_assistant_defaults(
+    repo: &Arc<dyn IAssistantDefinitionRepository>,
+    definition_id: &str,
+    assistant_id: &str,
+    agent_backend: &str,
+    fixed: Option<(&str, &str)>,
+) {
     let agent_id = seeded_agent_id(agent_backend);
     repo.upsert_for_user(
         "u1",
@@ -1194,12 +1228,12 @@ async fn seed_assistant_definition(
             rule_resource_ref: None,
             recommended_prompts: "[]",
             recommended_prompts_i18n: "{}",
-            default_model_mode: "auto",
-            default_model_value: None,
+            default_model_mode: if fixed.is_some() { "fixed" } else { "auto" },
+            default_model_value: fixed.map(|pair| pair.0),
             default_permission_mode: "auto",
             default_permission_value: None,
-            default_thought_level_mode: "auto",
-            default_thought_level_value: None,
+            default_thought_level_mode: if fixed.is_some() { "fixed" } else { "auto" },
+            default_thought_level_value: fixed.map(|pair| pair.1),
             default_skills_mode: "auto",
             default_skill_ids: "[]",
             custom_skill_names: "[]",
@@ -1656,6 +1690,7 @@ async fn cj8_update_job() {
     bc.take_events();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: Some("Updated Name".into()),
         description: Some("Updated description".into()),
         enabled: Some(false),
@@ -1691,6 +1726,7 @@ async fn update_existing_conversation_job_rejects_agent_config_changes() {
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -1730,6 +1766,7 @@ async fn update_existing_conversation_job_rejects_agent_config_even_when_switchi
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -1775,6 +1812,7 @@ async fn update_existing_job_to_new_conversation_keeps_owner_anchor() {
             "u1",
             &created.id,
             UpdateCronJobRequest {
+                delivery: Default::default(),
                 name: None,
                 description: None,
                 enabled: None,
@@ -1836,6 +1874,7 @@ async fn update_existing_job_to_new_conversation_clears_previous_auto_workspace(
         "u1",
         &created.id,
         UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: None,
             enabled: None,
@@ -1881,6 +1920,7 @@ async fn update_existing_job_to_new_conversation_preserves_custom_workspace() {
         "u1",
         &created.id,
         UpdateCronJobRequest {
+            delivery: Default::default(),
             name: None,
             description: None,
             enabled: None,
@@ -1916,6 +1956,7 @@ async fn update_team_conversation_job_rejects_execution_mode_change() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -1941,6 +1982,7 @@ async fn update_job_strips_legacy_agent_ids_when_assistant_id_present() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -1978,6 +2020,7 @@ async fn update_job_rejects_when_assistant_id_cannot_resolve() {
     let created = svc.add_job("u1", create_req).await.unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -2022,6 +2065,7 @@ async fn cj9_update_schedule_type() {
         .unwrap();
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -2048,6 +2092,7 @@ async fn cj9_update_schedule_type() {
 async fn cj10_update_nonexistent() {
     let (svc, _, _) = setup().await;
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: Some("x".into()),
         description: None,
         enabled: None,
@@ -2741,6 +2786,53 @@ async fn create_for_conversation_helper_keeps_conversation_extra_mode_unchanged(
 }
 
 #[tokio::test]
+async fn cron_from_conversation_prefers_confirmed_runtime_effort_over_initial_seed() {
+    let (svc, cron_repo, _, repo, conv_service) = setup_with_conv_runtime().await;
+    let id = "conv_mode_codex";
+    let mut row = repo.get("u1", id).await.unwrap().unwrap();
+    let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+    extra["thought_level"] = "xhigh".into();
+    row.extra = extra.to_string();
+    repo.seed_sqlite_row(&row).await.unwrap();
+    repo.rows.lock().unwrap().insert(id.into(), row);
+    let sessions = SqliteAcpSessionRepository::new(repo.sqlite_pool.clone());
+    sessions
+        .create(&aionui_db::CreateAcpSessionParams {
+            user_id: "u1",
+            conversation_id: id,
+            agent_source: "builtin",
+            agent_id: "codex",
+        })
+        .await
+        .unwrap();
+    assert!(
+        sessions
+            .save_runtime_state_for_user(
+                "u1",
+                id,
+                &aionui_db::SaveRuntimeStateParams {
+                    config_selection: Some(("reasoning_effort", "high")),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let runtime = conv_service.runtime_state();
+    let _claim = runtime.try_claim_turn(id, "turn-cron-effort").unwrap();
+    let response = svc
+        .create_for_conversation_helper("u1", id, conversation_cron_request("run"))
+        .await
+        .unwrap();
+    let job = cron_repo.get_by_id_system(&response.job_id).await.unwrap().unwrap();
+    let config: CronAgentConfig = serde_json::from_str(job.agent_config.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        config.config_options,
+        Some([("effort".to_owned(), "high".to_owned())].into())
+    );
+}
+
+#[tokio::test]
 async fn create_for_conversation_helper_uses_assistant_metadata_full_auto_mode() {
     let (svc, cron_repo, _, _, conv_service) = setup_with_conv_runtime().await;
     let runtime_state = conv_service.runtime_state();
@@ -3214,6 +3306,7 @@ async fn update_max_retries() {
     assert_eq!(job.max_retries, 3);
 
     let req = UpdateCronJobRequest {
+        delivery: Default::default(),
         name: None,
         description: None,
         enabled: None,
@@ -3245,6 +3338,7 @@ async fn create_and_update_queue_enabled() {
             UpdateCronJobRequest {
                 queue_enabled: Some(false),
                 ..UpdateCronJobRequest {
+                    delivery: Default::default(),
                     name: None,
                     description: None,
                     enabled: None,
@@ -3608,4 +3702,179 @@ async fn cd4_on_conversation_delete_preserves_all_cron_jobs() {
     let events = bc.take_events();
     let removed_events: Vec<_> = events.iter().filter(|e| e.name == "cron.job-removed").collect();
     assert!(removed_events.is_empty());
+}
+
+#[path = "service_integration/cron_model.rs"]
+mod cron_model;
+
+mod delivery_tests {
+    use super::*;
+    use aionui_cron::delivery::*;
+    use aionui_db::{CRON_DELIVERY_PREFIX, ServerPrefStore};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct Port {
+        seq: AtomicU64,
+        state: Mutex<&'static str>,
+        sent: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl DeliveryPort for Port {
+        async fn resolve_weixin_recipient(
+            &self,
+            owner: &str,
+            id: Option<&str>,
+        ) -> Result<ResolvedWeixinRecipient, DeliveryPortError> {
+            if owner != "u1" || id.is_some_and(|s| s != "row") {
+                return Err(DeliveryPortError::Unauthorized);
+            }
+            Ok(ResolvedWeixinRecipient {
+                user_row_id: "row".into(),
+            })
+        }
+        async fn is_weixin_recipient_authorized(&self, owner: &str, id: &str) -> Result<bool, DeliveryPortError> {
+            Ok(owner == "u1" && id == "row" && *self.state.lock().unwrap() != "revoked")
+        }
+        async fn weixin_context_state(&self, _: &str, _: &str) -> Result<WeixinContextState, DeliveryPortError> {
+            let state = *self.state.lock().unwrap();
+            Ok(WeixinContextState {
+                authorized: true,
+                disabled: state == "disabled",
+                running: state != "stopped",
+                bot_account_id: Some(if state == "changed" {
+                    "other".into()
+                } else {
+                    "bot".into()
+                }),
+                seq: self.seq.load(Ordering::SeqCst),
+            })
+        }
+        async fn send_next_weixin_segment(
+            &self,
+            owner: &str,
+            id: &str,
+            bot: Option<&str>,
+            text: &str,
+        ) -> WeixinSegmentOutcome {
+            assert_eq!((owner, id, bot), ("u1", "row", Some("bot")));
+            self.sent.lock().unwrap().push(text.into());
+            WeixinSegmentOutcome::Failed {
+                reason: DeliveryFailureReason::Rejected,
+                retryable: true,
+                http_status: None,
+                code: Some(-2),
+                bot_account_id: Some("bot".into()),
+            }
+        }
+    }
+    #[tokio::test]
+    async fn delivery_config_and_claim_once() {
+        let (svc, _, broadcaster, conv, _, _) = setup_with_assistant_repos().await;
+        let store = ServerPrefStore::new(conv.sqlite_pool.clone(), [9; 32]);
+        svc.connect_delivery_store(store.clone());
+        let port = Arc::new(Port::default());
+        svc.connect_delivery(port.clone());
+        let mut req = make_create_req("delivery", every_60s());
+        req.delivery = Some(serde_json::from_value(json!({"channel":"weixin"})).unwrap());
+        let job = svc.add_job("u1", req).await.unwrap();
+        let patch = |v| serde_json::from_value(v).unwrap();
+        assert!(
+            svc.update_job(
+                "u1",
+                &job.id,
+                patch(json!({"name":"bad","delivery":{"channel":"weixin","user_id":"other"}}))
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(svc.get_job("u1", &job.id).await.unwrap().name, "delivery");
+        svc.update_job("u1", &job.id, patch(json!({"name":"new"})))
+            .await
+            .unwrap();
+        assert!(svc.remove_job("other", &job.id).await.is_err());
+        let key = format!("{CRON_DELIVERY_PREFIX}{}", job.id);
+        let mut data: serde_json::Value =
+            serde_json::from_str(&store.get("u1", &key).await.unwrap().unwrap().value).unwrap();
+        let until = now_ms() + 60000;
+        data["last"] = json!({"at_ms":now_ms(),"status":"failed","partial":true,"accepted_parts":1,"redelivered":false,"waiting_until_ms":until});
+        data["retry"] = json!({"conversation_id":"conv_1","message_id":"msg","content_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","from_byte":1,"accepted_parts":1,"bot_account_id":"bot","failed_after_seq":0,"until_ms":until});
+        store.put("u1", &key, &data.to_string()).await.unwrap();
+        conv.messages.lock().unwrap().push(MessageRow {
+            id: "msg".into(),
+            conversation_id: "conv_1".into(),
+            msg_id: None,
+            r#type: "text".into(),
+            content: json!({"content":"abc"}).to_string(),
+            position: Some("left".into()),
+            status: Some("finish".into()),
+            hidden: false,
+            created_at: now_ms(),
+            backend_turn_id: None,
+        });
+        svc.redeliver("u1").await;
+        assert!(port.sent.lock().unwrap().is_empty());
+        let visible = svc.responses("u1", std::slice::from_ref(&job)).await.unwrap();
+        assert_eq!(visible[0].delivery.as_ref().unwrap().user_id, "row");
+        assert!(CronService::to_response(&job).delivery.is_none());
+        assert!(
+            broadcaster
+                .take_events()
+                .iter()
+                .any(|evt| evt.name == "cron.job-created" && evt.data["delivery"]["user_id"] == "row")
+        );
+        port.seq.store(1, Ordering::SeqCst);
+        for state in [
+            "stopped", "revoked", "disabled", "changed", "expired", "deleted", "baseline",
+        ] {
+            *port.state.lock().unwrap() = state;
+            let mut pending = data.clone();
+            if state == "expired" {
+                pending["retry"]["until_ms"] = json!(now_ms() - 1);
+            }
+            if state == "baseline" {
+                pending["retry"]["failed_after_seq"] = json!(null);
+            }
+            store.put("u1", &key, &pending.to_string()).await.unwrap();
+            if state == "deleted" {
+                svc.delete_jobs_by_conversation("u1", "conv_1").await;
+            }
+            svc.redeliver("u1").await;
+            assert!(port.sent.lock().unwrap().is_empty(), "{state}");
+            let saved: serde_json::Value =
+                serde_json::from_str(&store.get("u1", &key).await.unwrap().unwrap().value).unwrap();
+            assert_eq!(
+                saved["retry"].is_object(),
+                matches!(state, "stopped" | "baseline"),
+                "{state}"
+            );
+            if state == "baseline" {
+                assert_eq!(saved["retry"]["failed_after_seq"], 1);
+            }
+        }
+        *port.state.lock().unwrap() = "";
+        port.seq.store(2, Ordering::SeqCst);
+        let mut joins = vec![];
+        for _ in 0..20 {
+            let s = svc.clone();
+            joins.push(tokio::spawn(async move { s.redeliver("u1").await }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+        port.seq.store(3, Ordering::SeqCst);
+        svc.redeliver("u1").await;
+        assert_eq!(*port.sent.lock().unwrap(), ["bc"]);
+        let last = svc.response(&job).await.unwrap().delivery.unwrap().last.unwrap();
+        assert!(last.redelivered && last.partial && last.waiting_until_ms.is_none());
+        svc.update_job("u1", &job.id, patch(json!({"delivery":null})))
+            .await
+            .unwrap();
+        assert!(store.get("u1", &key).await.unwrap().is_none());
+        svc.update_job("u1", &job.id, patch(json!({"delivery":{"channel":"weixin"}})))
+            .await
+            .unwrap();
+        svc.remove_job("u1", &job.id).await.unwrap();
+        assert!(store.get("u1", &key).await.unwrap().is_none());
+    }
 }

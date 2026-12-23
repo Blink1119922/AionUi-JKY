@@ -4,14 +4,17 @@
 pub mod active_lease;
 pub(crate) mod agent_runtime;
 pub mod agent_task;
+mod anchor_binding;
 pub mod antigravity_hook;
 pub mod capability;
+mod catalog_refresh;
 pub mod cc_switch;
 mod claude_flags;
 pub(crate) mod cli_probe;
 pub(crate) mod dev_prompt_dump;
 pub mod error;
 pub mod factory;
+pub mod handoff_guard;
 pub(crate) mod idle_scanner;
 pub mod manager;
 /// Neutral MCP resolution for the session-model port (claude/codex). Ported from
@@ -32,35 +35,39 @@ pub mod session_context;
 pub mod shared_kernel;
 pub mod skill_delivery_plan;
 pub mod task_manager;
+pub mod team_seat;
 pub mod terminal;
 pub mod types;
 mod workflow_progress;
 
 pub use active_lease::{ACTIVE_LEASE_TTL_MS, ActiveLeaseRegistry};
-pub use agent_runtime::AgentRuntime;
+pub use agent_runtime::{AgentRuntime, IdleAdmissionGate, IdleSendGuard, IdleStopClaimGuard};
 #[cfg(any(test, feature = "test-support"))]
 pub use agent_task::IMockAgent;
-pub use agent_task::{AgentInstance, IAgentTask};
+pub use agent_task::{AgentInstance, IAgentTask, LagTerminalProbe, SequencedLagTerminalProbe};
 pub use aionui_api_types::{AcpBuildExtra, AcpModelInfo, AionrsBuildExtra, SlashCommandItem};
+pub use anchor_binding::{AnchorBindingError, AnchorBindingResult, BoundSessionInfo, ContextBindingProgress};
 // Backend-static capability table (session layer's single source of truth) —
 // re-exported so the conversation layer can read the mid-turn bit for a
 // conversation whose agent task is not currently live.
 pub use aionui_session::backend_supports_midturn_delivery;
 pub use aionui_session::effective_agent_capabilities;
+pub use aionui_session::resolve_backend_supports_midturn_delivery;
+pub use aionui_session::{AntigravityTransport, current_antigravity_transport_sync, resolve_antigravity_transport};
 pub use capability::skill_manager::{
     AcpSkillManager, SkillDefinition, SkillIndex, build_skills_index_text, build_system_instructions,
     build_system_instructions_with_skills_index, detect_skill_load_request, prepare_first_message,
     prepare_first_message_with_skills_index,
 };
 pub use error::AgentError;
-pub use factory::{AgentFactoryDeps, build_agent_factory};
+pub use factory::{AgentFactoryDeps, archive_aionrs_session_for_reset, build_agent_factory};
 pub use idle_scanner::{
     IdleCleanupCoordinator, resolve_idle_config_from_env, start_idle_scanner, start_idle_scanner_with_coordinator,
 };
 pub use manager::acp::RequiredFullAutoApplication;
 pub use persistence::AcpSessionSyncService;
 pub use protocol::error::AcpError;
-pub use protocol::events::AgentStreamEvent;
+pub use protocol::events::{AgentStreamEvent, ContextCompactedEventData};
 pub use protocol::send_error::AgentSendError;
 pub use registry::{AgentRegistry, UnavailableReason};
 pub use routes::{AgentRouterState, RemoteAgentRouterState, agent_routes, remote_agent_routes};
@@ -71,6 +78,7 @@ pub use runtime_token::{
 pub use services::AgentAvailabilityFeedbackPort;
 pub use services::AgentService;
 pub use services::RemoteAgentService;
+pub use session_agent::resolve_antigravity_cli_program_from_rows;
 pub use session_context::{
     AcpSessionBuildContext, AgentSessionContext, AgentSessionKind, AionrsSessionBuildContext, ConversationContext,
     WorkspaceContext,

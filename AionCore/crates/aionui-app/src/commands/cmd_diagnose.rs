@@ -816,6 +816,24 @@ fn cron_overview(data: &Value) -> Value {
 async fn teams_summary(client: &reqwest::Client, env: &DiagnoseEnv, data: &Value, command: &str) -> Value {
     let mut teams = Vec::new();
     for team in value_items(data) {
+        let mut slot_states = std::collections::HashMap::<String, Value>::new();
+        let mut conv_states = std::collections::HashMap::<String, Value>::new();
+        if let Some(team_id) = team.get("id").and_then(Value::as_str) {
+            let run_state_path = format!("/api/teams/{}/run-state", encode_path_segment(team_id));
+            if let Ok(run_state) = request_json(client, env, &run_state_path, command).await
+                && let Some(slot_work) = run_state.get("slot_work").and_then(Value::as_array)
+            {
+                for item in slot_work {
+                    let state = item.get("state").cloned().unwrap_or(Value::Null);
+                    if let Some(slot_id) = item.get("slot_id").and_then(Value::as_str) {
+                        slot_states.insert(slot_id.to_owned(), state.clone());
+                    }
+                    if let Some(conv_id) = item.get("conversation_id").and_then(Value::as_str) {
+                        conv_states.insert(conv_id.to_owned(), state);
+                    }
+                }
+            }
+        }
         let mut members = Vec::new();
         let source_members = team
             .get("agents")
@@ -824,20 +842,14 @@ async fn teams_summary(client: &reqwest::Client, env: &DiagnoseEnv, data: &Value
             .cloned()
             .unwrap_or_default();
         for member in source_members {
+            let slot_id = member.get("slot_id").and_then(Value::as_str);
             let conversation_id = member.get("conversation_id").and_then(Value::as_str);
-            let runtime_state = if let Some(conversation_id) = conversation_id {
-                let path = format!("/api/conversations/{}", encode_path_segment(conversation_id));
-                match request_json(client, env, &path, command).await {
-                    Ok(conversation) => conversation
-                        .get("runtime")
-                        .and_then(|runtime| runtime.get("state"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    Err(_) => Value::Null,
-                }
-            } else {
-                Value::Null
-            };
+            let runtime_state = slot_id
+                .and_then(|id| slot_states.get(id).cloned())
+                .or_else(|| conversation_id.and_then(|id| conv_states.get(id).cloned()))
+                .or_else(|| member.get("agent_runtime_status").cloned())
+                .or_else(|| member.get("status").cloned())
+                .unwrap_or(Value::Null);
             members.push(json!({
                 "name": member.get("name").cloned().unwrap_or(Value::Null),
                 "role": member.get("role").cloned().unwrap_or(Value::Null),
@@ -985,23 +997,85 @@ fn is_error_log_line(line: &str) -> bool {
 fn redact_value(value: Value) -> Value {
     match value {
         Value::Object(object) => {
+            let is_credential_pair = object
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_runtime_secret_key);
             let redacted = object
                 .into_iter()
                 .map(|(key, value)| {
-                    let value = if should_redact_key(&key) {
-                        redacted_secret_summary(value)
-                    } else {
-                        redact_value(value)
-                    };
+                    let value =
+                        if is_runtime_secret_key(&key) || (is_credential_pair && key == "value") || key == "token" {
+                            Value::String("<redacted>".into())
+                        } else if should_redact_key(&key) {
+                            redacted_secret_summary(value)
+                        } else {
+                            redact_value(value)
+                        };
                     (key, value)
                 })
                 .collect();
             Value::Object(redacted)
         }
-        Value::Array(items) => Value::Array(items.into_iter().map(redact_value).collect()),
+        Value::Array(mut items) => {
+            if items.len() == 2 && items[0].as_str().is_some_and(is_runtime_secret_key) {
+                items[1] = Value::String("<redacted>".into());
+                Value::Array(items)
+            } else {
+                Value::Array(items.into_iter().map(redact_value).collect())
+            }
+        }
         Value::String(text) => Value::String(redact_text(&text)),
         other => other,
     }
+}
+
+const RUNTIME_SECRET_KEYS: &[&str] = &[
+    "team_mcp_stdio_config.token",
+    "auth_token",
+    "authtoken",
+    "x-aionui-runtime-token",
+    "aionui_runtime_token",
+    "team_mcp_token",
+    "team_mcp_claim_ticket",
+    "claim_ticket",
+];
+
+fn is_runtime_secret_key(key: &str) -> bool {
+    RUNTIME_SECRET_KEYS
+        .iter()
+        .any(|secret| key.eq_ignore_ascii_case(secret))
+}
+
+fn redact_runtime_assignments(text: &str) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    let mut output = String::with_capacity(text.len());
+    let mut offset = 0;
+    while let Some((start, key)) = RUNTIME_SECRET_KEYS
+        .iter()
+        .filter_map(|key| lowercase[offset..].find(key).map(|start| (offset + start, key)))
+        .min_by_key(|(start, _)| *start)
+    {
+        let after_key = start + key.len();
+        output.push_str(&text[offset..after_key]);
+        offset = after_key;
+
+        let suffix = text[after_key..].trim_start_matches(['"', '\'', ' ', '\t']);
+        let Some(suffix) = suffix.strip_prefix([':', '=', ',']) else {
+            continue;
+        };
+        let value = suffix.trim_start_matches([' ', '\t', '\\', '"', '\'']);
+        let value_start = text.len() - value.len();
+        let value_end = value.find(is_secret_delimiter).unwrap_or(value.len());
+        if value_end == 0 {
+            continue;
+        }
+        output.push_str(&text[offset..value_start]);
+        output.push_str("<redacted>");
+        offset = value_start + value_end;
+    }
+    output.push_str(&text[offset..]);
+    output
 }
 
 fn should_redact_key(key: &str) -> bool {
@@ -1050,7 +1124,8 @@ fn redact_text(text: &str) -> String {
     }
     let text = redact_prefixed_secret(text, "sk-", "sk-REDACTED");
     let text = redact_prefixed_secret(&text, "Bearer ", "Bearer REDACTED");
-    redact_prefixed_secret(&text, "bearer ", "bearer REDACTED")
+    let text = redact_prefixed_secret(&text, "bearer ", "bearer REDACTED");
+    redact_runtime_assignments(&text)
 }
 
 fn redact_prefixed_secret(text: &str, prefix: &str, replacement: &str) -> String {
@@ -1197,4 +1272,21 @@ mod tests {
     fn path_segments_are_percent_encoded() {
         assert_eq!(encode_path_segment("a/b c"), "a%2Fb%20c");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_redaction_scrubs_runtime_credentials_in_fields_and_log_lines() {
+    let marker = "SYNTHETIC_DIAGNOSTIC_CREDENTIAL";
+    let value = json!({
+        "extra": {"team_mcp_stdio_config": {"port": 1, "token": marker}},
+        "claim": {"name": "TEAM_MCP_CLAIM_TICKET", "value": marker},
+        "auth_token": marker,
+        "x-aionui-runtime-token": marker,
+        "line": format!("INFO TEAM_MCP_TOKEN={marker} TEAM_MCP_CLAIM_TICKET: {marker}"),
+    });
+    let redacted = redact_value(value);
+    assert_eq!(redacted["extra"]["team_mcp_stdio_config"]["token"], "<redacted>");
+    assert_eq!(redacted["claim"]["value"], "<redacted>");
+    assert!(!redacted.to_string().contains(marker));
 }

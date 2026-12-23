@@ -49,6 +49,7 @@ const WORKER_TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_KEEP_AWAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_IDLE_SCANNER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_SKILL_USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_DB_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -62,6 +63,7 @@ const _: () = assert!(
             + SHUTDOWN_KEEP_AWAKE_TIMEOUT.as_secs()
             + SHUTDOWN_DRAIN_TIMEOUT.as_secs()
             + SHUTDOWN_IDLE_SCANNER_JOIN_TIMEOUT.as_secs()
+            + SHUTDOWN_SKILL_USAGE_FLUSH_TIMEOUT.as_secs()
             + SHUTDOWN_DB_CLOSE_TIMEOUT.as_secs()
 );
 
@@ -284,6 +286,7 @@ pub(crate) async fn run_server(
     let addr = bound.addr;
     info!(elapsed_ms = boot.elapsed().as_millis(), "Server listening on {addr}");
 
+    services.start_model_refresh();
     let runtime_prepare_service = RuntimePrepareService::new(services.event_bus.clone());
     tokio::spawn(async move {
         let scope = RuntimeStatusScope {
@@ -358,7 +361,8 @@ pub(crate) async fn run_server(
     // between us and process exit.
     let drain_started = shutdown_tx.subscribe();
 
-    let serve_future = axum::serve(listener, router)
+    let make_service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let serve_future = axum::serve(listener, make_service)
         .with_graceful_shutdown(async move {
             let signal_result = shutdown_signal(parent_exit).await;
             // From here on the process must exit in bounded time so the
@@ -479,6 +483,7 @@ pub(crate) async fn run_server(
         ),
     }
 
+    flush_skill_usage_for_shutdown(router_runtime.flush_skill_usage()).await;
     // `sqlx::Pool::close()` waits for all checked-out connections to be
     // returned, which is unbounded if a detached task still holds one.
     match tokio::time::timeout(SHUTDOWN_DB_CLOSE_TIMEOUT, services.database.close()).await {
@@ -515,6 +520,19 @@ fn warn_stage_timeout(stage: &'static str, timeout: Duration, detail: &'static s
         "{}",
         detail
     );
+}
+
+async fn flush_skill_usage_for_shutdown(flush: impl Future<Output = ()>) {
+    if tokio::time::timeout(SHUTDOWN_SKILL_USAGE_FLUSH_TIMEOUT, flush)
+        .await
+        .is_err()
+    {
+        warn_stage_timeout(
+            "shutdown.skill_usage_flush",
+            SHUTDOWN_SKILL_USAGE_FLUSH_TIMEOUT,
+            "skill usage flush timed out; pending usage may be lost",
+        );
+    }
 }
 
 fn finish_server_shutdown(shutdown_error: Option<BootstrapError>) -> Result<ExitCode, BootstrapError> {
@@ -683,6 +701,21 @@ mod tests {
         .await;
 
         assert!(matches!(outcome, ServeOutcome::Completed(Ok(()))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_bounds_stalled_usage_flush_and_finishes_ready_flush_immediately() {
+        let start = tokio::time::Instant::now();
+        flush_skill_usage_for_shutdown(std::future::ready(())).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        tokio::time::timeout(
+            SHUTDOWN_WATCHDOG_TIMEOUT,
+            flush_skill_usage_for_shutdown(std::future::pending()),
+        )
+        .await
+        .expect("a stalled flush must leave time for database close");
+        assert_eq!(start.elapsed(), SHUTDOWN_SKILL_USAGE_FLUSH_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

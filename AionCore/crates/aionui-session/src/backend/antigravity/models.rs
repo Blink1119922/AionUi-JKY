@@ -35,7 +35,7 @@ pub(crate) fn parse_agy_models(stdout: &str) -> Vec<ModelInfo> {
         .filter(|line| !line.is_empty())
         // Status / progress chatter some builds emit before the list.
         .filter(|line| !line.eq_ignore_ascii_case("Fetching available models..."))
-        .filter_map(|line| {
+        .map(|line| {
             // Newer agy builds print `id<TAB>display name`. Older builds print
             // the bare id alone. Split on the first tab only so a display name
             // may itself contain tabs without shifting the id.
@@ -53,7 +53,8 @@ pub(crate) fn parse_agy_models(stdout: &str) -> Vec<ModelInfo> {
                 reasoning_efforts: Vec::new(),
             })
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
 }
 
 /// Ask agy which models this account can use.
@@ -92,8 +93,18 @@ pub(crate) async fn probe_models(
     // handle closes the pipe and delivers the EOF that lets agy finish.
     drop(stdin);
 
-    let text = match tokio::time::timeout(PROBE_TIMEOUT, read_to_end(stdout)).await {
-        Ok(text) => text,
+    let probe = async {
+        let text = read_to_end(stdout).await?;
+        proc.wait_for_exit().await.filter(|exit| exit.success()).map(|_| text)
+    };
+    let text = match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            if !proc.has_exited() {
+                let _ = proc.kill(std::time::Duration::from_secs(1)).await;
+            }
+            return Vec::new();
+        }
         Err(_) => {
             // Never leave the child behind: this task is detached, so a hung
             // agy would leak a process for the lifetime of the app.
@@ -109,15 +120,15 @@ pub(crate) async fn probe_models(
 /// Generous: a cold agy takes ~3s, but a slow network sign-in check is slower.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-async fn read_to_end(stdout: aionui_process::BoxedStdout) -> String {
+async fn read_to_end(stdout: aionui_process::BoxedStdout) -> Option<String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(stdout).lines();
     let mut out = String::new();
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Some(line) = lines.next_line().await.ok()? {
         out.push_str(&line);
         out.push('\n');
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -204,6 +215,11 @@ gemini-3.1-pro-high\tGemini 3.1 Pro (High)
             "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n",
         );
         assert!(models.is_empty(), "got {models:?}");
+    }
+
+    #[test]
+    fn malformed_line_rejects_whole_list() {
+        assert!(parse_agy_models("gemini-flash\nbroken row!\n").is_empty());
     }
 
     #[test]

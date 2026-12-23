@@ -14,6 +14,7 @@ import type { ICronJob } from '@/common/adapter/ipcBridge';
 import type { TChatConversation } from '@/common/config/storage';
 import { useConversationAssistants } from '@renderer/pages/conversation/hooks/useConversationAssistants';
 import CronStatusTag from './CronStatusTag';
+import CronDeliverySection from './CronDeliverySection';
 import CreateTaskDialog from './CreateTaskDialog';
 import { getJobAgentMeta } from './jobAgentMeta';
 import ThemedLogo from '@/renderer/components/agent/ThemedLogo';
@@ -42,6 +43,7 @@ const TaskDetailPage: React.FC = () => {
   const [job, setJob] = useState<ICronJob | null>(null);
   const [loading, setLoading] = useState(true);
   const [editDialogVisible, setEditDialogVisible] = useState(false);
+  const [editingJobSnapshot, setEditingJobSnapshot] = useState<ICronJob | null>(null);
   const [runningNow, setRunningNow] = useState(false);
   const [historyBatchMode, setHistoryBatchMode] = useState(false);
   const [selectedConversationIds, setSelectedConversationIds] = useState<Set<string>>(() => new Set());
@@ -49,6 +51,15 @@ const TaskDetailPage: React.FC = () => {
   // can both pass a state-based check before the first re-render disables the
   // button. The ref blocks the second invocation immediately.
   const runningNowRef = useRef(false);
+  // Tracks the active route param and monotonic navigation generation so stale
+  // async callbacks from a previous job can never bump the current job's
+  // request sequence, trigger a refetch, or mutate UI state.
+  const activeJobIdRef = useRef<string | undefined>(job_id);
+  const routeGenRef = useRef(0);
+  // Monotonic sequence guard: prevents stale `fetchJob` responses (triggered by
+  // initial mount, `cron.job-executed`, or websocket reconnect) from overwriting
+  // a newer `cron.job-updated` snapshot or a newer `fetchJob` response.
+  const jobRequestSeqRef = useRef(0);
 
   const isNewConversationMode = job?.target.execution_mode === 'new_conversation';
   const isManualOnly = job?.schedule.kind === 'cron' && !job.schedule.expr;
@@ -69,49 +80,114 @@ const TaskDetailPage: React.FC = () => {
     }
   }, [conversations]);
 
-  const fetchJob = useCallback(async () => {
-    if (!job_id) return;
-    setLoading(true);
-    try {
-      const found = await ipcBridge.cron.getJob.invoke({ job_id });
-      setJob(found ? await repairCronJobTimeZone(found) : null);
-    } catch (err) {
-      console.error('[TaskDetailPage] Failed to fetch job:', err);
-    } finally {
-      setLoading(false);
+  const fetchJob = useCallback(
+    async (options?: { silent?: boolean; expectedJobId?: string; expectedRouteGen?: number }) => {
+      const targetJobId = options?.expectedJobId ?? job_id;
+      const expectedRouteGen = options?.expectedRouteGen ?? routeGenRef.current;
+      if (!targetJobId || activeJobIdRef.current !== targetJobId || routeGenRef.current !== expectedRouteGen) {
+        return;
+      }
+      const silent = Boolean(options?.silent);
+      const requestSeq = jobRequestSeqRef.current + 1;
+      jobRequestSeqRef.current = requestSeq;
+
+      const isCurrentRequest = () =>
+        jobRequestSeqRef.current === requestSeq &&
+        activeJobIdRef.current === targetJobId &&
+        routeGenRef.current === expectedRouteGen;
+
+      if (!silent) {
+        setLoading(true);
+      }
+      try {
+        const found = await ipcBridge.cron.getJob.invoke({ job_id: targetJobId });
+        if (!isCurrentRequest()) return;
+        const nextJob = found ? await repairCronJobTimeZone(found) : null;
+        if (!isCurrentRequest()) return;
+        // Replace the whole snapshot so omitted `delivery` clears stale display.
+        setJob(nextJob);
+      } catch (err) {
+        if (!isCurrentRequest()) return;
+        console.error('[TaskDetailPage] Failed to fetch job:', err);
+      } finally {
+        // `silent` only controls whether loading=true is set on start; whichever
+        // request still owns the latest sequence must clear loading when it settles.
+        if (isCurrentRequest()) {
+          setLoading(false);
+        }
+      }
+    },
+    [job_id]
+  );
+
+  // Reset route-scoped state, fetch the active job, and bind realtime listeners
+  // under a single route generation so late callbacks from a previous job cannot
+  // leak into the newly selected route.
+  useEffect(() => {
+    activeJobIdRef.current = job_id;
+    const effectRouteGen = routeGenRef.current + 1;
+    routeGenRef.current = effectRouteGen;
+    jobRequestSeqRef.current += 1;
+
+    setJob(null);
+    setLoading(Boolean(job_id));
+    setEditDialogVisible(false);
+    setEditingJobSnapshot(null);
+    setHistoryBatchMode(false);
+    setSelectedConversationIds(new Set());
+
+    if (!job_id) {
+      return () => {
+        routeGenRef.current += 1;
+        jobRequestSeqRef.current += 1;
+      };
     }
-  }, [job_id]);
 
-  useEffect(() => {
-    void fetchJob();
-  }, [fetchJob]);
+    const isSameRoute = () => activeJobIdRef.current === job_id && routeGenRef.current === effectRouteGen;
 
-  // Auto-refresh when the job is updated or executed
-  useEffect(() => {
-    if (!job_id) return;
+    void fetchJob({ expectedJobId: job_id, expectedRouteGen: effectRouteGen });
+
     const unsubUpdated = ipcBridge.cron.onJobUpdated.on((updated) => {
-      if (updated.id === job_id) {
+      if (updated.id === job_id && isSameRoute()) {
+        jobRequestSeqRef.current += 1;
         setJob(updated);
+        setLoading(false);
       }
     });
     const unsubExecuted = ipcBridge.cron.onJobExecuted.on((data) => {
-      if (data.job_id === job_id) {
-        void fetchJob();
+      if (data.job_id === job_id && isSameRoute()) {
+        void fetchJob({ silent: true, expectedJobId: job_id, expectedRouteGen: effectRouteGen });
       }
     });
+    const unsubReconnected = ipcBridge.realtime?.reconnected?.on
+      ? ipcBridge.realtime.reconnected.on(() => {
+          if (isSameRoute()) {
+            void fetchJob({ silent: true, expectedJobId: job_id, expectedRouteGen: effectRouteGen });
+          }
+        })
+      : () => {};
     return () => {
+      routeGenRef.current += 1;
+      jobRequestSeqRef.current += 1;
       unsubUpdated();
       unsubExecuted();
+      unsubReconnected();
     };
   }, [job_id, fetchJob]);
 
   const handleToggleEnabled = useCallback(async () => {
     if (!job) return;
+    const targetJobId = job.id;
+    const targetRouteGen = routeGenRef.current;
+    const nextEnabled = !job.enabled;
+    const isSameRoute = () => activeJobIdRef.current === targetJobId && routeGenRef.current === targetRouteGen;
     try {
-      await ipcBridge.cron.updateJob.invoke({ job_id: job.id, updates: { enabled: !job.enabled } });
-      Message.success(job.enabled ? t('cron.pauseSuccess') : t('cron.resumeSuccess'));
-      await fetchJob();
+      await ipcBridge.cron.updateJob.invoke({ job_id: targetJobId, updates: { enabled: nextEnabled } });
+      if (!isSameRoute()) return;
+      Message.success(nextEnabled ? t('cron.resumeSuccess') : t('cron.pauseSuccess'));
+      await fetchJob({ silent: true, expectedJobId: targetJobId, expectedRouteGen: targetRouteGen });
     } catch (err) {
+      if (!isSameRoute()) return;
       Message.error(String(err));
     }
   }, [job, fetchJob, t]);
@@ -240,6 +316,11 @@ const TaskDetailPage: React.FC = () => {
       return;
     }
 
+    const originJobId = job_id;
+    const originRouteGen = routeGenRef.current;
+    const isSameRoute = () =>
+      Boolean(originJobId) && activeJobIdRef.current === originJobId && routeGenRef.current === originRouteGen;
+
     Modal.confirm({
       title: t('conversation.history.batchDelete'),
       content: t('conversation.history.batchDeleteConfirm', { count: selectedConversationIds.size }),
@@ -252,7 +333,9 @@ const TaskDetailPage: React.FC = () => {
           const results = await Promise.all(selectedIds.map(removeHistoryConversation));
           const successCount = results.filter(Boolean).length;
           emitter.emit('chat.history.refresh');
+          if (!isSameRoute()) return;
           await refetchConversations();
+          if (!isSameRoute()) return;
           if (successCount > 0) {
             Message.success(t('conversation.history.batchDeleteSuccess', { count: successCount }));
           } else {
@@ -260,18 +343,22 @@ const TaskDetailPage: React.FC = () => {
           }
         } catch (error) {
           console.error('[TaskDetailPage] Failed to batch delete conversations:', error);
-          Message.error(t('conversation.history.deleteFailed'));
+          if (isSameRoute()) {
+            Message.error(t('conversation.history.deleteFailed'));
+          }
         } finally {
-          setSelectedConversationIds(new Set());
-          setHistoryBatchMode(false);
-          await fetchJob();
+          if (isSameRoute()) {
+            setSelectedConversationIds(new Set());
+            setHistoryBatchMode(false);
+            await fetchJob({ silent: true, expectedJobId: originJobId, expectedRouteGen: originRouteGen });
+          }
         }
       },
       style: { borderRadius: '12px' },
       alignCenter: true,
       getPopupContainer: () => document.body,
     });
-  }, [fetchJob, refetchConversations, removeHistoryConversation, selectedConversationIds, t]);
+  }, [fetchJob, job_id, refetchConversations, removeHistoryConversation, selectedConversationIds, t]);
 
   const handleDelete = useCallback(async () => {
     if (!job) return;
@@ -284,7 +371,8 @@ const TaskDetailPage: React.FC = () => {
     }
   }, [job, navigate, t]);
 
-  if (loading) {
+  const isSwitchingRoute = Boolean(job && job_id && job.id !== job_id);
+  if (loading || isSwitchingRoute) {
     return (
       <div className='size-full flex-center'>
         <Spin />
@@ -348,7 +436,10 @@ const TaskDetailPage: React.FC = () => {
                   type='text'
                   className='!h-20px !min-w-20px !w-20px !rounded-0 !border-none !bg-transparent !p-0 !text-t-secondary hover:!bg-transparent hover:!text-t-primary translate-y-1px'
                   icon={<Write theme='outline' size={16} fill='currentColor' />}
-                  onClick={() => setEditDialogVisible(true)}
+                  onClick={() => {
+                    setEditingJobSnapshot(job);
+                    setEditDialogVisible(true);
+                  }}
                 />
                 <Popconfirm title={t('cron.confirmDeleteWithConversations')} onOk={handleDelete}>
                   <Button
@@ -562,6 +653,8 @@ const TaskDetailPage: React.FC = () => {
               </div>
             </section>
 
+            <CronDeliverySection delivery={job.delivery} />
+
             {job.metadata.agent_config?.model_id && (
               <section className='flex flex-col gap-10px'>
                 <h2 className='m-0 text-13px font-medium text-t-secondary'>{t('cron.page.form.model')}</h2>
@@ -597,8 +690,9 @@ const TaskDetailPage: React.FC = () => {
         visible={editDialogVisible}
         onClose={() => {
           setEditDialogVisible(false);
+          setEditingJobSnapshot(null);
         }}
-        editJob={job ?? undefined}
+        editJob={editingJobSnapshot ?? undefined}
       />
     </div>
   );

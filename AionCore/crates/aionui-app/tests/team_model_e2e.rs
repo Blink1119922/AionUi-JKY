@@ -111,7 +111,7 @@ async fn update_agent_model_persists_the_team_roster_value() {
 /// a stale roster would actually feed a rebuilt runtime, so that is where the
 /// repair belongs.
 #[tokio::test]
-async fn starting_a_legacy_team_session_repairs_roster_and_seed_from_the_confirmed_snapshot() {
+async fn starting_a_legacy_team_session_repairs_roster_and_seed_from_an_explicit_selection() {
     // Mock agents: the repair itself runs before any runtime preparation, but
     // `ensure_session` still fails the whole call when the leader runtime fails
     // to attach. Spawning a real CLI process would make the status assertion
@@ -123,7 +123,7 @@ async fn starting_a_legacy_team_session_repairs_roster_and_seed_from_the_confirm
     let conversation_id = team["assistants"][1]["conversation_id"].as_str().unwrap().to_owned();
 
     sqlx::query(
-        "UPDATE conversation_assistant_snapshots SET resolved_model_id = 'gpt-5.7-confirmed' \
+        "UPDATE conversation_assistant_snapshots SET resolved_model_id = 'gpt-5.4-stale' \
          WHERE conversation_id = ?",
     )
     .bind(&conversation_id)
@@ -132,7 +132,8 @@ async fn starting_a_legacy_team_session_repairs_roster_and_seed_from_the_confirm
     .unwrap();
     sqlx::query(
         "UPDATE acp_session SET session_config = json_set(session_config, \
-         '$.runtime.current_model_id', 'gpt-5.4-stale') WHERE conversation_id = ?",
+         '$.runtime.current_model_id', 'gpt-5.4-stale', \
+         '$.runtime.config_selections.model', 'gpt-5.7-confirmed') WHERE conversation_id = ?",
     )
     .bind(&conversation_id)
     .execute(services.database.pool())
@@ -346,4 +347,122 @@ async fn set_team_config_option_rejects_cross_user_access() {
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(body_json(resp).await["code"], "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn non_antigravity_claude_team_member_accepts_and_retains_default_model() {
+    let (mut app, services) = build_app_with_mock_agents().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(services.database.pool())
+        .await
+        .unwrap();
+    let claude_agent_id: String = sqlx::query_scalar("SELECT id FROM agent_metadata WHERE backend = 'claude' LIMIT 1")
+        .fetch_one(services.database.pool())
+        .await
+        .expect("seeded claude agent row");
+    let command = std::env::current_exe()
+        .expect("test executable path")
+        .to_string_lossy()
+        .to_string();
+    let source_info = json!({ "binary_name": command }).to_string();
+    sqlx::query(
+        "UPDATE agent_metadata \
+         SET enabled = 1, agent_source = 'custom', agent_source_info = ?, command = ?, args = '[]', env = '[]' \
+         WHERE id = ?",
+    )
+    .bind(&source_info)
+    .bind(&command)
+    .bind(&claude_agent_id)
+    .execute(services.database.pool())
+    .await
+    .unwrap();
+    services.agent_registry.reload_one(&claude_agent_id).await.unwrap();
+
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            "/api/assistants",
+            json!({
+                "id": "claude-team-default-assistant",
+                "name": "Claude Team Assistant",
+                "agent_id": claude_agent_id
+            }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            "/api/teams",
+            json!({
+                "name": "Claude Default Team",
+                "agents": [
+                    {"name": "Lead", "role": "lead", "model": "claude-sonnet-4-6", "assistant_id": "claude-team-default-assistant"},
+                    {"name": "Worker", "role": "teammate", "model": "claude-sonnet-4-6", "assistant_id": "claude-team-default-assistant"}
+                ]
+            }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let team = body_json(resp).await["data"].clone();
+    let team_id = team["id"].as_str().unwrap();
+    let slot_id = team["assistants"][1]["slot_id"].as_str().unwrap();
+    let conversation_id = team["assistants"][1]["conversation_id"].as_str().unwrap();
+
+    // Switching a Claude member back to `" default "` must succeed (trimmed to `"default"`),
+    // persist into `extra` + `config_selections.model` + roster, and survive `POST /session` reconcile.
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "PATCH",
+            &format!("/api/teams/{team_id}/agents/{slot_id}/model"),
+            json!({ "model_id": " default " }),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let patch_body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "PATCH claude default failed: {patch_body}");
+
+    let resp = app
+        .clone()
+        .oneshot(json_with_token(
+            "POST",
+            &format!("/api/teams/{team_id}/session"),
+            json!({}),
+            &token,
+            &csrf,
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let session_body = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "session start failed: {session_body}");
+
+    let confirmed = services
+        .conversation_service
+        .confirmed_model_id(&user_id, conversation_id)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.as_deref(), Some("default"));
+
+    let resp = app
+        .oneshot(common::get_with_token(&format!("/api/teams/{team_id}"), &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["data"]["assistants"][1]["model"], "default");
 }

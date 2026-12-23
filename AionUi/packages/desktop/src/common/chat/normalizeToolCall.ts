@@ -14,7 +14,27 @@ export interface NormalizedToolCall {
   messageId?: string;
   conversationId?: string;
   imagePath?: string;
+  startedAt?: number;
+  completedAt?: number;
+  durationMs?: number;
 }
+
+const resolveValidTimestampMs = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+
+const computeDurationMs = (
+  startedAt?: number,
+  completedAt?: number,
+  explicitDurationMs?: unknown
+): number | undefined => {
+  if (startedAt !== undefined && completedAt !== undefined) {
+    return Math.max(0, completedAt - startedAt);
+  }
+  if (typeof explicitDurationMs === 'number' && Number.isFinite(explicitDurationMs) && explicitDurationMs >= 0) {
+    return explicitDurationMs;
+  }
+  return undefined;
+};
 
 const formatValue = (value: unknown): string => {
   if (typeof value === 'string') return value;
@@ -56,36 +76,46 @@ const getResultDisplayText = (
 
 export function normalizeToolGroup(message: IMessageToolGroup): NormalizedToolCall[] {
   if (!Array.isArray(message.content)) return [];
-  return message.content.map(({ name, call_id, description, confirmationDetails, status, result_display }) => {
-    let desc = typeof description === 'string' ? description.slice(0, 100) : '';
-    const type = confirmationDetails?.type;
-    if (type === 'edit') desc = confirmationDetails.file_name;
-    if (type === 'exec') desc = confirmationDetails.command;
-    if (type === 'info') desc = confirmationDetails.urls?.join(';') || confirmationDetails.title;
-    if (type === 'mcp') desc = confirmationDetails.server_name + ':' + confirmationDetails.tool_name;
+  const fallbackCreatedAt = resolveValidTimestampMs(message.created_at);
+  return message.content.map(
+    ({ name, call_id, description, confirmationDetails, status, result_display, started_at, completed_at }) => {
+      let desc = typeof description === 'string' ? description.slice(0, 100) : '';
+      const type = confirmationDetails?.type;
+      if (type === 'edit') desc = confirmationDetails.file_name;
+      if (type === 'exec') desc = confirmationDetails.command;
+      if (type === 'info') desc = confirmationDetails.urls?.join(';') || confirmationDetails.title;
+      if (type === 'mcp') desc = confirmationDetails.server_name + ':' + confirmationDetails.tool_name;
 
-    let input: string | undefined;
-    if (confirmationDetails) {
-      const { title: _title, type: _type, ...rest } = confirmationDetails;
-      if (Object.keys(rest).length) input = formatValue(rest);
-    } else if (description) {
-      input = description;
+      let input: string | undefined;
+      if (confirmationDetails) {
+        const { title: _title, type: _type, ...rest } = confirmationDetails;
+        if (Object.keys(rest).length) input = formatValue(rest);
+      } else if (description) {
+        input = description;
+      }
+
+      const startedAt = resolveValidTimestampMs(started_at) ?? fallbackCreatedAt;
+      const completedAt = resolveValidTimestampMs(completed_at);
+      const durationMs = computeDurationMs(startedAt, completedAt);
+
+      return {
+        key: call_id,
+        name,
+        status: normalizeToolGroupStatus(status),
+        description: desc,
+        input,
+        output: getResultDisplayText(result_display),
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(completedAt !== undefined ? { completedAt } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      };
     }
-
-    return {
-      key: call_id,
-      name,
-      status: normalizeToolGroupStatus(status),
-      description: desc,
-      input,
-      output: getResultDisplayText(result_display),
-    };
-  });
+  );
 }
 
 // ===== acp_tool_call → NormalizedToolCall =====
 
-function normalizeAcpStatus(status: string): NormalizedToolStatus {
+function normalizeAcpStatus(status?: string): NormalizedToolStatus {
   switch (status) {
     case 'completed':
       return 'completed';
@@ -99,7 +129,7 @@ function normalizeAcpStatus(status: string): NormalizedToolStatus {
   }
 }
 
-const buildParamSummary = (kind: string, rawInput?: Record<string, unknown>): string | undefined => {
+const buildParamSummary = (kind?: string, rawInput?: Record<string, unknown>): string | undefined => {
   if (!rawInput) return undefined;
 
   if (kind === 'read' || kind === 'edit') {
@@ -167,10 +197,13 @@ export function normalizeAcpToolCall(message: IMessageAcpToolCall): NormalizedTo
   }
 
   const keyParam = buildParamSummary(update.kind, rawInput);
+  const startedAt = resolveValidTimestampMs(update.started_at) ?? resolveValidTimestampMs(message.created_at);
+  const completedAt = resolveValidTimestampMs(update.completed_at);
+  const durationMs = computeDurationMs(startedAt, completedAt);
 
   return {
     key: update.tool_call_id,
-    name: update.title,
+    name: update.title || update.kind || '',
     status: normalizeAcpStatus(update.status),
     description: keyParam || (rawInput?.command as string) || update.kind,
     input,
@@ -179,6 +212,9 @@ export function normalizeAcpToolCall(message: IMessageAcpToolCall): NormalizedTo
     messageId: message.id,
     conversationId: message.conversation_id,
     imagePath: getAcpImagePath(update),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
   };
 }
 
@@ -200,7 +236,7 @@ function normalizeToolCallStatus(status?: string): NormalizedToolStatus {
 }
 
 export function normalizeToolCall(message: IMessageToolCall): NormalizedToolCall | undefined {
-  const { call_id, name, status, input, output, args, description } = message.content;
+  const { call_id, name, status, input, output, args, description, started_at, completed_at } = message.content;
   if (!call_id) return undefined;
 
   const displayInput = input
@@ -209,6 +245,10 @@ export function normalizeToolCall(message: IMessageToolCall): NormalizedToolCall
       ? formatValue(args)
       : undefined;
 
+  const startedAt = resolveValidTimestampMs(started_at) ?? resolveValidTimestampMs(message.created_at);
+  const completedAt = resolveValidTimestampMs(completed_at);
+  const durationMs = computeDurationMs(startedAt, completedAt);
+
   return {
     key: call_id,
     name,
@@ -216,6 +256,9 @@ export function normalizeToolCall(message: IMessageToolCall): NormalizedToolCall
     description: description || undefined,
     input: displayInput,
     output,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
   };
 }
 

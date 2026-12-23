@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
-use aionui_ai_agent::IWorkerTaskManager;
+use aionui_ai_agent::handoff_guard::{HandoffTurnResult, VerifiedHandoffFile};
+use aionui_ai_agent::{AntigravityTransport, IWorkerTaskManager};
 use aionui_api_types::{
-    AddAgentRequest, GetConfigOptionsResponse, McpRuntimeSnapshot, SetConfigOptionRequest, SetConfigOptionResponse,
-    TeamAgentInput, TeamMcpSelection, TeamToolTransport, assistant_mcp_binding_fingerprint,
+    AddAgentRequest, ContextResetDiagnostic, GetConfigOptionsResponse, McpRuntimeSnapshot, SetConfigOptionRequest,
+    SetConfigOptionResponse, TeamAgentInput, TeamMcpSelection, TeamToolTransport, assistant_mcp_binding_fingerprint,
 };
 use aionui_common::{AgentKillReason, AgentType, ProviderWithModel, generate_id};
 use aionui_db::models::{AgentMetadataRow, TeamRow};
-use aionui_db::{IAgentMetadataRepository, IProviderRepository, ITeamRepository, UpdateTeamParams};
+use aionui_db::{
+    AcpAnchorControl, AcpAnchorTicket, IAgentMetadataRepository, IProviderRepository, ITeamRepository,
+    UpdateTeamParams, lock_acp_session_anchor,
+};
 use async_trait::async_trait;
 use tracing::{info, warn};
 
@@ -15,8 +19,8 @@ use crate::error::TeamError;
 use crate::mcp::TeamMcpStdioConfig;
 use crate::ports::TeamConversationBindingLookup;
 use crate::ports::{TeamAssistantCatalogPort, TeamToolCapabilityPort};
-use crate::service::inherit_team_workspace;
 use crate::service::spawn_support::{agent_type_for_backend, cli_backend_metadata, session_mode_for_backend};
+use crate::service::{SlotModel, inherit_team_workspace};
 use crate::types::{Team, TeamAgent, TeammateRole};
 use crate::workspace::TeamWorkspaceResolver;
 
@@ -41,14 +45,15 @@ struct ProvisionedConversation {
     workspace: Option<String>,
 }
 
-struct NewAgentProvisioning {
+struct NewAgentProvisioning<'a> {
     user_id: String,
     team_id: String,
     slot_id: String,
     name: String,
     role: TeammateRole,
     backend: String,
-    model: String,
+    model: &'a str,
+    conversation_model: &'a str,
     assistant_id: Option<String>,
     workspace: Option<String>,
     session_mode: Option<String>,
@@ -91,8 +96,75 @@ pub struct TeamConversationModelFacts {
     pub runtime_seed_model_id: Option<String>,
 }
 
+/// External compaction inspection facts loaded via the composition adapter
+/// without exposing `conversations` or `acp_session` tables to `aionui-team`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamConversationCompactionFacts {
+    /// True full-compaction count from live `AionrsAgentManager` or persisted
+    /// `conversations.extra.aionrs_context_usage._meta.compact_count`
+    /// (strictly excluding `microcompact_count`).
+    pub aionrs_compact_count: Option<u64>,
+    /// Current backend ACP session ID (`acp_session.session_id` or live bound
+    /// session), used to locate an Antigravity transcript file.
+    pub acp_session_id: Option<String>,
+    /// Resolved Antigravity CLI executable path (honouring `command_override`
+    /// and `PATH`), used to derive portable profile directories.
+    pub antigravity_cli_program: Option<std::path::PathBuf>,
+}
+
+pub struct TeamResetPreparation {
+    pub transport: Option<AntigravityTransport>,
+    pub rules_sha256: String,
+    pub boot_generation: u64,
+}
+
+pub struct TeamResetAnchorRequest<'a> {
+    pub idle: Option<&'a aionui_db::LeaderIdleCommit>,
+    pub request_id: &'a str,
+    pub idempotency_key: Option<&'a str>,
+    pub expected: &'a AcpAnchorTicket,
+    pub preparation: &'a TeamResetPreparation,
+}
+
+pub struct TeamResetWarmup<'a> {
+    pub ticket: &'a AcpAnchorTicket,
+    pub rules_sha256: &'a str,
+}
+
 #[async_trait]
 pub trait TeamConversationProvisioningPort: Send + Sync {
+    async fn rebind_driver(
+        &self,
+        _user: &str,
+        _request: &str,
+        _agent: &TeamAgent,
+        _mode: &str,
+    ) -> Result<AcpAnchorTicket, TeamError> {
+        Err(TeamError::InvalidRequest("Driver rebind unavailable".into()))
+    }
+    async fn finish_driver_switch(
+        &self,
+        _user: &str,
+        _id: &str,
+        _request: Option<&str>,
+        _rollback: bool,
+    ) -> Result<(), TeamError> {
+        Ok(())
+    }
+
+    async fn member_rules(
+        &self,
+        _user_id: &str,
+        _id: &str,
+        _apply: bool,
+    ) -> Result<aionui_api_types::TeamRuleRead, TeamError> {
+        Err(TeamError::InvalidRequest("Team assistant rules unavailable".into()))
+    }
+
+    async fn frozen_rules(&self, _user_id: &str, _id: &str) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
+
     async fn create_team_conversation(
         &self,
         request: TeamConversationCreateRequest,
@@ -106,16 +178,57 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
 
     async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError>;
 
-    async fn persist_confirmed_model(&self, conversation_id: &str, model: &str) -> Result<(), TeamError> {
+    /// Reconcile an Antigravity slot seed without recording a runtime model selection.
+    async fn reconcile_antigravity_model_seed(
+        &self,
+        conversation_id: &str,
+        model: &str,
+        seed_changed: bool,
+    ) -> Result<bool, TeamError> {
+        if seed_changed {
+            self.patch_runtime_config(conversation_id, serde_json::json!({ "current_model_id": model }))
+                .await?;
+        }
+        Ok(seed_changed)
+    }
+
+    /// Apply a direct roster selection to an attached Antigravity task.
+    /// Returns true when the config-option path already persisted the choice.
+    async fn apply_attached_antigravity_model(&self, _conversation_id: &str, _model: &str) -> Result<bool, TeamError> {
+        Ok(false)
+    }
+
+    /// Keep the commit barrier through the caller's roster update.
+    async fn persist_confirmed_model(
+        &self,
+        conversation_id: &str,
+        model: &str,
+        _expected_ticket: Option<&AcpAnchorTicket>,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, TeamError> {
+        let commit = lock_acp_session_anchor(conversation_id).await;
         self.patch_runtime_config(conversation_id, serde_json::json!({ "current_model_id": model }))
-            .await
+            .await?;
+        Ok(commit)
     }
 
     async fn conversation_model_facts(&self, _conversation_id: &str) -> Result<TeamConversationModelFacts, TeamError> {
         Ok(TeamConversationModelFacts::default())
     }
 
-    async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), TeamError>;
+    async fn conversation_compaction_facts(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<TeamConversationCompactionFacts, TeamError> {
+        Ok(TeamConversationCompactionFacts::default())
+    }
+
+    async fn save_acp_runtime_mode(
+        &self,
+        conversation_id: &str,
+        mode: &str,
+        expected: Option<&AcpAnchorTicket>,
+    ) -> Result<(), TeamError>;
 
     async fn get_config_options(&self, conversation_id: &str) -> Result<GetConfigOptionsResponse, TeamError>;
 
@@ -124,18 +237,116 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
         _conversation_id: &str,
         _option_id: &str,
         _request: SetConfigOptionRequest,
-    ) -> Result<SetConfigOptionResponse, TeamError> {
+    ) -> Result<(SetConfigOptionResponse, Option<AcpAnchorTicket>), TeamError> {
         Err(TeamError::InvalidRequest(
             "team conversation config updates are unavailable".to_owned(),
         ))
     }
 
-    async fn supports_context_reset(&self, _user_id: &str, _conversation_id: &str) -> Result<bool, TeamError> {
-        Ok(false)
+    async fn inspect_context_reset_support(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<Option<ContextResetDiagnostic>, TeamError> {
+        Ok(Some(ContextResetDiagnostic::UnsupportedAgentType))
     }
 
-    async fn clear_context_anchor(&self, _user_id: &str, _conversation_id: &str) -> Result<bool, TeamError> {
-        Ok(false)
+    async fn supports_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+        Ok(self
+            .inspect_context_reset_support(user_id, conversation_id)
+            .await?
+            .is_none())
+    }
+
+    async fn supports_acp_context_reset(&self, user_id: &str, conversation_id: &str) -> Result<bool, TeamError> {
+        self.supports_context_reset(user_id, conversation_id).await
+    }
+
+    async fn latest_assistant_message_text(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _since_ms: Option<i64>,
+    ) -> Result<Option<String>, TeamError> {
+        Ok(None)
+    }
+
+    fn reserve_idle_conversation<'a>(
+        &'a self,
+        _id: &'a str,
+        _request: &str,
+    ) -> Result<Box<dyn Send + Sync + 'a>, TeamError> {
+        Err(TeamError::ContextResetInterrupted)
+    }
+
+    async fn context_reset_anchor(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<(AcpAnchorControl, Option<String>), TeamError> {
+        Err(TeamError::ContextResetRejected(
+            ContextResetDiagnostic::UnsupportedAgentType,
+        ))
+    }
+
+    async fn prepare_context_reset(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+    ) -> Result<TeamResetPreparation, TeamError> {
+        Err(TeamError::ContextResetRejected(
+            ContextResetDiagnostic::UnsupportedAgentType,
+        ))
+    }
+
+    async fn commit_context_reset(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _request: TeamResetAnchorRequest<'_>,
+    ) -> Result<AcpAnchorTicket, TeamError> {
+        Err(TeamError::ContextResetRejected(
+            ContextResetDiagnostic::UnsupportedAgentType,
+        ))
+    }
+
+    async fn verify_context_reset_rules(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _expected_rules: &str,
+    ) -> Result<(), TeamError> {
+        Ok(())
+    }
+
+    async fn revoke_context_reset_attempt(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _ticket: &AcpAnchorTicket,
+    ) -> Result<(), TeamError> {
+        Ok(())
+    }
+
+    async fn warmup_context_reset(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        _reset: TeamResetWarmup<'_>,
+    ) -> Result<(), TeamError> {
+        self.warmup_agent_process(user_id, conversation_id, task_manager).await
+    }
+
+    async fn run_context_handoff(
+        &self,
+        _user_id: &str,
+        _conversation_id: &str,
+        _ticket: &AcpAnchorTicket,
+        _file: &VerifiedHandoffFile,
+        _role_prompt: &str,
+    ) -> HandoffTurnResult {
+        HandoffTurnResult::Failed("The handoff runtime is unavailable.")
     }
 
     async fn warmup_agent_process(
@@ -187,6 +398,10 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
 
     async fn delete_team_conversation(&self, user_id: &str, conversation_id: &str) -> Result<(), TeamError>;
 
+    async fn team_tool_agent_id(&self, _conversation_id: &str) -> Option<String> {
+        None
+    }
+
     async fn lookup_team_binding_by_conversation(
         &self,
         _conversation_id: &str,
@@ -236,7 +451,7 @@ impl TeamAgentProvisioner {
         &self,
         user_id: &str,
         team_id: &str,
-        inputs: &[TeamAgentInput],
+        inputs: &[(TeamAgentInput, SlotModel)],
         shared_workspace: Option<&str>,
     ) -> Result<InitialProvisioningResult, TeamError> {
         if inputs.is_empty() {
@@ -245,7 +460,7 @@ impl TeamAgentProvisioner {
 
         let roles = inputs
             .iter()
-            .map(Self::normalized_role)
+            .map(|(input, _)| Self::normalized_role(input))
             .collect::<Result<Vec<_>, _>>()?;
         let leaders = roles
             .iter()
@@ -258,7 +473,7 @@ impl TeamAgentProvisioner {
             ));
         };
 
-        let leader_input = &inputs[*leader_idx];
+        let (leader_input, leader_model) = &inputs[*leader_idx];
         let leader_slot_id = generate_id();
         let leader_role = TeammateRole::Lead;
         let leader_assistant_id = Self::effective_assistant_id(leader_input.assistant_id.as_deref());
@@ -281,7 +496,7 @@ impl TeamAgentProvisioner {
                 leader_role,
                 &leader_input.name,
                 &leader_backend,
-                &leader_input.model,
+                leader_model.conversation_seed(&leader_input.model, &leader_backend),
                 leader_assistant_id.as_deref(),
                 shared_workspace,
                 None,
@@ -307,16 +522,19 @@ impl TeamAgentProvisioner {
             slot_id: leader_slot_id.clone(),
             name: leader_input.name.clone(),
             role: leader_role,
+            deputy: false,
             conversation_id: leader_conversation.conversation_id,
+            driver_override: leader_input.backend.clone(),
             backend: leader_backend,
-            model: leader_input.model.clone(),
+            model: leader_model.selection(&leader_input.model).to_owned(),
             assistant_id: leader_assistant_id,
             status: None,
             conversation_type: None,
             cli_path: None,
+            context_governance: Default::default(),
         });
 
-        for (input, role) in inputs
+        for ((input, model), role) in inputs
             .iter()
             .zip(roles.iter())
             .filter(|(_, role)| **role == TeammateRole::Teammate)
@@ -337,7 +555,7 @@ impl TeamAgentProvisioner {
                     *role,
                     &input.name,
                     &backend,
-                    &input.model,
+                    model.conversation_seed(&input.model, &backend),
                     assistant_id.as_deref(),
                     Some(&team_workspace),
                     None,
@@ -348,13 +566,16 @@ impl TeamAgentProvisioner {
                 slot_id,
                 name: input.name.clone(),
                 role: *role,
+                deputy: false,
                 conversation_id: conversation.conversation_id,
                 backend,
-                model: input.model.clone(),
+                model: model.selection(&input.model).to_owned(),
                 assistant_id,
                 status: None,
                 conversation_type: None,
                 cli_path: None,
+                driver_override: input.backend.clone(),
+                context_governance: Default::default(),
             });
         }
 
@@ -382,6 +603,7 @@ impl TeamAgentProvisioner {
         row: &TeamRow,
         team: &mut Team,
         req: AddAgentRequest,
+        model: SlotModel,
     ) -> Result<TeamAgent, TeamError> {
         let role = TeammateRole::parse(req.role.trim())
             .ok_or_else(|| TeamError::InvalidRequest(format!("invalid team agent role: {}", req.role)))?;
@@ -399,7 +621,7 @@ impl TeamAgentProvisioner {
         let mcp_selection = self
             .resolve_assistant_mcp_selection(user_id, assistant_id.as_deref())
             .await?;
-        let agent = self
+        let mut agent = self
             .provision_new_agent(
                 NewAgentProvisioning {
                     user_id: user_id.to_owned(),
@@ -407,8 +629,9 @@ impl TeamAgentProvisioner {
                     slot_id: generate_id(),
                     name: req.name,
                     role,
+                    model: model.selection(&req.model),
+                    conversation_model: model.conversation_seed(&req.model, &backend),
                     backend,
-                    model: req.model,
                     assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
@@ -416,6 +639,7 @@ impl TeamAgentProvisioner {
                 Some(&mcp_selection),
             )
             .await?;
+        agent.driver_override = req.backend;
         team.agents.push(agent.clone());
         self.persist_agents(&team.id, &team.agents).await?;
         Ok(agent)
@@ -433,7 +657,12 @@ impl TeamAgentProvisioner {
                 .assistant_catalog
                 .resolve_team_selectable_assistant(user_id, assistant_id)
                 .await?
-                .map(|assistant| assistant.backend)
+                .map(|assistant| {
+                    requested_backend
+                        .filter(|backend| matches!(*backend, "codex" | "claude" | "antigravity" | "aionrs"))
+                        .map(str::to_owned)
+                        .unwrap_or(assistant.backend)
+                })
                 .ok_or_else(|| {
                     TeamError::InvalidRequest(format!("Assistant is not available for team mode: {assistant_id}"))
                 });
@@ -468,7 +697,8 @@ impl TeamAgentProvisioner {
                     name: req.name,
                     role: TeammateRole::Teammate,
                     backend: req.backend,
-                    model: req.model,
+                    model: &req.model,
+                    conversation_model: &req.model,
                     assistant_id: req.assistant_id,
                     workspace: Some(workspace),
                     session_mode: row.session_mode.clone(),
@@ -481,6 +711,7 @@ impl TeamAgentProvisioner {
         Ok(agent)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn attach_agent_process(
         &self,
         user_id: &str,
@@ -488,6 +719,8 @@ impl TeamAgentProvisioner {
         mcp_stdio_cfg: TeamMcpStdioConfig,
         task_manager: &Arc<dyn IWorkerTaskManager>,
         kill_existing: bool,
+        context_reset: Option<TeamResetWarmup<'_>>,
+        bind_seat: impl FnOnce(TeamToolTransport) -> Result<(), TeamError> + Send,
     ) -> Result<Option<String>, TeamError> {
         let team_id = mcp_stdio_cfg.team_id.clone();
         let (transport, capabilities) = self.resolve_team_tool_transport(user_id, agent).await?;
@@ -526,15 +759,31 @@ impl TeamAgentProvisioner {
         }
         if kill_existing {
             task_manager
-                .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamMcpRebuild))
-                .await;
+                .kill_and_wait_checked(&agent.conversation_id, Some(AgentKillReason::TeamMcpRebuild))
+                .await
+                .map_err(|e| {
+                    TeamError::InvalidRequest(format!(
+                        "failed to terminate existing runtime before rebuild for {}: {e}",
+                        agent.slot_id
+                    ))
+                })?;
         }
-        self.conversation_port
-            .warmup_agent_process(user_id, &agent.conversation_id, task_manager)
-            .await
-            .map_err(|e| {
-                TeamError::InvalidRequest(format!("failed to warm up rebuilt agent {}: {e}", agent.slot_id))
-            })?;
+        bind_seat(transport)?;
+        let warmup = match context_reset {
+            Some(reset) => {
+                self.conversation_port
+                    .warmup_context_reset(user_id, &agent.conversation_id, task_manager, reset)
+                    .await
+            }
+            None => {
+                self.conversation_port
+                    .warmup_agent_process(user_id, &agent.conversation_id, task_manager)
+                    .await
+            }
+        };
+        warmup.map_err(|e| {
+            TeamError::InvalidRequest(format!("failed to warm up rebuilt agent {}: {e}", agent.slot_id))
+        })?;
         info!(
             team_id = %team_id,
             slot_id = %agent.slot_id,
@@ -606,7 +855,11 @@ impl TeamAgentProvisioner {
         user_id: &str,
         agent: &TeamAgent,
     ) -> Result<(TeamToolTransport, aionui_common::ResolvedBackendCapabilities), TeamError> {
-        let capabilities = self.capability_port.resolve(user_id, &agent.backend, None).await?;
+        let agent_id = self.conversation_port.team_tool_agent_id(&agent.conversation_id).await;
+        let capabilities = self
+            .capability_port
+            .resolve(user_id, &agent.backend, agent_id.as_deref())
+            .await?;
         if capabilities.mcp.stdio {
             return Ok((TeamToolTransport::Mcp, capabilities));
         }
@@ -680,25 +933,20 @@ impl TeamAgentProvisioner {
             })
     }
 
-    pub(crate) async fn update_session_mode_seed(&self, agent: &TeamAgent, mode: &str) -> Result<(), TeamError> {
+    pub(crate) async fn update_session_mode_seed(
+        &self,
+        agent: &TeamAgent,
+        mode: &str,
+        expected: Option<&AcpAnchorTicket>,
+    ) -> Result<(), TeamError> {
         self.conversation_port
-            .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "session_mode": mode }))
+            .save_acp_runtime_mode(&agent.conversation_id, mode, expected)
             .await
-            .map_err(|e| {
-                TeamError::InvalidRequest(format!("failed to persist session_mode for {}: {e}", agent.slot_id))
-            })?;
-        self.conversation_port
-            .save_acp_runtime_mode(&agent.conversation_id, mode)
-            .await
-            .map_err(|e| {
-                TeamError::InvalidRequest(format!("failed to persist ACP runtime mode for {}: {e}", agent.slot_id))
-            })?;
-        Ok(())
     }
 
     async fn provision_new_agent(
         &self,
-        input: NewAgentProvisioning,
+        input: NewAgentProvisioning<'_>,
         mcp_selection: Option<&TeamMcpSelection>,
     ) -> Result<TeamAgent, TeamError> {
         let conversation = self
@@ -709,7 +957,7 @@ impl TeamAgentProvisioner {
                 input.role,
                 &input.name,
                 &input.backend,
-                &input.model,
+                input.conversation_model,
                 input.assistant_id.as_deref(),
                 input.workspace.as_deref(),
                 input.session_mode.as_deref(),
@@ -720,13 +968,16 @@ impl TeamAgentProvisioner {
             slot_id: input.slot_id,
             name: input.name,
             role: input.role,
+            deputy: false,
             conversation_id: conversation.conversation_id,
             backend: input.backend,
-            model: input.model,
+            model: input.model.to_owned(),
             assistant_id: input.assistant_id,
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         })
     }
 
@@ -1078,7 +1329,12 @@ mod tests {
             Ok(())
         }
 
-        async fn save_acp_runtime_mode(&self, _conversation_id: &str, _mode: &str) -> Result<(), TeamError> {
+        async fn save_acp_runtime_mode(
+            &self,
+            _conversation_id: &str,
+            _mode: &str,
+            _expected: Option<&AcpAnchorTicket>,
+        ) -> Result<(), TeamError> {
             Ok(())
         }
 
@@ -1431,6 +1687,7 @@ mod tests {
             slot_id: "slot-1".into(),
             name: "Agent".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "conv-1".into(),
             backend: "acp".into(),
             model: "sonnet".into(),
@@ -1438,6 +1695,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         }
     }
 
@@ -1545,7 +1804,9 @@ mod tests {
 
         let attach = tokio::spawn(async move {
             provisioner
-                .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true)
+                .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true, None, |_| {
+                    Ok(())
+                })
                 .await
         });
         while !*kill_started_rx.borrow() {
@@ -1587,7 +1848,9 @@ mod tests {
         let provisioner =
             test_provisioner_with_snapshot(Arc::clone(&events), Arc::clone(&patches), Some(snapshot.clone()));
         provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false)
+            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false, None, |_| {
+                Ok(())
+            })
             .await
             .unwrap();
 
@@ -1623,7 +1886,9 @@ mod tests {
         let provisioner =
             test_provisioner_with_snapshot(Arc::clone(&events), Arc::clone(&patches), Some(test_mcp_snapshot()));
         provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false)
+            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, false, None, |_| {
+                Ok(())
+            })
             .await
             .unwrap();
 
@@ -1673,14 +1938,17 @@ mod tests {
             Some("MCP repository unavailable"),
             Arc::new(Mutex::new(serde_json::json!({}))),
         );
-        let inputs = vec![TeamAgentInput {
-            name: "Lead".into(),
-            role: "lead".into(),
-            backend: Some("aionrs".into()),
-            model: "test-model".into(),
-            assistant_id: Some("assistant-1".into()),
-            conversation_id: None,
-        }];
+        let inputs = vec![(
+            TeamAgentInput {
+                name: "Lead".into(),
+                role: "lead".into(),
+                backend: Some("aionrs".into()),
+                model: "test-model".into(),
+                assistant_id: Some("assistant-1".into()),
+                conversation_id: None,
+            },
+            SlotModel::Selected("test-model".into()),
+        )];
 
         let error = match provisioner
             .provision_initial_agents("user-1", "team-1", &inputs, Some("/workspace"))
@@ -1730,7 +1998,9 @@ mod tests {
         agent.backend = "aionrs".into();
 
         let error = provisioner
-            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true)
+            .attach_agent_process("user-1", &agent, test_mcp_config(), &task_manager, true, None, |_| {
+                Ok(())
+            })
             .await
             .expect_err("repository failure must abort attach");
 

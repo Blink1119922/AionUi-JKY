@@ -1,6 +1,18 @@
+mod assistant_rules;
+mod auto_context_reset;
+mod context_governance;
+mod context_reset;
+pub mod cross_team;
+mod deputy;
 mod describe_support;
+mod driver_switch;
+mod handoff_directive;
+mod leader_idle;
+pub use leader_idle::LeaderCronTurn;
 mod response_builder;
 pub(crate) mod spawn_support;
+mod team_drivers;
+pub(crate) use team_drivers::SlotModel;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,20 +21,20 @@ use std::sync::{Arc, RwLock, Weak};
 use aionui_ai_agent::{ActiveLeaseRegistry, AgentError, AgentInstance, IWorkerTaskManager, IdleCleanupCoordinator};
 use aionui_api_types::ChatFileRef;
 use aionui_api_types::{
-    AddAgentRequest, AssistantMcpBindingChanged, CreateTeamRequest, GetConfigOptionsResponse,
-    InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, TeamActivityCursor,
-    TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
-    TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
-    TeamMailboxMessageResponse, TeamResponse, TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding,
-    TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall,
-    TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
+    AddAgentRequest, AssistantMcpBindingChanged, ConfigOptionConfirmation, ContextResetDiagnostic, CreateTeamRequest,
+    GetConfigOptionsResponse, InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse,
+    TeamActivityCursor, TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus,
+    TeamContextResetAvailability, TeamInterruptAgentResponse, TeamMailboxMessageResponse, TeamResponse,
+    TeamRunAckResponse, TeamRunStateResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
+    TeamSessionStatusPayload, TeamTaskResponse, TeamToolCall, TeamToolContextResponse, TeamToolErrorCode,
+    TeamToolErrorPayload, TeamToolTransport, WebSocketMessage,
 };
 use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
 use aionui_db::models::TeamRow;
 use aionui_db::{
-    ActivityCursor, IAgentMetadataRepository, IAssistantDefinitionRepository, IAssistantOverlayRepository,
-    IProviderRepository, ITeamRepository, IUserOrderStore, OrderItemRef, OrderItemType, PageDirection,
-    UpdateTeamParams,
+    AcpAnchorTicket, ActivityCursor, IAgentMetadataRepository, IAssistantDefinitionRepository,
+    IAssistantOverlayRepository, IProviderRepository, ITeamRepository, IUserOrderStore, OrderItemRef, OrderItemType,
+    PageDirection, UpdateTeamParams,
 };
 use aionui_project::{ProjectService, canonical};
 use aionui_realtime::EventBroadcaster;
@@ -48,17 +60,12 @@ use crate::ports::{
 };
 use crate::prompt_dump::TeamPromptDumpConfig;
 use crate::provisioning::{TeamAgentProvisioner, TeamConversationProvisioningPort};
-use crate::runtime_tools::{
-    ResolvedTeamToolContext, agent_for_conversation, error_payload, execute_with_scheduler, role_to_tool_role,
-};
-use crate::session::{
-    AgentMessageQueueResult, TeamSession, attach_member_runtime, attach_member_runtime_after_kill,
-    spawn_attach_agent_process_bg,
-};
+use crate::runtime_tools::{ResolvedTeamToolContext, agent_for_conversation, error_payload, execute_with_scheduler};
+use crate::session::{AgentMessageQueueResult, TeamSession, attach_member_runtime, spawn_attach_agent_process_bg};
 use crate::team_run::TeamRunManager;
 use crate::types::{Team, TeamAgent, TeamTask, TeammateRole};
 use crate::work_coordinator::{
-    McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
+    ContextResetGate, McpRefreshDisposition, ObserveMessagesResult, RuntimeConstraint, RuntimeRestartRejection,
 };
 use crate::work_source::WorkSource;
 use crate::workspace::validate_create_workspace_path;
@@ -90,7 +97,7 @@ pub(crate) fn inherit_team_workspace(extra: &mut serde_json::Value, workspace: &
 
 /// Why a member's model selection is being persisted. Decides whether a runtime
 /// that is mid-start may block the write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum ModelPersistTrigger {
     /// A direct preference update from the model endpoint. Nothing has been
     /// applied yet, so a runtime that is mid-start is a legitimate reason to
@@ -99,16 +106,26 @@ enum ModelPersistTrigger {
     /// The member's runtime has already accepted the switch through the generic
     /// config-option path. Persistence must go through regardless of runtime
     /// state: refusing would leave the roster disagreeing with a live runtime.
-    RuntimeConfirmed,
+    RuntimeConfirmed {
+        conversation_id: String,
+        ticket: Option<AcpAnchorTicket>,
+    },
 }
 
 impl ModelPersistTrigger {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::ExplicitRequest => "explicit_request",
-            Self::RuntimeConfirmed => "runtime_confirmed",
+            Self::RuntimeConfirmed { .. } => "runtime_confirmed",
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeRestart {
+    UserRequest,
+    ImmediateMcpRefresh,
+    DeferredMcpRefresh,
 }
 
 struct SessionEntry {
@@ -146,7 +163,25 @@ struct MemberRuntimeReconcileWork {
     owner: Option<AttachLease>,
 }
 
+struct PendingMemberRemoval<'a> {
+    removals: &'a DashMap<(String, String), usize>,
+    key: (String, String),
+}
+
+impl Drop for PendingMemberRemoval<'_> {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) = self.removals.entry(self.key.clone()) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 pub struct TeamSessionService {
+    inbox: std::sync::OnceLock<cross_team::Store>,
+    pub(crate) team_seats: Arc<aionui_ai_agent::team_seat::TeamSeatRegistry>,
     repo: Arc<dyn ITeamRepository>,
     agent_metadata_repo: Arc<dyn IAgentMetadataRepository>,
     assistant_catalog: Arc<dyn TeamAssistantCatalogPort>,
@@ -170,9 +205,13 @@ pub struct TeamSessionService {
     /// callers cannot read-modify-write the `agents` JSON or rebuild a runtime
     /// session from a stale roster snapshot.
     add_agent_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pending_member_removals: DashMap<(String, String), usize>,
     /// Per-team mutex serializing `ensure_session` so concurrent callers cannot
     /// race and start two sessions for the same team.
     ensure_session_locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    leader_idle: std::sync::OnceLock<aionui_db::SqliteLeaderIdleStore>,
+    context_resets: context_reset::TeamContextResets,
+    agy_compaction_scanner: Arc<crate::agy_compaction::AgyCompactionScanner>,
     /// Project-bind side branch (optional). `None` → team binding is a no-op,
     /// so team create/read behaves exactly as before.
     project_service: Arc<RwLock<Option<Arc<ProjectService>>>>,
@@ -222,6 +261,7 @@ impl TeamSessionService {
             Arc::new(UnknownTeamToolCapabilityPort),
             backend_binary_path,
             TeamPromptDumpConfig::disabled(),
+            Arc::default(),
         )
     }
 
@@ -261,6 +301,7 @@ impl TeamSessionService {
             capability_port,
             backend_binary_path,
             TeamPromptDumpConfig::disabled(),
+            Arc::default(),
         )
     }
 
@@ -282,8 +323,11 @@ impl TeamSessionService {
         capability_port: Arc<dyn TeamToolCapabilityPort>,
         backend_binary_path: Arc<PathBuf>,
         prompt_dump: TeamPromptDumpConfig,
+        team_seats: Arc<aionui_ai_agent::team_seat::TeamSeatRegistry>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
+            inbox: Default::default(),
+            team_seats,
             repo,
             agent_metadata_repo,
             assistant_catalog,
@@ -302,7 +346,11 @@ impl TeamSessionService {
             prompt_dump,
             sessions: Arc::new(DashMap::new()),
             add_agent_locks: Arc::new(DashMap::new()),
+            pending_member_removals: DashMap::new(),
             ensure_session_locks: Arc::new(DashMap::new()),
+            leader_idle: Default::default(),
+            context_resets: context_reset::TeamContextResets::default(),
+            agy_compaction_scanner: Arc::new(crate::agy_compaction::AgyCompactionScanner::new()),
             project_service: Arc::new(RwLock::new(None)),
             user_order: Arc::new(RwLock::new(None)),
             self_ref: weak.clone(),
@@ -404,7 +452,12 @@ impl TeamSessionService {
                     McpRefreshDisposition::Unchanged | McpRefreshDisposition::Deferred => {}
                     McpRefreshDisposition::RestartNow => {
                         if let Err(error) = self
-                            .restart_agent_runtime_for_mcp_refresh(user_id, session.team_id(), &agent.slot_id)
+                            .restart_agent_runtime_inner(
+                                user_id,
+                                session.team_id(),
+                                &agent.slot_id,
+                                RuntimeRestart::ImmediateMcpRefresh,
+                            )
                             .await
                         {
                             session
@@ -509,6 +562,15 @@ impl TeamSessionService {
     async fn load_owned_team(&self, user_id: &str, team_id: &str) -> Result<Team, TeamError> {
         let row = self.load_owned_team_row(user_id, team_id).await?;
         Ok(Team::from_row(&row)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn load_owned_team_for_review_test(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<Team, TeamError> {
+        self.load_owned_team(user_id, team_id).await
     }
 
     async fn load_owned_team_row(&self, user_id: &str, team_id: &str) -> Result<TeamRow, TeamError> {
@@ -695,6 +757,16 @@ impl TeamSessionService {
         team_id: &str,
         active_leases: &ActiveLeaseRegistry,
     ) -> Result<(), TeamError> {
+        // `B11`: serialize against `add_agent`/`remove_agent`/`cleanup_idle_team_runtime_tasks`
+        // via the per-team membership lock so a newly added member cannot be missed or
+        // interleaved between roster load and `active_leases.renew_many`.
+        let membership_lock = self
+            .add_agent_locks
+            .entry(team_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _membership_guard = membership_lock.lock().await;
+
         let team = match self.repo.get_team(user_id, team_id).await {
             Ok(Some(row)) => Team::from_row(&row).map_err(TeamError::from),
             Ok(None) => Err(TeamError::TeamNotFound(team_id.to_owned())),
@@ -724,12 +796,20 @@ impl TeamSessionService {
             }
         };
 
-        let conversation_ids = team
+        let mut conversation_ids: Vec<String> = team
             .agents
             .iter()
-            .map(|agent| agent.conversation_id.as_str())
-            .filter(|conversation_id| !conversation_id.trim().is_empty());
-        let (covered_count, expires_at) = active_leases.renew_many(conversation_ids);
+            .map(|agent| agent.conversation_id.clone())
+            .filter(|conversation_id| !conversation_id.trim().is_empty())
+            .collect();
+        if let Some(live_session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) {
+            for agent in live_session.scheduler().list_agents().await {
+                if !agent.conversation_id.trim().is_empty() && !conversation_ids.contains(&agent.conversation_id) {
+                    conversation_ids.push(agent.conversation_id);
+                }
+            }
+        }
+        let (covered_count, expires_at) = active_leases.renew_many(conversation_ids.iter().map(String::as_str));
 
         debug!(
             kind = "team",
@@ -779,12 +859,24 @@ impl TeamSessionService {
             _ => None,
         };
 
+        let mut inputs = Vec::with_capacity(req.agents.len());
+        for input in req.agents {
+            let model = self
+                .resolve_slot_model(
+                    user_id,
+                    input.assistant_id.as_deref(),
+                    input.backend.as_deref(),
+                    &input.model,
+                )
+                .await?;
+            inputs.push((input, model));
+        }
         let team_id = generate_id();
         let now = now_ms();
 
         let provisioned = self
             .provisioner()
-            .provision_initial_agents(user_id, &team_id, &req.agents, shared_workspace.as_deref())
+            .provision_initial_agents(user_id, &team_id, &inputs, shared_workspace.as_deref())
             .await?;
         let agents = provisioned.agents;
         let lead_agent_id = provisioned.lead_agent_id;
@@ -880,7 +972,7 @@ impl TeamSessionService {
         let team = self.load_owned_team(user_id, team_id).await?;
 
         self.stop_team_runtime_and_agents(team_id, &team, AgentKillReason::TeamDeleted)
-            .await;
+            .await?;
 
         for agent in &team.agents {
             let _ = self
@@ -892,6 +984,7 @@ impl TeamSessionService {
         self.repo.delete_mailbox_by_team(user_id, team_id).await?;
         self.repo.delete_tasks_by_team(user_id, team_id).await?;
         self.repo.delete_team(user_id, team_id).await?;
+        self.remove_idle_policy(user_id, team_id).await;
 
         // Cascade the team's sidebar ordering row (design §4.3, path 2). Members'
         // conversation rows are dropped by the conversation delete hook via the
@@ -911,8 +1004,13 @@ impl TeamSessionService {
     /// deleting any data. Shared by `remove_team` (which then drops the rows)
     /// and `stop_team_processes` (archive, which keeps them). Best-effort: a
     /// stuck kill is bounded by a 3s timeout, mirroring the delete path.
-    async fn stop_team_runtime_and_agents(&self, team_id: &str, team: &Team, reason: AgentKillReason) {
-        self.stop_session_unchecked(team_id);
+    async fn stop_team_runtime_and_agents(
+        &self,
+        team_id: &str,
+        team: &Team,
+        reason: AgentKillReason,
+    ) -> Result<(), TeamError> {
+        self.stop_session_unchecked(team_id).await?;
 
         let kill_futures: Vec<_> = team
             .agents
@@ -925,6 +1023,7 @@ impl TeamSessionService {
             futures_util::future::join_all(kill_futures),
         )
         .await;
+        Ok(())
     }
 
     /// Archive-time teardown: stop the team runtime and kill every member agent
@@ -935,11 +1034,12 @@ impl TeamSessionService {
     pub async fn stop_team_processes(&self, user_id: &str, team_id: &str) -> Result<(), TeamError> {
         let team = self.load_owned_team(user_id, team_id).await?;
         self.stop_team_runtime_and_agents(team_id, &team, AgentKillReason::Archived)
-            .await;
-        Ok(())
+            .await
     }
 
     pub async fn rename_team(&self, user_id: &str, team_id: &str, name: &str) -> Result<(), TeamError> {
+        let membership = self.add_agent_locks.entry(team_id.to_owned()).or_default().clone();
+        let _membership = membership.lock().await;
         self.load_owned_team(user_id, team_id).await?;
 
         self.repo
@@ -971,7 +1071,13 @@ impl TeamSessionService {
 
         let row = self.load_owned_team_row(user_id, team_id).await?;
         let mut team = Team::from_row(&row)?;
-        let agent = self.provisioner().add_agent(user_id, &row, &mut team, req).await?;
+        let model = self
+            .resolve_slot_model(user_id, req.assistant_id.as_deref(), req.backend.as_deref(), &req.model)
+            .await?;
+        let agent = self
+            .provisioner()
+            .add_agent(user_id, &row, &mut team, req, model)
+            .await?;
 
         if let Some(session) = self.sessions.get(team_id).map(|e| Arc::clone(&e.session)) {
             let reservation = session.reserve_dynamic_member_attach(&agent);
@@ -1018,12 +1124,22 @@ impl TeamSessionService {
     }
 
     pub async fn remove_agent(&self, user_id: &str, team_id: &str, slot_id: &str) -> Result<(), TeamError> {
+        self.remove_agent_with_caller(user_id, team_id, slot_id, None).await
+    }
+
+    pub(crate) async fn remove_agent_with_caller(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+    ) -> Result<(), TeamError> {
         let lock = self
             .add_agent_locks
             .entry(team_id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone();
-        let (removed, session, removal_lease) = {
+        let (removed, session, removal_lease, _removing) = {
             let _guard = lock.lock().await;
             let team = self.load_owned_team(user_id, team_id).await?;
             let removed = team
@@ -1036,9 +1152,12 @@ impl TeamSessionService {
                 return Err(TeamError::InvalidRequest("cannot remove the team lead".into()));
             }
             let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
-            let removal = session
-                .as_ref()
-                .map(|session| session.member_runtimes().begin_remove(slot_id));
+            self.verify_tool_caller(caller, "team_send_message").await?;
+            let removal = session.as_ref().map(|session| {
+                let removal = session.member_runtimes().begin_remove(slot_id);
+                session.seats().revoke(slot_id);
+                removal
+            });
             let removal_lease = match removal {
                 Some(BeginRemove::Start(lease)) => Some(lease),
                 Some(BeginRemove::Join(waiter)) => {
@@ -1058,25 +1177,60 @@ impl TeamSessionService {
                 }
                 Some(BeginRemove::Absent | BeginRemove::SessionStopped) | None => None,
             };
-            (removed, session, removal_lease)
+            // Unattached or offline members have no runtime removal lease.
+            // Keep the roster reservation while teardown runs outside this lock.
+            let key = (team_id.to_owned(), slot_id.to_owned());
+            self.pending_member_removals
+                .entry(key.clone())
+                .and_modify(|count| *count += 1)
+                .or_insert(1);
+            let removing = PendingMemberRemoval {
+                removals: &self.pending_member_removals,
+                key,
+            };
+            (removed, session, removal_lease, removing)
         };
 
         // Cancellation and process cleanup intentionally happen without the
         // membership lock. Concurrent ensure calls observe Removing and join
         // the same registry operation instead of starting a replacement.
         if let Some(session) = &session {
+            // A revoked caller can still be releasing a commit that needs the
+            // membership lock. Fence it after publishing the removal reservation.
+            session.seats().fence_slot(slot_id).await;
             session.event_loops().remove(slot_id);
         }
-        self.task_manager
-            .kill_and_wait(&removed.conversation_id, Some(AgentKillReason::TeamDeleted))
-            .await;
+        if let Err(kill_err) = self
+            .task_manager
+            .kill_and_wait_checked(&removed.conversation_id, Some(AgentKillReason::TeamDeleted))
+            .await
+        {
+            if let (Some(session), Some(lease)) = (&session, removal_lease.as_ref()) {
+                session
+                    .member_runtimes()
+                    .restore_attach_required_after_remove_persist_error(
+                        lease,
+                        MemberRuntimeFailure {
+                            classification: "member_teardown_unconfirmed",
+                            public_reason: format!(
+                                "Agent process exit could not be confirmed before member removal: {kill_err}"
+                            ),
+                        },
+                    );
+                self.refresh_member_runtime_status(session).await;
+            }
+            return Err(TeamError::InvalidRequest(format!(
+                "Cannot remove team member while process teardown is unconfirmed: {kill_err}"
+            )));
+        }
 
         let persist_result = {
             let _guard = lock.lock().await;
             let mut current = self.load_owned_team(user_id, team_id).await?;
             current.agents.retain(|agent| agent.slot_id != slot_id);
             let agents_json = serde_json::to_string(&current.agents)?;
-            self.repo
+            let result = self
+                .repo
                 .update_team(
                     user_id,
                     team_id,
@@ -1085,7 +1239,15 @@ impl TeamSessionService {
                         ..Default::default()
                     },
                 )
-                .await
+                .await;
+            if result.is_ok()
+                && removed.deputy
+                && let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))
+            {
+                let deputy_id = crate::types::deputy_slot(&current.agents).map(|agent| agent.slot_id.as_str());
+                session.scheduler().apply_deputy_assignment(deputy_id, |_| {}).await;
+            }
+            result
         };
 
         if let Err(error) = persist_result {
@@ -1119,9 +1281,33 @@ impl TeamSessionService {
                 }
             };
             current.event_loops().remove(slot_id);
-            self.task_manager
-                .kill_and_wait(&removed.conversation_id, Some(AgentKillReason::TeamDeleted))
-                .await;
+            let (removed_work, _remove_settle_guard) = current.work_coordinator().remove_slot_for_settlement(slot_id);
+            if !removed_work.terminal_message_ids.is_empty()
+                && let Err(mark_err) = current
+                    .mailbox()
+                    .mark_read_batch(team_id, &removed_work.terminal_message_ids)
+                    .await
+            {
+                warn!(
+                    team_id,
+                    slot_id,
+                    error = %mark_err,
+                    "removed team member terminal mailbox mark-read failed"
+                );
+            }
+            if let Err(kill_err) = self
+                .task_manager
+                .kill_and_wait_checked(&removed.conversation_id, Some(AgentKillReason::TeamDeleted))
+                .await
+            {
+                warn!(
+                    team_id,
+                    slot_id,
+                    conversation_id = %removed.conversation_id,
+                    error = %kill_err,
+                    "post-persist member teardown could not confirm process exit; slot retained in TeardownUnconfirmed"
+                );
+            }
             match current.scheduler().remove_agent(slot_id).await {
                 Ok(_) | Err(TeamError::AgentNotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -1129,7 +1315,7 @@ impl TeamSessionService {
             if let Some(lease) = current_removal_lease.as_ref() {
                 current.member_runtimes().finish_remove(lease);
             }
-            Some(current)
+            Some((current, _remove_settle_guard))
         } else {
             None
         };
@@ -1148,18 +1334,35 @@ impl TeamSessionService {
             );
         }
 
-        if let Some(session) = active_session.filter(|session| self.capture_published_session(session).is_some()) {
-            session.notify_leader_membership_removed(&removed).await?;
-            self.refresh_member_runtime_status(&session).await;
-            info!(
-                team_id = %team_id,
-                slot_id = %removed.slot_id,
-                assistant_id = %removed.assistant_id.as_deref().unwrap_or(""),
-                role = %removed.role,
-                notification_written = true,
-                wake_requested = true,
-                "manual teammate removed"
-            );
+        if let Some((session, remove_settle_guard)) = active_session {
+            if self.capture_published_session(&session).is_some() {
+                let notify_res = session.notify_leader_membership_removed(&removed).await;
+                self.refresh_member_runtime_status(&session).await;
+                drop(remove_settle_guard);
+                notify_res?;
+                info!(
+                    team_id = %team_id,
+                    slot_id = %removed.slot_id,
+                    assistant_id = %removed.assistant_id.as_deref().unwrap_or(""),
+                    role = %removed.role,
+                    notification_written = true,
+                    wake_requested = true,
+                    "manual teammate removed"
+                );
+            } else {
+                drop(remove_settle_guard);
+                TeamEventEmitter::new(team_id.to_owned(), user_id.to_owned(), self.broadcaster.clone())
+                    .broadcast_agent_removed(slot_id);
+                info!(
+                    team_id = %team_id,
+                    slot_id = %removed.slot_id,
+                    assistant_id = %removed.assistant_id.as_deref().unwrap_or(""),
+                    role = %removed.role,
+                    notification_written = false,
+                    wake_requested = false,
+                    "manual teammate removed while session inactive"
+                );
+            }
         } else {
             TeamEventEmitter::new(team_id.to_owned(), user_id.to_owned(), self.broadcaster.clone())
                 .broadcast_agent_removed(slot_id);
@@ -1178,6 +1381,18 @@ impl TeamSessionService {
     }
 
     pub async fn rename_agent(&self, user_id: &str, team_id: &str, slot_id: &str, name: &str) -> Result<(), TeamError> {
+        self.rename_agent_with_caller(user_id, team_id, slot_id, name, None)
+            .await
+    }
+
+    pub(crate) async fn rename_agent_with_caller(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        name: &str,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+    ) -> Result<(), TeamError> {
         let lock = self
             .add_agent_locks
             .entry(team_id.to_owned())
@@ -1186,6 +1401,15 @@ impl TeamSessionService {
         let _guard = lock.lock().await;
 
         let mut team = self.load_owned_team(user_id, team_id).await?;
+
+        if caller.is_some() {
+            let target = team
+                .agents
+                .iter()
+                .find(|agent| agent.slot_id == slot_id)
+                .ok_or_else(|| TeamError::AgentNotFound(slot_id.into()))?;
+            crate::mcp::tools::authorize_tool_target(caller, aionui_api_types::TeamToolName::TeamRenameAgent, target)?;
+        }
 
         let normalized = crate::scheduler::normalize_name(name);
         if normalized.is_empty() {
@@ -1210,6 +1434,7 @@ impl TeamSessionService {
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.into()))?;
         agent.name = name.to_owned();
 
+        self.verify_tool_caller(caller, "team_rename_agent").await?;
         let agents_json = serde_json::to_string(&team.agents)?;
         self.repo
             .update_team(
@@ -1261,6 +1486,7 @@ impl TeamSessionService {
         model: &str,
         trigger: ModelPersistTrigger,
     ) -> Result<(), TeamError> {
+        let model = aionui_common::ModelSelectionKind::explicit(Some(model)).unwrap_or_else(|| model.trim());
         let lock = self
             .add_agent_locks
             .entry(team_id.to_owned())
@@ -1277,7 +1503,8 @@ impl TeamSessionService {
         // Only an explicit preference update is refused mid-start. When the
         // runtime has ALREADY accepted the switch, refusing here would drop the
         // persistence and silently revert the member on its next rebuild.
-        if trigger == ModelPersistTrigger::ExplicitRequest && self.member_runtime_is_starting(team_id, &target.slot_id)
+        if matches!(trigger, ModelPersistTrigger::ExplicitRequest)
+            && self.member_runtime_is_starting(team_id, &target.slot_id)
         {
             return Err(Self::member_runtime_starting_error(team_id, &target));
         }
@@ -1288,9 +1515,32 @@ impl TeamSessionService {
             .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
         let conversation_id = agent.conversation_id.clone();
 
-        self.conversation_port
-            .persist_confirmed_model(&conversation_id, model)
-            .await?;
+        let expected_ticket = match &trigger {
+            ModelPersistTrigger::ExplicitRequest => None,
+            ModelPersistTrigger::RuntimeConfirmed {
+                conversation_id: source,
+                ticket,
+            } => {
+                if source != &conversation_id {
+                    return Err(TeamError::ContextResetRejected(
+                        ContextResetDiagnostic::AnchorCasConflict,
+                    ));
+                }
+                ticket.as_ref()
+            }
+        };
+        let already_persisted = matches!(trigger, ModelPersistTrigger::ExplicitRequest)
+            && self
+                .conversation_port
+                .apply_attached_antigravity_model(&conversation_id, model)
+                .await?;
+        let _anchor_commit = if already_persisted {
+            aionui_db::lock_acp_session_anchor(&conversation_id).await
+        } else {
+            self.conversation_port
+                .persist_confirmed_model(&conversation_id, model, expected_ticket)
+                .await?
+        };
         agent.model = model.to_owned();
         self.repo
             .update_team(
@@ -1323,6 +1573,14 @@ impl TeamSessionService {
         team_id: &str,
         team: &mut Team,
     ) -> Result<(), TeamError> {
+        fn normalize_team_agent_model(model: Option<&str>, is_antigravity: bool) -> Option<&str> {
+            if is_antigravity {
+                aionui_common::ModelSelectionKind::explicit(model)
+            } else {
+                model.map(str::trim).filter(|value| !value.is_empty())
+            }
+        }
+
         let mut roster_changed = false;
         let mut repaired = Vec::new();
 
@@ -1331,25 +1589,42 @@ impl TeamSessionService {
                 .conversation_port
                 .conversation_model_facts(&agent.conversation_id)
                 .await?;
-            let Some(model) = facts
-                .confirmed_model_id
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
+            let is_antigravity = agent.backend.eq_ignore_ascii_case("antigravity")
+                || agent
+                    .conversation_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("antigravity"));
+            let explicit_selection = normalize_team_agent_model(facts.confirmed_model_id.as_deref(), is_antigravity);
+            let Some(model) = explicit_selection
+                .or_else(|| normalize_team_agent_model(Some(&agent.model), is_antigravity))
+                .map(str::to_owned)
             else {
                 continue;
             };
             let seed_changed = facts.runtime_seed_model_id.as_deref() != Some(model.as_str());
-            if seed_changed {
+            let agent_changed = explicit_selection.is_some() && agent.model != model;
+            let mut repaired_seed = seed_changed;
+            if explicit_selection.is_some() && (seed_changed || agent_changed) {
+                drop(
+                    self.conversation_port
+                        .persist_confirmed_model(&agent.conversation_id, &model, None)
+                        .await?,
+                );
+            } else if is_antigravity && explicit_selection.is_none() {
+                repaired_seed = self
+                    .conversation_port
+                    .reconcile_antigravity_model_seed(&agent.conversation_id, &model, seed_changed)
+                    .await?;
+            } else if seed_changed {
                 self.conversation_port
                     .patch_runtime_config(&agent.conversation_id, serde_json::json!({ "current_model_id": model }))
                     .await?;
             }
-            let agent_changed = agent.model != model;
             if agent_changed {
                 agent.model.clone_from(&model);
                 roster_changed = true;
             }
-            if seed_changed || agent_changed {
+            if repaired_seed || agent_changed {
                 repaired.push((agent.slot_id.clone(), model));
             }
         }
@@ -1396,11 +1671,41 @@ impl TeamSessionService {
     ///    any failure, stop the session and leave the map untouched so a
     ///    retry can start cleanly.
     pub async fn ensure_session(&self, user_id: &str, team_id: &str) -> Result<(), TeamError> {
+        self.ensure_session_with_context_recovery(user_id, team_id, Ok(()))
+            .await
+    }
+
+    pub(crate) async fn ensure_session_with_context_recovery(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        recovery: Result<(), aionui_auth::ContextOwnerRequired>,
+    ) -> Result<(), TeamError> {
         self.load_owned_team_row(user_id, team_id).await?;
-        self.ensure_session_inner(team_id, Some(user_id)).await
+        // Warming the runtime changes its last activity timestamp.
+        self.check_idle_leader(user_id, team_id, None, now_ms()).await;
+        self.ensure_session_inner(team_id, Some(user_id)).await?;
+        let session = self.published_session(team_id)?;
+        if let Some(leader) = session.scheduler().find_lead_slot_id().await
+            && session.work_coordinator().context_reset_gate(&leader).is_some()
+        {
+            let agent = session.scheduler().get_agent(&leader).await?;
+            self.resume_failed_context_reset(&session, &agent, recovery).await?;
+        }
+        Ok(())
     }
 
     async fn ensure_session_inner(&self, team_id: &str, requested_user_id: Option<&str>) -> Result<(), TeamError> {
+        self.ensure_session_inner_with_reset(team_id, requested_user_id, None)
+            .await
+    }
+
+    async fn ensure_session_inner_with_reset(
+        &self,
+        team_id: &str,
+        requested_user_id: Option<&str>,
+        initial_reset: Option<(&TeamAgent, &ContextResetGate)>,
+    ) -> Result<(), TeamError> {
         let membership_lock = self
             .add_agent_locks
             .entry(team_id.to_owned())
@@ -1445,13 +1750,17 @@ impl TeamSessionService {
         let agents_snapshot: Vec<TeamAgent> = team.agents.clone();
 
         if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) {
+            if initial_reset.is_some() {
+                return Ok(());
+            }
             let work = self
                 .reserve_member_runtime_reconciliation(&session, &agents_snapshot)
                 .await?;
             drop(membership_guard);
-            return self
-                .complete_member_runtime_reconciliation(team_id, &user_id, session, work)
-                .await;
+            self.complete_member_runtime_reconciliation(team_id, &user_id, Arc::clone(&session), work)
+                .await?;
+            self.sweep_auto_context_resets(&session).await;
+            return Ok(());
         }
 
         let lock = self
@@ -1462,14 +1771,18 @@ impl TeamSessionService {
         let ensure_guard = lock.lock().await;
 
         if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session)) {
+            if initial_reset.is_some() {
+                return Ok(());
+            }
             let work = self
                 .reserve_member_runtime_reconciliation(&session, &agents_snapshot)
                 .await?;
             drop(membership_guard);
             drop(ensure_guard);
-            return self
-                .complete_member_runtime_reconciliation(team_id, &user_id, session, work)
-                .await;
+            self.complete_member_runtime_reconciliation(team_id, &user_id, Arc::clone(&session), work)
+                .await?;
+            self.sweep_auto_context_resets(&session).await;
+            return Ok(());
         }
 
         self.broadcast_session_status(
@@ -1551,6 +1864,29 @@ impl TeamSessionService {
             return Err(error);
         };
 
+        let reset_leader = if let Some((target, gate)) = initial_reset {
+            if !agents_snapshot
+                .iter()
+                .any(|agent| agent.slot_id == target.slot_id && agent.conversation_id == target.conversation_id)
+            {
+                session.stop();
+                return Err(TeamError::AgentNotFound(target.slot_id.clone()));
+            }
+            // Install before session publication, any leader warmup and recovery.
+            session
+                .work_coordinator()
+                .begin_context_reset(
+                    &target.slot_id,
+                    crate::team_run::target_role_for(target.role),
+                    gate,
+                    false,
+                )
+                .map_err(|_| TeamError::ContextResetInterrupted)?;
+            target.slot_id == leader.slot_id
+        } else {
+            false
+        };
+
         // Publish the session BEFORE attaching so the single attach path
         // (`attach_member_runtime`) observes it as the current published
         // session. Drop the startup guards before awaiting the attach: that
@@ -1568,25 +1904,30 @@ impl TeamSessionService {
         drop(membership_guard);
         drop(ensure_guard);
 
-        self.broadcast_agent_runtime_status(&user_id, team_id, &leader, TeamAgentRuntimeStatus::Pending, None);
-        let leader_outcome = match session.member_runtimes().reserve_attach(&leader.slot_id, false) {
-            ReserveAttach::Start(lease) => {
-                attach_member_runtime(
-                    Arc::clone(&service),
-                    session.clone(),
-                    user_id.clone(),
-                    leader.clone(),
-                    self.task_manager.clone(),
-                    lease,
-                    // Leader cold-start failure bubbles to a session-level Failed
-                    // (full-screen card), not an inline per-member notice.
-                    false,
-                )
-                .await
+        let leader_outcome = if reset_leader {
+            // The reset owns the leader's first attach, after its old anchor is cleared.
+            AttachOutcome::Ready
+        } else {
+            self.broadcast_agent_runtime_status(&user_id, team_id, &leader, TeamAgentRuntimeStatus::Pending, None);
+            match session.member_runtimes().reserve_attach(&leader.slot_id, false) {
+                ReserveAttach::Start(lease) => {
+                    attach_member_runtime(
+                        Arc::clone(&service),
+                        session.clone(),
+                        user_id.clone(),
+                        leader.clone(),
+                        self.task_manager.clone(),
+                        lease,
+                        // Leader cold-start failure bubbles to a session-level Failed
+                        // (full-screen card), not an inline per-member notice.
+                        false,
+                    )
+                    .await
+                }
+                ReserveAttach::Join(waiter) | ReserveAttach::Removing(waiter) => waiter.wait().await,
+                ReserveAttach::AlreadyReady => AttachOutcome::Ready,
+                ReserveAttach::SessionStopped => AttachOutcome::SessionStopped,
             }
-            ReserveAttach::Join(waiter) | ReserveAttach::Removing(waiter) => waiter.wait().await,
-            ReserveAttach::AlreadyReady => AttachOutcome::Ready,
-            ReserveAttach::SessionStopped => AttachOutcome::SessionStopped,
         };
 
         match leader_outcome {
@@ -1623,6 +1964,9 @@ impl TeamSessionService {
             self.broadcast_agent_runtime_status(&user_id, team_id, agent, TeamAgentRuntimeStatus::Dormant, None);
         }
 
+        if reset_leader {
+            return Ok(());
+        }
         self.broadcast_session_status(
             &user_id,
             team_id,
@@ -1642,6 +1986,7 @@ impl TeamSessionService {
         self.broadcast_session_status(&user_id, team_id, TeamSessionStatus::Ready, None, |p| {
             p.server_count = Some(agents_snapshot.len());
         });
+        self.sweep_auto_context_resets(&session).await;
 
         Ok(())
     }
@@ -1663,6 +2008,9 @@ impl TeamSessionService {
         for agent in agents {
             if !scheduler_slots.contains(&agent.slot_id) {
                 session.scheduler().add_agent(agent).await;
+            }
+            if session.work_coordinator().context_reset_gate(&agent.slot_id).is_some() {
+                continue;
             }
             let snapshot = session.member_runtimes().snapshot(&agent.slot_id);
             // Skip dormant teammates: an Absent non-lead member was never
@@ -1911,9 +2259,10 @@ impl TeamSessionService {
         }
         // Matches the frontend's own model-option lookup (category first, then a
         // literal `model` id), so both sides agree on which option is the model.
-        let is_model_option = options.config_options.iter().any(|option| {
-            option.id == option_id && (option.category.as_deref() == Some("model") || option.id == "model")
-        });
+        let is_model_option = option_id == "model"
+            || options.config_options.iter().any(|option| {
+                option.id == option_id && (option.category.as_deref() == Some("model") || option.id == "model")
+            });
         let slot_id = member.slot_id.clone();
         // Captured before the call moves `request`. This is the value to persist,
         // NOT the option's `current_value` in the response: a `PendingNextTurn`
@@ -1921,7 +2270,7 @@ impl TeamSessionService {
         // readback would persist the model the user just switched away from.
         let requested_model = is_model_option.then(|| request.value.trim().to_owned());
 
-        let response = self
+        let (response, ticket) = self
             .conversation_port
             .set_config_option(conversation_id, option_id, request)
             .await?;
@@ -1929,20 +2278,32 @@ impl TeamSessionService {
         // The runtime accepted the switch, so the roster and the persisted
         // conversation state must follow — including for `PendingNextTurn`, where
         // the value governs from the next turn and would otherwise be lost on the
-        // next rebuild. A persistence failure must NOT be reported as a failed
-        // switch, because the switch already happened; log it and let the
-        // session-start reconcile repair the roster.
+        // next rebuild. Report a superseded attempt as a conflict. Other
+        // persistence failures are logged for session-start reconciliation.
         if let Some(model) = requested_model.filter(|value| !value.is_empty())
+            && matches!(
+                response.confirmation,
+                ConfigOptionConfirmation::Observed | ConfigOptionConfirmation::PendingNextTurn
+            )
             && let Err(error) = self
                 .persist_member_model_selection(
                     user_id,
                     team_id,
                     &slot_id,
                     &model,
-                    ModelPersistTrigger::RuntimeConfirmed,
+                    ModelPersistTrigger::RuntimeConfirmed {
+                        conversation_id: conversation_id.to_owned(),
+                        ticket,
+                    },
                 )
                 .await
         {
+            if matches!(
+                error,
+                TeamError::ContextResetRejected(ContextResetDiagnostic::AnchorCasConflict)
+            ) {
+                return Err(error);
+            }
             warn!(
                 team_id,
                 slot_id,
@@ -2261,6 +2622,7 @@ impl TeamSessionService {
         &self,
         user_id: &str,
         conversation_id: &str,
+        seat: Option<aionui_ai_agent::team_seat::TeamSeatIdentity>,
     ) -> Result<ResolvedTeamToolContext, TeamToolErrorPayload> {
         let Some(binding_lookup) = self
             .conversation_port
@@ -2315,15 +2677,22 @@ impl TeamSessionService {
         let agents: Vec<crate::types::TeamAgent> = serde_json::from_str(&team_row.agents)
             .map_err(|error| error_payload(TeamToolErrorCode::RuntimeContextMissing, error.to_string()))?;
         let agent = agent_for_conversation(&agents, conversation_id, &binding)?;
+        let invalid_seat = || error_payload(TeamToolErrorCode::RuntimeAuthFailed, "invalid or revoked team seat");
+        let seat = seat
+            .filter(|seat| seat.team_id == team_id && seat.slot_id == agent.slot_id)
+            .ok_or_else(invalid_seat)?;
+        let session = self.published_session(&team_id).map_err(|_| invalid_seat())?;
         let context = crate::tool_executor::TeamToolContext {
-            team_id: team_id.clone(),
-            caller_slot_id: agent.slot_id.clone(),
+            seat,
             caller_role: agent.role,
-            user_id: Some(user_id.to_owned()),
-            conversation_id: Some(conversation_id.to_owned()),
+            seats: session.seats().clone(),
             transport: TeamToolTransport::CliAssumed,
         };
-        let allowed_tools = aionui_api_types::team_tool_descriptors_for_role(role_to_tool_role(agent.role))
+        let tool_role = context
+            .current_role(session.scheduler())
+            .await
+            .ok_or_else(invalid_seat)?;
+        let allowed_tools = aionui_api_types::team_tool_descriptors_for_role(tool_role)
             .into_iter()
             .map(|descriptor| descriptor.name)
             .collect::<Vec<_>>();
@@ -2334,7 +2703,7 @@ impl TeamSessionService {
                 team_id: Some(team_id),
                 team_name: Some(team_row.name),
                 slot_id: Some(agent.slot_id.clone()),
-                role: Some(role_to_tool_role(agent.role)),
+                role: Some(tool_role),
                 agent_name: Some(agent.name.clone()),
                 transport: Some(TeamToolTransport::CliAssumed),
                 allowed_tools,
@@ -2343,15 +2712,35 @@ impl TeamSessionService {
         })
     }
 
+    pub(crate) async fn verify_tool_caller(
+        &self,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+        tool: &str,
+    ) -> Result<(), TeamError> {
+        if let Some(caller) = caller {
+            let session = self
+                .published_session(&caller.seat.team_id)
+                .map_err(|_| TeamError::SeatCredentialRevoked)?;
+            session.verify_tool_caller(Some(caller), tool).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_current_tool_session(&self, context: &crate::tool_executor::TeamToolContext) -> bool {
+        self.sessions
+            .get(&context.seat.team_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry.session.seats(), &context.seats))
+    }
+
     pub async fn execute_team_tool(
         &self,
         context: &crate::tool_executor::TeamToolContext,
         call: TeamToolCall,
     ) -> Result<serde_json::Value, TeamToolErrorPayload> {
-        let scheduler = self
-            .get_session_scheduler(&context.team_id)
-            .ok_or_else(|| error_payload(TeamToolErrorCode::TeamNotFound, "active team session not found"))?;
-        execute_with_scheduler(&scheduler, &self.self_ref, context, call).await
+        let session = self
+            .published_session(&context.seat.team_id)
+            .map_err(|_| error_payload(TeamToolErrorCode::RuntimeAuthFailed, "team seat credential revoked"))?;
+        execute_with_scheduler(session.scheduler(), &self.self_ref, context, call).await
     }
 
     #[cfg(test)]
@@ -2367,31 +2756,67 @@ impl TeamSessionService {
         self.sessions.len()
     }
 
+    /// Stop the team's coordination session (`DELETE /api/teams/{id}/session`)
+    /// without killing underlying member `SessionAgentTask` processes (`🟡 #3`).
+    ///
+    /// Retention & reap contract: `stop_session` removes the `TeamSession` from
+    /// `self.sessions` (shutting down the team MCP server, drain loops, and
+    /// `SlotWorkCoordinator`) while leaving individual member conversations warm
+    /// for quick resume or direct inspection. Once removed from `self.sessions`,
+    /// `cleanup_idle_team_runtime_tasks` no longer claims those conversations, so
+    /// `aionui_ai_agent::idle_scanner` automatically reaps any idle member
+    /// processes on the standard solo idle timeout (`DEFAULT_SOLO_IDLE_TIMEOUT_SECS`)
+    /// via `kill_if_still_idle`. Callers requiring immediate process termination
+    /// (`remove_team`, `stop_team_processes` on archive, `remove_agent`, or
+    /// server shutdown `task_manager.clear()`) explicitly invoke `kill_and_wait`.
     pub async fn stop_session(&self, user_id: &str, team_id: &str) -> Result<(), TeamError> {
         self.load_owned_team(user_id, team_id).await?;
-        self.stop_session_unchecked(team_id);
-        Ok(())
+        self.stop_session_unchecked(team_id).await
     }
 
-    pub fn stop_sessions_for_user(&self, user_id: &str) -> usize {
+    /// Revoke immediately for the session-revoked hook, then let it await pending writes.
+    pub fn stop_sessions_for_user(
+        &self,
+        user_id: &str,
+    ) -> impl std::future::Future<Output = usize> + Send + 'static + use<> {
         let team_ids: Vec<String> = self
             .sessions
             .iter()
             .filter(|entry| entry.session.user_id() == user_id)
             .map(|entry| entry.key().clone())
             .collect();
-        let stopped = team_ids.len();
-        for team_id in team_ids {
-            self.stop_session_unchecked(&team_id);
+        let stops: Vec<_> = team_ids.iter().filter_map(|id| self.begin_session_stop(id)).collect();
+        async move {
+            futures_util::future::join_all(stops)
+                .await
+                .into_iter()
+                .filter(Result::is_ok)
+                .count()
         }
-        stopped
     }
 
-    fn stop_session_unchecked(&self, team_id: &str) {
-        if let Some((_, entry)) = self.sessions.remove(team_id) {
-            entry.slow_monitor_handle.abort();
-            entry.session.stop();
+    async fn stop_session_unchecked(&self, team_id: &str) -> Result<(), TeamError> {
+        if let Some(stop) = self.begin_session_stop(team_id) {
+            stop.await.map_err(|error| {
+                warn!(team_id, %error, "could not finish stopping team session");
+                TeamError::InvalidRequest("Team session stop did not complete".into())
+            })?;
         }
+        Ok(())
+    }
+
+    fn begin_session_stop(&self, team_id: &str) -> Option<tokio::task::JoinHandle<()>> {
+        let entry = self.sessions.get(team_id)?;
+        entry.slow_monitor_handle.abort();
+        let session = Arc::clone(&entry.session);
+        session.stop();
+        let sessions = self.sessions.clone();
+        // Keep the stopped generation available to concurrent stops. Finish
+        // draining even if the request that initiated the stop disconnects.
+        Some(tokio::spawn(async move {
+            session.seats().fence_all().await;
+            sessions.remove_if(session.team_id(), |_, entry| Arc::ptr_eq(&entry.session, &session));
+        }))
     }
 
     pub async fn cleanup_idle_team_runtime_tasks(
@@ -2404,14 +2829,16 @@ impl TeamSessionService {
             return Vec::new();
         }
 
+        let leased_threshold_ms = idle_threshold_ms.max(self.task_manager.max_leased_idle_ms());
         let idle_conversation_set: HashSet<String> = idle_conversation_ids.iter().cloned().collect();
         let now = now_ms();
         let mut handled_conversations = HashSet::new();
-        let mut cleanup_teams = Vec::new();
+        let mut candidate_teams = Vec::new();
 
         for entry in self.sessions.iter() {
             let team_id = entry.key().clone();
             let session = Arc::clone(&entry.session);
+            let candidate_generation = session.generation().to_owned();
             let agents = session.scheduler().list_agents().await;
             let matched_idle_count = agents
                 .iter()
@@ -2433,55 +2860,164 @@ impl TeamSessionService {
                 continue;
             }
 
-            if agents
+            let has_active_lease = agents
                 .iter()
-                .any(|agent| active_leases.active_until(&agent.conversation_id).is_some())
-            {
+                .any(|agent| active_leases.active_until(&agent.conversation_id).is_some());
+            let effective_threshold_ms = if has_active_lease {
+                leased_threshold_ms
+            } else {
+                idle_threshold_ms
+            };
+            if !self.all_team_members_idle_collectable(&session, &agents, now, effective_threshold_ms) {
                 debug!(
                     team_id,
-                    matched_idle_count, "team idle cleanup skipped because at least one member has an active lease"
+                    matched_idle_count,
+                    has_active_lease,
+                    effective_threshold_ms,
+                    "team idle cleanup skipped because at least one member is ineligible"
                 );
                 continue;
             }
 
-            if !agents.iter().all(|agent| {
-                self.task_manager
-                    .get_task(&agent.conversation_id)
-                    .map(|task| is_idle_collectable_team_member(&task, now, idle_threshold_ms))
-                    .unwrap_or(true)
-            }) {
-                debug!(
-                    team_id,
-                    matched_idle_count, "team idle cleanup skipped because at least one member runtime task is active"
-                );
-                continue;
-            }
-
-            cleanup_teams.push((team_id, agents, matched_idle_count));
+            candidate_teams.push((team_id, candidate_generation, matched_idle_count));
         }
 
-        for (team_id, agents, matched_idle_count) in cleanup_teams {
+        for (team_id, candidate_generation, matched_idle_count) in candidate_teams {
+            // Acquire the same per-team `(membership_lock, ensure_lock)` hierarchy
+            // used by `ensure_session_inner` so stopping generation G1 + killing G1's
+            // member runtimes cannot interleave with a concurrent cold-start of G2.
+            let membership_lock = self
+                .add_agent_locks
+                .entry(team_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            let _membership_guard = membership_lock.lock().await;
+            let ensure_lock = self
+                .ensure_session_locks
+                .entry(team_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone();
+            let _ensure_guard = ensure_lock.lock().await;
+
+            let Some(session) = self.sessions.get(&team_id).map(|e| Arc::clone(&e.session)) else {
+                continue;
+            };
+            if session.generation() != candidate_generation {
+                debug!(
+                    team_id,
+                    candidate_generation,
+                    current_generation = session.generation(),
+                    "team idle cleanup aborted because session generation advanced"
+                );
+                continue;
+            }
+
+            let agents = session.scheduler().list_agents().await;
+            for agent in &agents {
+                handled_conversations.insert(agent.conversation_id.clone());
+            }
+
+            // Closed-loop R6 / M-R4 / `B11` / `R09`: hold `active_leases.lock_for_idle_recheck()`
+            // outside the `SlotWorkCoordinator` mutex (strict acyclic order:
+            // `membership_lock -> ensure_lock -> active_leases.admission_lock ->
+            //  work_coordinator -> task_manager.entries -> idle_gate`, zero `.await`)
+            // and atomically re-verify + commit ALL member claim tokens under sorted
+            // leaf `idle_gate` locks right before `state.stopped = true` seals the
+            // generation so neither `renew_active_lease`, direct `send_message`, nor
+            // late event-pump background task registration can slip past!
+            let stop_result = {
+                let _lease_guard = active_leases.lock_for_idle_recheck();
+                session.try_stop_if_idle_with(&candidate_generation, || {
+                    let recheck_now = now_ms();
+                    if session.team_run_manager().current_active_run_id().is_some() {
+                        return false;
+                    }
+                    let has_active_lease = agents
+                        .iter()
+                        .any(|agent| active_leases.active_until(&agent.conversation_id).is_some());
+                    let effective_threshold_ms = if has_active_lease {
+                        leased_threshold_ms
+                    } else {
+                        idle_threshold_ms
+                    };
+                    let mut claimed_tasks = Vec::with_capacity(agents.len());
+                    let mut claims = Vec::with_capacity(agents.len());
+                    for agent in &agents {
+                        if matches!(
+                            session.member_runtimes().snapshot(&agent.slot_id),
+                            MemberRuntimeSnapshot::Attaching { .. } | MemberRuntimeSnapshot::Removing { .. }
+                        ) {
+                            return false;
+                        }
+                        if let Some(task) = self.task_manager.get_task(&agent.conversation_id) {
+                            let Some(claim) = task.try_claim_idle_stop(|| {
+                                is_idle_collectable_team_member(&task, recheck_now, effective_threshold_ms)
+                            }) else {
+                                return false;
+                            };
+                            claimed_tasks.push((agent.slot_id.clone(), task));
+                            claims.push(claim);
+                        }
+                    }
+                    let commit_now = now_ms();
+                    aionui_ai_agent::IdleStopClaimGuard::commit_all_if_valid(&mut claims, |idx| {
+                        let (ref slot_id, ref task) = claimed_tasks[idx];
+                        !matches!(
+                            session.member_runtimes().snapshot(slot_id),
+                            MemberRuntimeSnapshot::Attaching { .. } | MemberRuntimeSnapshot::Removing { .. }
+                        ) && is_idle_collectable_team_member(task, commit_now, effective_threshold_ms)
+                    })
+                })
+            };
+            if let Err(busy_reason) = stop_result {
+                info!(
+                    team_id,
+                    generation = %candidate_generation,
+                    ?busy_reason,
+                    "team idle cleanup aborted by atomic coordinator + member runtime recheck"
+                );
+                continue;
+            }
+
+            // The lease guard is out of scope. Invalidation acquires the admission lock again.
+            for agent in &agents {
+                active_leases.invalidate(&agent.conversation_id);
+            }
+
             info!(
                 team_id,
+                generation = %candidate_generation,
                 matched_idle_count,
                 member_count = agents.len(),
                 "team idle cleanup stopping idle team session"
             );
-            info!(team_id, reason = "idle_cleanup", "broadcasting team session stopped");
-            if let Some(entry) = self.sessions.get(&team_id) {
-                self.broadcast_session_status(
-                    entry.session.user_id(),
-                    &team_id,
-                    TeamSessionStatus::Stopped,
-                    None,
-                    |_| {},
-                );
+            let user_id = session.user_id().to_owned();
+            if let Some((_, removed_entry)) = self.sessions.remove(&team_id) {
+                removed_entry.slow_monitor_handle.abort();
             }
-            self.stop_session_unchecked(&team_id);
+            info!(team_id, reason = "idle_cleanup", "broadcasting team session stopped");
+            self.broadcast_session_status(&user_id, &team_id, TeamSessionStatus::Stopped, None, |_| {});
+
             for agent in agents {
-                self.task_manager
-                    .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::IdleTimeout))
-                    .await;
+                if let Err(err) = self
+                    .task_manager
+                    .kill_and_wait_checked(&agent.conversation_id, Some(AgentKillReason::IdleTimeout))
+                    .await
+                {
+                    // `R05`: never silently swallow an unconfirmed member process exit!
+                    // `WorkerTaskManagerImpl` retains the slot in `TeardownUnconfirmed` (blocking
+                    // any `G2` spawn), and removing this conversation from `handled_conversations`
+                    // hands it back to `idle_scanner` so teardown retry runs immediately and on
+                    // subsequent scan ticks while releasing team locks for diagnostics/error reporting.
+                    warn!(
+                        team_id,
+                        slot_id = %agent.slot_id,
+                        conversation_id = %agent.conversation_id,
+                        error = %err,
+                        "team idle cleanup could not confirm member process exit; handing unconfirmed slot to idle scanner for retry"
+                    );
+                    handled_conversations.remove(&agent.conversation_id);
+                }
             }
         }
 
@@ -2489,6 +3025,27 @@ impl TeamSessionService {
             .into_iter()
             .filter(|conversation_id| !handled_conversations.contains(conversation_id))
             .collect()
+    }
+
+    fn all_team_members_idle_collectable(
+        &self,
+        session: &TeamSession,
+        agents: &[TeamAgent],
+        now: TimestampMs,
+        idle_threshold_ms: TimestampMs,
+    ) -> bool {
+        agents.iter().all(|agent| {
+            if matches!(
+                session.member_runtimes().snapshot(&agent.slot_id),
+                MemberRuntimeSnapshot::Attaching { .. } | MemberRuntimeSnapshot::Removing { .. }
+            ) {
+                return false;
+            }
+            self.task_manager
+                .get_task(&agent.conversation_id)
+                .map(|task| is_idle_collectable_team_member(&task, now, idle_threshold_ms))
+                .unwrap_or(true)
+        })
     }
 
     pub async fn send_message(
@@ -2499,10 +3056,26 @@ impl TeamSessionService {
         files: Option<Vec<ChatFileRef>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
         self.load_owned_team(user_id, team_id).await?;
-        self.ensure_session_inner(team_id, Some(user_id)).await?;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
-        let session = self.published_session(team_id)?;
-        session.send_message(&content, files).await
+        self.check_idle_leader(user_id, team_id, None, now_ms()).await;
+        let mut already_projected = false;
+        for attempt in 0..2 {
+            self.ensure_session_inner(team_id, Some(user_id)).await?;
+            let session = match self.published_session(team_id) {
+                Ok(session) => session,
+                Err(err) if attempt == 0 && is_session_stopped_before_enqueue(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            match session
+                .send_message_with_projection_guard(&content, files.clone(), &mut already_projected)
+                .await
+            {
+                Ok(ack) => return Ok(ack),
+                Err(err) if attempt == 0 && is_session_stopped_before_enqueue(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on first or second attempt")
     }
 
     pub async fn send_message_to_agent(
@@ -2513,11 +3086,34 @@ impl TeamSessionService {
         content: &str,
         files: Option<Vec<ChatFileRef>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
-        self.load_owned_team(user_id, team_id).await?;
-        self.ensure_session_inner(team_id, Some(user_id)).await?;
+        let team = self.load_owned_team(user_id, team_id).await?;
         let (content, files) = self.resolve_message_attachments(user_id, content, files).await?;
-        let session = self.published_session(team_id)?;
-        session.send_message_to_agent(slot_id, &content, files).await
+        if let Some(lead) = team
+            .agents
+            .iter()
+            .find(|a| a.slot_id == slot_id && a.role == TeammateRole::Lead)
+        {
+            self.check_idle_leader(user_id, team_id, Some(&lead.conversation_id), now_ms())
+                .await;
+        }
+        let mut already_projected = false;
+        for attempt in 0..2 {
+            self.ensure_session_inner(team_id, Some(user_id)).await?;
+            let session = match self.published_session(team_id) {
+                Ok(session) => session,
+                Err(err) if attempt == 0 && is_session_stopped_before_enqueue(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            match session
+                .send_message_to_agent_with_projection_guard(slot_id, &content, files.clone(), &mut already_projected)
+                .await
+            {
+                Ok(ack) => return Ok(ack),
+                Err(err) if attempt == 0 && is_session_stopped_before_enqueue(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on first or second attempt")
     }
 
     pub async fn interrupt_agent(
@@ -2537,7 +3133,7 @@ impl TeamSessionService {
             .await
     }
 
-    fn published_session(&self, team_id: &str) -> Result<Arc<TeamSession>, TeamError> {
+    pub(crate) fn published_session(&self, team_id: &str) -> Result<Arc<TeamSession>, TeamError> {
         self.sessions
             .get(team_id)
             .map(|entry| Arc::clone(&entry.session))
@@ -2558,8 +3154,11 @@ impl TeamSessionService {
         slot_id: &str,
         expected_batch_id: &str,
         message_ids: &[String],
+        caller: &crate::tool_executor::TeamToolContext,
     ) -> Result<ObserveMessagesResult, TeamError> {
-        self.published_session(team_id)?
+        let session = self.published_session(team_id)?;
+        session.verify_tool_caller(Some(caller), "team_read_messages").await?;
+        session
             .observe_agent_messages(slot_id, expected_batch_id, message_ids)
             .await
     }
@@ -2600,6 +3199,17 @@ impl TeamSessionService {
     /// the background and any preserved unread mailbox rows are re-drained by
     /// the member's event loop via `reconcile_mailbox`.
     pub async fn attach_agent_runtime(&self, user_id: &str, team_id: &str, slot_id: &str) -> Result<(), TeamError> {
+        self.attach_agent_runtime_with_context_recovery(user_id, team_id, slot_id, Ok(()))
+            .await
+    }
+
+    pub(crate) async fn attach_agent_runtime_with_context_recovery(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        slot_id: &str,
+        recovery: Result<(), aionui_auth::ContextOwnerRequired>,
+    ) -> Result<(), TeamError> {
         self.load_owned_team(user_id, team_id).await?;
         self.ensure_session_inner(team_id, Some(user_id)).await?;
         let session = {
@@ -2610,11 +3220,28 @@ impl TeamSessionService {
             Arc::clone(&entry.session)
         };
         let agent = session.scheduler().get_agent(slot_id).await?;
+        if session.work_coordinator().context_reset_gate(slot_id).is_some() {
+            if self.resume_failed_context_reset(&session, &agent, recovery).await? {
+                return Ok(());
+            }
+            return Err(TeamError::MemberBusy {
+                team_id: team_id.to_owned(),
+                slot_id: slot_id.to_owned(),
+                conversation_id: agent.conversation_id,
+            });
+        }
         let service = self
             .self_ref
             .upgrade()
             .ok_or_else(|| TeamError::InvalidRequest("team service is shutting down".to_owned()))?;
         let reservation = session.member_runtimes().reserve_attach(slot_id, true);
+        if matches!(reservation, ReserveAttach::AlreadyReady) {
+            let current = session.seats().mcp_enabled(slot_id, &agent.conversation_id);
+            let selected = self.provisioner().team_tool_transport(user_id, &agent).await?;
+            if current.is_some_and(|native| native != (selected == TeamToolTransport::Mcp)) {
+                return self.restart_agent_runtime(user_id, team_id, slot_id).await;
+            }
+        }
         self.broadcast_agent_runtime_status(user_id, team_id, &agent, TeamAgentRuntimeStatus::Pending, None);
         spawn_attach_agent_process_bg(
             service,
@@ -2634,7 +3261,8 @@ impl TeamSessionService {
     /// terminal outcome so callers only receive success once the runtime is
     /// ready.
     pub async fn restart_agent_runtime(&self, user_id: &str, team_id: &str, slot_id: &str) -> Result<(), TeamError> {
-        self.restart_agent_runtime_inner(user_id, team_id, slot_id, false).await
+        self.restart_agent_runtime_inner(user_id, team_id, slot_id, RuntimeRestart::UserRequest)
+            .await
     }
 
     pub(crate) async fn restart_agent_runtime_for_mcp_refresh(
@@ -2643,7 +3271,8 @@ impl TeamSessionService {
         team_id: &str,
         slot_id: &str,
     ) -> Result<(), TeamError> {
-        self.restart_agent_runtime_inner(user_id, team_id, slot_id, true).await
+        self.restart_agent_runtime_inner(user_id, team_id, slot_id, RuntimeRestart::DeferredMcpRefresh)
+            .await
     }
 
     async fn restart_agent_runtime_inner(
@@ -2651,8 +3280,9 @@ impl TeamSessionService {
         user_id: &str,
         team_id: &str,
         slot_id: &str,
-        allow_queued: bool,
+        restart: RuntimeRestart,
     ) -> Result<(), TeamError> {
+        let allow_queued = !matches!(restart, RuntimeRestart::UserRequest);
         let team = self.load_owned_team(user_id, team_id).await?;
         let requested_agent = team
             .agents
@@ -2740,17 +3370,37 @@ impl TeamSessionService {
             conversation_id = agent.conversation_id,
             "team member runtime restart requested"
         );
-        match attach_member_runtime(
-            service,
-            Arc::clone(&session),
-            user_id.to_owned(),
-            agent.clone(),
-            self.task_manager.clone(),
-            lease,
-            false,
-        )
+        let task_manager = self.task_manager.clone();
+        let user_id = user_id.to_owned();
+        let attach_agent = agent.clone();
+        let outcome = tokio::spawn(async move {
+            let outcome = attach_member_runtime(
+                service,
+                Arc::clone(&session),
+                user_id,
+                attach_agent.clone(),
+                task_manager,
+                lease,
+                false,
+            )
+            .await;
+            session
+                .work_coordinator()
+                .finish_runtime_restart(&attach_agent.slot_id, &restart_gate);
+            // Deferred refreshes resume dispatch only after their claim is released.
+            if !matches!(restart, RuntimeRestart::DeferredMcpRefresh) {
+                session.event_loops().notify(&attach_agent.slot_id);
+            }
+            outcome
+        })
         .await
-        {
+        .map_err(|_| TeamError::MemberRuntimeFailed {
+            team_id: team_id.to_owned(),
+            slot_id: slot_id.to_owned(),
+            conversation_id: agent.conversation_id.clone(),
+            public_reason: "Could not restart the team member runtime".into(),
+        })?;
+        match outcome {
             AttachOutcome::Ready => Ok(()),
             AttachOutcome::Failed(failure) => Err(TeamError::MemberRuntimeFailed {
                 team_id: team_id.to_owned(),
@@ -2761,286 +3411,6 @@ impl TeamSessionService {
             AttachOutcome::Removed => Err(TeamError::AgentNotFound(slot_id.to_owned())),
             AttachOutcome::SessionStopped => Err(TeamError::SessionNotFound(team_id.to_owned())),
         }
-    }
-
-    /// Reset one team member's ACP resume anchor and synchronously rebuild its
-    /// runtime. Conversation metadata and visible history are deliberately
-    /// retained; only the backend thread identity is cleared.
-    pub async fn clear_agent_context(
-        &self,
-        user_id: &str,
-        team_id: &str,
-        slot_id: &str,
-    ) -> Result<TeamContextResetResponse, TeamError> {
-        self.clear_agent_context_inner(user_id, team_id, slot_id).await
-    }
-
-    /// MCP calls originate from an already-running team session. Keeping this
-    /// variant free of `ensure_session` avoids a recursive async type through
-    /// `TeamMcpServer::start` while retaining the same reset orchestration.
-    pub(crate) async fn clear_agent_context_in_session(
-        &self,
-        user_id: &str,
-        team_id: &str,
-        slot_id: &str,
-    ) -> Result<TeamContextResetResponse, TeamError> {
-        self.clear_agent_context_inner(user_id, team_id, slot_id).await
-    }
-
-    async fn clear_agent_context_inner(
-        &self,
-        user_id: &str,
-        team_id: &str,
-        slot_id: &str,
-    ) -> Result<TeamContextResetResponse, TeamError> {
-        let team = self.load_owned_team(user_id, team_id).await?;
-        let agent = team
-            .agents
-            .iter()
-            .find(|agent| agent.slot_id == slot_id)
-            .cloned()
-            .ok_or_else(|| TeamError::AgentNotFound(slot_id.to_owned()))?;
-        let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
-        let capability = self
-            .context_reset_capability_for_session(user_id, &agent, session.as_deref())
-            .await?;
-        match capability.availability {
-            TeamContextResetAvailability::Ready => {}
-            TeamContextResetAvailability::LeaderNotTargetable => {
-                return Err(TeamError::ContextResetLeaderNotTargetable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id,
-                });
-            }
-            TeamContextResetAvailability::Unsupported => {
-                return Err(TeamError::MemberUnsupported {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id,
-                    backend: agent.backend,
-                });
-            }
-            availability => {
-                return Err(TeamError::ContextResetUnavailable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id,
-                    availability,
-                });
-            }
-        }
-        let session = session.ok_or_else(|| TeamError::ContextResetUnavailable {
-            team_id: team_id.to_owned(),
-            slot_id: slot_id.to_owned(),
-            conversation_id: agent.conversation_id.clone(),
-            availability: TeamContextResetAvailability::SessionStopped,
-        })?;
-        let service = self
-            .self_ref
-            .upgrade()
-            .ok_or_else(|| TeamError::InvalidRequest("team service is shutting down".to_owned()))?;
-        let busy_error = || TeamError::MemberBusy {
-            team_id: team_id.to_owned(),
-            slot_id: slot_id.to_owned(),
-            conversation_id: agent.conversation_id.clone(),
-        };
-        let restart_gate = session
-            .work_coordinator()
-            .begin_runtime_restart(slot_id)
-            .map_err(|rejection| match rejection {
-                RuntimeRestartRejection::Busy => busy_error(),
-                RuntimeRestartRejection::Removing => TeamError::ContextResetUnavailable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id.clone(),
-                    availability: TeamContextResetAvailability::Removing,
-                },
-                RuntimeRestartRejection::SessionStopped => TeamError::ContextResetUnavailable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id.clone(),
-                    availability: TeamContextResetAvailability::SessionStopped,
-                },
-            })?;
-
-        let preserved_unread_count = match session.mailbox().peek_unread(team_id, slot_id).await {
-            Ok(messages) => messages.len(),
-            Err(error) => {
-                session.work_coordinator().abort_runtime_restart(slot_id, &restart_gate);
-                return Err(error);
-            }
-        };
-
-        let lease = match session.member_runtimes().reserve_restart(slot_id) {
-            ReserveAttach::Start(lease) => lease,
-            ReserveAttach::Join(_) | ReserveAttach::AlreadyReady => {
-                session.work_coordinator().abort_runtime_restart(slot_id, &restart_gate);
-                return Err(busy_error());
-            }
-            ReserveAttach::Removing(_) => {
-                session.work_coordinator().abort_runtime_restart(slot_id, &restart_gate);
-                return Err(TeamError::ContextResetUnavailable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id.clone(),
-                    availability: TeamContextResetAvailability::Removing,
-                });
-            }
-            ReserveAttach::SessionStopped => {
-                session.work_coordinator().abort_runtime_restart(slot_id, &restart_gate);
-                return Err(TeamError::ContextResetUnavailable {
-                    team_id: team_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    conversation_id: agent.conversation_id.clone(),
-                    availability: TeamContextResetAvailability::SessionStopped,
-                });
-            }
-        };
-        let operation_id = lease.operation_id();
-
-        self.broadcast_agent_runtime_status(user_id, team_id, &agent, TeamAgentRuntimeStatus::Pending, None);
-        info!(
-            team_id,
-            slot_id,
-            conversation_id = agent.conversation_id,
-            operation_id,
-            preserved_unread_count,
-            "team member context reset requested"
-        );
-        self.task_manager
-            .kill_and_wait(&agent.conversation_id, Some(AgentKillReason::TeamContextReset))
-            .await;
-        let cleared = match self
-            .conversation_port
-            .clear_context_anchor(user_id, &agent.conversation_id)
-            .await
-        {
-            Ok(cleared) => cleared,
-            Err(error) => {
-                let recovery = attach_member_runtime_after_kill(
-                    Arc::clone(&service),
-                    Arc::clone(&session),
-                    user_id.to_owned(),
-                    agent.clone(),
-                    self.task_manager.clone(),
-                    lease,
-                    false,
-                )
-                .await;
-                warn!(
-                    team_id,
-                    slot_id,
-                    conversation_id = agent.conversation_id,
-                    operation_id,
-                    recovery_ready = matches!(recovery, AttachOutcome::Ready),
-                    error = %error,
-                    "team member context reset failed before anchor clear"
-                );
-                return Err(error);
-            }
-        };
-        if !cleared {
-            let recovery = attach_member_runtime_after_kill(
-                Arc::clone(&service),
-                Arc::clone(&session),
-                user_id.to_owned(),
-                agent.clone(),
-                self.task_manager.clone(),
-                lease,
-                false,
-            )
-            .await;
-            let runtime_status = if matches!(recovery, AttachOutcome::Ready) {
-                TeamContextResetRuntimeStatus::Ready
-            } else {
-                TeamContextResetRuntimeStatus::Failed
-            };
-            warn!(
-                team_id,
-                slot_id,
-                conversation_id = agent.conversation_id,
-                operation_id,
-                preserved_unread_count,
-                runtime_ready = runtime_status == TeamContextResetRuntimeStatus::Ready,
-                "team member context reset was not applied"
-            );
-            return Ok(TeamContextResetResponse {
-                reset_status: TeamContextResetStatus::NotApplied,
-                runtime_status,
-                preserved_unread_count,
-            });
-        }
-
-        info!(
-            team_id,
-            slot_id,
-            conversation_id = agent.conversation_id,
-            operation_id,
-            preserved_unread_count,
-            "team member context reset anchor cleared"
-        );
-        let role_prompt_error = session.scheduler().require_role_prompt(slot_id).await.err();
-        if let Some(error) = &role_prompt_error {
-            warn!(
-                team_id,
-                slot_id,
-                conversation_id = agent.conversation_id,
-                operation_id,
-                error = %error,
-                "team member context reset could not schedule role prompt reinjection"
-            );
-        }
-
-        let attach_outcome = attach_member_runtime_after_kill(
-            service,
-            Arc::clone(&session),
-            user_id.to_owned(),
-            agent.clone(),
-            self.task_manager.clone(),
-            lease,
-            false,
-        )
-        .await;
-        let runtime_status = if role_prompt_error.is_none() && matches!(attach_outcome, AttachOutcome::Ready) {
-            TeamContextResetRuntimeStatus::Ready
-        } else {
-            TeamContextResetRuntimeStatus::Failed
-        };
-        if let Err(error) = session.project_context_reset_notice(slot_id, runtime_status).await {
-            warn!(
-                team_id,
-                slot_id,
-                conversation_id = agent.conversation_id,
-                operation_id,
-                error = %error,
-                "team member context reset notice projection failed"
-            );
-        }
-        if runtime_status == TeamContextResetRuntimeStatus::Ready {
-            info!(
-                team_id,
-                slot_id,
-                conversation_id = agent.conversation_id,
-                operation_id,
-                preserved_unread_count,
-                "team member context reset completed"
-            );
-        } else {
-            warn!(
-                team_id,
-                slot_id,
-                conversation_id = agent.conversation_id,
-                operation_id,
-                preserved_unread_count,
-                "team member context reset completed but runtime attach failed"
-            );
-        }
-        Ok(TeamContextResetResponse {
-            reset_status: TeamContextResetStatus::Completed,
-            runtime_status,
-            preserved_unread_count,
-        })
     }
 
     pub async fn cancel_run(
@@ -3113,6 +3483,54 @@ impl TeamSessionService {
             return Err(Self::member_runtime_starting_error(team_id, starting_member));
         }
         let provisioner = self.provisioner();
+        let mut prepared = Vec::with_capacity(team.agents.len());
+        for agent in &team.agents {
+            let instance = self.task_manager.get_task(&agent.conversation_id);
+            let ticket = match &instance {
+                Some(instance) => instance
+                    .configuration_anchor_ticket()
+                    .await
+                    .map_err(|_| TeamError::ContextResetRejected(ContextResetDiagnostic::AnchorCasConflict))?,
+                None => None,
+            };
+            prepared.push((agent, instance, ticket));
+        }
+
+        for (agent, instance, ticket) in &prepared {
+            if let Some(instance) = instance
+                && let Err(error) = set_active_agent_session_mode(instance, mode).await
+            {
+                if matches!(error, AgentError::AnchorCasConflict) {
+                    return Err(TeamError::ContextResetRejected(
+                        ContextResetDiagnostic::AnchorCasConflict,
+                    ));
+                }
+                warn!(
+                    team_id,
+                    slot_id = %agent.slot_id,
+                    conversation_id = %agent.conversation_id,
+                    error = %error,
+                    "failed to set session mode on agent"
+                );
+                continue;
+            }
+            if let Err(err) = provisioner.update_session_mode_seed(agent, mode, ticket.as_ref()).await {
+                if matches!(
+                    err,
+                    TeamError::ContextResetRejected(ContextResetDiagnostic::AnchorCasConflict)
+                ) {
+                    return Err(err);
+                }
+                warn!(
+                    team_id,
+                    slot_id = %agent.slot_id,
+                    conversation_id = %agent.conversation_id,
+                    error = %err,
+                    "failed to persist team session mode seed"
+                );
+            }
+        }
+
         self.repo
             .update_team(
                 user_id,
@@ -3123,34 +3541,6 @@ impl TeamSessionService {
                 },
             )
             .await?;
-
-        for agent in &team.agents {
-            let mode_applied = match self.task_manager.get_task(&agent.conversation_id) {
-                Some(instance) => match set_active_agent_session_mode(&instance, mode).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        warn!(
-                            team_id,
-                            slot_id = %agent.slot_id,
-                            conversation_id = %agent.conversation_id,
-                            error = %e,
-                            "failed to set session mode on agent"
-                        );
-                        false
-                    }
-                },
-                None => true,
-            };
-            if mode_applied && let Err(e) = provisioner.update_session_mode_seed(agent, mode).await {
-                warn!(
-                    team_id,
-                    slot_id = %agent.slot_id,
-                    conversation_id = %agent.conversation_id,
-                    error = %e,
-                    "failed to persist team session mode seed"
-                );
-            }
-        }
 
         Ok(())
     }
@@ -3171,21 +3561,74 @@ impl TeamSessionService {
             Arc::clone(&entry.session)
         };
         session
-            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files)
+            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files, None)
             .await
     }
 
-    pub async fn interrupt_agent_from_agent(
+    pub(crate) async fn send_agent_message_from_seat(
         &self,
-        team_id: &str,
-        from_slot_id: &str,
+        caller: &crate::tool_executor::TeamToolContext,
+        to_slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+    ) -> Result<AgentMessageQueueResult, TeamError> {
+        self.published_session(&caller.seat.team_id)?
+            .send_agent_message_from_agent(&caller.seat.slot_id, to_slot_id, content, files, Some(caller))
+            .await
+    }
+
+    pub(crate) async fn conversation_model_facts_for_review(
+        &self,
+        conversation_id: &str,
+    ) -> Result<crate::TeamConversationModelFacts, TeamError> {
+        self.conversation_port.conversation_model_facts(conversation_id).await
+    }
+
+    pub(crate) async fn send_agent_broadcast_from_seat(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
+        targets: &[String],
+        content: &str,
+        files: Option<Vec<String>>,
+    ) -> Result<Vec<AgentMessageQueueResult>, TeamError> {
+        self.published_session(&caller.seat.team_id)?
+            .send_agent_broadcast_from_agent(caller, targets, content, files)
+            .await
+    }
+
+    pub(crate) async fn interrupt_agent_from_seat(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
         to_slot_id: &str,
         message: &str,
         files: Option<Vec<String>>,
         reason: Option<String>,
     ) -> Result<TeamInterruptAgentResponse, TeamError> {
-        self.published_session(team_id)?
-            .interrupt_agent_from_agent(from_slot_id, to_slot_id, message, files, reason)
+        self.interrupt_agent_from_agent(caller, to_slot_id, message, files, reason)
+            .await
+    }
+
+    pub async fn interrupt_agent_from_agent(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
+        to_slot_id: &str,
+        message: &str,
+        files: Option<Vec<String>>,
+        reason: Option<String>,
+    ) -> Result<TeamInterruptAgentResponse, TeamError> {
+        self.published_session(&caller.seat.team_id)?
+            .interrupt_agent_from_agent(&caller.seat.slot_id, to_slot_id, message, files, reason, caller)
+            .await
+    }
+
+    pub(crate) async fn shutdown_agent_from_seat(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
+        target_slot_id: &str,
+        reason: Option<String>,
+    ) -> Result<(), TeamError> {
+        self.published_session(&caller.seat.team_id)?
+            .shutdown_agent(&caller.seat.slot_id, target_slot_id, reason, Some(caller))
             .await
     }
 
@@ -3203,7 +3646,9 @@ impl TeamSessionService {
                 .ok_or_else(|| TeamError::SessionNotFound(team_id.into()))?;
             Arc::clone(&entry.session)
         };
-        session.shutdown_agent(caller_slot_id, target_slot_id, reason).await
+        session
+            .shutdown_agent(caller_slot_id, target_slot_id, reason, None)
+            .await
     }
 
     pub(crate) async fn wake_leader_after_recovery_message(
@@ -3232,11 +3677,22 @@ async fn set_active_agent_session_mode(instance: &AgentInstance, mode: &str) -> 
     }
 }
 
+fn is_session_stopped_before_enqueue(err: &TeamError) -> bool {
+    match err {
+        TeamError::SessionNotFound(_) => true,
+        TeamError::InvalidRequest(msg) => msg.starts_with("Team session stopped for slot:"),
+        _ => false,
+    }
+}
+
 fn is_idle_collectable_team_member(task: &AgentInstance, now: TimestampMs, idle_threshold_ms: TimestampMs) -> bool {
     if !matches!(
         task.status(),
         None | Some(ConversationStatus::Pending | ConversationStatus::Finished)
     ) {
+        return false;
+    }
+    if task.live_background_tasks() > 0 {
         return false;
     }
     now.saturating_sub(task.last_activity_at()) > idle_threshold_ms
@@ -3261,7 +3717,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::TeamIdleCleanupCoordinator;
-    use crate::member_runtime::{MemberRuntimeFailure, ReserveAttach};
+    use crate::member_runtime::{MemberRuntimeFailure, MemberRuntimeSnapshot, ReserveAttach};
     use crate::test_utils::workspace_harness::{
         setup_with_factory_metadata_team_repo_and_conversation_repo,
         setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster,
@@ -3269,7 +3725,9 @@ mod tests {
         single_agent_team_request,
     };
     use crate::types::MailboxMessageType;
-    use crate::work_coordinator::{CausalBinding, EnqueueRequest, ReconcileDecision, RuntimeConstraint};
+    use crate::work_coordinator::{
+        CausalBinding, ContextResetGate, EnqueueRequest, ReconcileDecision, RuntimeConstraint,
+    };
     use crate::work_source::WorkSource;
     use crate::{TeamError, TeamSession};
 
@@ -3280,6 +3738,7 @@ mod tests {
         event_tx: broadcast::Sender<AgentStreamEvent>,
         status: Option<ConversationStatus>,
         last_activity_at: TimestampMs,
+        live_background_tasks: usize,
     }
 
     impl ModeSettingAgent {
@@ -3300,6 +3759,7 @@ mod tests {
                 event_tx,
                 status: None,
                 last_activity_at: now_ms(),
+                live_background_tasks: 0,
             }
         }
 
@@ -3330,6 +3790,11 @@ mod tests {
             self.last_activity_at = last_activity_at;
             self
         }
+
+        fn with_live_background_tasks(mut self, count: usize) -> Self {
+            self.live_background_tasks = count;
+            self
+        }
     }
 
     #[async_trait::async_trait]
@@ -3352,6 +3817,10 @@ mod tests {
 
         fn last_activity_at(&self) -> TimestampMs {
             self.last_activity_at
+        }
+
+        fn live_background_tasks(&self) -> usize {
+            self.live_background_tasks
         }
 
         fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
@@ -3436,6 +3905,7 @@ mod tests {
     struct MutableTaskManager {
         tasks: Mutex<HashMap<String, AgentInstance>>,
         kills: Mutex<Vec<String>>,
+        max_leased_idle_ms: TimestampMs,
     }
 
     impl MutableTaskManager {
@@ -3443,6 +3913,7 @@ mod tests {
             Self {
                 tasks: Mutex::new(HashMap::new()),
                 kills: Mutex::new(Vec::new()),
+                max_leased_idle_ms: aionui_ai_agent::task_manager::DEFAULT_MAX_LEASED_IDLE_MS,
             }
         }
 
@@ -3531,6 +4002,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl IWorkerTaskManager for MutableTaskManager {
+        fn max_leased_idle_ms(&self) -> TimestampMs {
+            self.max_leased_idle_ms
+        }
+
         fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
             self.tasks.lock().unwrap().get(conversation_id).cloned()
         }
@@ -3600,12 +4075,154 @@ mod tests {
         svc.ensure_session("user-test", &owned.id).await.unwrap();
         svc.ensure_session("user-other", &other.id).await.unwrap();
 
-        assert_eq!(svc.stop_sessions_for_user("user-test"), 1);
+        assert_eq!(svc.stop_sessions_for_user("user-test").await, 1);
         assert_eq!(svc.session_count_for_test(), 1);
         assert!(!svc.session_has_slow_monitor(&owned.id));
         assert!(svc.session_has_slow_monitor(&other.id));
 
         svc.stop_session("user-other", &other.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admitted_tool_cannot_commit_after_seat_rotation() {
+        use crate::mcp::server::register_pause_after_check_commit;
+        use crate::types::{TaskStatus, TeammateRole};
+        use aionui_api_types::{TeamToolCall, TeamToolErrorCode, TeamToolName, TeamToolTransport};
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let (service, _, _, _) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let team = service
+            .create_team("user-test", two_agent_team_request("Seat Rotation"))
+            .await
+            .unwrap();
+        service.ensure_session("user-test", &team.id).await.unwrap();
+        let session = service.published_session(&team.id).unwrap();
+        let lead = team.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+        let worker = team.assistants.iter().find(|agent| agent.role == "teammate").unwrap();
+        let seeded_task = session
+            .scheduler()
+            .create_task("initial subject", Some("original description"), None, &[])
+            .await
+            .unwrap();
+
+        // 1) Admitted write (`team_task_update`) passes `check_commit`, suspends before
+        //    the durable write, then `rotate_and_fence` completes -> write is rejected
+        //    and the task board on SQLite keeps its original value.
+        let lead_seat = service.team_seats.current("user-test", &lead.conversation_id).unwrap();
+        let caller = crate::tool_executor::TeamToolContext {
+            seat: lead_seat.clone(),
+            caller_role: TeammateRole::Lead,
+            transport: TeamToolTransport::CliAssumed,
+            seats: session.seats().clone(),
+        };
+        assert_eq!(
+            caller.current_role(session.scheduler()).await,
+            Some(aionui_api_types::TeamToolRole::Lead)
+        );
+
+        let pause_lead = register_pause_after_check_commit(&lead.conversation_id);
+        let entered_lead = pause_lead.entered.notified();
+        let update_fut = service.execute_team_tool(
+            &caller,
+            TeamToolCall {
+                tool: TeamToolName::TeamTaskUpdate,
+                arguments: serde_json::json!({
+                    "task_id": seeded_task.id,
+                    "status": "completed",
+                    "description": "mutated by stale seat",
+                }),
+            },
+        );
+        tokio::pin!(update_fut);
+        tokio::pin!(entered_lead);
+        tokio::select! {
+            _ = &mut entered_lead => {}
+            res = &mut update_fut => panic!("expected update_fut to pause after check_commit, got {res:?}"),
+        }
+        let rotated_seat = session
+            .seats()
+            .rotate_and_fence(&lead.slot_id, &lead.conversation_id, false)
+            .await
+            .unwrap();
+        pause_lead.release.notify_waiters();
+        assert_eq!(update_fut.await.unwrap_err().code, TeamToolErrorCode::RuntimeAuthFailed);
+
+        // 2) Same guarantee for `revoke_and_fence` on a teammate's suspended write.
+        let worker_seat = session
+            .seats()
+            .rotate(&worker.slot_id, &worker.conversation_id, false)
+            .unwrap();
+        let worker_caller = crate::tool_executor::TeamToolContext {
+            seat: worker_seat,
+            caller_role: TeammateRole::Teammate,
+            transport: TeamToolTransport::CliAssumed,
+            seats: session.seats().clone(),
+        };
+        let pause_worker = register_pause_after_check_commit(&worker.conversation_id);
+        let entered_worker = pause_worker.entered.notified();
+        let worker_update_fut = service.execute_team_tool(
+            &worker_caller,
+            TeamToolCall {
+                tool: TeamToolName::TeamTaskUpdate,
+                arguments: serde_json::json!({
+                    "task_id": seeded_task.id,
+                    "status": "completed",
+                }),
+            },
+        );
+        tokio::pin!(worker_update_fut);
+        tokio::pin!(entered_worker);
+        tokio::select! {
+            _ = &mut entered_worker => {}
+            res = &mut worker_update_fut => panic!("expected worker_update_fut to pause, got {res:?}"),
+        }
+        session.seats().revoke_and_fence(&worker.slot_id).await;
+        pause_worker.release.notify_waiters();
+        assert_eq!(
+            worker_update_fut.await.unwrap_err().code,
+            TeamToolErrorCode::RuntimeAuthFailed
+        );
+
+        let tasks = session.scheduler().list_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, seeded_task.id);
+        assert_eq!(tasks[0].status, TaskStatus::Pending);
+        assert_eq!(tasks[0].description.as_deref(), Some("original description"));
+
+        // 3) Strict happens-before fence: while a seat holds `begin_commit`,
+        //    `rotate_and_fence` waits until the active commit guard drops, and no
+        //    subsequent commit under the displaced version can start afterward.
+        let active_commit = session.seats().begin_commit(&rotated_seat).await.unwrap();
+        let mut fenced_rotate = Box::pin(
+            session
+                .seats()
+                .rotate_and_fence(&lead.slot_id, &lead.conversation_id, false),
+        );
+        let mut poller = Context::from_waker(Waker::noop());
+        assert!(
+            fenced_rotate.as_mut().poll(&mut poller).is_pending(),
+            "rotate_and_fence must wait for an in-flight durable commit guard to finish"
+        );
+        assert!(!session.seats().is_current(&rotated_seat));
+
+        let wait = std::time::Duration::from_millis(50);
+        let mut first_stop = Box::pin(service.stop_session("user-test", &team.id));
+        assert!(
+            tokio::time::timeout(wait, &mut first_stop).await.is_err(),
+            "stop must also wait for the old write while rotation is fencing it"
+        );
+        drop(first_stop);
+        let mut second_stop = Box::pin(service.stop_session("user-test", &team.id));
+        assert!(
+            tokio::time::timeout(wait, &mut second_stop).await.is_err(),
+            "another stop must not report completion before the write drains"
+        );
+
+        drop(active_commit);
+        assert!(fenced_rotate.await.is_some());
+        second_stop.await.unwrap();
+        assert!(session.seats().begin_commit(&rotated_seat).await.is_none());
     }
 
     #[tokio::test]
@@ -4057,7 +4674,7 @@ mod tests {
         let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
         mark_member_runtime_ready(&session, &worker.slot_id);
         assert!(session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
-        session
+        let original_mail = session
             .mailbox()
             .write(
                 &created.id,
@@ -4087,16 +4704,14 @@ mod tests {
         task_manager.reset_kills();
         let spawned_before = broadcaster.events_by_name("team.agentSpawned").len();
         let removed_before = broadcaster.events_by_name("team.agentRemoved").len();
-        let notices_before = broadcaster.events_by_name("team.teammateMessage").len();
-
         let outcome = svc
-            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+            .reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
             .await
             .unwrap();
 
         assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
         assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Ready);
-        assert_eq!(outcome.preserved_unread_count, 1);
+        assert_eq!(outcome.state.preserved_unread_count, 1);
         assert_eq!(task_manager.kills(), vec![worker.conversation_id.clone()]);
         let extra = conv_repo.get_extra(&worker.conversation_id).unwrap();
         assert_eq!(extra["mock_acp_session_id"], serde_json::Value::Null);
@@ -4112,26 +4727,43 @@ mod tests {
                 .model,
             original_model
         );
-        let unread = session
-            .mailbox()
-            .peek_unread(&created.id, &worker.slot_id)
-            .await
-            .unwrap();
-        assert_eq!(unread.len(), 1);
-        assert_eq!(unread[0].content, "stale unread");
-        assert!(session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
+        // A reset without a handoff can release the saved row before the
+        // response reaches its caller. Verify its identity and durable ack.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let history = session
+                    .mailbox()
+                    .get_history(&created.id, &worker.slot_id, None)
+                    .await
+                    .unwrap();
+                let matching = history
+                    .iter()
+                    .filter(|row| row.id == original_mail.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(matching.len(), 1);
+                assert_eq!(matching[0].content, original_mail.content);
+                if matching[0].read {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("preserved mail should complete its first ordinary turn");
+        assert!(!session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
         assert_eq!(broadcaster.events_by_name("team.agentSpawned").len(), spawned_before);
         assert_eq!(broadcaster.events_by_name("team.agentRemoved").len(), removed_before);
-        let notices = broadcaster.events_by_name("team.teammateMessage");
-        assert_eq!(notices.len(), notices_before + 1);
-        let notice: aionui_api_types::TeamContextResetNotice = serde_json::from_str(
-            notices
-                .last()
-                .and_then(|event| event.data.get("content"))
-                .and_then(serde_json::Value::as_str)
-                .expect("semantic reset notice"),
-        )
-        .unwrap();
+        let notices = broadcaster
+            .events_by_name("team.teammateMessage")
+            .into_iter()
+            .filter_map(|event| {
+                serde_json::from_str::<aionui_api_types::TeamContextResetNotice>(event.data.get("content")?.as_str()?)
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let [notice] = notices.as_slice() else {
+            panic!("the reset should publish exactly one semantic notice");
+        };
         assert_eq!(notice.kind, "context_reset");
         assert_eq!(notice.member_name, worker.name);
         assert_eq!(notice.runtime_status, TeamContextResetRuntimeStatus::Ready);
@@ -4170,17 +4802,11 @@ mod tests {
         task_manager.reset_kills();
 
         let error = svc
-            .clear_agent_context_in_session("user-test", &created.id, &worker.slot_id)
+            .reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
             .await
             .unwrap_err();
 
-        assert!(matches!(
-            error,
-            TeamError::ContextResetUnavailable {
-                availability: TeamContextResetAvailability::Busy,
-                ..
-            }
-        ));
+        assert!(matches!(error, TeamError::MemberBusy { .. }));
         assert!(task_manager.kills().is_empty());
         assert_eq!(
             conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
@@ -4189,12 +4815,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_agent_context_rejects_stopped_session_without_starting_or_mutating_it() {
-        let task_manager = Arc::new(MutableTaskManager::new());
-        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
-            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+    async fn context_reset_fences_old_seat_commits_before_clearing_the_anchor() {
+        let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
         let created = svc
-            .create_team("user-test", two_agent_team_request("Clear Stopped"))
+            .create_team("user-test", two_agent_team_request("Reset seat fence"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let session = svc.published_session(&created.id).unwrap();
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        let seat = session
+            .seats()
+            .rotate(&worker.slot_id, &worker.conversation_id, true)
+            .unwrap();
+        let revoked = session.seats().cancellation_token(&seat);
+        let commit = session.seats().begin_commit(&seat).await.unwrap();
+        let reset_service = svc.clone();
+        let team_id = created.id.clone();
+        let slot_id = worker.slot_id.clone();
+        let reset = tokio::spawn(async move {
+            reset_service
+                .reset_agent_context("user-test", &team_id, &slot_id, Default::default())
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), revoked.cancelled())
+            .await
+            .expect("the old seat must be revoked during reset");
+        assert_eq!(
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
+            "anchor"
+        );
+        drop(commit);
+        assert_eq!(
+            reset.await.unwrap().unwrap().runtime_status,
+            TeamContextResetRuntimeStatus::Ready
+        );
+        assert!(conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn context_reset_rechecks_role_prompt_after_fencing_the_old_seat() {
+        use aionui_api_types::{ContextResetDiagnostic, ContextResetRequest};
+
+        for rename_team in [false, true] {
+            let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+            let workspace = tempfile::tempdir().unwrap();
+            std::fs::write(workspace.path().join("handoff.md"), "Restore the previous plan").unwrap();
+            let mut request = two_agent_team_request("Reset seat fence");
+            request.workspace = Some(workspace.path().to_string_lossy().into_owned());
+            let created = svc.create_team("user-test", request).await.unwrap();
+            svc.ensure_session("user-test", &created.id).await.unwrap();
+            let worker = created
+                .assistants
+                .iter()
+                .find(|agent| agent.role == "teammate")
+                .unwrap();
+            let before = conv_repo.get_extra(&worker.conversation_id).unwrap();
+            let session = svc.published_session(&created.id).unwrap();
+            let seat = session
+                .seats()
+                .rotate(&worker.slot_id, &worker.conversation_id, true)
+                .unwrap();
+            let revoked = session.seats().cancellation_token(&seat);
+            let commit = session.seats().begin_commit(&seat).await.unwrap();
+            let reset_service = svc.clone();
+            let team_id = created.id.clone();
+            let slot_id = worker.slot_id.clone();
+            let reset = tokio::spawn(async move {
+                reset_service
+                    .reset_agent_context(
+                        "user-test",
+                        &team_id,
+                        &slot_id,
+                        ContextResetRequest {
+                            handoff_path: Some("handoff.md".into()),
+                            idempotency_key: Some("stale-role-prompt".into()),
+                        },
+                    )
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), revoked.cancelled())
+                .await
+                .expect("reset must wait for the old seat to finish");
+            if rename_team {
+                svc.rename_team("user-test", &created.id, "Renamed team").await.unwrap();
+            } else {
+                svc.rename_agent("user-test", &created.id, &worker.slot_id, "Renamed worker")
+                    .await
+                    .unwrap();
+            }
+            drop(commit);
+            let result = reset.await.unwrap();
+            let after = conv_repo.get_extra(&worker.conversation_id).unwrap();
+            assert_eq!(
+                after["mock_acp_session_id"], before["mock_acp_session_id"],
+                "{result:?}"
+            );
+            assert_eq!(after["mock_anchor_control"], before["mock_anchor_control"]);
+            assert!(
+                matches!(
+                    result,
+                    Err(TeamError::ContextResetRejected(
+                        ContextResetDiagnostic::GuardFailedRulesChanged
+                    ))
+                ),
+                "{result:?}"
+            );
+            let team = svc.get_team("user-test", &created.id).await.unwrap();
+            let worker = team.assistants.iter().find(|agent| agent.role == "teammate").unwrap();
+            assert!(worker.context_reset_state.is_none(), "no handoff should start");
+            assert!(session.work_coordinator().context_reset_gate(&worker.slot_id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_context_reset_silently_clears_stopped_team_without_starting_session_and_preserves_config() {
+        let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Stopped reset"))
             .await
             .unwrap();
         let worker = created
@@ -4202,25 +4945,61 @@ mod tests {
             .iter()
             .find(|agent| agent.role == "teammate")
             .unwrap();
-
-        let error = svc
-            .clear_agent_context("user-test", &created.id, &worker.slot_id)
+        let before = conv_repo.get_extra(&worker.conversation_id).unwrap();
+        assert!(!svc.sessions.contains_key(&created.id));
+        let outcome = svc
+            .reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
             .await
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Dormant);
+        assert!(!svc.sessions.contains_key(&created.id));
+        let after = conv_repo.get_extra(&worker.conversation_id).unwrap();
+        assert_eq!(after["mock_acp_session_id"], serde_json::Value::Null);
+        assert_eq!(after["session_mode"], before["session_mode"]);
+    }
 
-        assert!(matches!(
-            error,
-            TeamError::ContextResetUnavailable {
-                availability: TeamContextResetAvailability::SessionStopped,
-                ..
+    #[tokio::test]
+    async fn owner_context_reset_silently_clears_failed_member_to_dormant_without_changing_its_config() {
+        let (svc, _repo, _task_manager, conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Recover failed slot"))
+            .await
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        svc.set_session_mode("user-test", &created.id, "plan").await.unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        let ReserveAttach::Start(lease) = session.member_runtimes().reserve_restart(&worker.slot_id) else {
+            panic!("dormant worker should own the attach lease");
+        };
+        assert!(session.member_runtimes().commit_failed(
+            &lease,
+            MemberRuntimeFailure {
+                classification: "fixture_runtime_failure",
+                public_reason: "The first runtime could not start".into(),
             }
         ));
-        assert!(!svc.sessions.contains_key(&created.id));
-        assert!(task_manager.kills().is_empty());
-        assert_eq!(
-            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
-            "anchor"
-        );
+        let outcome = svc
+            .reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Dormant);
+        let extra = conv_repo.get_extra(&worker.conversation_id).unwrap();
+        assert_eq!(extra["session_mode"], "plan");
+        assert_eq!(extra["mock_acp_session_id"], serde_json::Value::Null);
+        let after = svc.get_team("user-test", &created.id).await.unwrap();
+        let after = after
+            .assistants
+            .iter()
+            .find(|agent| agent.slot_id == worker.slot_id)
+            .unwrap();
+        assert_eq!(after.model, worker.model);
+        assert_eq!(after.context_reset.availability, TeamContextResetAvailability::Dormant);
     }
 
     #[tokio::test]
@@ -4244,7 +5023,7 @@ mod tests {
         conv_repo.mark_runtime_attach_failed(&worker.conversation_id);
 
         let outcome = svc
-            .clear_agent_context("user-test", &created.id, &worker.slot_id)
+            .reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
             .await
             .unwrap();
 
@@ -4267,12 +5046,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_agent_context_rejects_wrong_owner_and_aionrs_before_kill() {
+    async fn team_context_reset_availability_uses_role_and_acp_session_support() {
+        use crate::TeammateRole;
         let task_manager = Arc::new(MutableTaskManager::new());
-        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager);
+        let owner = "user-test";
+        let created = svc
+            .create_team(owner, two_agent_team_request("Context reset capability"))
+            .await
+            .unwrap();
+        let stored = svc.load_owned_team(owner, &created.id).await.unwrap();
+        let worker = stored
+            .agents
+            .iter()
+            .find(|agent| agent.role != TeammateRole::Lead)
+            .unwrap();
+        let source = conv_repo.get(owner, &worker.conversation_id).await.unwrap().unwrap();
+
+        use TeamContextResetAvailability::{LeaderNotTargetable, SessionStopped, Unsupported};
+        for (suffix, backend, has_anchor, expected) in [
+            ("agy", "antigravity", true, SessionStopped),
+            ("agy-missing", "antigravity", false, Unsupported),
+            ("aionrs", "aionrs", false, SessionStopped),
+            ("gemini-legacy", "gemini", false, Unsupported),
+        ] {
+            let mut row = source.clone();
+            row.id = format!("{}-{suffix}", row.id);
+            row.r#type = backend.to_owned();
+            let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap();
+            extra["backend"] = serde_json::json!(backend);
+            extra["mock_has_acp_session"] = serde_json::json!(has_anchor);
+            row.extra = extra.to_string();
+            conv_repo.create(&row).await.unwrap();
+
+            let mut agent = worker.clone();
+            agent.backend = backend.to_owned();
+            agent.conversation_id = row.id;
+            let capability = svc
+                .context_reset_capability_for_session(owner, &agent, None)
+                .await
+                .unwrap();
+            assert_eq!(capability.supported, expected == SessionStopped, "{suffix}");
+            assert_eq!(capability.availability, expected, "{suffix}");
+
+            if expected == SessionStopped {
+                agent.role = TeammateRole::Lead;
+                let capability = svc
+                    .context_reset_capability_for_session(owner, &agent, None)
+                    .await
+                    .unwrap();
+                assert!(!capability.supported);
+                assert_eq!(capability.availability, LeaderNotTargetable);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_agent_context_rejects_wrong_owner_and_leader_while_supporting_aionrs_teammate() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, conv_repo, _broadcaster) =
             setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
         let created = svc
-            .create_team("user-test", team_with_aionrs_worker_request("Clear Unsupported"))
+            .create_team("user-test", team_with_aionrs_worker_request("Clear Aionrs"))
             .await
             .unwrap();
         let butler = created.assistants.iter().find(|agent| agent.name == "Butler").unwrap();
@@ -4282,7 +5118,7 @@ mod tests {
         task_manager.reset_kills();
 
         let ownership_error = svc
-            .clear_agent_context("other-user", &created.id, &butler.slot_id)
+            .reset_agent_context("other-user", &created.id, &butler.slot_id, Default::default())
             .await
             .unwrap_err();
         assert!(matches!(ownership_error, TeamError::TeamNotFound(_)));
@@ -4300,20 +5136,17 @@ mod tests {
             leader_capability.availability,
             TeamContextResetAvailability::LeaderNotTargetable
         );
-        let unsupported_capability = &refreshed
+        let butler_capability = &refreshed
             .assistants
             .iter()
             .find(|agent| agent.slot_id == butler.slot_id)
             .unwrap()
             .context_reset;
-        assert!(!unsupported_capability.supported);
-        assert_eq!(
-            unsupported_capability.availability,
-            TeamContextResetAvailability::Unsupported
-        );
+        assert!(butler_capability.supported);
+        assert_eq!(butler_capability.availability, TeamContextResetAvailability::Dormant);
 
         let leader_error = svc
-            .clear_agent_context("user-test", &created.id, &lead.slot_id)
+            .reset_agent_context("user-test", &created.id, &lead.slot_id, Default::default())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -4322,12 +5155,116 @@ mod tests {
         ));
         assert!(task_manager.kills().is_empty());
 
-        let unsupported = svc
-            .clear_agent_context("user-test", &created.id, &butler.slot_id)
+        // Dormant AionRS teammate clears silently without spawning or killing an idle process.
+        let outcome = svc
+            .reset_agent_context("user-test", &created.id, &butler.slot_id, Default::default())
             .await
-            .unwrap_err();
-        assert!(matches!(unsupported, TeamError::MemberUnsupported { backend, .. } if backend == "aionrs"));
+            .unwrap();
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Dormant);
         assert!(task_manager.kills().is_empty());
+        assert_eq!(
+            conv_repo.get_extra(&butler.conversation_id).unwrap()["mock_acp_session_id"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn dormant_context_reset_preserves_unread_marks_role_prompt_and_stays_unmounted() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, conv_repo, broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Dormant Clear"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
+        assert!(session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
+        session
+            .mailbox()
+            .write(
+                &created.id,
+                &worker.slot_id,
+                "lead",
+                MailboxMessageType::Message,
+                "keep unread until wake",
+                None,
+            )
+            .await
+            .unwrap();
+        task_manager.reset_kills();
+
+        let outcome = svc
+            .reset_agent_context(
+                "user-test",
+                &created.id,
+                &worker.slot_id,
+                aionui_api_types::ContextResetRequest {
+                    handoff_path: None,
+                    idempotency_key: Some("dormant-k1".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.reset_status, TeamContextResetStatus::Completed);
+        assert_eq!(outcome.runtime_status, TeamContextResetRuntimeStatus::Dormant);
+        assert_eq!(outcome.state.preserved_unread_count, 1);
+        assert_eq!(
+            session.member_runtimes().snapshot(&worker.slot_id),
+            MemberRuntimeSnapshot::Absent
+        );
+        assert!(session.work_coordinator().context_reset_gate(&worker.slot_id).is_none());
+        assert!(!session.work_coordinator().context_reset_busy(&worker.slot_id));
+        assert!(session.scheduler().take_needs_role_prompt(&worker.slot_id).await);
+        assert_eq!(
+            session
+                .mailbox()
+                .peek_unread(&created.id, &worker.slot_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(task_manager.kills().is_empty());
+        assert_eq!(
+            conv_repo.get_extra(&worker.conversation_id).unwrap()["mock_acp_session_id"],
+            serde_json::Value::Null
+        );
+
+        // Idempotent retry with the same key returns the same dormant receipt without a second clear.
+        let retry = svc
+            .reset_agent_context(
+                "user-test",
+                &created.id,
+                &worker.slot_id,
+                aionui_api_types::ContextResetRequest {
+                    handoff_path: None,
+                    idempotency_key: Some("dormant-k1".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.runtime_status, TeamContextResetRuntimeStatus::Dormant);
+        assert_eq!(retry.state.request_id, outcome.state.request_id);
+        assert_eq!(retry.state.preserved_unread_count, 1);
+
+        let notices = broadcaster
+            .events_by_name("team.teammateMessage")
+            .into_iter()
+            .filter_map(|event| {
+                serde_json::from_str::<aionui_api_types::TeamContextResetNotice>(event.data.get("content")?.as_str()?)
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].runtime_status, TeamContextResetRuntimeStatus::Dormant);
     }
 
     #[tokio::test]
@@ -4479,6 +5416,95 @@ mod tests {
         assert!(unhandled.is_empty());
         assert_eq!(svc.session_count_for_test(), 0);
         assert_eq!(task_manager.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_idle_team_runtime_tasks_enforces_max_leased_idle_cap() {
+        let idle_threshold_ms = 60_000;
+        let max_leased_idle_ms = 180_000;
+        let protected_idle_ms = 120_000;
+        let overdue_idle_ms = 240_000;
+        let task_manager = Arc::new(MutableTaskManager {
+            max_leased_idle_ms,
+            ..MutableTaskManager::new()
+        });
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Team Idle Lease Cap"))
+            .await
+            .expect("create two-member team");
+        let lead = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "lead")
+            .expect("lead");
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .expect("teammate");
+        svc.ensure_session("user-test", &created.id)
+            .await
+            .expect("start team session");
+        let session = svc.published_session(&created.id).expect("published team session");
+        mark_member_runtime_ready(&session, &worker.slot_id);
+        task_manager.reset_kills();
+
+        let active_leases = ActiveLeaseRegistry::with_ttl_ms(3_600_000);
+        svc.renew_active_lease("user-test", &created.id, &active_leases)
+            .await
+            .expect("renew both member leases");
+
+        for (lead_idle_ms, worker_idle_ms, threshold_ms, expected_running) in [
+            (protected_idle_ms, protected_idle_ms, idle_threshold_ms, true),
+            (overdue_idle_ms, protected_idle_ms, idle_threshold_ms, true),
+            (overdue_idle_ms, overdue_idle_ms, 300_000, true),
+            (overdue_idle_ms, overdue_idle_ms, idle_threshold_ms, false),
+        ] {
+            let now = now_ms();
+            for (member, idle_ms) in [(lead, lead_idle_ms), (worker, worker_idle_ms)] {
+                task_manager.tasks.lock().expect("test task map lock").insert(
+                    member.conversation_id.clone(),
+                    AgentInstance::Mock(Arc::new(
+                        ModeSettingAgent::idle_finished(&member.conversation_id).with_last_activity(now - idle_ms),
+                    )),
+                );
+            }
+
+            let unhandled = svc
+                .cleanup_idle_team_runtime_tasks(vec![lead.conversation_id.clone()], &active_leases, threshold_ms)
+                .await;
+
+            assert!(unhandled.is_empty());
+            assert_eq!(
+                svc.sessions.contains_key(&created.id),
+                expected_running,
+                "lead idle {lead_idle_ms} ms, worker idle {worker_idle_ms} ms, threshold {threshold_ms} ms"
+            );
+            for member in [lead, worker] {
+                assert_eq!(
+                    task_manager.get_task(&member.conversation_id).is_some(),
+                    expected_running,
+                    "runtime for {}",
+                    member.role
+                );
+                assert_eq!(
+                    active_leases.active_until(&member.conversation_id).is_some(),
+                    expected_running,
+                    "foreground lease for {}",
+                    member.role
+                );
+            }
+            assert_eq!(task_manager.kills().len(), if expected_running { 0 } else { 2 });
+        }
+
+        for member in [lead, worker] {
+            assert_eq!(
+                session.member_runtimes().snapshot(&member.slot_id),
+                MemberRuntimeSnapshot::SessionStopped
+            );
+        }
     }
 
     #[tokio::test]
@@ -5047,5 +6073,718 @@ mod tests {
             .expect_err("team config options must reject cross-user access");
 
         assert!(matches!(err, crate::error::TeamError::TeamNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_aborts_when_any_teammate_has_live_background_tasks() {
+        let task_manager = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Idle Protected By Background Task"))
+            .await
+            .unwrap();
+        let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+
+        // Lead is idle (>30m) and selected by `collect_idle`, while Worker finished its
+        // turn >30m ago (`status=Finished`) but still has 1 live background task.
+        task_manager.tasks.lock().unwrap().insert(
+            lead.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&lead.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+        task_manager.tasks.lock().unwrap().insert(
+            worker.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&worker.conversation_id)
+                    .with_agent_type(AgentType::Antigravity)
+                    .with_live_background_tasks(1),
+            )),
+        );
+        task_manager.reset_kills();
+
+        let unhandled = svc
+            .cleanup_idle_team_runtime_tasks(vec![lead.conversation_id.clone()], &ActiveLeaseRegistry::new(), 300_000)
+            .await;
+
+        assert!(
+            unhandled.is_empty(),
+            "team member conversation IDs must still be claimed by team coordinator so solo scanner does not kill lead"
+        );
+        assert_eq!(svc.session_count_for_test(), 1, "team session must remain active");
+        assert!(
+            task_manager.kills().is_empty(),
+            "no member runtime may be killed when a teammate has a live background task"
+        );
+        assert_eq!(task_manager.active_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_aborts_on_four_priority_queues_pure_signals_pending_enqueues_settling_and_handoff() {
+        let handoff_root = tempfile::tempdir().unwrap();
+        let handoff_path = handoff_root.path().join("handoff.md");
+        std::fs::write(&handoff_path, "handoff in progress").unwrap();
+        // Verify every coordinator-level busy state under the same-generation atomic check:
+        // 1. Foreground queue message intent
+        // 2. Control queue message intent
+        // 3. Directed queue message intent
+        // 4. Background queue PURE SIGNAL (`mailbox_message_id == None`, `team_run_id == None`)
+        // 5. Uncommitted `acquire_enqueue` (`pending_enqueues > 0`)
+        // 6. `settling_batch_id.is_some()`
+        // 7. `pending_handoff_first_turn == true`
+        for case in [
+            "foreground_queue",
+            "control_queue",
+            "directed_queue",
+            "background_pure_signal",
+            "pending_enqueue_lease",
+            "settling_batch",
+            "pending_handoff_first_turn",
+        ] {
+            let task_manager = Arc::new(MutableTaskManager::new());
+            let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
+                setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(
+                    task_manager.clone(),
+                );
+            let created = svc
+                .create_team("user-test", two_agent_team_request(&format!("Idle Guard {case}")))
+                .await
+                .unwrap();
+            let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+            let worker = created
+                .assistants
+                .iter()
+                .find(|agent| agent.role == "teammate")
+                .unwrap();
+
+            task_manager.insert_idle_finished_agent(&lead.conversation_id);
+            task_manager.insert_idle_finished_agent(&worker.conversation_id);
+            svc.ensure_session("user-test", &created.id).await.unwrap();
+            task_manager.reset_kills();
+
+            let session = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
+            mark_member_runtime_ready(&session, &worker.slot_id);
+            let coord = session.work_coordinator();
+
+            let _held_lease = match case {
+                "foreground_queue" => {
+                    let lease = coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: worker.slot_id.clone(),
+                            role: TeamRunTargetRole::Teammate,
+                            source: WorkSource::UserMessage,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap();
+                    coord.commit_enqueue(&lease, Some("msg-fg".into())).unwrap();
+                    None
+                }
+                "control_queue" => {
+                    let lease = coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: worker.slot_id.clone(),
+                            role: TeamRunTargetRole::Teammate,
+                            source: WorkSource::McpShutdownRequest,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap();
+                    coord.commit_enqueue(&lease, Some("msg-ctrl".into())).unwrap();
+                    None
+                }
+                "directed_queue" => {
+                    let lease = coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: worker.slot_id.clone(),
+                            role: TeamRunTargetRole::Teammate,
+                            source: WorkSource::McpSendMessage,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap();
+                    coord.commit_enqueue(&lease, Some("msg-dir".into())).unwrap();
+                    None
+                }
+                "background_pure_signal" => {
+                    // Pure signal: NO mailbox row (`None`) and run-less `Background` binding
+                    // (`current_active_run_id()` is `None`!), proving coordinator queue inspection
+                    // catches pure signals that `team_run_manager` alone cannot see.
+                    let lease = coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: lead.slot_id.clone(),
+                            role: TeamRunTargetRole::Lead,
+                            source: WorkSource::IdleNotification,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap();
+                    coord.commit_enqueue(&lease, None).unwrap();
+                    assert!(
+                        session.team_run_manager().current_active_run_id().is_none(),
+                        "precondition: pure background signal has no active team_run_id"
+                    );
+                    None
+                }
+                "pending_enqueue_lease" => Some(
+                    coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: lead.slot_id.clone(),
+                            role: TeamRunTargetRole::Lead,
+                            source: WorkSource::UserMessage,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap(),
+                ),
+                "settling_batch" => {
+                    let lease = coord
+                        .acquire_enqueue(EnqueueRequest {
+                            slot_id: worker.slot_id.clone(),
+                            role: TeamRunTargetRole::Teammate,
+                            source: WorkSource::UserMessage,
+                            binding: CausalBinding::Background,
+                        })
+                        .unwrap();
+                    coord.commit_enqueue(&lease, Some("settling-mail".into())).unwrap();
+                    let ReconcileDecision::Claim(batch) = coord.next(&worker.slot_id) else {
+                        panic!("a real delivery batch must be claimed");
+                    };
+                    let _settlement = coord.complete_batch_for_settlement(&batch);
+                    assert!(matches!(
+                        svc.reset_agent_context("user-test", &created.id, &worker.slot_id, Default::default())
+                            .await,
+                        Err(TeamError::MemberBusy { .. }),
+                    ));
+                    None
+                }
+                "pending_handoff_first_turn" => {
+                    let file = Arc::new(
+                        aionui_ai_agent::handoff_guard::verify_handoff_file(
+                            &handoff_path,
+                            aionui_ai_agent::handoff_guard::HandoffPathScope::ConversationWorkspace(
+                                handoff_root.path(),
+                            ),
+                        )
+                        .unwrap(),
+                    );
+                    coord
+                        .begin_context_reset(
+                            &worker.slot_id,
+                            TeamRunTargetRole::Teammate,
+                            &ContextResetGate {
+                                request_id: "idle-test-handoff".into(),
+                                handoff: Some(file),
+                                _anchor_pin: None,
+                            },
+                            false,
+                        )
+                        .unwrap();
+                    None
+                }
+                _ => unreachable!(),
+            };
+
+            let unhandled = svc
+                .cleanup_idle_team_runtime_tasks(
+                    vec![lead.conversation_id.clone(), worker.conversation_id.clone()],
+                    &ActiveLeaseRegistry::new(),
+                    300_000,
+                )
+                .await;
+
+            assert!(unhandled.is_empty(), "case={case}");
+            assert_eq!(
+                svc.session_count_for_test(),
+                1,
+                "case={case}: idle cleanup must abort and keep session alive"
+            );
+            assert!(
+                task_manager.kills().is_empty(),
+                "case={case}: no member process may be killed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incoming_message_racing_idle_cleanup_is_never_dropped_and_preserves_new_generation() {
+        use tokio::sync::Notify;
+
+        struct SafeGatedTaskManager {
+            tasks: Mutex<HashMap<String, AgentInstance>>,
+            kill_entered: Arc<Notify>,
+            release_kill: Arc<Notify>,
+            gate_next_idle_kill: std::sync::atomic::AtomicBool,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl IWorkerTaskManager for SafeGatedTaskManager {
+            fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
+                self.tasks.lock().unwrap().get(conversation_id).cloned()
+            }
+
+            async fn get_or_build_task(
+                &self,
+                conversation_id: &str,
+                _options: BuildTaskOptions,
+            ) -> Result<AgentInstance, AgentError> {
+                let inst = AgentInstance::Mock(Arc::new(
+                    ModeSettingAgent::accepts_mode(conversation_id).with_agent_type(AgentType::Antigravity),
+                ));
+                self.tasks
+                    .lock()
+                    .unwrap()
+                    .insert(conversation_id.to_owned(), inst.clone());
+                Ok(inst)
+            }
+
+            fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+                self.tasks.lock().unwrap().remove(conversation_id);
+                Ok(())
+            }
+
+            fn kill_and_wait(
+                &self,
+                conversation_id: &str,
+                reason: Option<AgentKillReason>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                self.tasks.lock().unwrap().remove(conversation_id);
+                let events = Arc::clone(&self.events);
+                let cid = conversation_id.to_owned();
+                if matches!(reason, Some(AgentKillReason::IdleTimeout)) {
+                    if self
+                        .gate_next_idle_kill
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let entered = Arc::clone(&self.kill_entered);
+                        let release = Arc::clone(&self.release_kill);
+                        return Box::pin(async move {
+                            events.lock().unwrap().push(format!("idle_kill_start:{cid}"));
+                            entered.notify_waiters();
+                            release.notified().await;
+                            events.lock().unwrap().push(format!("idle_kill_done:{cid}"));
+                        });
+                    }
+                    events.lock().unwrap().push(format!("idle_kill_done:{cid}"));
+                } else if matches!(reason, Some(AgentKillReason::TeamMcpRebuild)) {
+                    events.lock().unwrap().push(format!("g2_rebuild_kill:{cid}"));
+                }
+                Box::pin(std::future::ready(()))
+            }
+
+            async fn clear(&self) {
+                self.tasks.lock().unwrap().clear();
+            }
+
+            fn active_count(&self) -> usize {
+                self.tasks.lock().unwrap().len()
+            }
+
+            fn collect_idle(&self, _idle_threshold_ms: TimestampMs) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        let kill_entered = Arc::new(Notify::new());
+        let release_kill = Arc::new(Notify::new());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let tm = Arc::new(SafeGatedTaskManager {
+            tasks: Mutex::new(HashMap::new()),
+            kill_entered: Arc::clone(&kill_entered),
+            release_kill: Arc::clone(&release_kill),
+            gate_next_idle_kill: std::sync::atomic::AtomicBool::new(true),
+            events: Arc::clone(&events),
+        });
+
+        let (svc, repo, _tm_dyn, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(tm.clone());
+        let created = svc
+            .create_team("user-test", two_agent_team_request("Idle Race Incoming Message"))
+            .await
+            .unwrap();
+        let lead = created.assistants.iter().find(|agent| agent.role == "lead").unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|agent| agent.role == "teammate")
+            .unwrap();
+
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        events.lock().unwrap().clear();
+        let gen_1 = svc.sessions.get(&created.id).unwrap().session.generation().to_owned();
+
+        // Mark both runtimes idle past threshold.
+        tm.tasks.lock().unwrap().insert(
+            lead.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&lead.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+        tm.tasks.lock().unwrap().insert(
+            worker.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&worker.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+
+        // Start idle cleanup in background; pause it mid-flight inside `kill_and_wait(IdleTimeout)`.
+        let entered_waiter = kill_entered.notified();
+        let svc_cleanup = Arc::clone(&svc);
+        let lead_conv_cleanup = lead.conversation_id.clone();
+        let cleanup_task = tokio::spawn(async move {
+            svc_cleanup
+                .cleanup_idle_team_runtime_tasks(vec![lead_conv_cleanup], &ActiveLeaseRegistry::new(), 300_000)
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_waiter)
+            .await
+            .expect("idle cleanup entered kill_and_wait");
+
+        // Concurrently send a user message while generation G1 teardown is in progress!
+        let svc_send = Arc::clone(&svc);
+        let team_id_send = created.id.clone();
+        let send_task = tokio::spawn(async move {
+            svc_send
+                .send_message("user-test", &team_id_send, "incoming during idle reap", None)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        // Release G1 teardown; `send_message` must wait for G1 teardown to finish,
+        // cold-start generation G2, persist the message in mailbox, and keep G2's
+        // leader runtime alive!
+        release_kill.notify_waiters();
+
+        let unhandled = cleanup_task.await.unwrap();
+        assert!(unhandled.is_empty());
+        let ack = send_task
+            .await
+            .unwrap()
+            .expect("concurrent send_message during idle cleanup must succeed without dropping message");
+
+        let session_2 = Arc::clone(
+            &svc.sessions
+                .get(&created.id)
+                .expect("new generation G2 must be active")
+                .session,
+        );
+        let gen_2 = session_2.generation().to_owned();
+        assert_ne!(gen_1, gen_2, "incoming message must start a fresh team generation G2");
+        assert!(
+            session_2.event_loops().has(&lead.slot_id),
+            "G2's leader event loop must be attached and ready"
+        );
+        // Verify strict serialization: G1's `IdleTimeout` kills completed BEFORE G2's
+        // leader `TeamMcpRebuild` attach began, so G1 idle cleanup NEVER touched G2!
+        let recorded = events.lock().unwrap().clone();
+        let last_idle_idx = recorded
+            .iter()
+            .rposition(|e| e.starts_with("idle_kill_done:"))
+            .expect("G1 idle kills recorded");
+        let first_g2_idx = recorded
+            .iter()
+            .position(|e| e.starts_with("g2_rebuild_kill:"))
+            .expect("G2 leader attach recorded");
+        assert!(
+            last_idle_idx < first_g2_idx,
+            "G1 idle_kill_done must complete strictly before G2 leader attach begins, got: {recorded:?}"
+        );
+        let unread_or_saved = repo.list_messages_by_team(&created.id, 100).await.unwrap();
+        assert!(
+            unread_or_saved
+                .iter()
+                .any(|m| m.id == ack.message_id && m.content.contains("incoming during idle reap")),
+            "incoming message must be durably persisted in mailbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_renew_active_lease_blocks_idle_cleanup_and_compensation_failure_is_not_retried() {
+        // Part A (`Y01`): an enqueue rejection whose mailbox compensation ALSO failed
+        // MUST NOT be classified as retryable `is_session_stopped_before_enqueue`,
+        // preventing `TeamSessionService::send_message*` from writing a duplicate row.
+        let retryable_stop = TeamError::InvalidRequest("Team session stopped for slot: lead-1".into());
+        assert!(super::is_session_stopped_before_enqueue(&retryable_stop));
+        let comp_failed = TeamError::InvalidRequest(
+            "enqueue rejected (Team session stopped for slot: lead-1) and mailbox compensation failed: db busy".into(),
+        );
+        assert!(
+            !super::is_session_stopped_before_enqueue(&comp_failed),
+            "compensation failure must NOT trigger automatic duplicate-row retry (Y01)"
+        );
+
+        // Part B (`B11`): `renew_active_lease` shares `membership_lock` and
+        // `ActiveLeaseRegistry::admission_lock` with `cleanup_idle_team_runtime_tasks`,
+        // so renewing a team's lease prevents idle cleanup from sealing or killing members.
+        let tm = Arc::new(MutableTaskManager::new());
+        let (svc, _repo, _tm_dyn, _conv_repo, _broadcaster) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(tm.clone());
+        let created = svc
+            .create_team("user-test", single_agent_team_request("LeaseTeam"))
+            .await
+            .unwrap();
+        let lead = created.assistants[0].clone();
+        svc.ensure_session("user-test", &created.id).await.unwrap();
+        tm.tasks.lock().unwrap().insert(
+            lead.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&lead.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+        tm.reset_kills();
+
+        let active_leases = ActiveLeaseRegistry::new();
+        svc.renew_active_lease("user-test", &created.id, &active_leases)
+            .await
+            .unwrap();
+        let unhandled = svc
+            .cleanup_idle_team_runtime_tasks(vec![lead.conversation_id.clone()], &active_leases, 300_000)
+            .await;
+        assert!(unhandled.is_empty());
+        assert!(
+            svc.sessions.contains_key(&created.id),
+            "renewed team lease must keep team session alive across idle cleanup (B11)"
+        );
+        assert!(
+            tm.tasks.lock().unwrap().contains_key(&lead.conversation_id),
+            "renewed team lease must prevent member kill (B11)"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_idle_cleanup_rejects_late_background_work_and_surfaces_unconfirmed_teardown() {
+        struct UnconfirmedIdleKillTaskManager {
+            tasks: Mutex<HashMap<String, AgentInstance>>,
+            fail_idle_kill_for: Mutex<Option<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl IWorkerTaskManager for UnconfirmedIdleKillTaskManager {
+            fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
+                self.tasks.lock().unwrap().get(conversation_id).cloned()
+            }
+
+            async fn get_or_build_task(
+                &self,
+                conversation_id: &str,
+                _options: BuildTaskOptions,
+            ) -> Result<AgentInstance, AgentError> {
+                let inst = AgentInstance::Mock(Arc::new(
+                    ModeSettingAgent::accepts_mode(conversation_id).with_agent_type(AgentType::Antigravity),
+                ));
+                self.tasks
+                    .lock()
+                    .unwrap()
+                    .insert(conversation_id.to_owned(), inst.clone());
+                Ok(inst)
+            }
+
+            fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+                self.tasks.lock().unwrap().remove(conversation_id);
+                Ok(())
+            }
+
+            fn kill_and_wait(
+                &self,
+                conversation_id: &str,
+                _reason: Option<AgentKillReason>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                self.tasks.lock().unwrap().remove(conversation_id);
+                Box::pin(std::future::ready(()))
+            }
+
+            fn kill_and_wait_checked(
+                &self,
+                conversation_id: &str,
+                reason: Option<AgentKillReason>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send>> {
+                let should_fail = matches!(reason, Some(AgentKillReason::IdleTimeout))
+                    && self.fail_idle_kill_for.lock().unwrap().as_deref() == Some(conversation_id);
+                if should_fail {
+                    return Box::pin(std::future::ready(Err(AgentError::internal(
+                        "simulated unconfirmed Windows JobObject drain",
+                    ))));
+                }
+                self.tasks.lock().unwrap().remove(conversation_id);
+                Box::pin(std::future::ready(Ok(())))
+            }
+
+            async fn clear(&self) {
+                self.tasks.lock().unwrap().clear();
+            }
+
+            fn active_count(&self) -> usize {
+                self.tasks.lock().unwrap().len()
+            }
+
+            fn collect_idle(&self, _idle_threshold_ms: TimestampMs) -> Vec<String> {
+                Vec::new()
+            }
+        }
+
+        // Part A (`R09`): verify `IdleAdmissionGate` multi-member commit rejects a member
+        // whose background task count turns positive after `try_claim_idle_stop`, and dropping
+        // the aborted claim guards does not clear permanent revocation.
+        let gate_lead = Arc::new(aionui_ai_agent::IdleAdmissionGate::new());
+        let gate_worker = Arc::new(aionui_ai_agent::IdleAdmissionGate::new());
+        let claim_lead = gate_lead.try_claim_idle_stop(|| true).expect("lead claimed");
+        let claim_worker = gate_worker.try_claim_idle_stop(|| true).expect("worker claimed");
+        // Late background task arrives on lead after claim:
+        gate_lead.set_live_background_tasks(1);
+        let mut claims = vec![claim_lead, claim_worker];
+        assert!(
+            !aionui_ai_agent::IdleStopClaimGuard::commit_all_if_valid(&mut claims, |_| true),
+            "late background task on first member must abort whole-team commit_all_if_valid (R09)"
+        );
+        drop(claims);
+        assert!(
+            gate_worker.enter_send().is_some(),
+            "aborted temporary claim must release worker admission cleanly"
+        );
+
+        // Part B (`R05`): unconfirmed member process exit during `cleanup_idle_team_runtime_tasks`
+        // MUST NOT be swallowed as handled — it must be returned in `unhandled` so `idle_scanner` retries!
+        let fail_tm = Arc::new(UnconfirmedIdleKillTaskManager {
+            tasks: Mutex::new(HashMap::new()),
+            fail_idle_kill_for: Mutex::new(None),
+        });
+        let (svc2, _repo2, _tm_dyn2, _conv_repo2, _broadcaster2) =
+            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(fail_tm.clone());
+        let created2 = svc2
+            .create_team("user-test", two_agent_team_request("R05 Unconfirmed Kill"))
+            .await
+            .unwrap();
+        let lead2 = created2.assistants.iter().find(|a| a.role == "lead").unwrap().clone();
+        let worker2 = created2
+            .assistants
+            .iter()
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
+        *fail_tm.fail_idle_kill_for.lock().unwrap() = Some(worker2.conversation_id.clone());
+        svc2.ensure_session("user-test", &created2.id).await.unwrap();
+        fail_tm.tasks.lock().unwrap().insert(
+            lead2.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&lead2.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+        fail_tm.tasks.lock().unwrap().insert(
+            worker2.conversation_id.clone(),
+            AgentInstance::Mock(Arc::new(
+                ModeSettingAgent::idle_finished(&worker2.conversation_id).with_agent_type(AgentType::Antigravity),
+            )),
+        );
+
+        let unhandled = svc2
+            .cleanup_idle_team_runtime_tasks(
+                vec![lead2.conversation_id.clone(), worker2.conversation_id.clone()],
+                &ActiveLeaseRegistry::new(),
+                300_000,
+            )
+            .await;
+        assert_eq!(
+            unhandled,
+            vec![worker2.conversation_id.clone()],
+            "member whose kill_and_wait_checked failed must be returned as unhandled for idle_scanner retry (R05)"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_retains_deferred_wake_ids_on_list_tasks_failure_and_flushes_after_recovery() {
+        let (svc, repo, _tm, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let created = svc
+            .create_team("user-test", two_agent_team_request("B3 Deferred Retry"))
+            .await
+            .unwrap();
+        let worker = created
+            .assistants
+            .iter()
+            .find(|a| a.role == "teammate")
+            .unwrap()
+            .clone();
+
+        // Seed an eligible deferred downstream task for worker and lock worker on t-orig.
+        let now = now_ms();
+        repo.push_task(aionui_db::models::TeamTaskRow {
+            id: "t-deferred".into(),
+            team_id: created.id.clone(),
+            subject: "Deferred Downstream After Reopen".into(),
+            description: None,
+            status: "pending".into(),
+            owner: Some(worker.slot_id.clone()),
+            blocked_by: "[]".into(),
+            blocks: "[]".into(),
+            metadata: None,
+            created_at: now,
+            updated_at: now,
+        });
+        svc.lock_agent_after_module_completion("user-test", &created.id, &worker.slot_id, "t-orig", "Original Module")
+            .await
+            .unwrap();
+        // Completing a [fix] task while already locked must NOT overwrite t-orig.
+        let still_locked = svc
+            .lock_agent_after_module_completion("user-test", &created.id, &worker.slot_id, "t-fix", "Fix Task")
+            .await
+            .unwrap();
+        assert_eq!(
+            still_locked.context_governance.completed_module_task_id.as_deref(),
+            Some("t-orig")
+        );
+        svc.record_deferred_wake_task("user-test", &created.id, &worker.slot_id, "t-deferred")
+            .await
+            .unwrap();
+
+        // Force `list_tasks` failure during reopen unlock: lock clears, but deferred task ID MUST be retained!
+        repo.set_fail_task_lists(true);
+        let unlocked = svc
+            .unlock_agent_after_task_reopen("user-test", &created.id, &worker.slot_id)
+            .await
+            .unwrap();
+        assert!(!unlocked.context_governance.awaiting_context_reset);
+
+        let retained_team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let retained_worker = retained_team
+            .agents
+            .iter()
+            .find(|a| a.slot_id == worker.slot_id)
+            .unwrap();
+        assert_eq!(
+            retained_worker.context_governance.deferred_wake_task_ids,
+            vec!["t-deferred".to_owned()],
+            "list_tasks failure must not drop deferred_wake_task_ids"
+        );
+        assert!(
+            repo.messages_snapshot().is_empty(),
+            "no mailbox notice should exist while list_tasks failed"
+        );
+
+        // Once list_tasks recovers, dispatching deferred wakes delivers the mailbox notice and clears the pending ID.
+        repo.set_fail_task_lists(false);
+        let pending = retained_worker.context_governance.deferred_wake_task_ids.clone();
+        svc.dispatch_deferred_task_wakes("user-test", &created.id, &worker.slot_id, None, &pending)
+            .await;
+
+        let flushed_team = svc.load_owned_team("user-test", &created.id).await.unwrap();
+        let flushed_worker = flushed_team
+            .agents
+            .iter()
+            .find(|a| a.slot_id == worker.slot_id)
+            .unwrap();
+        assert!(
+            flushed_worker.context_governance.deferred_wake_task_ids.is_empty(),
+            "settled deferred_wake_task_ids must be cleared after successful delivery"
+        );
+        assert!(
+            repo.messages_snapshot()
+                .iter()
+                .any(|m| m.to_agent_id == worker.slot_id && m.content.contains("Deferred Downstream After Reopen")),
+            "recovered dispatch must deliver deferred downstream task notice"
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! `aioncore session` — the agent-facing cross-session messaging CLI.
 //!
 //! Shaped after `cmd_team.rs`, with two deliberate differences: `session` talks
-//! to TWO dedicated endpoints instead of one generic `/call` (so `list` is a GET
+//! to dedicated endpoints instead of one generic `/call` (so `list` is a GET
 //! whose stdin becomes a query string, and `send-message` is a POST whose stdin
 //! is the body), and there is no `help` / `context` subcommand.
 
@@ -36,19 +36,19 @@ async fn run_session_inner(args: SessionArgs) -> Result<(), ExitCode> {
             session_capabilities::data(),
             Some("session capabilities".to_owned()),
         )),
-        SessionCommand::List => list().await,
+        SessionCommand::List => get("session list", SessionToolName::SessionList, "targets").await,
+        SessionCommand::Read => get("session read", SessionToolName::SessionRead, "read").await,
         SessionCommand::SendMessage => send_message().await,
         SessionCommand::Unknown(path) => Err(unknown_command("session", path, "unknown session command")),
     }
 }
 
-async fn list() -> Result<(), ExitCode> {
-    let command = "session list";
+async fn get(command: &str, tool: SessionToolName, path: &str) -> Result<(), ExitCode> {
     let env = runtime_env(command)?;
-    let arguments = read_stdin_json_object(command, SessionToolName::SessionList)?;
+    let arguments = read_stdin_json_object(command, tool)?;
     let query = query_string(&arguments);
     let url = format!(
-        "{}/api/runtime/session-messages/targets{query}",
+        "{}/api/runtime/session-messages/{path}{query}",
         env.base_url.trim_end_matches('/')
     );
     let response = reqwest::Client::new()
@@ -78,7 +78,7 @@ async fn send_message() -> Result<(), ExitCode> {
     print_response(command, response).await
 }
 
-/// `list` is a GET, so its stdin object becomes a query string. Only scalars are
+/// For GET requests the stdin object becomes a query string. Only scalars are
 /// meaningful here; the descriptor schema already rejects anything else.
 fn query_string(arguments: &Value) -> String {
     let Some(object) = arguments.as_object() else {
@@ -216,6 +216,24 @@ fn validate_against_descriptor(command: &str, tool: SessionToolName, value: Valu
         .as_object()
         .cloned()
         .unwrap_or_default();
+    if tool == SessionToolName::SessionRead
+        && object.iter().any(|(key, value)| {
+            if key == "limit" {
+                !value.is_u64()
+            } else {
+                !value.is_string()
+            }
+        })
+    {
+        return Err(print_failure(
+            command,
+            "SESSION_CLI_SCHEMA_VALIDATION_FAILED",
+            SessionToolErrorPayload::new(
+                SessionToolErrorCode::SchemaValidationFailed,
+                "read expects strings and an integer limit",
+            ),
+        ));
+    }
     for key in object.keys() {
         if !properties.contains_key(key) {
             return Err(print_failure(

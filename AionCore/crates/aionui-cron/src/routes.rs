@@ -81,7 +81,7 @@ async fn create_job(
 ) -> Result<(StatusCode, Json<ApiResponse<CronJobResponse>>), ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
     let job = state.cron_service.add_job(&user.id, req).await?;
-    let resp = CronService::to_response(&job);
+    let resp = state.cron_service.response(&job).await?;
     Ok((StatusCode::CREATED, Json(ApiResponse::ok(resp))))
 }
 
@@ -91,7 +91,7 @@ async fn list_jobs(
     Query(query): Query<ListCronJobsQuery>,
 ) -> Result<Json<ApiResponse<Vec<CronJobResponse>>>, ApiError> {
     let jobs = state.cron_service.list_jobs(&user.id, &query).await?;
-    let items: Vec<CronJobResponse> = jobs.iter().map(CronService::to_response).collect();
+    let items: Vec<CronJobResponse> = state.cron_service.responses(&user.id, &jobs).await?;
     Ok(Json(ApiResponse::ok(items)))
 }
 
@@ -101,7 +101,7 @@ async fn get_job(
     Path(id): Path<String>,
 ) -> Result<Json<ApiResponse<CronJobResponse>>, ApiError> {
     let job = state.cron_service.get_job(&user.id, &id).await?;
-    Ok(Json(ApiResponse::ok(CronService::to_response(&job))))
+    Ok(Json(ApiResponse::ok(state.cron_service.response(&job).await?)))
 }
 
 async fn update_job(
@@ -112,7 +112,7 @@ async fn update_job(
 ) -> Result<Json<ApiResponse<CronJobResponse>>, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
     let job = state.cron_service.update_job(&user.id, &id, req).await?;
-    Ok(Json(ApiResponse::ok(CronService::to_response(&job))))
+    Ok(Json(ApiResponse::ok(state.cron_service.response(&job).await?)))
 }
 
 async fn delete_job(

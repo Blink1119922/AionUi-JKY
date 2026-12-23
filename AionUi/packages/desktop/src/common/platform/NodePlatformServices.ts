@@ -21,17 +21,23 @@ class NodeWorkerProcess implements IWorkerProcess {
   }
 }
 
-// Read name + version from package.json once at module load.
-const _pkg = (() => {
-  try {
-    return JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as {
-      name?: string;
-      version?: string;
-    };
-  } catch {
-    return { name: 'aionui', version: '0.0.0' };
+// Lazily read name + version from package.json only when NodePlatformServices metadata is actually queried
+// so importing this module in Electron desktop startup never probes <cwd>/package.json.
+let _pkgCache: { name?: string; version?: string } | null = null;
+
+function getNodePackageMetadata(): { name?: string; version?: string } {
+  if (!_pkgCache) {
+    try {
+      _pkgCache = JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as {
+        name?: string;
+        version?: string;
+      };
+    } catch {
+      _pkgCache = { name: 'aionui', version: '0.0.0' };
+    }
   }
-})();
+  return _pkgCache;
+}
 
 export class NodePlatformServices implements IPlatformServices {
   paths = {
@@ -42,8 +48,8 @@ export class NodePlatformServices implements IPlatformServices {
     getAppPath: (): string | null => process.cwd(),
     isPackaged: () => process.env.IS_PACKAGED === 'true',
     getSystemPath: (_name: 'desktop' | 'home' | 'downloads'): string | null => null,
-    getName: () => _pkg.name ?? 'aionui',
-    getVersion: () => _pkg.version ?? '0.0.0',
+    getName: () => getNodePackageMetadata().name ?? 'aionui',
+    getVersion: () => getNodePackageMetadata().version ?? '0.0.0',
     needsCliSafeSymlinks: () => false,
   };
 

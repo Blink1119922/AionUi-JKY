@@ -29,9 +29,10 @@ pub struct ClaudeAdapter {
     /// text fragments emit as incremental `MessageDelta`s (typewriter) and the
     /// consolidated `assistant` frame skips re-emitting text it already streamed.
     stream: StreamState,
-    /// Context occupancy from the most recent API call in the session, summed as
-    /// `input + cache_creation + cache_read + output` off the last
-    /// `message_delta.usage`.
+    /// Structured context occupancy from the most recent main-agent API call in
+    /// the current turn, captured off `stream_event/message_delta` or
+    /// consolidated `assistant.message.usage` and consumed with `.take()` on the
+    /// turn's `result` frame so values never leak across turns.
     ///
     /// Deliberately NOT per-message state: it must outlive `message_start`, since
     /// the figure we want is the LAST call of the turn. `result.usage` cannot
@@ -40,7 +41,7 @@ pub struct ClaudeAdapter {
     /// (live-captured, 2.1.220; its `cache_read` 95_709 is exactly the four calls'
     /// 15_493+26_345+26_485+27_386 summed). Feeding the aggregate to the usage
     /// indicator drove it past 100% of the context window.
-    last_call_tokens: Option<u64>,
+    last_call_usage: Option<LastCallUsage>,
     /// Thinking tokens accumulated across the turn's API calls. `result.usage`
     /// reports `output_tokens_details: null` (live-captured), so the only source is
     /// each `message_delta.usage.output_tokens_details.thinking_tokens` — 60 on the
@@ -97,6 +98,33 @@ enum StreamBlockKind {
     Text,
     Thinking,
     Other,
+}
+
+/// Structured single-API-call usage captured from a main-agent `message_delta`
+/// or consolidated `assistant.message.usage` frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LastCallUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    total_tokens: u64,
+}
+
+fn parse_claude_call_usage(usage: &serde_json::Map<String, Value>) -> Option<LastCallUsage> {
+    let field = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let input_tokens = field("input_tokens");
+    let output_tokens = field("output_tokens");
+    let cache_creation_input_tokens = field("cache_creation_input_tokens");
+    let cache_read_input_tokens = field("cache_read_input_tokens");
+    let total_tokens = input_tokens + cache_creation_input_tokens + cache_read_input_tokens + output_tokens;
+    (total_tokens > 0).then_some(LastCallUsage {
+        input_tokens,
+        output_tokens,
+        cache_creation_input_tokens,
+        cache_read_input_tokens,
+        total_tokens,
+    })
 }
 
 /// The EXACT wire values claude's `--permission-mode` / `set_permission_mode`
@@ -362,8 +390,21 @@ impl ClaudeAdapter {
                 // compacted transcript only (3_158 here) while occupancy also
                 // carries the system prompt and tools — the next turn measured
                 // 23_779, ~20k higher. Different baselines.
-                self.last_call_tokens = None;
-                vec![SessionEvent::Heartbeat]
+                //
+                // Emit `ContextCompacted` alongside `Heartbeat` so downstream
+                // session orchestration can dispatch `get_context_usage` for an
+                // immediate post-compaction reading and count compactions while
+                // preserving liveness semantics.
+                self.last_call_usage = None;
+                let meta = v.get("compact_metadata").unwrap_or(v);
+                vec![
+                    SessionEvent::ContextCompacted {
+                        trigger: meta.get("trigger").and_then(Value::as_str).map(str::to_owned),
+                        pre_tokens: meta.get("pre_tokens").and_then(Value::as_u64),
+                        post_tokens: meta.get("post_tokens").and_then(Value::as_u64),
+                    },
+                    SessionEvent::Heartbeat,
+                ]
             }
             // network backoff + the no-chunk compaction window both = liveness.
             "api_retry" | "compacting" => vec![SessionEvent::Heartbeat],
@@ -388,6 +429,16 @@ impl ClaudeAdapter {
         // main agent. Read once here, threaded into each emitted ToolCall so the
         // conversation TurnFinalizer can hang the tool step under the right node.
         let parent_tool_use_id = v.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_string);
+        // Capture single-call occupancy off consolidated `assistant` frames as well
+        // so non-streaming sessions (without `--include-partial-messages`) still have
+        // accurate last-call occupancy. Main agent only — subagent calls carry
+        // `parent_tool_use_id` and have their own independent context windows.
+        if parent_tool_use_id.is_none()
+            && let Some(usage) = msg.and_then(|m| m.get("usage")).and_then(Value::as_object)
+            && let Some(call) = parse_claude_call_usage(usage)
+        {
+            self.last_call_usage = Some(call);
+        }
         let blocks = msg
             .and_then(|m| m.get("content"))
             .and_then(Value::as_array)
@@ -583,6 +634,9 @@ impl ClaudeAdapter {
         // Turn terminal: any TodoWrite whose tool_result never arrived is dead
         // correlation state. Clearing here bounds the set to one turn.
         self.todo_tool_use_ids.clear();
+        // Consume last-call occupancy unconditionally on every result frame so a
+        // turn's reading can never leak across turns.
+        let last_call = self.last_call_usage.take();
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let result_text = match v.get("result").and_then(Value::as_str) {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -655,17 +709,22 @@ impl ClaudeAdapter {
             // aggregates every API call in the turn, so summing its buckets
             // overstates occupancy by roughly the number of tool rounds (measured
             // 107_974 vs a true 27_467 on a four-call turn) and pushed the usage
-            // indicator past 100%. Prefer the last call's own usage, tracked off
-            // `message_delta`. The aggregate remains the fallback for a turn that
-            // streamed no `message_delta` at all (no `--include-partial-messages`,
-            // or a resumed/consolidated frame); it is exact for a single-call turn
-            // and only overstates once tool rounds appear.
-            let total_tokens = self.last_call_tokens.unwrap_or_else(|| {
-                usage
+            // indicator past 100%. Prefer the last call's own usage, captured off
+            // `message_delta` or `assistant.message.usage` and `.take()`-consumed
+            // above so it never leaks across turns. Only a single-call turn
+            // (`num_turns <= 1` or absent) may fall back to `result.usage`; a
+            // multi-tool turn (`num_turns > 1`) with no per-call reading emits
+            // `total_tokens: 0` so downstream preserves `cost_usd`/`context_window`/
+            // `breakdown` without overwriting current occupancy with a sum.
+            let num_turns = v.get("num_turns").and_then(Value::as_u64);
+            let total_tokens = match last_call {
+                Some(call) => call.total_tokens,
+                None if num_turns.is_some_and(|n| n > 1) => 0,
+                None => usage
                     .get("total_tokens")
                     .and_then(Value::as_u64)
-                    .unwrap_or(input_tokens + output_tokens + cache_creation + cache_read)
-            });
+                    .unwrap_or(input_tokens + output_tokens + cache_creation + cache_read),
+            };
             out.push(SessionEvent::UsageDelta {
                 input_tokens,
                 output_tokens,
@@ -884,13 +943,10 @@ impl ClaudeAdapter {
                 // `{input_tokens:2, cache_creation:79, cache_read:27386, output:5}`
                 // = 27_472, against an aggregate of 107_974.
                 if let Some(usage) = event.and_then(|e| e.get("usage")).and_then(Value::as_object) {
-                    let field = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
-                    let occupancy = field("input_tokens")
-                        + field("cache_creation_input_tokens")
-                        + field("cache_read_input_tokens")
-                        + field("output_tokens");
-                    if occupancy > 0 {
-                        self.last_call_tokens = Some(occupancy);
+                    if v.get("parent_tool_use_id").and_then(Value::as_str).is_none()
+                        && let Some(call) = parse_claude_call_usage(usage)
+                    {
+                        self.last_call_usage = Some(call);
                     }
                     self.turn_thought_tokens += usage
                         .get("output_tokens_details")
@@ -1333,6 +1389,7 @@ impl BackendAdapter for ClaudeAdapter {
             // from the control_request{initialize} response (the legacy adapter has
             // no discovery wire). capabilities() merges the discovered set on read.
             slash_commands: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -2873,6 +2930,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compact_boundary_emits_context_compacted_metadata_and_heartbeat() {
+        let mut a = ClaudeAdapter::new();
+        let boundary = r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":142000,"post_tokens":18500}}"#;
+        let events = a.parse_chunk(format!("{boundary}\n").as_bytes());
+        assert_eq!(
+            events,
+            vec![
+                SessionEvent::ContextCompacted {
+                    trigger: Some("auto".into()),
+                    pre_tokens: Some(142_000),
+                    post_tokens: Some(18_500),
+                },
+                SessionEvent::Heartbeat,
+            ]
+        );
+    }
+
+    #[test]
+    fn last_call_usage_is_consumed_once_and_multi_tool_turn_never_falls_back_to_aggregate() {
+        let mut a = ClaudeAdapter::new();
+        // Turn 1: non-streaming consolidated assistant frame carries message.usage.
+        let assistant = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":50,"cache_read_input_tokens":12000,"output_tokens":40}}}"#;
+        a.parse_chunk(format!("{assistant}\n").as_bytes());
+        // Subagent assistant frame must NOT clobber the main conversation's occupancy.
+        let subagent = r#"{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"id":"m2","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":300,"output_tokens":10}}}"#;
+        a.parse_chunk(format!("{subagent}\n").as_bytes());
+
+        let turn1_result = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"hi","total_cost_usd":0.12,"modelUsage":{"claude-opus-5":{"contextWindow":1000000,"inputTokens":50,"outputTokens":100}},"usage":{"input_tokens":20,"cache_creation_input_tokens":100,"cache_read_input_tokens":40000,"output_tokens":80}}"#;
+        let evs1 = a.parse_chunk(format!("{turn1_result}\n").as_bytes());
+        let u1 = evs1.into_iter().find_map(|e| match e {
+            SessionEvent::UsageDelta { total_tokens, .. } => Some(total_tokens),
+            _ => None,
+        });
+        assert_eq!(
+            u1,
+            Some(12_100),
+            "must use main-agent assistant usage, not subagent or aggregate"
+        );
+
+        // Turn 2: multi-tool result with NO preceding message_delta or assistant.usage.
+        // Because Turn 1 consumed last_call_usage via .take(), Turn 2 must NOT reuse
+        // 12_100 AND must NOT fall back to the 99_000 multi-turn aggregate.
+        let turn2_result = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":4,"result":"done","total_cost_usd":0.25,"modelUsage":{"claude-opus-5":{"contextWindow":1000000,"inputTokens":100,"outputTokens":200}},"usage":{"input_tokens":100,"cache_creation_input_tokens":900,"cache_read_input_tokens":97800,"output_tokens":200}}"#;
+        let evs2 = a.parse_chunk(format!("{turn2_result}\n").as_bytes());
+        let u2 = evs2.into_iter().find(|e| matches!(e, SessionEvent::UsageDelta { .. }));
+        assert!(
+            matches!(
+                u2,
+                Some(SessionEvent::UsageDelta {
+                    total_tokens: 0,
+                    cost_usd: Some(c),
+                    context_window: Some(1_000_000),
+                    breakdown,
+                    ..
+                }) if (c - 0.25).abs() < 1e-9 && breakdown.cached_read_tokens == 97_800
+            ),
+            "multi-tool turn without per-call usage must emit total_tokens=0 while keeping metadata, got {u2:?}"
+        );
+    }
+
     /// Switching models must move the window. `modelUsage` is session-CUMULATIVE
     /// (live-measured: `cacheReadInputTokens` 18_384 after turn 1, 44_791 after
     /// turn 2), so the model just switched AWAY from keeps the larger volume and a
@@ -3155,13 +3273,22 @@ mod tests {
         // init → no state signal (empty).
         assert!(sys("init").is_empty(), "init carries no signal");
 
-        // network backoff + compaction window → Heartbeat (liveness).
-        for subtype in ["api_retry", "compact_boundary", "compacting"] {
+        // network backoff + compacting window → Heartbeat (liveness).
+        for subtype in ["api_retry", "compacting"] {
             assert!(
                 matches!(sys(subtype).as_slice(), [SessionEvent::Heartbeat]),
                 "`{subtype}` must normalize to a single Heartbeat"
             );
         }
+        // compact_boundary → ContextCompacted + Heartbeat (preserves liveness while
+        // signalling post-compaction refresh and compaction counting).
+        assert!(
+            matches!(
+                sys("compact_boundary").as_slice(),
+                [SessionEvent::ContextCompacted { .. }, SessionEvent::Heartbeat]
+            ),
+            "`compact_boundary` must emit ContextCompacted + Heartbeat"
+        );
 
         // unknown subtype → opaque AdapterSpecific tagged `system/<subtype>` (never lost,
         // never a Heartbeat). Also the absent-subtype boundary → `system/`.

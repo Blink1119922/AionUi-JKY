@@ -1,18 +1,29 @@
+use aionui_db::{AcpAnchorTicket, AcpAnchorWrite, lock_acp_session_anchor};
 use std::sync::Arc;
 
 use aionui_api_types::AgentErrorCode;
 use aionui_common::{AgentKillReason, AgentType, ConversationSource, now_ms};
 use aionui_db::{ConversationRowUpdate, SaveRuntimeStateParams};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::convert::string_to_enum;
 use crate::service::ConversationService;
 use crate::stream_relay::RelayOutcome;
-use aionui_ai_agent::IWorkerTaskManager;
+use aionui_ai_agent::{AgentInstance, IWorkerTaskManager};
 
 use crate::runtime_persistence::RuntimeWriteKind;
 
-fn should_clear_persisted_model(error_code: Option<AgentErrorCode>) -> bool {
+/// Provenance stage proving that an ACP / Antigravity `UserAgentSessionNotFound`
+/// failure actually came from attempting to resume `expected_session_id` (`R11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpDisownStage {
+    /// `get_or_build_task` / `open_session` rejected `expected_session_id` before any turn ran.
+    BuildResumeHandshake,
+    /// Pre-output turn attempt rejected `expected_session_id` before any visible output/tool effects.
+    PreOutputResumeTurn,
+}
+
+pub(crate) fn should_clear_persisted_model(error_code: Option<AgentErrorCode>) -> bool {
     matches!(
         error_code,
         Some(AgentErrorCode::UserLlmProviderModelNotFound | AgentErrorCode::UserLlmProviderUnsupportedModel)
@@ -145,74 +156,67 @@ impl ConversationService {
         user_id: &str,
         conversation_id: &str,
         error_code: Option<AgentErrorCode>,
-    ) {
+        captured_ticket: Option<&AcpAnchorTicket>,
+    ) -> bool {
         if !should_clear_persisted_model(error_code) {
-            return;
+            return false;
         }
         if !self
             .runtime_persistence()
             .allows(conversation_id, RuntimeWriteKind::AcpRecoveryCleanup)
         {
-            return;
+            return false;
         }
-
-        let previous_model_id = match self
-            .acp_session_repo()
-            .load_runtime_state_for_user(user_id, conversation_id)
-            .await
-        {
-            Ok(Some(state)) => state.current_model_id,
-            Ok(None) => None,
-            Err(err) => {
-                warn!(
-                    user_id,
-                    conversation_id,
-                    error = %err,
-                    "Failed to load ACP persisted model before clearing after provider model error"
-                );
-                None
-            }
-        };
 
         let params = SaveRuntimeStateParams {
             current_model_id: Some(None),
             ..Default::default()
         };
+        let legacy_ticket = AcpAnchorTicket::default();
+        let expected = captured_ticket.unwrap_or(&legacy_ticket);
+        let Ok(current) = self
+            .acp_anchor_write_ticket(user_id, conversation_id, Some(expected))
+            .await
+        else {
+            return false;
+        };
+        let ticket = captured_ticket.unwrap_or(&current);
         match self
             .acp_session_repo()
-            .save_runtime_state_for_user(user_id, conversation_id, &params)
+            .compare_and_swap_anchor_for_user(user_id, conversation_id, ticket, AcpAnchorWrite::SaveRuntime(params))
             .await
         {
             Ok(true) => {
                 info!(
                     user_id,
                     conversation_id,
-                    ?previous_model_id,
                     error_code = ?error_code,
                     reason = ?AgentKillReason::AgentErrorRecovery,
                     "ACP persisted model cleared after provider model error"
                 );
+                true
             }
             Ok(false) => {
                 warn!(
                     user_id,
                     conversation_id,
-                    ?previous_model_id,
                     error_code = ?error_code,
                     reason = ?AgentKillReason::AgentErrorRecovery,
-                    "ACP persisted model clear skipped because session row is missing"
+                    code = "anchor_cas_conflict",
+                    "ACP persisted model clear rejected because the anchor moved"
                 );
+                false
             }
             Err(err) => {
                 warn!(
                     user_id,
                     conversation_id,
-                    ?previous_model_id,
                     error = %err,
                     error_code = ?error_code,
                     reason = ?AgentKillReason::AgentErrorRecovery,
                     "Failed to clear ACP persisted model after provider model error"
                 );
+                false
             }
         }
     }
@@ -243,10 +247,22 @@ impl ConversationService {
         user_id: &str,
         conversation_id: &str,
         error_code: Option<AgentErrorCode>,
+        expected_session_id: Option<&str>,
+        stage: Option<AcpDisownStage>,
+        captured_ticket: Option<&AcpAnchorTicket>,
     ) {
         if error_code != Some(AgentErrorCode::UserAgentSessionNotFound) {
             return;
         }
+        let (Some(expected_sid), Some(stage)) = (expected_session_id.filter(|sid| !sid.is_empty()), stage) else {
+            debug!(
+                conversation_id,
+                ?expected_session_id,
+                ?stage,
+                "Skipping ACP session anchor clear because expected resume session id or resume stage proof is absent (R11)"
+            );
+            return;
+        };
         if !self
             .runtime_persistence()
             .allows(conversation_id, RuntimeWriteKind::AcpRecoveryCleanup)
@@ -254,28 +270,48 @@ impl ConversationService {
             return;
         }
 
+        let legacy_ticket = AcpAnchorTicket {
+            expected_prev_session_id: Some(expected_sid.to_owned()),
+            ..Default::default()
+        };
+        let ticket = captured_ticket.unwrap_or(&legacy_ticket);
+        if ticket.expected_prev_session_id.as_deref() != Some(expected_sid) {
+            return;
+        }
+        let _commit = lock_acp_session_anchor(conversation_id).await;
         match self
             .acp_session_repo()
-            .clear_session_id_for_user(user_id, conversation_id)
+            .compare_and_swap_anchor_for_user(user_id, conversation_id, ticket, AcpAnchorWrite::ClearDeadAnchor)
             .await
         {
             Ok(true) => info!(
                 conversation_id,
+                expected_session_id = expected_sid,
+                ?stage,
                 reason = ?AgentKillReason::AgentErrorRecovery,
-                "Cleared persisted ACP session id after task eviction"
+                "Cleared disowned ACP session id via CAS after resume failure"
             ),
-            Ok(false) => {}
+            Ok(false) => debug!(
+                conversation_id,
+                code = "anchor_cas_conflict",
+                expected_session_id = expected_sid,
+                ?stage,
+                "Skipped ACP session id CAS clear because persisted anchor already changed or was cleared"
+            ),
             Err(err) => warn!(
                 user_id,
                 conversation_id,
+                expected_session_id = expected_sid,
+                ?stage,
                 error = %err,
                 reason = ?AgentKillReason::AgentErrorRecovery,
-                "Failed to clear persisted ACP session id after task eviction; \
+                "Failed to conditionally clear persisted ACP session id after task eviction; \
                  the next turn may fail with Session not found"
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn evict_acp_task_after_terminal_error(
         &self,
         user_id: &str,
@@ -283,14 +319,51 @@ impl ConversationService {
         agent_type: AgentType,
         outcome: &RelayOutcome,
         task_manager: &Arc<dyn IWorkerTaskManager>,
+        confirmed_failed_resume_sid: Option<&str>,
+        captured_ticket: Option<&AcpAnchorTicket>,
+        failed_task: Option<&AgentInstance>,
+        required_runtime_model: Option<&str>,
     ) -> bool {
-        if agent_type != AgentType::Acp || !outcome.terminal.is_error() {
+        if !matches!(agent_type, AgentType::Acp | AgentType::Antigravity) || !outcome.terminal.is_error() {
             return false;
         }
+        let Some(failed_task) = failed_task else {
+            return false;
+        };
+        let wait = {
+            let _commit = lock_acp_session_anchor(conversation_id).await;
+            if let Some(ticket) = captured_ticket {
+                let displaced = match self.acp_session_repo().get_for_user(user_id, conversation_id).await {
+                    Ok(Some(row)) => aionui_db::AcpAnchorControl::decode(&row.session_config)
+                        .map(|control| !control.ticket(row.session_id).same_attempt(ticket))
+                        .unwrap_or(true),
+                    Ok(None) => true,
+                    Err(_) => true,
+                };
+                if displaced {
+                    debug!(
+                        conversation_id,
+                        "Skipping terminal recovery from a displaced ACP attempt"
+                    );
+                    return false;
+                }
+            }
+            let Some(wait) = task_manager.kill_matching_task_and_wait(
+                conversation_id,
+                failed_task,
+                Some(AgentKillReason::AgentErrorRecovery),
+            ) else {
+                return false;
+            };
+            wait
+        };
 
         let started_at = now_ms();
         let error_code = outcome.terminal.code();
         let retryable = outcome.terminal.retryable();
+        let disown_stage = confirmed_failed_resume_sid
+            .filter(|sid| !sid.is_empty() && outcome.attempt.safe_to_auto_replay())
+            .map(|_| AcpDisownStage::PreOutputResumeTurn);
         info!(
             conversation_id,
             ?agent_type,
@@ -299,15 +372,48 @@ impl ConversationService {
             reason = ?AgentKillReason::AgentErrorRecovery,
             "ACP task marked unhealthy after terminal error; evicting task"
         );
-        task_manager
-            .kill_and_wait(conversation_id, Some(AgentKillReason::AgentErrorRecovery))
+        if let Err(error) = wait.await {
+            warn!(conversation_id, %error, "ACP error recovery teardown unconfirmed");
+            return false;
+        }
+        if let Some(stage) = disown_stage {
+            self.clear_persisted_acp_session_after_disown(
+                user_id,
+                conversation_id,
+                error_code,
+                confirmed_failed_resume_sid,
+                Some(stage),
+                captured_ticket,
+            )
             .await;
-        self.clear_persisted_acp_session_after_disown(user_id, conversation_id, error_code)
-            .await;
-        self.clear_persisted_acp_model_after_model_error(user_id, conversation_id, error_code)
-            .await;
-        self.clear_conversation_model_seed_after_model_error(user_id, conversation_id, error_code)
-            .await;
+        }
+        if required_runtime_model.is_none()
+            && agent_type != AgentType::Antigravity
+            && should_clear_persisted_model(error_code)
+            && let Ok(Some(row)) = self.conversation_repo().get(user_id, conversation_id).await
+            && crate::session_mentions::team_id_from_extra_str(&row.extra).is_none()
+        {
+            let _commit = lock_acp_session_anchor(conversation_id).await;
+            if task_manager
+                .get_task(conversation_id)
+                .is_some_and(|current| !current.is_same_task(failed_task))
+            {
+                return false;
+            }
+            if self
+                .clear_persisted_acp_model_after_model_error(user_id, conversation_id, error_code, captured_ticket)
+                .await
+            {
+                self.clear_conversation_model_seed_after_model_error(user_id, conversation_id, error_code)
+                    .await;
+                if let Err(error) = self
+                    .clear_runtime_assistant_snapshot_model(user_id, conversation_id)
+                    .await
+                {
+                    warn!(conversation_id, %error, "Failed to clear assistant snapshot model after provider model error");
+                }
+            }
+        }
         info!(
             conversation_id,
             ?agent_type,

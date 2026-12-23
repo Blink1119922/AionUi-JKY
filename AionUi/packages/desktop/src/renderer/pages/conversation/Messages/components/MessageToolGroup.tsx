@@ -16,7 +16,13 @@ import FeedbackButton from '@/renderer/components/base/FeedbackButton';
 import FileChangesPanel from '@/renderer/components/base/FileChangesPanel';
 import { useDiffPreviewHandlers } from '@/renderer/hooks/file/useDiffPreviewHandlers';
 import { parseDiff } from '@/renderer/utils/file/diffUtils';
+import {
+  aggregateWriteFileToolGroupTiming,
+  getToolGroupEntryTiming,
+  type StepTimingInfo,
+} from '@/renderer/utils/chat/messageTime';
 import MessageFileChanges from '../MessageFileChanges';
+import StepTimingBadge from './StepTimingBadge';
 import CollapsibleContent from '@renderer/components/chat/CollapsibleContent';
 import LocalImageView from '@renderer/components/media/LocalImageView';
 import MarkdownView from '@renderer/components/Markdown';
@@ -131,11 +137,12 @@ const useConfirmationButtons = (
   }, [confirmationDetails, t]);
 };
 
-const EditConfirmationDiff: React.FC<{ diff: string; file_name: string; title: string }> = ({
-  diff,
-  file_name,
-  title,
-}) => {
+const EditConfirmationDiff: React.FC<{
+  diff: string;
+  file_name: string;
+  title: string;
+  headerExtra?: React.ReactNode;
+}> = ({ diff, file_name, title, headerExtra }) => {
   const fileInfo = useMemo(() => parseDiff(diff, file_name), [diff, file_name]);
   const display_name = file_name.split(/[/\\]/).pop() || file_name;
   const { handleFileClick, handleDiffClick } = useDiffPreviewHandlers({
@@ -151,6 +158,7 @@ const EditConfirmationDiff: React.FC<{ diff: string; file_name: string; title: s
       files={[fileInfo]}
       onFileClick={handleFileClick}
       onDiffClick={handleDiffClick}
+      headerExtra={headerExtra}
       defaultExpanded={true}
     />
   );
@@ -158,8 +166,9 @@ const EditConfirmationDiff: React.FC<{ diff: string; file_name: string; title: s
 
 const ConfirmationDetails: React.FC<{
   content: IMessageToolGroupProps['message']['content'][number];
+  timing: StepTimingInfo;
   onConfirm: (outcome: ToolConfirmationOutcome) => void;
-}> = ({ content, onConfirm }) => {
+}> = ({ content, timing, onConfirm }) => {
   const { t } = useTranslation();
   const { confirmationDetails } = content;
   if (!confirmationDetails) return;
@@ -188,6 +197,16 @@ const ConfirmationDetails: React.FC<{
   const [selected, setSelected] = useState<ToolConfirmationOutcome | null>(null);
 
   const isConfirm = content.status === 'Confirming';
+  const timingBadge = (
+    <StepTimingBadge
+      startedAt={timing.startedAt}
+      completedAt={timing.completedAt}
+      durationMs={timing.durationMs}
+      isRunning={timing.isRunning}
+      mode='point'
+      testId={`tool-group-item-timing-${content.call_id}`}
+    />
+  );
 
   return (
     <div>
@@ -196,9 +215,13 @@ const ConfirmationDetails: React.FC<{
           diff={confirmationDetails?.file_diff || ''}
           file_name={confirmationDetails.file_name}
           title={isConfirm ? confirmationDetails.title : content.description}
+          headerExtra={timingBadge}
         />
       ) : (
-        node
+        <div className='flex flex-col gap-4px'>
+          {node}
+          {timingBadge}
+        </div>
       )}
       {content.status === 'Confirming' && (
         <>
@@ -457,17 +480,23 @@ const MessageToolGroup: React.FC<IMessageToolGroupProps> = ({ message }) => {
   const { t } = useTranslation();
 
   // 收集所有 WriteFile 结果用于汇总显示 / Collect all WriteFile results for summary display
-  const writeFileResults = useMemo(() => {
-    return message.content
-      .filter(
-        (item) =>
-          item.name === 'WriteFile' &&
-          item.result_display &&
-          typeof item.result_display === 'object' &&
-          'file_diff' in item.result_display
-      )
-      .map((item) => item.result_display as WriteFileResult);
+  const writeFileEntries = useMemo(() => {
+    return message.content.filter(
+      (item) =>
+        item.name === 'WriteFile' &&
+        item.result_display &&
+        typeof item.result_display === 'object' &&
+        'file_diff' in item.result_display
+    );
   }, [message.content]);
+
+  const writeFileResults = useMemo(() => {
+    return writeFileEntries.map((item) => item.result_display as WriteFileResult);
+  }, [writeFileEntries]);
+
+  const writeFileTiming = useMemo(() => {
+    return aggregateWriteFileToolGroupTiming([message]);
+  }, [message]);
 
   // 找到第一个 WriteFile 的索引 / Find the index of first WriteFile
   const firstWriteFileIndex = useMemo(() => {
@@ -485,12 +514,14 @@ const MessageToolGroup: React.FC<IMessageToolGroupProps> = ({ message }) => {
       {message.content.map((content, index) => {
         const { status, call_id, name, description, result_display, confirmationDetails } = content;
         const isLoading = status !== 'Success' && status !== 'Error' && status !== 'Canceled';
+        const entryTiming = getToolGroupEntryTiming(content, message.created_at);
         // status === "Confirming" &&
         if (confirmationDetails) {
           return (
             <ConfirmationDetails
               key={call_id}
               content={content}
+              timing={entryTiming}
               onConfirm={(outcome) => {
                 ipcBridge.conversation.confirmMessage
                   .invoke({
@@ -517,7 +548,13 @@ const MessageToolGroup: React.FC<IMessageToolGroupProps> = ({ message }) => {
             if (index === firstWriteFileIndex && writeFileResults.length > 0) {
               return (
                 <div className='w-full min-w-0' key={call_id}>
-                  <MessageFileChanges writeFileChanges={writeFileResults} />
+                  <MessageFileChanges
+                    writeFileChanges={writeFileResults}
+                    startedAt={writeFileTiming.startedAt}
+                    completedAt={writeFileTiming.completedAt}
+                    durationMs={writeFileTiming.durationMs}
+                    isRunning={writeFileTiming.isRunning}
+                  />
                 </div>
               );
             }
@@ -530,7 +567,19 @@ const MessageToolGroup: React.FC<IMessageToolGroupProps> = ({ message }) => {
         if (name === 'ImageGeneration' && typeof result_display === 'object') {
           const result = result_display as ImageGenerationResult;
           if (result.img_url) {
-            return <ImageDisplay key={call_id} imgUrl={result.img_url} relativePath={result.relative_path} />;
+            return (
+              <div key={call_id} className='flex flex-col gap-4px'>
+                <ImageDisplay imgUrl={result.img_url} relativePath={result.relative_path} />
+                <StepTimingBadge
+                  startedAt={entryTiming.startedAt}
+                  completedAt={entryTiming.completedAt}
+                  durationMs={entryTiming.durationMs}
+                  isRunning={entryTiming.isRunning}
+                  mode='point'
+                  testId={`tool-group-item-timing-${call_id}`}
+                />
+              </div>
+            );
           }
         }
 
@@ -555,11 +604,19 @@ const MessageToolGroup: React.FC<IMessageToolGroupProps> = ({ message }) => {
                 )
               }
               content={
-                <div>
+                <div className='flex items-center justify-between gap-8px w-full'>
                   <Tag className={'me-4px'}>
                     {name}
                     {status === 'Canceled' ? `(${t('messages.canceledExecution')})` : ''}
                   </Tag>
+                  <StepTimingBadge
+                    startedAt={entryTiming.startedAt}
+                    completedAt={entryTiming.completedAt}
+                    durationMs={entryTiming.durationMs}
+                    isRunning={entryTiming.isRunning}
+                    mode='point'
+                    testId={`tool-group-item-timing-${call_id}`}
+                  />
                 </div>
               }
             />

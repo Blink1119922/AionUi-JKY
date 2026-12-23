@@ -7,6 +7,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { AutoUpdateStatus } from './autoUpdaterService';
+import {
+  readVerifiedIsolatedFileSync,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from '../utils/isolatedRuntime';
 
 const AUTO_UPDATE_DIAGNOSTICS_FILE = 'auto-update-diagnostics.json';
 const MAX_AUTO_UPDATE_EVENTS = 20;
@@ -49,7 +54,12 @@ function getAutoUpdateDiagnosticsPath(userDataPath: string): string {
 
 function readDiagnosticsFile(filePath: string): AutoUpdateDiagnostics | undefined {
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<AutoUpdateDiagnostics>;
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, filePath, { label: 'autoUpdateDiagnosticsFile' })
+      : fs.readFileSync(filePath);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw.toString('utf8')) as Partial<AutoUpdateDiagnostics>;
     if (typeof parsed.currentAppVersion !== 'string' || !Array.isArray(parsed.events)) return undefined;
     const events = parsed.events.filter((event): event is AutoUpdateDiagnosticEvent => {
       if (!event || typeof event !== 'object') return false;
@@ -68,7 +78,13 @@ function readDiagnosticsFile(filePath: string): AutoUpdateDiagnostics | undefine
 
 function writeDiagnosticsFile(filePath: string, diagnostics: AutoUpdateDiagnostics): void {
   try {
-    fs.writeFileSync(filePath, JSON.stringify(diagnostics, null, 2));
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const payload = JSON.stringify(diagnostics, null, 2);
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, filePath, payload, { label: 'autoUpdateDiagnosticsFile' });
+    } else {
+      fs.writeFileSync(filePath, payload);
+    }
   } catch {
     // Update diagnostics must never interfere with the updater or startup path.
   }

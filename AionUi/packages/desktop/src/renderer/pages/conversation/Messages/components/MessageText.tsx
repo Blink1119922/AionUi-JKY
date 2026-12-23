@@ -5,6 +5,7 @@
  */
 
 import type { IMessageText } from '@/common/chat/chatLib';
+import { isAuthoritativeTeamSystemMessage, parseTeamContextResetNotice } from '@/common/chat/teamSystemNotice';
 import { parseFileMarker, resolveMessageFilePath } from './fileMarker';
 import SessionMentionAction from './SessionMentionAction';
 import { parseSessionMessageBlock, parseSessionsBlock } from './sessionMarkers';
@@ -21,6 +22,7 @@ import { copyText } from '@/renderer/utils/ui/clipboard';
 import CollapsibleContent from '@renderer/components/chat/CollapsibleContent';
 import FilePreview from '@renderer/components/media/FilePreview';
 import HorizontalFileList from '@renderer/components/media/HorizontalFileList';
+import { renderNavigationText } from '@renderer/components/Markdown/NavigationLink';
 import MarkdownView from '@renderer/components/Markdown';
 import { stripThinkTags, hasThinkTags } from '@renderer/utils/chat/thinkTagFilter';
 import { buildTurnClipboardText } from '@renderer/utils/chat/turnCopy';
@@ -33,9 +35,9 @@ import ForkBranchIcon from '@renderer/components/base/ForkBranchIcon';
  * Format a timestamp for message display.
  * Today: "HH:mm", older: "MM-DD HH:mm".
  */
-export const formatMessageTime = (timestamp: number): string => {
+export const formatMessageTime = (timestamp: number, nowMs = Date.now()): string => {
   const date = new Date(timestamp);
-  const now = new Date();
+  const now = new Date(nowMs);
   const hours = date.getHours().toString().padStart(2, '0');
   const minutes = date.getMinutes().toString().padStart(2, '0');
   const time = `${hours}:${minutes}`;
@@ -52,33 +54,15 @@ export const formatMessageTime = (timestamp: number): string => {
   return time;
 };
 import MessageCronBadge from './MessageCronBadge';
+import StepTimingBadge from './StepTimingBadge';
+import { getTextMessageTiming } from '@/renderer/utils/chat/messageTime';
 import { resolveAgentLogo, useAgentLogos } from '@/renderer/utils/model/agentLogo';
 import TeammateMessageAvatar from './TeammateMessageAvatar';
 import { useTeammateColor } from '@/renderer/pages/team/identity/TeamIdentityContext';
 
 const CODE_STYLE = { marginTop: 4, marginBlock: 4 };
 
-type TeamContextResetNotice = {
-  kind: 'context_reset';
-  member_name: string;
-  runtime_status: 'ready' | 'failed';
-};
-
-export const parseTeamContextResetNotice = (content: string): TeamContextResetNotice | null => {
-  try {
-    const value = JSON.parse(content) as Record<string, unknown>;
-    if (
-      value.kind === 'context_reset' &&
-      typeof value.member_name === 'string' &&
-      (value.runtime_status === 'ready' || value.runtime_status === 'failed')
-    ) {
-      return value as TeamContextResetNotice;
-    }
-  } catch {
-    // Ordinary teammate/system text is not a semantic notice.
-  }
-  return null;
-};
+export { parseTeamContextResetNotice };
 
 const useFormatContent = (content: string) => {
   return useMemo(() => {
@@ -100,10 +84,22 @@ const MessageText: React.FC<{
   showCopyRow?: boolean;
   isLastMessage?: boolean;
   hasForkAnchor?: boolean;
+  /** True when rendered as an intermediate progress note (inside turn steps or preceding a tool/step). */
+  isStepItem?: boolean;
+  /** True when this text is the trailing assistant text in an active running turn. */
+  isActiveTurnText?: boolean;
   /** All text segments of this message's turn, in order — the copy button
    * copies the whole reply, not just the segment it happens to sit on. */
   turnTexts?: string[];
-}> = ({ message, showCopyRow = true, isLastMessage = false, hasForkAnchor = false, turnTexts }) => {
+}> = ({
+  message,
+  showCopyRow = true,
+  isLastMessage = false,
+  hasForkAnchor = false,
+  isStepItem = false,
+  isActiveTurnText = false,
+  turnTexts,
+}) => {
   const logos = useAgentLogos();
   // Filter think tags from content before rendering
   // 在渲染前过滤 think 标签
@@ -150,17 +146,29 @@ const MessageText: React.FC<{
     () => (isUserMessage ? parseSessionMessageBlock(textWithoutMentions) : { text: textWithoutMentions, source: null }),
     [isUserMessage, textWithoutMentions]
   );
+  const isAuthoritativeSystemMessage = useMemo(
+    () => isAuthoritativeTeamSystemMessage(message.content, message.position),
+    [message.content, message.position]
+  );
   const contextResetNotice = useMemo(
-    () => (isTeammateMessage && senderName === 'team_system' ? parseTeamContextResetNotice(text) : null),
-    [isTeammateMessage, senderName, text]
+    () => (isAuthoritativeSystemMessage ? parseTeamContextResetNotice(text) : null),
+    [isAuthoritativeSystemMessage, text]
   );
   const renderedText = contextResetNotice
-    ? t(
-        contextResetNotice.runtime_status === 'ready'
-          ? 'team.systemNotice.contextResetSuccess'
-          : 'team.systemNotice.contextResetRuntimeFailed',
-        { memberName: contextResetNotice.member_name }
-      )
+    ? contextResetNotice.last_auto_idle_reset
+      ? t('team.systemNotice.contextResetAutoIdle', {
+          memberName: contextResetNotice.member_name,
+          time: formatMessageTime(contextResetNotice.last_auto_idle_reset.reset_at_ms),
+          hours: contextResetNotice.last_auto_idle_reset.idle_hours,
+        })
+      : t(
+          contextResetNotice.runtime_status === 'ready'
+            ? 'team.systemNotice.contextResetSuccess'
+            : contextResetNotice.runtime_status === 'dormant'
+              ? 'team.systemNotice.contextResetDormant'
+              : 'team.systemNotice.contextResetRuntimeFailed',
+          { memberName: contextResetNotice.member_name }
+        )
     : visibleText;
   const { data, json } = useFormatContent(renderedText);
   const shouldRenderPlainText = isUserMessage || Boolean(contextResetNotice);
@@ -228,10 +236,20 @@ const MessageText: React.FC<{
   ) : null;
 
   const cronMeta = message.content.cronMeta;
-  const displaySenderName = senderName === 'team_system' ? t('team.systemNotice.sender') : senderName;
+  const displaySenderName = isAuthoritativeSystemMessage ? t('team.systemNotice.sender') : senderName;
   const fallbackBackendLogo = senderAgentType ? resolveAgentLogo(logos, { backend: senderAgentType }) : null;
   // 团队 teammate 消息：按发送者会话取身份色，做气泡左色条 + 彩色发送者名；非团队场景为 undefined。
   const teammateColor = useTeammateColor(isTeammateMessage ? senderConversationId : undefined);
+  const isAssistantBodyText = !isUserMessage && !isTeammateMessage;
+  const textTiming = getTextMessageTiming(message, {
+    isActiveTurnText: isAssistantBodyText && isActiveTurnText,
+  });
+  const showStepDuration =
+    isAssistantBodyText &&
+    (isStepItem || textTiming.isRunning || (isActiveTurnText && textTiming.completedAt !== undefined));
+  const hasTimestamp = textTiming.startedAt !== undefined;
+  const showActionButtons = !isMobile && showCopyRow;
+  const showFooterRow = showActionButtons || hasTimestamp;
 
   return (
     <>
@@ -326,7 +344,7 @@ const MessageText: React.FC<{
           {/* JSON 内容使用折叠组件 Use CollapsibleContent for JSON content */}
           {shouldRenderPlainText ? (
             <div className='whitespace-pre-wrap [overflow-wrap:anywhere]' data-testid='message-text-content'>
-              {renderedText}
+              {renderNavigationText(renderedText)}
             </div>
           ) : json ? (
             <CollapsibleContent maxHeight={200} defaultCollapsed={true}>
@@ -350,22 +368,26 @@ const MessageText: React.FC<{
             {t('messages.delivery.pending', { defaultValue: 'Unread' })}
           </div>
         )}
-        {/* Hover-revealed copy + timestamp row. Mobile has no hover affordance,
-            so we drop the row entirely — system-level long-press still copies.
-            For AI replies split across several text messages, only the last text
-            of the turn shows this row (showCopyRow); user messages always do. */}
-        {!isMobile && showCopyRow && (
+        {/* Footer row: copy/fork actions stay hover-revealed on desktop only, while
+            second-level timestamps remain permanently visible across desktop, WebUI,
+            Team panes, and mobile. Intermediate step texts also display step duration. */}
+        {showFooterRow && (
           <div
-            className={classNames('h-32px flex items-center mt-4px gap-8px', {
+            className={classNames('flex items-center mt-4px gap-8px', showActionButtons ? 'h-32px' : 'min-h-20px', {
               'flex-row-reverse': isUserMessage,
             })}
           >
-            {copyButton}
-            {forkButton}
-            {message.created_at && (
-              <span className='text-12px text-t-secondary opacity-0 group-hover:opacity-100 transition-opacity select-none'>
-                {formatMessageTime(message.created_at)}
-              </span>
+            {showActionButtons && copyButton}
+            {showActionButtons && forkButton}
+            {hasTimestamp && (
+              <StepTimingBadge
+                startedAt={textTiming.startedAt}
+                completedAt={showStepDuration ? textTiming.completedAt : undefined}
+                durationMs={showStepDuration ? textTiming.durationMs : undefined}
+                isRunning={showStepDuration ? textTiming.isRunning : false}
+                mode={showStepDuration ? 'point' : 'timestamp'}
+                testId='message-text-timestamp'
+              />
             )}
           </div>
         )}

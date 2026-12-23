@@ -42,6 +42,11 @@ const AcpChat: React.FC<{
   loadedMcpStatuses?: IConversationMcpStatus[];
   teamSendMessage?: (payload: { input: string; files: ChatFileRef[] }) => Promise<void>;
   teamRuntime?: TeamSendBoxRuntime;
+  contextUsageMode?: 'single' | 'team';
+  compactionCount?: number;
+  contextResetEpoch?: number;
+  lastAutoIdleResetAtMs?: number | null;
+  teamSnapshotSeq?: number;
   assistantId?: string;
   forkCapability?: { at_turn: boolean };
   promptCapability?: { image: boolean; audio: boolean };
@@ -59,6 +64,11 @@ const AcpChat: React.FC<{
   loadedMcpStatuses,
   teamSendMessage,
   teamRuntime,
+  contextUsageMode,
+  compactionCount,
+  contextResetEpoch,
+  lastAutoIdleResetAtMs,
+  teamSnapshotSeq,
   assistantId,
   forkCapability,
   promptCapability,
@@ -70,6 +80,9 @@ const AcpChat: React.FC<{
   const messageState = useAcpMessage(conversation_id, {
     skipWarmup: Boolean(teamPermission),
     prepareRuntime: teamPermission?.warmupSession,
+    contextResetEpoch,
+    lastAutoIdleResetAtMs,
+    teamSnapshotSeq,
   });
 
   return (
@@ -104,6 +117,8 @@ const AcpChat: React.FC<{
               messageState={messageState}
               teamSendMessage={teamSendMessage}
               teamRuntime={teamRuntime}
+              contextUsageMode={contextUsageMode}
+              compactionCount={compactionCount}
             ></AcpSendBox>
           )}
         </div>

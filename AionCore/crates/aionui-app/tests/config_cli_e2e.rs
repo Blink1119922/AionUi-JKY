@@ -1115,3 +1115,72 @@ fn builtin_config_skills_use_config_cli_not_python_or_cron_helper() {
     assert!(cron.contains("\"$AIONUI_HELPER_BIN\" config cron current list"));
     assert!(cron.contains("\"job_id\""));
 }
+
+#[tokio::test]
+async fn cron_jobs_cli_preserves_delivery_in_writes_and_readback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let record = Arc::new(Mutex::new(json!({})));
+    let save = |State(state): State<Arc<Mutex<serde_json::Value>>>,
+                axum::Json(mut body): axum::Json<serde_json::Value>| async move {
+        body["id"] = json!("test-job");
+        *state.lock().unwrap() = body.clone();
+        axum::Json(json!({"success":true,"data":body}))
+    };
+    let app = axum::Router::new()
+        .route(
+            "/api/cron/jobs",
+            get(|State(state): State<Arc<Mutex<serde_json::Value>>>| async move {
+                axum::Json(json!({"success":true,"data":[state.lock().unwrap().clone()]}))
+            })
+            .post(save),
+        )
+        .route(
+            "/api/cron/jobs/test-job",
+            get(|State(state): State<Arc<Mutex<serde_json::Value>>>| async move {
+                axum::Json(json!({"success":true,"data":state.lock().unwrap().clone()}))
+            })
+            .put(save),
+        )
+        .with_state(record.clone());
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (op, row) in [
+        ("create", "row-1"),
+        ("update", "row-2"),
+        ("get", "row-2"),
+        ("list", "row-2"),
+    ] {
+        let mut child = config_command()
+            .args(["cron", "jobs", op])
+            .env("AIONUI_BASE_URL", &base)
+            .env("AIONUI_CONVERSATION_ID", "conv-test")
+            .env("AIONUI_USER_ID", "owner")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let delivery = json!({"channel":"weixin","user_id":row});
+        let input = match op {
+            "create" => json!({"name":"Test","delivery":delivery}),
+            "update" => json!({"job_id":"test-job","delivery":delivery}),
+            "get" => json!({"job_id":"test-job"}),
+            _ => serde_json::Value::Null,
+        };
+        if !input.is_null() {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{op}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(record.lock().unwrap()["delivery"], delivery);
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(result.to_string().contains(row), "{op}: {result}");
+    }
+    handle.abort();
+}

@@ -129,6 +129,8 @@ export type IMessageText = IMessage<
     content: string;
     /** Backend explicitly replaced the accumulated text for this msg_id. */
     replace?: boolean;
+    started_at?: number;
+    completed_at?: number;
     cronMeta?: CronMessageMeta;
     teammateMessage?: boolean;
     senderName?: string;
@@ -219,10 +221,12 @@ export type IMessageToolCall = IMessage<
     name: string;
     args: Record<string, any>;
     error?: string;
-    status?: 'running' | 'completed' | 'error';
+    status?: 'running' | 'completed' | 'error' | 'canceled';
     input?: Record<string, any>;
     output?: string;
     description?: string;
+    started_at?: number;
+    completed_at?: number;
   }
 >;
 
@@ -249,6 +253,8 @@ export type IMessageToolGroup = IMessage<
           relative_path: string;
         };
     status: 'Executing' | 'Success' | 'Error' | 'Canceled' | 'Pending' | 'Confirming';
+    started_at?: number;
+    completed_at?: number;
     confirmationDetails?:
       | IMessageToolGroupConfirmationDetailsBase<
           'edit',
@@ -341,33 +347,262 @@ export interface AcpTerminalOutputContent {
 
 export type IMessageAcpTerminalOutput = IMessage<'acp_terminal_output', AcpTerminalOutputContent>;
 
+const isValidTimestampMs = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const resolveValidTimestampMs = (value: unknown): number | undefined => (isValidTimestampMs(value) ? value : undefined);
+
+const resolveNonNegativeDurationMs = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+export const mergeCreatedAt = (existing?: number, incoming?: number): number | undefined => {
+  const a = resolveValidTimestampMs(existing);
+  const b = resolveValidTimestampMs(incoming);
+  if (a !== undefined && b !== undefined) return Math.min(a, b);
+  return a ?? b ?? existing ?? incoming;
+};
+
+export const mergeStartedAt = (existing?: number, incoming?: number): number | undefined => {
+  const a = resolveValidTimestampMs(existing);
+  const b = resolveValidTimestampMs(incoming);
+  if (a !== undefined && b !== undefined) return Math.min(a, b);
+  return a ?? b;
+};
+
+export const mergeCompletedAt = (existing?: number, incoming?: number): number | undefined => {
+  const a = resolveValidTimestampMs(existing);
+  if (a !== undefined) return a;
+  return resolveValidTimestampMs(incoming);
+};
+
+const isTerminalToolCallStatus = (status?: string): boolean =>
+  status === 'completed' || status === 'error' || status === 'canceled';
+
+const isTerminalAcpStatus = (status?: string): boolean => status === 'completed' || status === 'failed';
+
+const isTerminalToolGroupStatus = (status?: string): boolean =>
+  status === 'Success' || status === 'Error' || status === 'Canceled';
+
+const mergeDefinedFields = <T extends Record<string, unknown>>(existing: T, incoming: Partial<T>): T => {
+  const merged: Record<string, unknown> = { ...existing };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged as T;
+};
+
+/**
+ * Find the latest index in `list` before any trailing non-segmenting `plan`
+ * snapshots. Never crosses tools, thinking, tips, permissions, or other boundaries.
+ */
+export const findLatestNonPlanIndex = (list: readonly TMessage[]): number => {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].type !== 'plan') {
+      return i;
+    }
+  }
+  return -1;
+};
+
 export const mergeAcpToolCallContent = (
   existing: IMessageAcpToolCall['content'],
   incoming: IMessageAcpToolCall['content']
-): IMessageAcpToolCall['content'] => ({
-  ...existing,
-  ...incoming,
-  update: sanitizeAcpToolUpdate({
-    ...existing.update,
-    ...incoming.update,
-  }),
-});
+): IMessageAcpToolCall['content'] => {
+  const startedAt = mergeStartedAt(existing.update?.started_at, incoming.update?.started_at);
+  const completedAt = mergeCompletedAt(existing.update?.completed_at, incoming.update?.completed_at);
+  const incomingStatus = incoming.update?.status;
+  const status = isTerminalAcpStatus(existing.update?.status)
+    ? existing.update.status
+    : (incomingStatus ?? existing.update?.status);
+
+  const mergedUpdate = sanitizeAcpToolUpdate({
+    ...mergeDefinedFields(existing.update, incoming.update),
+    ...(status !== undefined ? { status } : {}),
+  });
+
+  if (startedAt !== undefined) {
+    mergedUpdate.started_at = startedAt;
+  } else {
+    delete mergedUpdate.started_at;
+  }
+  if (completedAt !== undefined) {
+    mergedUpdate.completed_at = completedAt;
+  } else {
+    delete mergedUpdate.completed_at;
+  }
+
+  return {
+    ...existing,
+    ...incoming,
+    update: mergedUpdate,
+  };
+};
+
+export const mergeAcpToolCallMessage = (
+  existing: IMessageAcpToolCall,
+  incoming: IMessageAcpToolCall
+): IMessageAcpToolCall => {
+  const createdAt = mergeCreatedAt(existing.created_at, incoming.created_at);
+  return {
+    ...existing,
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+    content: mergeAcpToolCallContent(existing.content, incoming.content),
+  };
+};
+
+export const mergeToolCallMessage = (existing: IMessageToolCall, incoming: IMessageToolCall): IMessageToolCall => {
+  const createdAt = mergeCreatedAt(existing.created_at, incoming.created_at);
+  const startedAt = mergeStartedAt(existing.content.started_at, incoming.content.started_at);
+  const completedAt = mergeCompletedAt(existing.content.completed_at, incoming.content.completed_at);
+  const status =
+    isTerminalToolCallStatus(existing.content.status) && !isTerminalToolCallStatus(incoming.content.status)
+      ? existing.content.status
+      : (incoming.content.status ?? existing.content.status);
+
+  const mergedContent: IMessageToolCall['content'] = {
+    ...existing.content,
+    ...incoming.content,
+    ...(status !== undefined ? { status } : {}),
+  };
+  if (startedAt !== undefined) {
+    mergedContent.started_at = startedAt;
+  } else {
+    delete mergedContent.started_at;
+  }
+  if (completedAt !== undefined) {
+    mergedContent.completed_at = completedAt;
+  } else {
+    delete mergedContent.completed_at;
+  }
+
+  return {
+    ...existing,
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+    content: mergedContent,
+  };
+};
+
+export const mergeToolGroupEntry = (
+  existing: IMessageToolGroup['content'][number],
+  incoming: IMessageToolGroup['content'][number]
+): IMessageToolGroup['content'][number] => {
+  const startedAt = mergeStartedAt(existing.started_at, incoming.started_at);
+  const completedAt = mergeCompletedAt(existing.completed_at, incoming.completed_at);
+  const status =
+    isTerminalToolGroupStatus(existing.status) && !isTerminalToolGroupStatus(incoming.status)
+      ? existing.status
+      : incoming.status;
+
+  const merged: IMessageToolGroup['content'][number] = {
+    ...existing,
+    ...incoming,
+    status,
+  };
+  if (startedAt !== undefined) {
+    merged.started_at = startedAt;
+  } else {
+    delete merged.started_at;
+  }
+  if (completedAt !== undefined) {
+    merged.completed_at = completedAt;
+  } else {
+    delete merged.completed_at;
+  }
+  return merged;
+};
+
+export const mergeThinkingMessage = (existing: IMessageThinking, incoming: IMessageThinking): IMessageThinking => {
+  const createdAt = mergeCreatedAt(existing.created_at, incoming.created_at);
+  const startedAt = mergeStartedAt(existing.content.started_at, incoming.content.started_at);
+  const completedAt = mergeCompletedAt(existing.content.completed_at, incoming.content.completed_at);
+  const existingDone = existing.content.status === 'done';
+  const incomingDone = incoming.content.status === 'done';
+  const isDone = existingDone || incomingDone;
+
+  const existingDuration = resolveNonNegativeDurationMs(existing.content.duration ?? existing.content.duration_ms);
+  const incomingDuration = resolveNonNegativeDurationMs(incoming.content.duration ?? incoming.content.duration_ms);
+  const duration = existingDone ? (existingDuration ?? incomingDuration) : (incomingDuration ?? existingDuration);
+
+  const nextContentText =
+    incomingDone || existingDone
+      ? existing.content.content || incoming.content.content
+      : existing.content.content + incoming.content.content;
+
+  const mergedContent: IMessageThinking['content'] = {
+    ...existing.content,
+    content: nextContentText,
+    status: isDone ? 'done' : 'thinking',
+    subject: incoming.content.subject || existing.content.subject,
+    ...(duration !== undefined ? { duration } : {}),
+  };
+  if (startedAt !== undefined) {
+    mergedContent.started_at = startedAt;
+  } else {
+    delete mergedContent.started_at;
+  }
+  if (completedAt !== undefined) {
+    mergedContent.completed_at = completedAt;
+  } else {
+    delete mergedContent.completed_at;
+  }
+
+  return {
+    ...existing,
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+    content: mergedContent,
+  };
+};
 
 export const isTextContentReplacement = (content: IMessageText['content'] | undefined): boolean =>
   content?.replace === true;
+
+export const isEmptyTextCloseFrame = (message: IMessageText): boolean =>
+  message.content.content === '' &&
+  !isTextContentReplacement(message.content) &&
+  (resolveValidTimestampMs(message.content.completed_at) !== undefined ||
+    message.status === 'finish' ||
+    message.status === 'error');
+
+export const mergeTextMessage = (existing: IMessageText, incoming: IMessageText): IMessageText => {
+  const mergedCreatedAt = mergeCreatedAt(existing.created_at, incoming.created_at);
+  return {
+    ...existing,
+    ...incoming,
+    id: existing.id,
+    ...(mergedCreatedAt !== undefined ? { created_at: mergedCreatedAt } : {}),
+    content: mergeTextMessageContent(existing.content, incoming.content),
+  };
+};
 
 export const mergeTextMessageContent = (
   existing: IMessageText['content'],
   incoming: IMessageText['content']
 ): IMessageText['content'] => {
-  const { replace: _existingReplace, ...existingRest } = existing;
-  const { replace: incomingReplace, ...incomingRest } = incoming;
+  const {
+    replace: _existingReplace,
+    started_at: existingStarted,
+    completed_at: existingCompleted,
+    ...existingRest
+  } = existing;
+  const {
+    replace: incomingReplace,
+    started_at: incomingStarted,
+    completed_at: incomingCompleted,
+    ...incomingRest
+  } = incoming;
+
+  const startedAt = mergeStartedAt(existingStarted, incomingStarted);
+  const completedAt = mergeCompletedAt(existingCompleted, incomingCompleted);
 
   return {
     ...existingRest,
     ...incomingRest,
     content: incomingReplace ? incoming.content : existing.content + incoming.content,
     ...(incomingReplace ? { replace: true } : {}),
+    ...(startedAt !== undefined ? { started_at: startedAt } : {}),
+    ...(completedAt !== undefined ? { completed_at: completedAt } : {}),
   };
 };
 
@@ -375,11 +610,41 @@ export const preferTextMessageVersion = (primary: IMessageText, secondary: IMess
   const primaryIsReplace = isTextContentReplacement(primary.content);
   const secondaryIsReplace = isTextContentReplacement(secondary.content);
 
-  if (primaryIsReplace !== secondaryIsReplace) {
-    return primaryIsReplace ? primary : secondary;
+  const chosen =
+    primaryIsReplace !== secondaryIsReplace
+      ? primaryIsReplace
+        ? primary
+        : secondary
+      : secondary.content.content.length > primary.content.content.length
+        ? secondary
+        : primary;
+  const other = chosen === primary ? secondary : primary;
+
+  const createdAt = mergeCreatedAt(primary.created_at, secondary.created_at);
+  const startedAt = mergeStartedAt(primary.content.started_at, secondary.content.started_at);
+  const completedAt = mergeCompletedAt(chosen.content.completed_at, other.content.completed_at);
+
+  if (
+    createdAt === chosen.created_at &&
+    startedAt === chosen.content.started_at &&
+    completedAt === chosen.content.completed_at
+  ) {
+    return chosen;
   }
 
-  return secondary.content.content.length > primary.content.content.length ? secondary : primary;
+  const nextContent: IMessageText['content'] = { ...chosen.content };
+  if (startedAt !== undefined) {
+    nextContent.started_at = startedAt;
+  }
+  if (completedAt !== undefined) {
+    nextContent.completed_at = completedAt;
+  }
+
+  return {
+    ...chosen,
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+    content: nextContent,
+  };
 };
 
 export type IMessagePlan = IMessage<
@@ -402,6 +667,9 @@ export type IMessageThinking = IMessage<
     content: string;
     subject?: string;
     duration?: number;
+    duration_ms?: number;
+    started_at?: number;
+    completed_at?: number;
     status: 'thinking' | 'done';
   }
 >;
@@ -460,6 +728,10 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 type RawTextMessageContent = {
   content?: unknown;
   replace?: unknown;
+  started_at?: unknown;
+  startedAt?: unknown;
+  completed_at?: unknown;
+  completedAt?: unknown;
   cronMeta?: unknown;
   teammateMessage?: unknown;
   teammate_message?: unknown;
@@ -513,10 +785,14 @@ const normalizeTextMessageContentObject = (
   const cronMeta = isCronMessageMeta(data.cronMeta) ? data.cronMeta : undefined;
   const replace = options?.replace === true || data.replace === true;
   const teammateMessage = Boolean(data.teammateMessage) || Boolean(data.teammate_message);
+  const startedAt = resolveValidTimestampMs(data.started_at ?? data.startedAt);
+  const completedAt = resolveValidTimestampMs(data.completed_at ?? data.completedAt);
 
   return {
     content,
     ...(replace ? { replace: true } : {}),
+    ...(startedAt !== undefined ? { started_at: startedAt } : {}),
+    ...(completedAt !== undefined ? { completed_at: completedAt } : {}),
     ...(cronMeta ? { cronMeta } : {}),
     ...(teammateMessage ? { teammateMessage: true } : {}),
     ...(senderName ? { senderName } : {}),
@@ -687,7 +963,7 @@ const isChatMessageStatus = (value: unknown): value is NonNullable<TMessage['sta
   value === 'finish' || value === 'pending' || value === 'error' || value === 'work';
 
 const transformMessageInner = (message: IResponseMessage): TMessage | undefined => {
-  const created_at = message.created_at ?? Date.now();
+  const created_at = resolveValidTimestampMs(message.created_at) ?? Date.now();
   switch (message.type) {
     case 'error': {
       const errorData = message.data;
@@ -893,8 +1169,13 @@ const transformMessageInner = (message: IResponseMessage): TMessage | undefined 
         subject?: string;
         duration?: number;
         duration_ms?: number;
+        started_at?: number;
+        completed_at?: number;
         status: 'thinking' | 'done';
       };
+      const startedAt = resolveValidTimestampMs(data.started_at);
+      const completedAt = resolveValidTimestampMs(data.completed_at);
+      const duration = resolveNonNegativeDurationMs(data.duration ?? data.duration_ms);
       return {
         id: uuid(),
         type: 'thinking',
@@ -905,7 +1186,9 @@ const transformMessageInner = (message: IResponseMessage): TMessage | undefined 
         content: {
           content: data.content,
           subject: data.subject,
-          duration: data.duration ?? data.duration_ms,
+          ...(duration !== undefined ? { duration } : {}),
+          ...(startedAt !== undefined ? { started_at: startedAt } : {}),
+          ...(completedAt !== undefined ? { completed_at: completedAt } : {}),
           status: data.status,
         },
       };
@@ -949,6 +1232,9 @@ export const composeMessage = (
       ? ({ ...message, content: sanitizeAcpToolCallContent(message.content) } as TMessage)
       : message;
   if (!list?.length) {
+    if (normalizedMessage.type === 'text' && isEmptyTextCloseFrame(normalizedMessage)) {
+      return list || [];
+    }
     messageHandler('insert', normalizedMessage);
     return [normalizedMessage];
   }
@@ -995,11 +1281,16 @@ export const composeMessage = (
         didMergeIntoThisMessage = true;
         remainingToolsMap.delete(tool.call_id);
         // Create new object instead of mutating original
-        return { ...tool, ...newToolData };
+        return mergeToolGroupEntry(tool, newToolData);
       });
 
       if (!didMergeIntoThisMessage) return existingMessage;
-      const updatedMessage = { ...existingMessage, content: new_content } as TMessage;
+      const mergedCreatedAt = mergeCreatedAt(existingMessage.created_at, message.created_at);
+      const updatedMessage = {
+        ...existingMessage,
+        ...(mergedCreatedAt !== undefined ? { created_at: mergedCreatedAt } : {}),
+        content: new_content,
+      } as TMessage;
       updatesToReport.push(updatedMessage);
       return updatedMessage;
     });
@@ -1028,7 +1319,7 @@ export const composeMessage = (
       const msg = list[i];
       if (msg.type === 'tool_call' && msg.content.call_id === message.content.call_id) {
         // Create new object instead of mutating original
-        return updateMessage(i, { ...msg, content: { ...msg.content, ...message.content } });
+        return updateMessage(i, mergeToolCallMessage(msg, message));
       }
     }
     // If no existing tool call found, add new one
@@ -1041,8 +1332,7 @@ export const composeMessage = (
       const msg = list[i];
       if (msg.type === 'acp_tool_call' && msg.content.update?.tool_call_id === message.content.update?.tool_call_id) {
         // Create new object instead of mutating original
-        const merged = mergeAcpToolCallContent(msg.content, message.content);
-        return updateMessage(i, { ...msg, content: merged });
+        return updateMessage(i, mergeAcpToolCallMessage(msg, message));
       }
     }
     // If no existing tool call found, add new one
@@ -1050,30 +1340,60 @@ export const composeMessage = (
   }
 
   // Handle thinking message merging — only merge contiguous streaming chunks
+  // (skipping non-segmenting side-channel `plan` snapshots only).
   if (message.type === 'thinking') {
     if (message.content.status === 'done') {
       for (let i = list.length - 1; i >= 0; i--) {
         const msg = list[i];
         if (msg.type !== 'thinking' || msg.msg_id !== message.msg_id) continue;
 
-        const merged = {
-          ...msg.content,
-          status: 'done' as const,
-          duration: message.content.duration,
-          subject: message.content.subject || msg.content.subject,
-        };
-        return updateMessage(i, { ...msg, content: merged });
+        return updateMessage(i, mergeThinkingMessage(msg, message));
       }
     }
 
-    if (last.type === 'thinking' && last.msg_id === message.msg_id) {
-      // Otherwise append content
-      const merged = {
-        ...last.content,
-        content: last.content.content + message.content.content,
-        subject: message.content.subject || last.content.subject,
-      };
-      return updateMessage(list.length - 1, { ...last, content: merged });
+    const latestNonPlanIdx = findLatestNonPlanIndex(list);
+    if (latestNonPlanIdx >= 0) {
+      const candidate = list[latestNonPlanIdx];
+      if (candidate.type === 'thinking' && candidate.msg_id === message.msg_id) {
+        return updateMessage(latestNonPlanIdx, mergeThinkingMessage(candidate, message));
+      }
+    }
+    return pushMessage(message);
+  }
+
+  // Handle plan snapshots as full replacements in place (matching composeMessageWithIndex).
+  if (message.type === 'plan' && message.msg_id) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const msg = list[i];
+      if (msg.type === 'plan' && msg.msg_id === message.msg_id) {
+        return updateMessage(i, { ...msg, content: message.content } as TMessage);
+      }
+    }
+    return pushMessage(message);
+  }
+
+  // Handle empty-delta text close frames (e.g. segment finalization carrying started_at/completed_at/status)
+  if (message.type === 'text' && isEmptyTextCloseFrame(message)) {
+    if (message.msg_id) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const msg = list[i];
+        if (msg.type === 'text' && msg.msg_id === message.msg_id) {
+          return updateMessage(i, mergeTextMessage(msg, message));
+        }
+      }
+    }
+    return list;
+  }
+
+  // Merge same-segment text chunks across non-segmenting `plan` snapshots,
+  // while strictly preserving real tool/thinking boundaries.
+  if (message.type === 'text' && message.msg_id) {
+    const latestNonPlanIdx = findLatestNonPlanIndex(list);
+    if (latestNonPlanIdx >= 0) {
+      const candidate = list[latestNonPlanIdx];
+      if (candidate.type === 'text' && candidate.msg_id === message.msg_id) {
+        return updateMessage(latestNonPlanIdx, mergeTextMessage(candidate, message));
+      }
     }
     return pushMessage(message);
   }
@@ -1082,9 +1402,14 @@ export const composeMessage = (
     return pushMessage(message);
   }
   if (message.type === 'text' && last.type === 'text') {
-    message.content = mergeTextMessageContent(last.content, message.content);
+    return updateMessage(list.length - 1, mergeTextMessage(last, message));
   }
-  return updateMessage(list.length - 1, Object.assign({}, last, message));
+  const mergedCreatedAt = mergeCreatedAt(last.created_at, message.created_at);
+  return updateMessage(list.length - 1, {
+    ...last,
+    ...message,
+    ...(mergedCreatedAt !== undefined ? { created_at: mergedCreatedAt } : {}),
+  });
 };
 
 export const handleImageGenerationWithWorkspace = (message: TMessage, workspace: string): TMessage => {

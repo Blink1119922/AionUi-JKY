@@ -1,3 +1,4 @@
+use super::context_reset::is_leader_context_reset_whitelisted_backend;
 use super::*;
 
 impl TeamSessionService {
@@ -28,6 +29,19 @@ impl TeamSessionService {
         let mut response = agent.to_response_with_icon(icon);
         response.pending_confirmations = self.pending_confirmation_count(&agent.conversation_id);
         response.context_reset = self.context_reset_capability(user_id, team_id, agent).await?;
+        if is_leader_context_reset_whitelisted_backend(agent)
+            && self
+                .conversation_port
+                .supports_acp_context_reset(user_id, &agent.conversation_id)
+                .await?
+        {
+            let session = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session));
+            response.leader_context_reset = aionui_api_types::TeamContextResetCapability {
+                supported: true,
+                availability: Self::context_reset_availability(agent, session.as_deref()),
+            };
+        }
+        response.context_reset_state = self.team_context_reset_snapshot(user_id, team_id, agent).await;
         Ok(response)
     }
 
@@ -68,37 +82,32 @@ impl TeamSessionService {
             });
         }
 
-        let Some(session) = session else {
-            return Ok(TeamContextResetCapability {
-                supported: true,
-                availability: Availability::SessionStopped,
-            });
-        };
-
-        let availability = match session.member_runtimes().snapshot(&agent.slot_id) {
-            MemberRuntimeSnapshot::Absent => Availability::Dormant,
-            MemberRuntimeSnapshot::Attaching { .. } => Availability::Initializing,
-            MemberRuntimeSnapshot::Failed { .. } => Availability::Failed,
-            MemberRuntimeSnapshot::Removing { .. } => Availability::Removing,
-            MemberRuntimeSnapshot::SessionStopped => Availability::SessionStopped,
-            MemberRuntimeSnapshot::Ready => {
-                let work = session.work_coordinator().slot_snapshot(&agent.slot_id);
-                if work.is_some_and(|slot| {
-                    slot.active_batch.is_some() || slot.queued_foreground_count > 0 || slot.queued_background_count > 0
-                }) {
-                    Availability::Busy
-                } else {
-                    Availability::Ready
-                }
-            }
-        };
         Ok(TeamContextResetCapability {
             supported: true,
-            availability,
+            availability: Self::context_reset_availability(agent, session),
         })
     }
 
-    fn pending_confirmation_count(&self, conversation_id: &str) -> usize {
+    pub(super) fn context_reset_availability(
+        agent: &TeamAgent,
+        session: Option<&TeamSession>,
+    ) -> aionui_api_types::TeamContextResetAvailability {
+        use aionui_api_types::TeamContextResetAvailability as Availability;
+        let Some(session) = session else {
+            return Availability::SessionStopped;
+        };
+        match session.member_runtimes().snapshot(&agent.slot_id) {
+            MemberRuntimeSnapshot::Attaching { .. } => Availability::Initializing,
+            MemberRuntimeSnapshot::Removing { .. } => Availability::Removing,
+            MemberRuntimeSnapshot::SessionStopped => Availability::SessionStopped,
+            _ if session.work_coordinator().context_reset_busy(&agent.slot_id) => Availability::Busy,
+            MemberRuntimeSnapshot::Absent => Availability::Dormant,
+            MemberRuntimeSnapshot::Failed { .. } => Availability::Failed,
+            MemberRuntimeSnapshot::Ready => Availability::Ready,
+        }
+    }
+
+    pub(super) fn pending_confirmation_count(&self, conversation_id: &str) -> usize {
         self.task_manager
             .get_task(conversation_id)
             .map(|agent| agent.get_confirmations().len())

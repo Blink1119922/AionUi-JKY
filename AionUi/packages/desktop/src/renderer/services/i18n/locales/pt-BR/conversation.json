@@ -550,7 +550,11 @@
     "output": "Saída",
     "thought": "Raciocínio",
     "cachedRead": "Leitura de cache",
-    "cachedWrite": "Escrita de cache"
+    "cachedWrite": "Escrita de cache",
+    "estimatedHint": "Estimado com base no rastreamento local de contexto",
+    "compactionCount": "Compactação automática: {{count}} vez(es)",
+    "teamNormalHint": "O módulo atual pode continuar até a conclusão; o contexto será compactado automaticamente perto do limite.",
+    "teamCompactionWarningHint": "Compactado automaticamente várias vezes. Concentre-se em concluir o módulo atual com cuidado e inicie um novo contexto após finalizá-lo."
   },
   "skill_generator": {
     "title": "Gerar Habilidade/Regra",

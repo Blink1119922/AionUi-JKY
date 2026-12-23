@@ -63,6 +63,11 @@ pub trait ChannelPlugin: Send + Sync {
         message: UnifiedOutgoingMessage,
     ) -> Result<(), ChannelError>;
 
+    #[cfg(feature = "weixin")]
+    fn weixin(&self) -> Option<&crate::plugins::weixin::WeixinPlugin> {
+        None
+    }
+
     /// Number of currently active (chatting) users on this plugin.
     fn active_user_count(&self) -> usize;
 

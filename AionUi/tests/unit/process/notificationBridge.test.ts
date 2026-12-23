@@ -54,7 +54,11 @@ vi.mock('@/common/electronSafe', () => ({
 
 vi.mock('fs', () => ({ default: { existsSync: () => false }, existsSync: () => false }));
 
-import { showNotification, setNotificationMainWindow } from '@/process/bridge/notificationBridge';
+import {
+  showNotification,
+  setNotificationMainWindow,
+  resetNotificationDedupeForTest,
+} from '@/process/bridge/notificationBridge';
 
 const makeWindow = (focused: boolean) => ({
   isDestroyed: () => false,
@@ -72,6 +76,7 @@ beforeEach(() => {
   clickedEmit.mockClear();
   platformSend.mockClear();
   FakeElectronNotification.instances.length = 0;
+  resetNotificationDedupeForTest();
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 
@@ -80,6 +85,33 @@ afterEach(() => {
 });
 
 describe('showNotification', () => {
+  it('honors explicit foreground completion opt-in, settings and dedupe', async () => {
+    setNotificationMainWindow(makeWindow(true) as never);
+    const options = {
+      title: 'AionUi',
+      body: 'done',
+      team_id: 'a',
+      dedupe_key: 'team-completion:a:r',
+      allow_when_focused: true,
+    };
+    notificationEnabled = false;
+    await showNotification(options);
+    expect(FakeElectronNotification.instances).toHaveLength(0);
+    notificationEnabled = true;
+    await showNotification(options);
+    await showNotification(options);
+    expect(FakeElectronNotification.instances).toHaveLength(1);
+  });
+  it('suppresses focused cross-team calls and only shows once after blur', async () => {
+    const options = { title: 'AionUi', body: 'new', team_id: 'a', dedupe_key: 'cross-team:a:r' };
+    setNotificationMainWindow(makeWindow(true) as never);
+    await showNotification(options);
+    expect(FakeElectronNotification.instances).toHaveLength(0);
+    setNotificationMainWindow(makeWindow(false) as never);
+    await showNotification(options);
+    await showNotification(options);
+    expect(FakeElectronNotification.instances).toHaveLength(1);
+  });
   it('shows a native notification when the main window is not focused', async () => {
     setNotificationMainWindow(makeWindow(false) as never);
     await showNotification({ title: 'AionUi', body: 'done', conversation_id: 'c1' });
@@ -130,5 +162,43 @@ describe('showNotification', () => {
     await showNotification({ title: 'AionUi', body: 'done', conversation_id: 'c1' });
     expect(FakeElectronNotification.instances[0].show).toHaveBeenCalledTimes(1);
     expect(logSpy).toHaveBeenCalledWith('[Notification] show() called (isSupported=true)');
+  });
+
+  it('emits team_id on click so team notifications navigate to the team page', async () => {
+    const win = makeWindow(false);
+    setNotificationMainWindow(win as never);
+    await showNotification({ title: 'AionUi', body: 'Team Alpha finished', team_id: 'team-1' });
+
+    FakeElectronNotification.instances[0].handlers.click?.();
+
+    expect(win.show).toHaveBeenCalledTimes(1);
+    expect(win.focus).toHaveBeenCalledTimes(1);
+    expect(clickedEmit).toHaveBeenCalledWith({ team_id: 'team-1' });
+  });
+
+  it('deduplicates notifications sharing the same dedupe_key without suppressing different notification kinds', async () => {
+    setNotificationMainWindow(makeWindow(false) as never);
+    await showNotification({
+      title: 'AionUi',
+      body: 'Team Alpha finished',
+      team_id: 'team-1',
+      dedupe_key: 'team-completion:team-1:run-1',
+    });
+    await showNotification({
+      title: 'AionUi',
+      body: 'Team Alpha finished',
+      team_id: 'team-1',
+      dedupe_key: 'team-completion:team-1:run-1',
+    });
+    await showNotification({
+      title: 'AionUi',
+      body: 'Cross-team alert for Team Alpha',
+      team_id: 'team-1',
+      dedupe_key: 'cross-team:team-1:run-1',
+    });
+
+    expect(FakeElectronNotification.instances).toHaveLength(2);
+    expect(FakeElectronNotification.instances[0].options.body).toBe('Team Alpha finished');
+    expect(FakeElectronNotification.instances[1].options.body).toBe('Cross-team alert for Team Alpha');
   });
 });

@@ -21,13 +21,27 @@ pub const TEAM_MCP_SERVER_NAME: &str = "aionui-team";
 /// `team_id` is persisted for diagnostics; the wire-level MCP server name is
 /// the fixed [`TEAM_MCP_SERVER_NAME`] (team routing happens via per-team TCP
 /// port + auth token, not via the server name — see ELECTRON-1JY).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamMcpStdioConfig {
     pub team_id: String,
     pub port: u16,
+    /// Runtime-only. Ignore any token from older persisted session records.
+    #[serde(skip)]
     pub token: String,
     pub slot_id: String,
     pub binary_path: String,
+}
+
+impl std::fmt::Debug for TeamMcpStdioConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamMcpStdioConfig")
+            .field("team_id", &self.team_id)
+            .field("port", &self.port)
+            .field("slot_id", &self.slot_id)
+            .field("binary_path", &self.binary_path)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl TeamMcpStdioConfig {
@@ -35,6 +49,8 @@ impl TeamMcpStdioConfig {
     pub const ENV_PORT: &'static str = "TEAM_MCP_PORT";
     /// env key the stdio bridge reads to learn the auth token.
     pub const ENV_TOKEN: &'static str = "TEAM_MCP_TOKEN";
+    /// Single-use ticket for the stdio bridge to claim its seat credential.
+    pub const ENV_CLAIM_TICKET: &'static str = "TEAM_MCP_CLAIM_TICKET";
     /// env key the stdio bridge reads to learn which agent slot it represents.
     pub const ENV_SLOT_ID: &'static str = "TEAM_AGENT_SLOT_ID";
 }
@@ -44,7 +60,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_roundtrip_preserves_all_fields() {
+    fn json_roundtrip_only_preserves_non_sensitive_fields() {
         let cfg = TeamMcpStdioConfig {
             team_id: "team-42".into(),
             port: 54321,
@@ -53,8 +69,16 @@ mod tests {
             binary_path: "/usr/bin/aioncore".into(),
         };
         let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("tok-abc"));
+        assert!(!format!("{cfg:?}").contains("tok-abc"));
         let parsed: TeamMcpStdioConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(cfg, parsed);
+        assert_eq!(
+            TeamMcpStdioConfig {
+                token: String::new(),
+                ..cfg
+            },
+            parsed
+        );
     }
 
     /// ELECTRON-1JY regression: Anthropic caps tool names at 64 chars,
@@ -89,7 +113,7 @@ mod tests {
         let parsed: TeamMcpStdioConfig = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.team_id, "t-1");
         assert_eq!(parsed.port, 1);
-        assert_eq!(parsed.token, "t");
+        assert!(parsed.token.is_empty());
         assert_eq!(parsed.slot_id, "s");
     }
 }

@@ -121,6 +121,12 @@ pub enum AgentStreamEvent {
     /// never forwarded to the WebSocket. Mirrors `SegmentBreak`'s "relay consumes
     /// internally, never forwards" contract.
     AcpDialectSignal(AcpDialectSignalData),
+    /// Internal-only: the backend completed a context compaction cycle (e.g.
+    /// claude `compact_boundary`, codex `contextCompaction` / `thread/compacted`).
+    /// Consumed by `StreamRelay` and conversation compaction hooks to update
+    /// team context-governance counters; never forwarded to the WebSocket chat
+    /// message stream and never counted as user-visible output.
+    ContextCompacted(ContextCompactedEventData),
 }
 
 /// Data for the `Start` event.
@@ -128,6 +134,8 @@ pub enum AgentStreamEvent {
 pub struct StartEventData {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub runtime_stream_gen: u64,
 }
 
 /// Data for the `SessionAssigned` event.
@@ -175,6 +183,10 @@ pub enum TipType {
 pub struct FinishEventData {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub runtime_stream_gen: u64,
+    #[serde(skip)]
+    pub runtime_terminal_seq: u64,
 }
 
 /// Kind of CodeBuddy ACP dialect signal absorbed by the tolerant transport
@@ -187,6 +199,10 @@ pub enum AcpDialectSignalKind {
     /// Emergency auto-compaction / max-token pressure notification
     /// (`compact-maxtoken` message id or `codebuddy.ai/compactType` meta marker).
     TokenPressure,
+    /// Full-auto (`yolo`) reverse-RPC `session/request_permission` was
+    /// auto-approved on the wire, meaning the upstream agent may execute a
+    /// side-effecting tool even if a `tool_call` update has not arrived yet.
+    AutoApprovedPermission,
 }
 
 /// Data for the internal-only [`AgentStreamEvent::WorkflowProgress`] event.
@@ -236,6 +252,17 @@ pub use aionui_session::MessageLifecyclePhase;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpDialectSignalData {
     pub kind: AcpDialectSignalKind,
+}
+
+/// Data for the internal-only [`AgentStreamEvent::ContextCompacted`] event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompactedEventData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_tokens: Option<u64>,
 }
 
 #[cfg(test)]
@@ -308,6 +335,8 @@ mod tests {
     #[test]
     fn tool_call_event_roundtrip() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "call-1".into(),
             name: "read_file".into(),
             args: json!({ "path": "/tmp/a.txt" }),
@@ -326,6 +355,8 @@ mod tests {
     #[test]
     fn tool_call_event_includes_enriched_fields() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "call-1".into(),
             name: "Glob".into(),
             args: json!({}),
@@ -346,6 +377,8 @@ mod tests {
     #[test]
     fn tool_call_event_omits_none_fields() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "call-1".into(),
             name: "Glob".into(),
             args: json!({}),
@@ -368,10 +401,14 @@ mod tests {
     fn finish_event_roundtrip() {
         let event = AgentStreamEvent::Finish(FinishEventData {
             session_id: Some("sess-abc".into()),
+            runtime_stream_gen: 7,
+            runtime_terminal_seq: 11,
         });
         let json = serde_json::to_value(&event).unwrap();
         assert_eq!(json["type"], "finish");
         assert_eq!(json["data"]["session_id"], "sess-abc");
+        assert!(json["data"].get("runtime_stream_gen").is_none());
+        assert!(json["data"].get("runtime_terminal_seq").is_none());
     }
 
     #[test]
@@ -394,12 +431,16 @@ mod tests {
     fn tool_group_event_roundtrip() {
         let entries = vec![
             ToolGroupEntry {
+                started_at: None,
+                completed_at: None,
                 call_id: "c1".into(),
                 name: "read".into(),
                 status: ToolGroupStatus::Success,
                 description: Some("Read file".into()),
             },
             ToolGroupEntry {
+                started_at: None,
+                completed_at: None,
                 call_id: "c2".into(),
                 name: "write".into(),
                 status: ToolGroupStatus::Executing,

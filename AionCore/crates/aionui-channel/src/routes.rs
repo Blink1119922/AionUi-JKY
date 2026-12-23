@@ -77,6 +77,10 @@ impl From<ChannelError> for ApiError {
             ChannelError::DecryptionFailed(msg) => ApiError::Internal(msg),
             ChannelError::PlatformApi(msg) => ApiError::BadGateway(msg),
             ChannelError::MessageSendFailed(msg) => ApiError::Internal(msg),
+            ChannelError::Rejected { .. }
+            | ChannelError::HttpError { .. }
+            | ChannelError::Unreachable
+            | ChannelError::Unconfirmed => ApiError::BadGateway(err.to_string()),
             ChannelError::Database(db_err) => db_error_to_api_error(db_err),
             ChannelError::Json(e) => ApiError::Internal(format!("JSON error: {e}")),
         }
@@ -545,12 +549,7 @@ async fn revoke_user(
         .cleanup_user_sessions(&user.id, &req.user_id)
         .await?;
 
-    // Delete user record
-    state
-        .repo
-        .delete_user(&user.id, &req.user_id)
-        .await
-        .map_err(db_error_to_api_error)?;
+    state.manager.revoke_user(&user.id, &req.user_id).await?;
 
     Ok(Json(ApiResponse::ok(BridgeResponse {
         success: true,

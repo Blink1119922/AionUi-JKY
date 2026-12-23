@@ -137,6 +137,134 @@ describe('ContextUsageIndicator', () => {
     const popover = getByTestId('popover-content').textContent ?? '';
     expect(popover).not.toContain('Session cost');
     expect(popover).not.toContain('Input');
+    expect(popover).not.toContain('Estimated from local context tracking');
+  });
+
+  it('shows a gentle estimation note when occupancy is locally projected', () => {
+    const { getByTestId, rerender } = render(
+      <ContextUsageIndicator
+        tokenUsage={{ total_tokens: 45_000, source: 'local_projected', estimated: true }}
+        context_limit={200_000}
+      />
+    );
+
+    expect(getByTestId('popover-content').textContent).toContain('Estimated from local context tracking');
+
+    rerender(
+      <ContextUsageIndicator
+        tokenUsage={{ total_tokens: 45_000, source: 'provider_exact', estimated: false }}
+        context_limit={200_000}
+      />
+    );
+    expect(getByTestId('popover-content').textContent).not.toContain('Estimated from local context tracking');
+  });
+
+  it('preserves 70%/90% warning and danger ring thresholds in single chat mode', () => {
+    const { container, rerender, getByTestId } = render(
+      <ContextUsageIndicator tokenUsage={{ total_tokens: 50_000 }} context_limit={100_000} />
+    );
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--primary-6))');
+    expect(getByTestId('popover-content').textContent).not.toContain('Auto-compacted');
+
+    rerender(<ContextUsageIndicator tokenUsage={{ total_tokens: 75_000 }} context_limit={100_000} />);
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--warning-6))');
+
+    rerender(<ContextUsageIndicator tokenUsage={{ total_tokens: 95_000 }} context_limit={100_000} />);
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--danger-6))');
+  });
+
+  it('never turns red in team mode, switches to gentle amber at >= 2 compactions, and displays compaction details', () => {
+    const { container, rerender, getByTestId } = render(
+      <ContextUsageIndicator
+        tokenUsage={{ total_tokens: 95_000 }}
+        context_limit={100_000}
+        mode='team'
+        compactionCount={0}
+      />
+    );
+
+    // >90% occupancy in team mode with 0 compactions MUST remain primary (never red danger)
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--primary-6))');
+    let popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).toContain('Auto-compacted: 0 time(s)');
+    expect(popover).toContain('Current module can continue to completion; context auto-compacts near the limit.');
+
+    // 1 compaction at >90% still remains primary
+    rerender(
+      <ContextUsageIndicator
+        tokenUsage={{ total_tokens: 95_000 }}
+        context_limit={100_000}
+        mode='team'
+        compactionCount={1}
+      />
+    );
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--primary-6))');
+    popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).toContain('Auto-compacted: 1 time(s)');
+    expect(popover).toContain('Current module can continue to completion; context auto-compacts near the limit.');
+
+    // >= 2 compactions switches to gentle amber (never red even at >95%) and shows wrap-up guidance
+    rerender(
+      <ContextUsageIndicator
+        tokenUsage={{ total_tokens: 96_000 }}
+        context_limit={100_000}
+        mode='team'
+        compactionCount={2}
+      />
+    );
+    expect(container.querySelectorAll('circle')[1]?.getAttribute('stroke')).toBe('rgb(var(--warning-6))');
+    popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).toContain('Auto-compacted: 2 time(s)');
+    expect(popover).toContain(
+      'Auto-compacted multiple times. Focus on wrapping up the current module cleanly, then start a new context after closing it.'
+    );
+
+    // Unknown context window in team mode keeps hollow track neutral below threshold
+    // and tints it amber once compactionCount >= 2, without fabricating a percentage.
+    rerender(
+      <ContextUsageIndicator tokenUsage={{ total_tokens: 50_000 }} context_limit={0} mode='team' compactionCount={1} />
+    );
+    expect(container.querySelectorAll('circle')).toHaveLength(1);
+    expect(container.querySelectorAll('circle')[0]?.getAttribute('stroke')).toBe('var(--color-fill-3)');
+    popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).toContain('Context window size unknown');
+    expect(popover).toContain('Auto-compacted: 1 time(s)');
+
+    rerender(
+      <ContextUsageIndicator tokenUsage={{ total_tokens: 50_000 }} context_limit={0} mode='team' compactionCount={3} />
+    );
+    expect(container.querySelectorAll('circle')).toHaveLength(1);
+    expect(container.querySelectorAll('circle')[0]?.getAttribute('stroke')).toBe('rgb(var(--warning-6))');
+    popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).toContain('Context window size unknown');
+    expect(popover).toContain('Auto-compacted: 3 time(s)');
+
+    // Metadata-only snapshot (`total_tokens: 0` with cost/breakdown, e.g. ACP result.usage without UsageUpdate)
+    // renders hollow ring, shows cost/breakdown without fabricating a percentage, and tints amber at >= 2 compactions.
+    rerender(
+      <ContextUsageIndicator
+        tokenUsage={{
+          total_tokens: 0,
+          cost: { amount: 0.025, currency: 'USD' },
+          breakdown: { input_tokens: 900, output_tokens: 50, cached_read_tokens: 4_000 },
+        }}
+        context_limit={1_048_576}
+        mode='team'
+        compactionCount={2}
+      />
+    );
+    expect(container.querySelectorAll('circle')).toHaveLength(1);
+    expect(container.querySelectorAll('circle')[0]?.getAttribute('stroke')).toBe('rgb(var(--warning-6))');
+    popover = getByTestId('popover-content').textContent ?? '';
+    expect(popover).not.toContain('%');
+    expect(popover).toContain('$0.025');
+    expect(popover).toContain('Cache read 4.0K');
+    expect(popover).toContain('Auto-compacted: 2 time(s)');
+
+    // Team mode with >= 2 compactions and `tokenUsage={null}` still shows the amber hollow ring.
+    rerender(<ContextUsageIndicator tokenUsage={null} context_limit={0} mode='team' compactionCount={2} />);
+    expect(container.querySelectorAll('circle')).toHaveLength(1);
+    expect(container.querySelectorAll('circle')[0]?.getAttribute('stroke')).toBe('rgb(var(--warning-6))');
   });
 });
 

@@ -10,6 +10,7 @@ edition.workspace = true
 # blocking call return). NO production caller this iteration (same discipline
 # as 001) — built and verified in isolation; UI-unlock wiring is feature 003+.
 [dependencies]
+aionui-api-types.workspace = true
 aionui-common.workspace = true
 aionui-process.workspace = true
 async-trait.workspace = true

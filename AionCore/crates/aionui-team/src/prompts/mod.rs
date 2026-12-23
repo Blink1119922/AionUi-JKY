@@ -6,7 +6,7 @@ mod wake_summary;
 
 pub use aionui_team_prompts::AvailableAssistant;
 
-use crate::types::{MailboxMessage, MailboxMessageType, TeamAgent, TeamTask};
+use crate::types::{MailboxMessage, MailboxMessageType, TeamAgent, TeamTask, deputy_slot, report_target_slot_id};
 
 fn to_prompt_role(role: crate::types::TeammateRole) -> aionui_team_prompts::TeamPromptRole {
     match role {
@@ -19,7 +19,11 @@ fn to_prompt_agent(agent: &TeamAgent) -> aionui_team_prompts::TeamPromptAgent {
     aionui_team_prompts::TeamPromptAgent {
         slot_id: agent.slot_id.clone(),
         name: agent.name.clone(),
-        role: to_prompt_role(agent.role),
+        role: if agent.deputy {
+            aionui_team_prompts::TeamPromptRole::Deputy
+        } else {
+            to_prompt_role(agent.role)
+        },
         backend: agent.backend.clone(),
         model: agent.model.clone(),
         status: agent.status.map(|status| status.to_string()),
@@ -110,6 +114,39 @@ pub fn build_teammate_prompt_for_transport(
     })
 }
 
+pub(crate) fn build_wake_payload_for_roster(
+    agent: &TeamAgent,
+    tasks: &[TeamTask],
+    unread_messages: &[MailboxMessage],
+    members: &[TeamAgent],
+) -> String {
+    let current_slot_ids = members.iter().map(|member| member.slot_id.clone()).collect();
+    let mut payload = build_wake_payload(agent, tasks, unread_messages, &current_slot_ids);
+    if let Some(deputy) = deputy_slot(members) {
+        if let Some(target) = report_target_slot_id(members, &agent.slot_id)
+            .and_then(|slot| members.iter().find(|member| member.slot_id == slot))
+        {
+            let label = if agent.deputy {
+                "Duty: deputy_lead, milestone report target"
+            } else {
+                "Daily report target"
+            };
+            payload.push_str(&format!("{label}: {} (slot_id: {}).\n", target.name, target.slot_id));
+        } else if agent.role == crate::types::TeammateRole::Lead {
+            payload.push_str(&format!(
+                "Deputy Leader (daily coordination): {} (slot_id: {}).\n",
+                deputy.name, deputy.slot_id
+            ));
+            if crate::context_governance::deputy_yellow_level(deputy.context_governance.compaction_count).is_some() {
+                payload.push('\n');
+                payload.push_str(&crate::context_governance::format_deputy_yellow_alert(deputy));
+                payload.push('\n');
+            }
+        }
+    }
+    payload
+}
+
 pub fn build_wake_payload(
     agent: &TeamAgent,
     tasks: &[TeamTask],
@@ -149,6 +186,39 @@ pub fn build_wake_payload(
     payload
 }
 
+/// Appends the one-time wrap-up reminder to an ordinary teammate's wake.
+pub fn append_yellow_compaction_reminder(wake_body: &mut String, compaction_count: u64) {
+    append_compaction_reminder_text(
+        wake_body,
+        &crate::context_governance::format_yellow_compaction_reminder(compaction_count),
+    );
+}
+
+pub(crate) fn append_claimed_compaction_reminder(
+    wake_body: &mut String,
+    reminder: crate::context_governance::YellowCompactionReminder,
+) {
+    use crate::context_governance::{YellowCompactionReminder, format_deputy_yellow_compaction_reminder};
+
+    match reminder {
+        YellowCompactionReminder::Teammate(count) => append_yellow_compaction_reminder(wake_body, count),
+        YellowCompactionReminder::Deputy(count) => {
+            append_compaction_reminder_text(wake_body, &format_deputy_yellow_compaction_reminder(count));
+        }
+    }
+}
+
+fn append_compaction_reminder_text(wake_body: &mut String, reminder: &str) {
+    if !wake_body.is_empty() && !wake_body.ends_with('\n') {
+        wake_body.push('\n');
+    }
+    if !wake_body.is_empty() {
+        wake_body.push('\n');
+    }
+    wake_body.push_str(reminder);
+    wake_body.push('\n');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +229,7 @@ mod tests {
             slot_id: "lead-1".into(),
             name: "Lead".into(),
             role: TeammateRole::Lead,
+            deputy: false,
             conversation_id: "conv-1".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -166,6 +237,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         }
     }
 
@@ -174,6 +247,7 @@ mod tests {
             slot_id: slot_id.into(),
             name: name.into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: format!("conv-{slot_id}"),
             backend: "acp".into(),
             model: "claude".into(),
@@ -181,6 +255,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         }
     }
 
@@ -229,6 +305,20 @@ mod tests {
             description: "Drafts Word documents".into(),
             skills: vec!["docx".into(), "formatting".into()],
         }]
+    }
+
+    #[test]
+    fn ordinary_wake_without_deputy_matches_the_legacy_body() {
+        let lead = make_lead();
+        let worker = make_teammate("worker-1", "Worker");
+        assert_eq!(
+            build_wake_payload_for_roster(&worker, &[], &[], &[lead, worker.clone()]),
+            concat!(
+                "## New Messages\n\nNo new messages.\n\n",
+                "## Current Task Board Summary\n\nNo tasks on the board.\n\n",
+                "You are **Worker** (role: teammate). Proceed with your work.\n",
+            )
+        );
     }
 
     #[test]

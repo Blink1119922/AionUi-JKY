@@ -17,7 +17,7 @@ export type TeamRunReconcileResult = 'applied' | 'superseded' | 'failed';
 
 const TERMINAL_RUN_STATUSES = new Set<TeamRunStatus>(['completed', 'cancelled', 'failed']);
 const TERMINAL_AGENT_STATUSES = new Set(['idle', 'completed', 'failed', 'dormant']);
-const ORPHAN_RECONCILE_DELAY_MS = 500;
+export const ORPHAN_RECONCILE_DELAY_MS = 500;
 const AGENT_STATUS_RECONCILE_DELAY_MS = 250;
 
 export type TeamRunViewState = {

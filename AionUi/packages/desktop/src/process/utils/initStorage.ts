@@ -29,6 +29,18 @@ import {
 } from './utils';
 import { runLegacyDatabaseMigrations } from '@process/services/database/runLegacyDatabaseMigrations';
 import { BUILTIN_IMAGE_GEN_ID } from '../resources/builtinMcp/constants';
+import {
+  isIsolatedDesktopRuntime,
+  isStrictlyWithinDirectory,
+  readVerifiedIsolatedFile,
+  readVerifiedIsolatedFileSync,
+  resolveVerifiedIsolatedSubpath,
+  resolveVerifiedIsolatedUserDataDir,
+  sanitizeIsolatedDirConfigWithinRoot,
+  tryResolveVerifiedIsolatedUserDataDir,
+  unlinkVerifiedIsolatedFile,
+  writeVerifiedIsolatedFile,
+} from './isolatedRuntime';
 // Platform and architecture types (moved from deleted updateConfig)
 type PlatformType = 'win32' | 'darwin' | 'linux';
 type ArchitectureType = 'x64' | 'arm64' | 'ia32' | 'arm';
@@ -105,11 +117,21 @@ const migrateLegacyData = async () => {
   return false;
 };
 
-const WriteFile = async (file_path: string, data: string) => {
+const verifyIsolatedStoragePath = (candidatePath: string, label: string): string => {
+  const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+  return verifiedRoot ? resolveVerifiedIsolatedSubpath(verifiedRoot, candidatePath, { label }) : candidatePath;
+};
+
+const writeStorageFile = async (filePath: string, data: string) => {
+  const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+  if (verifiedRoot) {
+    await writeVerifiedIsolatedFile(verifiedRoot, filePath, data, { label: 'storageWriteFile' });
+    return;
+  }
   // Ensure parent directory exists to prevent ENOENT on first write
-  const dir = nodePath.dirname(file_path);
+  const dir = nodePath.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
-  return fs.writeFile(file_path, data);
+  return fs.writeFile(filePath, data);
 };
 
 /**
@@ -122,23 +144,28 @@ const WriteFile = async (file_path: string, data: string) => {
  *
  * The on-disk format stays base64(encodeURIComponent(JSON)) for backward compat.
  */
-const JsonFileBuilder = <S extends object = Record<string, unknown>>(file_path: string) => {
+const JsonFileBuilder = <S extends object = Record<string, unknown>>(filePath: string) => {
   // -- encoding helpers (unchanged, keeps backward compat) --
   const encode = (data: unknown) => btoa(encodeURIComponent(String(data)));
   const decode = (base64: string) => decodeURIComponent(atob(base64));
 
   // -- in-memory cache --
   let cache: S | null = null;
+  let mutationSeq = 0;
 
   const loadSync = (): S => {
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const isolatedData = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, filePath, { label: 'storageReadFile' })
+      : null;
     try {
-      const raw = readFileSync(file_path).toString();
+      const raw = (verifiedRoot ? isolatedData : readFileSync(filePath))?.toString('utf8');
       if (!raw || raw.trim() === '') return {} as S;
       const decoded = decode(raw);
       if (!decoded || decoded.trim() === '') return {} as S;
       const parsed = JSON.parse(decoded) as S;
-      if (file_path.includes('chat.txt') && Object.keys(parsed).length === 0) {
-        console.warn(`[Storage] Chat history file appears to be empty: ${file_path}`);
+      if (filePath.includes('chat.txt') && Object.keys(parsed).length === 0) {
+        console.warn(`[Storage] Chat history file appears to be empty: ${filePath}`);
       }
       return parsed;
     } catch {
@@ -159,14 +186,16 @@ const JsonFileBuilder = <S extends object = Record<string, unknown>>(file_path: 
   const persist = (): Promise<S> => {
     const data = cache ?? ({} as S);
     const encoded = encode(JSON.stringify(data));
+    const seq = ++mutationSeq;
     // Write once, branch the promise: writeChain stays resolved (so one
     // failure doesn't block subsequent writes), callers get the real error.
-    const writeOp = writeChain.then(() => WriteFile(file_path, encoded));
+    const writeOp = writeChain.then(() => writeStorageFile(filePath, encoded));
     writeChain = writeOp.catch(() => {});
     return writeOp.then(
       () => data,
       (err) => {
-        console.error(`[Storage] Failed to persist ${file_path}:`, err);
+        if (mutationSeq === seq) cache = null;
+        console.error(`[Storage] Failed to persist ${filePath}:`, err);
         throw err;
       }
     );
@@ -210,72 +239,130 @@ const JsonFileBuilder = <S extends object = Record<string, unknown>>(file_path: 
     update<K extends keyof S>(key: K, updateFn: (value: S[K], data: S) => Promise<S[K]>) {
       const data = ensureLoaded();
       return updateFn(data[key], data).then((value) => {
-        data[key] = value;
+        ensureLoaded()[key] = value;
         return persist();
       });
     },
     backup(fullName: string) {
-      const dir = nodePath.dirname(fullName);
-      if (!existsSync(dir)) {
-        mkdirSync(dir);
-      }
-      // Backup: copy the file then remove original
-      const doCopy = () => fs.copyFile(file_path, fullName).then(() => fs.rm(file_path, { recursive: true }));
-      const backupOp = writeChain.then(doCopy);
-      writeChain = backupOp.catch(() => {});
-      return backupOp.then(
-        () => {},
-        (err) => {
-          console.error(`[Storage] Backup failed:`, err);
-          throw err;
+      const seqAtEnqueue = mutationSeq;
+      // Verify the source and destination when the backup reaches the front of the queue.
+      const doCopy = async () => {
+        const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+        if (verifiedRoot) {
+          const source = await readVerifiedIsolatedFile(verifiedRoot, filePath, {
+            label: 'storageBackupSource',
+          });
+          if (!source) throw new Error(`[Storage] Backup source is missing: ${filePath}`);
+          const target = resolveVerifiedIsolatedSubpath(verifiedRoot, fullName, { label: 'storageBackupTarget' });
+          if (path.relative(source.path, target) === '') {
+            throw new Error(`[Isolation] Backup target is the source file: ${filePath}`);
+          }
+          await writeVerifiedIsolatedFile(verifiedRoot, target, source.data, {
+            label: 'storageBackupTarget',
+          });
+          await unlinkVerifiedIsolatedFile(verifiedRoot, source.path, {
+            label: 'storageBackupSource:unlink',
+            expectedDev: source.dev,
+            expectedIno: source.ino,
+          });
+          return;
         }
-      );
+
+        const dir = nodePath.dirname(fullName);
+        if (!existsSync(dir)) {
+          mkdirSync(dir);
+        }
+        await fs.copyFile(filePath, fullName);
+        await fs.rm(filePath, { recursive: true });
+      };
+      const backupOp = writeChain.then(doCopy).then(() => {
+        // A later mutation already owns the cache and will be written next.
+        if (mutationSeq === seqAtEnqueue) cache = null;
+      });
+      writeChain = backupOp.catch(() => {});
+      return backupOp.catch((err) => {
+        console.error(`[Storage] Backup failed:`, err);
+        throw err;
+      });
     },
   };
 };
 
-const envFile = JsonFileBuilder<IEnvStorageRefer>(path.join(getHomePage(), STORAGE_PATH.env));
+const defaultConfigDir = verifyIsolatedStoragePath(getHomePage(), 'defaultConfigDir');
+const envFilePath = verifyIsolatedStoragePath(path.join(defaultConfigDir, STORAGE_PATH.env), 'envFile');
+const envFile = JsonFileBuilder<IEnvStorageRefer>(envFilePath);
 
-const dirConfig = envFile.getSync('aionui.dir');
+const rawDirConfig = envFile.getSync('aionui.dir');
+const dirConfig = isIsolatedDesktopRuntime(process.env, process.argv)
+  ? sanitizeIsolatedDirConfigWithinRoot(
+      rawDirConfig,
+      resolveVerifiedIsolatedUserDataDir({
+        env: process.env,
+        argv: process.argv,
+      })
+    )
+  : rawDirConfig;
 
-const cacheDir = dirConfig?.cacheDir || getHomePage();
+const cacheDir = verifyIsolatedStoragePath(dirConfig?.cacheDir || defaultConfigDir, 'cacheDir');
 
-const configFile = JsonFileBuilder<ILegacyConfigStorageRefer>(path.join(cacheDir, STORAGE_PATH.config));
+const configFile = JsonFileBuilder<ILegacyConfigStorageRefer>(
+  verifyIsolatedStoragePath(path.join(cacheDir, STORAGE_PATH.config), 'configFile')
+);
 type ConversationHistoryData = Record<string, TMessage[]>;
 
-const _chatMessageFile = JsonFileBuilder<ConversationHistoryData>(path.join(cacheDir, STORAGE_PATH.chatMessage));
-const _chatFile = JsonFileBuilder<IChatConversationRefer>(path.join(cacheDir, STORAGE_PATH.chat));
+const _chatMessageFile = JsonFileBuilder<ConversationHistoryData>(
+  verifyIsolatedStoragePath(path.join(cacheDir, STORAGE_PATH.chatMessage), 'chatMessageFile')
+);
+const _chatFile = JsonFileBuilder<IChatConversationRefer>(
+  verifyIsolatedStoragePath(path.join(cacheDir, STORAGE_PATH.chat), 'chatFile')
+);
 
 const chatFile = _chatFile;
 
-const buildMessageListStorage = (conversation_id: string, dir: string) => {
-  const fullName = path.join(dir, 'aionui-chat-history', conversation_id + '.txt');
-  if (!existsSync(fullName)) {
-    mkdirSync(path.join(dir, 'aionui-chat-history'));
-  }
-  return JsonFileBuilder<TMessage[]>(path.join(dir, 'aionui-chat-history', conversation_id + '.txt'));
-};
-
 const conversationHistoryProxy = (options: typeof _chatMessageFile, dir: string) => {
+  const historyDir = path.resolve(dir, 'aionui-chat-history');
+  const backupDir = path.join(historyDir, 'backup');
+  const stores = new Map<string, ReturnType<typeof JsonFileBuilder<TMessage[]>>>();
+
+  const resolveHistoryFile = (parent: string, fileName: string, label: string): string => {
+    const filePath = path.join(parent, fileName);
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    if (!verifiedRoot) return filePath;
+    if (!isStrictlyWithinDirectory(filePath, parent)) {
+      throw new Error(`[Isolation] ${label} escapes the conversation history directory: ${filePath}`);
+    }
+    const verifiedPath = resolveVerifiedIsolatedSubpath(verifiedRoot, filePath, { label });
+    if (!isStrictlyWithinDirectory(verifiedPath, parent)) {
+      throw new Error(`[Isolation] ${label} escapes the conversation history directory: ${verifiedPath}`);
+    }
+    return verifiedPath;
+  };
+
+  const buildMessageListStorage = (conversationId: string) => {
+    const filePath = resolveHistoryFile(historyDir, `${conversationId}.txt`, 'chatHistoryFile');
+    const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+    let store = stores.get(key);
+    if (!store) {
+      store = JsonFileBuilder<TMessage[]>(filePath);
+      stores.set(key, store);
+    }
+    return store;
+  };
+
   return {
     ...options,
     async set(key: string, data: TMessage[]) {
-      const conversation_id = key;
-      const storage = buildMessageListStorage(conversation_id, dir);
-      return await storage.setJson(data);
+      return buildMessageListStorage(key).setJson(data);
     },
     async get(key: string): Promise<TMessage[]> {
-      const conversation_id = key;
-      const storage = buildMessageListStorage(conversation_id, dir);
-      const data = await storage.toJson();
+      const data = await buildMessageListStorage(key).toJson();
       if (Array.isArray(data)) return data;
       return [];
     },
-    backup(conversation_id: string) {
-      const storage = buildMessageListStorage(conversation_id, dir);
-      return storage.backup(
-        path.join(dir, 'aionui-chat-history', 'backup', conversation_id + '_' + Date.now() + '.txt')
-      );
+    async backup(conversationId: string) {
+      const storage = buildMessageListStorage(conversationId);
+      const backupPath = resolveHistoryFile(backupDir, `${conversationId}_${Date.now()}.txt`, 'chatHistoryBackupFile');
+      return storage.backup(backupPath);
     },
   };
 };
@@ -312,7 +399,7 @@ const getCronSkillsDir = () => {
  * corpus. Failures are swallowed — at worst a stale copy lingers on disk.
  */
 const cleanupLegacyBuiltinSkillsDir = () => {
-  const legacyDir = path.join(cacheDir, LEGACY_BUILTIN_SKILLS_DIR);
+  const legacyDir = verifyIsolatedStoragePath(path.join(cacheDir, LEGACY_BUILTIN_SKILLS_DIR), 'legacyBuiltinSkillsDir');
   if (!existsSync(legacyDir)) return;
   fs.rm(legacyDir, { recursive: true, force: true })
     .then(() => console.log('[AionUi] Cleaned up legacy builtin-skills cache'))
@@ -329,12 +416,12 @@ const cleanupLegacyBuiltinSkillsDir = () => {
  * renderer resources anymore.
  */
 const ensureAssistantDirs = async (): Promise<void> => {
-  const assistantsDir = getAssistantsDir();
-  const userSkillsDir = getSkillsDir();
+  const assistantsDir = verifyIsolatedStoragePath(getAssistantsDir(), 'assistantsDir');
+  const userSkillsDir = verifyIsolatedStoragePath(getSkillsDir(), 'skillsDir');
 
   if (!existsSync(userSkillsDir)) mkdirSync(userSkillsDir);
 
-  const cronSkillsDir = getCronSkillsDir();
+  const cronSkillsDir = verifyIsolatedStoragePath(getCronSkillsDir(), 'cronSkillsDir');
   if (!existsSync(cronSkillsDir)) mkdirSync(cronSkillsDir);
 
   if (!existsSync(assistantsDir)) mkdirSync(assistantsDir);
@@ -368,14 +455,29 @@ const initStorage = async () => {
   const mark = (label: string) => console.log(`[AionUi:init] ${label} +${Math.round(performance.now() - t0)}ms`);
   mark('start');
 
-  // 1. 先执行数据迁移（在任何目录创建之前）
-  await migrateLegacyData();
-  mark('1. migrateLegacyData');
+  // 1. 先执行数据迁移（隔离运行态跳过，绝不复制或递归删除外部 temp/aionui 目录）
+  if (!isIsolatedDesktopRuntime(process.env, process.argv)) {
+    await migrateLegacyData();
+    mark('1. migrateLegacyData');
+  } else {
+    const verifiedIsolatedRoot = resolveVerifiedIsolatedUserDataDir({
+      env: process.env,
+      argv: process.argv,
+    });
+    const verifiedInitConfigDir = resolveVerifiedIsolatedSubpath(verifiedIsolatedRoot, getHomePage(), {
+      label: 'defaultConfigDir',
+    });
+    resolveVerifiedIsolatedSubpath(verifiedIsolatedRoot, path.join(verifiedInitConfigDir, STORAGE_PATH.env), {
+      label: 'envFile',
+    });
+    sanitizeIsolatedDirConfigWithinRoot(envFile.getSync('aionui.dir'), verifiedIsolatedRoot);
+    mark('1. migrateLegacyData skipped in isolated runtime');
+  }
 
   // 2. 创建必要的目录（迁移后再创建，确保迁移能正常进行）
   // Use ensureDirectory to handle cases where a regular file blocks the path (#841)
-  ensureDirectory(getHomePage());
-  ensureDirectory(getDataPath());
+  ensureDirectory(verifyIsolatedStoragePath(getHomePage(), 'defaultConfigDir'));
+  ensureDirectory(verifyIsolatedStoragePath(getDataPath(), 'defaultDataDir'));
 
   // 3. 初始化存储系统
   ConfigStorage.interceptor(configFile);
@@ -434,13 +536,29 @@ export const ProcessEnv = envFile;
 
 export const getSystemDir = () => {
   // electron-log writes to the platform-standard logs directory
-  const logDir = dirConfig?.logDir || getPlatformServices().paths.getLogsDir();
+  let effectiveCacheDir = cacheDir;
+  let logDir = dirConfig?.logDir || getPlatformServices().paths.getLogsDir();
+  let workDir = dirConfig?.workDir || getDataPath();
+
+  if (isIsolatedDesktopRuntime(process.env, process.argv)) {
+    const verifiedIsolatedRoot = resolveVerifiedIsolatedUserDataDir({
+      env: process.env,
+      argv: process.argv,
+    });
+    const sanitized = sanitizeIsolatedDirConfigWithinRoot(
+      { cacheDir: effectiveCacheDir, workDir, logDir },
+      verifiedIsolatedRoot
+    );
+    effectiveCacheDir = sanitized.cacheDir ?? effectiveCacheDir;
+    workDir = sanitized.workDir ?? workDir;
+    logDir = sanitized.logDir ?? logDir;
+  }
 
   return {
-    cacheDir: cacheDir,
+    cacheDir: effectiveCacheDir,
     // getDataPath() returns CLI-safe path (symlink on macOS) to avoid spaces
     // getDataPath() 返回 CLI 安全路径（macOS 上的符号链接）以避免空格问题
-    workDir: dirConfig?.workDir || getDataPath(),
+    workDir,
     logDir,
     platform: process.platform as PlatformType,
     arch: process.arch as ArchitectureType,

@@ -1,19 +1,39 @@
+mod context_reset;
+
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicU64},
 };
 
+use aionui_ai_agent::handoff_guard::HandoffFileOwnership;
 use aionui_api_types::{ConversationRuntimeStateKind, ConversationRuntimeSummary};
-use aionui_common::ConversationStatus;
-use tokio::sync::Notify;
+use aionui_common::{ConversationStatus, MAX_DELIVERY_ATTEMPTS};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tracing::{info, warn};
 
 use crate::ConversationError;
+use context_reset::{ActiveContextOperation, next_boot_generation};
+pub(crate) use context_reset::{ContextOperation, ContextResetGuard};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConversationRuntimeStateService {
     state: Mutex<ConversationRuntimeState>,
     release_notify: Notify,
+    boot_generation: AtomicU64,
+    pub(crate) context_hydrated: AsyncMutex<bool>,
+    pub(crate) handoff_ownership: HandoffFileOwnership,
+}
+
+impl Default for ConversationRuntimeStateService {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            release_notify: Notify::new(),
+            boot_generation: AtomicU64::new(next_boot_generation()),
+            context_hydrated: AsyncMutex::new(false),
+            handoff_ownership: HandoffFileOwnership::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -22,14 +42,31 @@ struct ConversationRuntimeState {
     deleting_conversations: HashSet<String>,
     cancelling_conversations: HashSet<String>,
     restarting_conversations: HashSet<String>,
+    context_resetting: HashMap<String, ActiveContextOperation>,
+    context_exclusions: HashMap<String, usize>,
+    pending_handoff_first_turn: HashSet<String>,
     /// Cancels that arrived before the turn's agent registered, keyed by
     /// conversation and holding the turn they were meant for.
     deferred_cancels: HashMap<String, String>,
+    retry_cancelled_turns: HashMap<String, String>,
+    delivery_attempts: HashMap<(String, String), u8>,
     /// The turn each (event, conversation) pair has already been reported for.
     /// One entry per pair, overwritten as turns advance, so it cannot grow with
     /// time. See [`ConversationRuntimeStateService::should_log_once_for_turn`].
     logged_once_per_turn: HashMap<(OncePerTurn, String), String>,
     shutting_down: bool,
+}
+
+impl ConversationRuntimeState {
+    fn turn_was_cancelled(&self, conversation_id: &str, turn_id: &str) -> bool {
+        self.deferred_cancels.get(conversation_id).map(String::as_str) == Some(turn_id)
+            || self.retry_cancelled_turns.get(conversation_id).map(String::as_str) == Some(turn_id)
+    }
+}
+
+pub(crate) struct TurnRelease {
+    pub was_deleting: bool,
+    pub was_cancelled: bool,
 }
 
 /// Events that are worth one log line per turn rather than one per attempt.
@@ -62,10 +99,101 @@ pub enum RuntimeLifecycleState {
 }
 
 impl ConversationRuntimeStateService {
+    /// An unobserved in-flight attempt reserves the whole remaining budget.
+    /// Only a known terminal may release part of that reservation. Entries are
+    /// retired on mailbox acknowledgement or conversation removal.
+    pub(crate) fn reserve_delivery_attempt(
+        &self,
+        conversation_id: &str,
+        keys: &[String],
+        prior: u8,
+        limit: u8,
+    ) -> Option<u8> {
+        const MAX_TRACKED_DELIVERIES: usize = 16_384;
+        let mut state = self.state.lock().ok()?;
+        let keys: HashSet<_> = keys
+            .iter()
+            .map(|key| (conversation_id.to_owned(), key.clone()))
+            .collect();
+        let consumed = keys
+            .iter()
+            .filter_map(|key| state.delivery_attempts.get(key))
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(prior);
+        if state.delivery_attempts.len()
+            + keys
+                .iter()
+                .filter(|key| !state.delivery_attempts.contains_key(*key))
+                .count()
+            > MAX_TRACKED_DELIVERIES
+        {
+            return None;
+        }
+        for key in keys {
+            state.delivery_attempts.insert(key, MAX_DELIVERY_ATTEMPTS);
+        }
+        (consumed < limit).then_some(consumed)
+    }
+
+    pub(crate) fn record_delivery_attempts(&self, conversation_id: &str, keys: &[String], consumed: u8) {
+        if let Ok(mut state) = self.state.lock() {
+            for key in keys {
+                if let Some(current) = state
+                    .delivery_attempts
+                    .get_mut(&(conversation_id.to_owned(), key.clone()))
+                {
+                    *current = consumed;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn acknowledge_delivery(&self, conversation_id: &str, keys: &[String]) {
+        if let Ok(mut state) = self.state.lock() {
+            for key in keys {
+                state
+                    .delivery_attempts
+                    .remove(&(conversation_id.to_owned(), key.clone()));
+            }
+        }
+    }
+
+    pub(crate) fn turn_retry_interrupted(&self, conversation_id: &str, turn_id: &str) -> bool {
+        self.state.lock().map_or(true, |state| {
+            state.shutting_down
+                || state.active_turns.get(conversation_id).map(String::as_str) != Some(turn_id)
+                || state.deleting_conversations.contains(conversation_id)
+                || state.cancelling_conversations.contains(conversation_id)
+                || state.restarting_conversations.contains(conversation_id)
+                || state.turn_was_cancelled(conversation_id, turn_id)
+        })
+    }
+
+    pub(crate) async fn wait_for_retry_interruption(&self, conversation_id: &str, turn_id: &str) {
+        loop {
+            let notified = self.release_notify.notified();
+            if self.turn_retry_interrupted(conversation_id, turn_id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn try_claim_turn(
         self: &Arc<Self>,
         conversation_id: &str,
         turn_id: &str,
+    ) -> Result<TurnClaim, ConversationError> {
+        self.claim_turn(conversation_id, turn_id, None)
+    }
+
+    fn claim_turn(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        turn_id: &str,
+        handoff: Option<&ContextResetGuard<'_>>,
     ) -> Result<TurnClaim, ConversationError> {
         let mut state = self.state.lock().map_err(|_| {
             warn!(
@@ -93,6 +221,12 @@ impl ConversationRuntimeStateService {
             return Err(ConversationError::Busy {
                 reason: format!("conversation {conversation_id} is being deleted"),
             });
+        }
+
+        if let Some(guard) = handoff {
+            guard.check_owner(self, &state, conversation_id)?;
+        } else {
+            state.check_context_send(conversation_id)?;
         }
 
         if state.restarting_conversations.contains(conversation_id) {
@@ -193,6 +327,10 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 state.deleting_conversations.insert(conversation_id.to_owned());
+                if let Some(reset) = state.context_resetting.get_mut(conversation_id) {
+                    reset.interrupted = true;
+                }
+                self.release_notify.notify_waiters();
                 let active = state.active_turns.contains_key(conversation_id);
                 info!(conversation_id, active, "conversation marked deleting");
                 active
@@ -232,6 +370,10 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 state.cancelling_conversations.insert(conversation_id.to_owned());
+                if let Some(turn_id) = state.active_turns.get(conversation_id).cloned() {
+                    state.retry_cancelled_turns.insert(conversation_id.to_owned(), turn_id);
+                }
+                self.release_notify.notify_waiters();
                 info!(conversation_id, "conversation marked cancelling");
             }
             Err(_) => {
@@ -269,6 +411,7 @@ impl ConversationRuntimeStateService {
                 state
                     .deferred_cancels
                     .insert(conversation_id.to_owned(), turn_id.to_owned());
+                self.release_notify.notify_waiters();
                 info!(conversation_id, turn_id, "cancel deferred until the agent registers");
             }
             Err(_) => warn!(
@@ -307,6 +450,7 @@ impl ConversationRuntimeStateService {
             .state
             .lock()
             .map_err(|_| ConversationError::internal("conversation runtime state lock poisoned"))?;
+        state.check_context_resetting(conversation_id)?;
         if state.shutting_down {
             return Err(ConversationError::Busy {
                 reason: "conversation runtime is shutting down".into(),
@@ -326,6 +470,7 @@ impl ConversationRuntimeStateService {
             });
         }
         info!(conversation_id, "conversation runtime marked restarting");
+        self.release_notify.notify_waiters();
         Ok(())
     }
 
@@ -416,7 +561,16 @@ impl ConversationRuntimeStateService {
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
                 let had_restarting = state.restarting_conversations.remove(conversation_id);
+                state.pending_handoff_first_turn.remove(conversation_id);
+                if let Some(reset) = state.context_resetting.get_mut(conversation_id) {
+                    reset.interrupted = true;
+                    self.release_notify.notify_waiters();
+                }
                 state.deferred_cancels.remove(conversation_id);
+                state.retry_cancelled_turns.remove(conversation_id);
+                state
+                    .delivery_attempts
+                    .retain(|(conversation, _), _| conversation != conversation_id);
                 state
                     .logged_once_per_turn
                     .retain(|(_, conversation), _| conversation != conversation_id);
@@ -446,6 +600,7 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 state.shutting_down = true;
+                self.release_notify.notify_waiters();
                 let active_turn_count = state.active_turns.len();
                 info!(active_turn_count, "conversation runtime marked shutting down");
                 active_turn_count
@@ -492,17 +647,19 @@ impl ConversationRuntimeStateService {
         pending_confirmations: usize,
         supports_midturn_delivery: bool,
     ) -> ConversationRuntimeSummary {
-        let (active_turn_id, cancelling, restarting) = self
+        let (active_turn_id, cancelling, restarting, pending_handoff) = self
             .state
             .lock()
             .map(|state| {
                 (
                     state.active_turns.get(conversation_id).cloned(),
                     state.cancelling_conversations.contains(conversation_id),
-                    state.restarting_conversations.contains(conversation_id),
+                    state.restarting_conversations.contains(conversation_id)
+                        || state.context_resetting.contains_key(conversation_id),
+                    state.pending_handoff_first_turn.contains(conversation_id),
                 )
             })
-            .unwrap_or((None, false, true));
+            .unwrap_or((None, false, true, true));
         let claimed = active_turn_id.is_some();
 
         let state = if restarting {
@@ -523,7 +680,7 @@ impl ConversationRuntimeStateService {
 
         ConversationRuntimeSummary {
             state,
-            can_send_message: !is_processing,
+            can_send_message: !is_processing && !pending_handoff,
             has_task,
             task_status,
             is_processing,
@@ -533,9 +690,58 @@ impl ConversationRuntimeStateService {
         }
     }
 
-    fn release(&self, conversation_id: &str, turn_id: &str) -> bool {
+    /// Converge an ended turn claim when a mid-turn steer races turn completion
+    /// (`"no active turn to steer"` -> `MidturnOutcome::TurnEnded`).
+    ///
+    /// Turn-id checked:
+    /// - Releases ONLY when `active_turns[conversation_id] == Some(ended_turn_id)`
+    ///   and the conversation is not deleting, so the fallback path can claim a
+    ///   fresh turn without a self-inflicted `409 CONFLICT` while a retiring
+    ///   `StreamRelay`'s delayed `TurnClaim` drop becomes a mismatch no-op.
+    /// - Leaves state untouched when no claim exists, when another turn has
+    ///   already claimed the slot, or when the conversation is being deleted.
+    pub(crate) fn release_ended_turn(&self, conversation_id: &str, ended_turn_id: &str) -> bool {
         match self.state.lock() {
             Ok(mut state) => {
+                if state.deleting_conversations.contains(conversation_id) {
+                    return false;
+                }
+                if state.active_turns.get(conversation_id).map(String::as_str) != Some(ended_turn_id) {
+                    return false;
+                }
+
+                state.active_turns.remove(conversation_id);
+                state.cancelling_conversations.remove(conversation_id);
+                if state.retry_cancelled_turns.get(conversation_id).map(String::as_str) == Some(ended_turn_id) {
+                    state.retry_cancelled_turns.remove(conversation_id);
+                }
+                if state.deferred_cancels.get(conversation_id).map(String::as_str) == Some(ended_turn_id) {
+                    state.deferred_cancels.remove(conversation_id);
+                }
+                info!(
+                    conversation_id = %conversation_id,
+                    ended_turn_id = %ended_turn_id,
+                    "conversation runtime ended turn claim released before fallback turn claim"
+                );
+                drop(state);
+                self.release_notify.notify_waiters();
+                true
+            }
+            Err(_) => {
+                warn!(
+                    conversation_id,
+                    ended_turn_id, "conversation runtime state lock poisoned while releasing ended turn"
+                );
+                false
+            }
+        }
+    }
+
+    fn release(&self, conversation_id: &str, turn_id: &str) -> Option<TurnRelease> {
+        match self.state.lock() {
+            Ok(mut state) => {
+                // Snapshot under the same lock that retires the claim and clears cancellation.
+                let was_cancelled = state.turn_was_cancelled(conversation_id, turn_id);
                 let removed = match state.active_turns.get(conversation_id) {
                     Some(active_turn_id) if active_turn_id == turn_id => {
                         state.active_turns.remove(conversation_id);
@@ -554,11 +760,12 @@ impl ConversationRuntimeStateService {
                 };
 
                 if !removed {
-                    return false;
+                    return None;
                 }
 
                 let was_deleting = state.deleting_conversations.remove(conversation_id);
                 state.cancelling_conversations.remove(conversation_id);
+                state.retry_cancelled_turns.remove(conversation_id);
                 info!(
                     conversation_id,
                     turn_id,
@@ -567,14 +774,17 @@ impl ConversationRuntimeStateService {
                 );
                 drop(state);
                 self.release_notify.notify_waiters();
-                was_deleting
+                Some(TurnRelease {
+                    was_deleting,
+                    was_cancelled,
+                })
             }
             Err(_) => {
                 warn!(
                     conversation_id,
                     turn_id, "conversation runtime state lock poisoned while releasing turn"
                 );
-                false
+                None
             }
         }
     }
@@ -586,28 +796,27 @@ impl TurnClaim {
     }
 
     pub fn release(&mut self) -> bool {
-        self.release_inner()
+        self.release_inner().is_some_and(|release| release.was_deleting)
     }
 
     pub fn release_for_turn(&mut self, turn_id: &str) -> bool {
+        self.finish_turn(turn_id).is_some_and(|release| release.was_deleting)
+    }
+
+    pub(crate) fn finish_turn(&mut self, turn_id: &str) -> Option<TurnRelease> {
         if self.turn_id != turn_id {
-            return false;
+            return None;
         }
         self.release_inner()
     }
 
-    fn release_inner(&mut self) -> bool {
+    fn release_inner(&mut self) -> Option<TurnRelease> {
         if self.released {
-            return false;
+            return None;
         }
 
-        let was_deleting = self
-            .state
-            .upgrade()
-            .map(|state| state.release(&self.conversation_id, &self.turn_id))
-            .unwrap_or(false);
         self.released = true;
-        was_deleting
+        self.state.upgrade()?.release(&self.conversation_id, &self.turn_id)
     }
 }
 
@@ -622,6 +831,46 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn finish_turn_snapshots_only_this_turn_cancellation_before_release() {
+        let state = Arc::new(ConversationRuntimeStateService::default());
+        let mut first = state.try_claim_turn("c", "one").unwrap();
+        state.defer_cancel("c", "one");
+        assert!(first.finish_turn("one").unwrap().was_cancelled);
+        let mut second = state.try_claim_turn("c", "two").unwrap();
+        assert!(!second.finish_turn("two").unwrap().was_cancelled);
+        let mut third = state.try_claim_turn("c", "three").unwrap();
+        state.mark_cancelling("c");
+        state.clear_cancelling("c");
+        assert!(third.finish_turn("three").unwrap().was_cancelled);
+    }
+
+    #[test]
+    fn release_ended_turn_is_turn_id_checked_and_preserves_deleting_gate() {
+        let state = Arc::new(ConversationRuntimeStateService::default());
+        let old_claim = state.try_claim_turn("conv-1", "turn-ended").expect("claim ended turn");
+
+        // Wrong turn id does not release.
+        assert!(!state.release_ended_turn("conv-1", "turn-other"));
+        assert_eq!(state.active_turn_id_for("conv-1").as_deref(), Some("turn-ended"));
+
+        // Matching ended turn id releases, allowing immediate new claim; delayed old drop is a no-op.
+        assert!(state.release_ended_turn("conv-1", "turn-ended"));
+        let new_claim = state.try_claim_turn("conv-1", "turn-new").expect("claim new turn");
+        drop(old_claim);
+        assert_eq!(state.active_turn_id_for("conv-1").as_deref(), Some("turn-new"));
+        drop(new_claim);
+        assert!(!state.is_claimed("conv-1"));
+
+        // Deleting conversation must keep its deleting gate and active claim intact.
+        let deleting_claim = state.try_claim_turn("conv-del", "turn-del").expect("claim deleting");
+        assert!(state.mark_deleting("conv-del"));
+        assert!(!state.release_ended_turn("conv-del", "turn-del"));
+        assert!(state.is_deleting("conv-del"));
+        drop(deleting_claim);
+        assert!(!state.is_deleting("conv-del"));
+    }
 
     #[test]
     fn claim_records_active_turn_id_in_summary() {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -12,12 +13,15 @@ use aionui_api_types::{
 use aionui_common::{AgentKillReason, generate_id};
 use aionui_db::ITeamRepository;
 use aionui_realtime::EventBroadcaster;
+use dashmap::DashSet;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::context_governance::{YellowCompactionReminder, claim_yellow_reminder};
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
 use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TeamEventEmitter};
-use crate::mailbox::Mailbox;
+use crate::mailbox::{DEPUTY_ASSIGNMENT_SENDER, Mailbox, is_wakeable_message};
 use crate::mcp::{TeamMcpServer, TeamMcpStdioConfig};
 use crate::member_runtime::{
     AttachLease, AttachOutcome, BeginRemove, MemberRuntimeFailure, MemberRuntimeRegistry, MemberRuntimeSnapshot,
@@ -31,19 +35,35 @@ use crate::ports::{
     SlashCommandRecognition,
 };
 use crate::prompt_dump::{TeamPromptDumpConfig, TeamWakePromptDump, dump_team_wake_prompt};
-use crate::prompts::{build_lead_prompt_for_transport, build_teammate_prompt_for_transport, build_wake_payload};
+use crate::prompts::{
+    append_claimed_compaction_reminder, build_lead_prompt_for_transport, build_teammate_prompt_for_transport,
+    build_wake_payload_for_roster,
+};
 use crate::provisioning::PersistSpawnedAgentRequest;
+use crate::review_guard::{self, is_review_task, resolve_agent_runtime_vendor, write_vendor_patch};
 use crate::scheduler::{TeammateManager, normalize_name};
 use crate::service::TeamSessionService;
-use crate::task_board::TaskBoard;
+use crate::task_board::{TaskBoard, TaskUpdate};
 use crate::team_run::{TeamRunManager, target_role_for};
-use crate::types::{MailboxMessage, MailboxMessageType, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
 use crate::work_coordinator::{
     CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
-    MAX_MESSAGE_DELIVERY_FAILURES, ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator,
-    WorkBatch,
+    ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator, WorkBatch,
 };
 use crate::work_source::WorkSource;
+
+pub(crate) struct SettleSignal<'a> {
+    coordinator: &'a SlotWorkCoordinator,
+    lease: EnqueueLease,
+}
+
+impl Drop for SettleSignal<'_> {
+    fn drop(&mut self) {
+        // A successful commit or a run cancellation already consumed the lease.
+        self.coordinator
+            .abort_enqueue(&self.lease, "settle_signal_not_committed");
+    }
+}
 
 /// Input for the wake path. Produced by [`TeamSession::compute_wake_input`],
 /// consumed by D7b's `send_message` / `send_message_to_agent` (not implemented
@@ -60,6 +80,9 @@ pub struct WakeInput {
     pub unread: Vec<crate::types::MailboxMessage>,
     /// Role of the wake target.
     pub agent_role: TeammateRole,
+    pub(crate) rules_delivery: Option<(u64, crate::types::PendingRulesDelivery)>,
+    pub(crate) consumed_role_prompt: bool,
+    pub(crate) pre_turn_anchor_sid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +163,19 @@ pub struct TeamSession {
     /// Reset only by constructing a fresh `TeamSession` during a new restore,
     /// reconnect, or explicit re-ensure lifecycle.
     recovery_scan_completed: AtomicBool,
+    auto_reset_claiming_slots: DashSet<String>,
+}
+
+pub(crate) struct AutoResetClaimGuard {
+    session: Arc<TeamSession>,
+    slot_id: String,
+}
+
+impl Drop for AutoResetClaimGuard {
+    fn drop(&mut self) {
+        self.session.auto_reset_claiming_slots.remove(&self.slot_id);
+        self.session.event_loops.notify(&self.slot_id);
+    }
 }
 
 impl TeamSession {
@@ -212,9 +248,17 @@ impl TeamSession {
             broadcaster.clone(),
         ));
 
-        let auth_token = aionui_common::generate_id();
+        let registry = service
+            .upgrade()
+            .map_or_else(Arc::default, |service| service.team_seats.clone());
+        let seats = Arc::new(aionui_ai_agent::team_seat::TeamSeatGeneration::new(
+            registry,
+            team.id.clone(),
+            user_id.clone(),
+            member_runtimes.generation().to_owned(),
+        ));
         let mcp_server = TeamMcpServer::start_with_prompt_dump(
-            auth_token,
+            seats,
             scheduler.clone(),
             team.id.clone(),
             broadcaster.clone(),
@@ -252,6 +296,7 @@ impl TeamSession {
             member_runtimes,
             prompt_dump,
             recovery_scan_completed: AtomicBool::new(false),
+            auto_reset_claiming_slots: DashSet::new(),
         })
     }
 
@@ -275,6 +320,79 @@ impl TeamSession {
 
     pub fn scheduler(&self) -> &Arc<TeammateManager> {
         &self.scheduler
+    }
+
+    pub(crate) fn task_manager(&self) -> &Arc<dyn IWorkerTaskManager> {
+        &self.task_manager
+    }
+
+    pub(crate) async fn record_batch_write_vendor(&self, slot_id: &str) -> Result<(), TeamError> {
+        let agent = self.scheduler.get_agent(slot_id).await?;
+        let tasks = self.scheduler.list_tasks().await?;
+        let completed_module =
+            if agent.role == TeammateRole::Teammate && agent.context_governance.awaiting_context_reset {
+                agent.context_governance.completed_module_task_id.as_deref()
+            } else {
+                None
+            };
+        let write_task_ids: Vec<String> = tasks
+            .iter()
+            .filter(|task| {
+                !is_review_task(task)
+                    && task.status != TaskStatus::Deleted
+                    && ((task.owner.as_deref() == Some(slot_id) && task.status == TaskStatus::InProgress)
+                        || completed_module == Some(task.id.as_str()))
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        if write_task_ids.is_empty() {
+            return Ok(());
+        }
+
+        let service = self.upgrade_service();
+        let update = TaskUpdate {
+            metadata: Some(write_vendor_patch(
+                resolve_agent_runtime_vendor(service.as_deref(), &agent).await,
+            )),
+            ..Default::default()
+        };
+        for task_id in &write_task_ids {
+            self.scheduler.update_task_with_metadata(task_id, &update).await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_slot_active_review_tasks_before_wake(
+        &self,
+        agent: &TeamAgent,
+        content: &str,
+    ) -> Result<(), TeamError> {
+        let tasks = self.scheduler.list_tasks().await?;
+        let service = self.upgrade_service();
+        review_guard::verify_slot_active_review_tasks_before_wake(service.as_deref(), agent, &tasks, content).await
+    }
+
+    pub(crate) fn upgrade_service(&self) -> Option<Arc<TeamSessionService>> {
+        self.service.upgrade()
+    }
+
+    pub(crate) async fn current_backend_session_anchor(&self, conversation_id: &str) -> Option<String> {
+        self.upgrade_service()?
+            .current_backend_session_anchor(&self.user_id, conversation_id)
+            .await
+    }
+
+    pub(crate) fn is_auto_reset_claiming(&self, slot_id: &str) -> bool {
+        self.auto_reset_claiming_slots.contains(slot_id)
+    }
+
+    pub(crate) fn try_claim_auto_reset(self: &Arc<Self>, slot_id: &str) -> Option<AutoResetClaimGuard> {
+        self.auto_reset_claiming_slots
+            .insert(slot_id.to_owned())
+            .then(|| AutoResetClaimGuard {
+                session: Arc::clone(self),
+                slot_id: slot_id.to_owned(),
+            })
     }
 
     pub fn event_loops(&self) -> &Arc<EventLoopRegistry> {
@@ -313,17 +431,46 @@ impl TeamSession {
         &self.work_coordinator
     }
 
+    pub fn seats(&self) -> &Arc<aionui_ai_agent::team_seat::TeamSeatGeneration> {
+        self.mcp_server.seats()
+    }
+
+    pub(crate) async fn verify_tool_caller(
+        &self,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+        tool: &str,
+    ) -> Result<(), TeamError> {
+        if let Some(caller) = caller {
+            if !Arc::ptr_eq(self.seats(), &caller.seats) {
+                return Err(TeamError::SeatCredentialRevoked);
+            }
+            let role = caller
+                .current_role(&self.scheduler)
+                .await
+                .ok_or(TeamError::SeatCredentialRevoked)?;
+            crate::mcp::tools::authorize_tool(role, tool).map_err(TeamError::LeaderOnly)?;
+        }
+        Ok(())
+    }
+
     pub fn mcp_stdio_config(&self, slot_id: &str) -> TeamMcpStdioConfig {
         TeamMcpStdioConfig {
             team_id: self.team.id.clone(),
             port: self.mcp_server.port(),
-            token: self.mcp_server.auth_token().to_owned(),
+            token: String::new(),
             slot_id: slot_id.to_owned(),
             binary_path: self.backend_binary_path.to_string_lossy().into_owned(),
         }
     }
 
     async fn team_tool_transport_for_agent(&self, agent: &TeamAgent) -> Result<TeamToolTransport, TeamError> {
+        if let Some(native) = self.seats().mcp_enabled(&agent.slot_id, &agent.conversation_id) {
+            return Ok(if native {
+                TeamToolTransport::Mcp
+            } else {
+                TeamToolTransport::CliAssumed
+            });
+        }
         let Some(service) = self.service.upgrade() else {
             return Ok(TeamToolTransport::Mcp);
         };
@@ -331,7 +478,10 @@ impl TeamSession {
     }
 
     pub(crate) async fn prepare_next_batch(&self, slot_id: &str) -> Result<PrepareBatchResult, TeamError> {
-        if self.start_pending_mcp_refresh(slot_id) {
+        if self.is_auto_reset_claiming(slot_id) || self.work_coordinator.context_reset_gate(slot_id).is_some() {
+            return Ok(PrepareBatchResult::Blocked);
+        }
+        if self.work_coordinator.mcp_refresh_in_progress(slot_id) || self.start_pending_mcp_refresh(slot_id).is_some() {
             return Ok(PrepareBatchResult::Blocked);
         }
         let agent = self.scheduler.get_agent(slot_id).await?;
@@ -347,14 +497,15 @@ impl TeamSession {
             MemberRuntimeSnapshot::Removing { operation_id } => RuntimeConstraint::Removing { operation_id },
             MemberRuntimeSnapshot::SessionStopped => RuntimeConstraint::SessionStopped,
         };
-        let update = self
+        let (update, _settle_guard) = self
             .work_coordinator
-            .set_runtime_constraint(slot_id, runtime_constraint);
+            .set_runtime_constraint_for_settlement(slot_id, runtime_constraint);
         if !update.terminal_message_ids.is_empty() {
             self.mailbox
                 .mark_read_batch(&self.team.id, &update.terminal_message_ids)
                 .await?;
         }
+        drop(_settle_guard);
 
         // Only intents already queued before this snapshot are eligible for stale
         // cleanup. A concurrently committed intent may not appear in the snapshot,
@@ -368,50 +519,81 @@ impl TeamSession {
             .filter(|message| message.from_agent_id != slot_id)
             .collect::<Vec<_>>();
         let unread_ids = unread.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+        let has_deputy = self.scheduler.has_deputy().await;
+        let passive_ids: HashSet<&str> = unread
+            .iter()
+            .filter(|message| !is_wakeable_message(message, slot_id, has_deputy))
+            .map(|message| message.id.as_str())
+            .collect();
         self.work_coordinator.reconcile_mailbox_snapshot(
             slot_id,
             &unread_ids,
             target_role_for(agent.role),
             &stale_candidates,
+            &passive_ids,
         );
 
+        if self.is_auto_reset_claiming(slot_id)
+            || self.work_coordinator.mcp_refresh_in_progress(slot_id)
+            || self.start_pending_mcp_refresh(slot_id).is_some()
+        {
+            return Ok(PrepareBatchResult::Blocked);
+        }
         match self.work_coordinator.next(slot_id) {
             ReconcileDecision::Claim(batch) => {
-                let claimed_rows = match self
-                    .mailbox
-                    .peek_unread_by_ids(&self.team.id, slot_id, &batch.mailbox_message_ids)
-                    .await
-                {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        self.work_coordinator.retry_start(&batch, "batch_mailbox_reread_failed");
-                        return Err(error);
-                    }
+                let notice_body = if let Some(id) = &batch.cross_team_notice_id {
+                    let Some(service) = self.upgrade_service() else {
+                        self.work_coordinator.cancel_batch(&batch, "cross_team_unavailable");
+                        return Ok(PrepareBatchResult::Blocked);
+                    };
+                    let Ok(body) = service.notice_body(self, slot_id, id).await else {
+                        self.work_coordinator.cancel_batch(&batch, "cross_team_unavailable");
+                        return Ok(PrepareBatchResult::Blocked);
+                    };
+                    Some(body)
+                } else {
+                    None
                 };
-                let mut claimed_by_id = claimed_rows
-                    .into_iter()
-                    .map(|message| (message.id.clone(), message))
-                    .collect::<std::collections::HashMap<_, _>>();
-                let claimed_unread = batch
-                    .mailbox_message_ids
-                    .iter()
-                    .filter_map(|message_id| claimed_by_id.remove(message_id))
-                    .collect::<Vec<_>>();
-                if claimed_unread.len() != batch.mailbox_message_ids.len() {
-                    warn!(
-                        team_id = %self.team.id,
-                        slot_id,
-                        batch_id = %batch.batch_id,
-                        claimed_count = batch.mailbox_message_ids.len(),
-                        found_count = claimed_unread.len(),
-                        "team work batch mailbox reread incomplete"
-                    );
-                    self.work_coordinator
-                        .retry_start(&batch, "batch_mailbox_reread_incomplete");
-                    return Err(TeamError::InvalidRequest(
-                        "claimed team mailbox messages are no longer unread".into(),
-                    ));
-                }
+                let mut claimed_unread = if notice_body.is_some() {
+                    Vec::new()
+                } else {
+                    let claimed_rows = match self
+                        .mailbox
+                        .peek_unread_by_ids(&self.team.id, slot_id, &batch.mailbox_message_ids)
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            self.work_coordinator.retry_start(&batch, "batch_mailbox_reread_failed");
+                            return Err(error);
+                        }
+                    };
+                    let mut claimed_by_id = claimed_rows
+                        .into_iter()
+                        .map(|message| (message.id.clone(), message))
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let claimed_unread = batch
+                        .mailbox_message_ids
+                        .iter()
+                        .filter_map(|message_id| claimed_by_id.remove(message_id))
+                        .collect::<Vec<_>>();
+                    if claimed_unread.len() != batch.mailbox_message_ids.len() {
+                        warn!(
+                            team_id = %self.team.id,
+                            slot_id,
+                            batch_id = %batch.batch_id,
+                            claimed_count = batch.mailbox_message_ids.len(),
+                            found_count = claimed_unread.len(),
+                            "team work batch mailbox reread incomplete"
+                        );
+                        self.work_coordinator
+                            .retry_start(&batch, "batch_mailbox_reread_incomplete");
+                        return Err(TeamError::InvalidRequest(
+                            "claimed team mailbox messages are no longer unread".into(),
+                        ));
+                    }
+                    claimed_unread
+                };
                 let tasks = match self.scheduler.list_tasks().await {
                     Ok(tasks) => tasks,
                     Err(error) => {
@@ -419,13 +601,55 @@ impl TeamSession {
                         return Err(error);
                     }
                 };
-                let current_slot_ids = self
-                    .scheduler
-                    .list_agents()
+                if let (Some(id), Some(body)) = (&batch.cross_team_notice_id, &notice_body) {
+                    let service = self.upgrade_service();
+                    if let Err(error) = review_guard::verify_slot_active_review_tasks_before_wake(
+                        service.as_deref(),
+                        &agent,
+                        &tasks,
+                        body,
+                    )
                     .await
-                    .into_iter()
-                    .map(|member| member.slot_id)
-                    .collect();
+                    {
+                        if let Some(service) = service {
+                            let _ = service.review_blocked(self.user_id(), id.clone()).await;
+                        }
+                        self.work_coordinator.cancel_batch(&batch, "cross_team_review_blocked");
+                        return Err(error);
+                    }
+                } else if agent.driver_override.is_some() {
+                    let service = self.upgrade_service();
+                    for message in claimed_unread.iter().filter(|m| m.from_agent_id != "user") {
+                        if let Err(error) = review_guard::verify_slot_active_review_tasks_before_wake(
+                            service.as_deref(),
+                            &agent,
+                            &tasks,
+                            &message.content,
+                        )
+                        .await
+                        {
+                            self.work_coordinator.retry_start(&batch, "review_guard");
+                            return Err(error);
+                        }
+                    }
+                }
+                // Include passive notices on a real turn. They are acknowledged
+                // only if that same batch succeeds, like a team_read_messages observation.
+                if notice_body.is_none() && !batch.is_command && !passive_ids.is_empty() {
+                    let messages: Vec<_> = unread
+                        .iter()
+                        .filter(|message| {
+                            passive_ids.contains(message.id.as_str())
+                                && !batch.mailbox_message_ids.contains(&message.id)
+                        })
+                        .cloned()
+                        .collect();
+                    let ids: Vec<_> = messages.iter().map(|message| message.id.clone()).collect();
+                    self.work_coordinator.observe_messages(slot_id, &batch.batch_id, &ids);
+                    claimed_unread.extend(messages);
+                }
+                let pre_turn_anchor_sid = self.current_backend_session_anchor(&agent.conversation_id).await;
+                let mut rules_delivery = None;
                 let (first_message, needs_role_prompt) = if batch.is_command {
                     // ELECTRON-3RN: a recognized slash command turn is sent bare —
                     // the turn's first content block is the raw command so the
@@ -434,33 +658,86 @@ impl TeamSession {
                     // byte-for-byte like a direct-session send (AC9). Skip
                     // `build_wake_payload`'s `## New Messages` wrapping AND the
                     // role-prompt prefix, and do NOT consume `needs_role_prompt` —
-                    // it belongs to the next real wake turn (AC2).
+                    // it belongs to the next real wake turn (AC2). Also never
+                    // inject yellow-light wrap-up reminders into slash commands.
                     let command = claimed_unread
                         .first()
                         .map(|message| message.content.clone())
                         .unwrap_or_default();
                     (command, false)
                 } else {
-                    let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
-                    let needs_role_prompt = self.scheduler.take_needs_role_prompt(slot_id).await;
-                    let first_message = if needs_role_prompt {
-                        let tool_transport = self.team_tool_transport_for_agent(&agent).await?;
-                        let role_prompt = match agent.role {
+                    let mut refreshed_agent = self.refresh_compaction_before_wake(&agent).await;
+                    let needs_role_prompt = self
+                        .scheduler
+                        .take_needs_role_prompt_for_anchor(slot_id, pre_turn_anchor_sid.as_deref())
+                        .await;
+                    let members = self.scheduler.list_agents().await;
+                    if let Some(member) = members.iter().find(|member| member.slot_id == slot_id) {
+                        refreshed_agent.deputy = member.deputy;
+                        refreshed_agent.name.clone_from(&member.name);
+                    }
+                    let mut wake_body = notice_body.unwrap_or_else(|| {
+                        build_wake_payload_for_roster(&refreshed_agent, &tasks, &claimed_unread, &members)
+                    });
+                    let role_prompt = if needs_role_prompt {
+                        let tool_transport = match self.team_tool_transport_for_agent(&refreshed_agent).await {
+                            Ok(transport) => transport,
+                            Err(error) => {
+                                let _ = self.scheduler.require_role_prompt(slot_id).await;
+                                self.work_coordinator.retry_start(&batch, "batch_prepare_failed");
+                                return Err(error);
+                            }
+                        };
+                        Some(match refreshed_agent.role {
                             TeammateRole::Lead => build_lead_prompt_for_transport(
-                                &agent,
+                                &refreshed_agent,
                                 &self.team.name,
-                                &self.scheduler.list_agents().await,
+                                &members,
                                 &[],
                                 tool_transport,
                             ),
-                            TeammateRole::Teammate => {
-                                let members = self.scheduler.list_agents().await;
-                                build_teammate_prompt_for_transport(&agent, &self.team.name, &members, tool_transport)
-                            }
-                        };
-                        format!("{role_prompt}\n\n{wake_body}")
+                            TeammateRole::Teammate => build_teammate_prompt_for_transport(
+                                &refreshed_agent,
+                                &self.team.name,
+                                &members,
+                                tool_transport,
+                            ),
+                        })
                     } else {
-                        wake_body
+                        None
+                    };
+                    if refreshed_agent.role == TeammateRole::Teammate
+                        && let Some(reminder) = self.claim_yellow_compaction_reminder(&refreshed_agent.slot_id).await
+                    {
+                        append_claimed_compaction_reminder(&mut wake_body, reminder);
+                    }
+                    if refreshed_agent.context_governance.pending_rules_delivery.is_some()
+                        && let Some(service) = self.service.upgrade()
+                    {
+                        match service
+                            .claim_rules_delivery(&self.user_id, &self.team.id, &refreshed_agent)
+                            .await
+                        {
+                            Ok(Some((marker, content))) => {
+                                let short = marker.sha256.get(..8).unwrap_or(&marker.sha256);
+                                wake_body = format!(
+                                    "[助手规则更新 · sha256:{short}]\n以下规则替换此前的助手规则。\n<assistant_rules>\n{content}\n</assistant_rules>\n\n{wake_body}"
+                                );
+                                rules_delivery = Some((refreshed_agent.context_governance.context_reset_epoch, marker));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                if needs_role_prompt {
+                                    let _ = self.scheduler.require_role_prompt(slot_id).await;
+                                }
+                                self.work_coordinator.retry_start(&batch, "rules_delivery_failed");
+                                return Err(error);
+                            }
+                        }
+                    }
+                    let first_message = match role_prompt {
+                        Some(role_prompt) => format!("{role_prompt}\n\n{wake_body}"),
+                        None => wake_body,
                     };
                     (first_message, needs_role_prompt)
                 };
@@ -499,6 +776,9 @@ impl TeamSession {
                         first_message,
                         unread: claimed_unread,
                         agent_role: agent.role,
+                        rules_delivery,
+                        consumed_role_prompt: needs_role_prompt,
+                        pre_turn_anchor_sid,
                     },
                 })
             }
@@ -517,6 +797,99 @@ impl TeamSession {
                 intent_count = intent_ids.len(),
                 "team signal intents could not be settled"
             );
+        }
+    }
+
+    async fn refresh_compaction_before_wake(&self, agent: &TeamAgent) -> TeamAgent {
+        let Some(service) = self.service.upgrade() else {
+            return agent.clone();
+        };
+        match service
+            .refresh_agent_external_compaction_count(&self.user_id, &self.team.id, agent)
+            .await
+        {
+            Ok(Some(updated)) => updated,
+            Ok(None) => agent.clone(),
+            Err(error) => {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id = %agent.slot_id,
+                    error = %error,
+                    "failed to refresh external compaction count before wake"
+                );
+                agent.clone()
+            }
+        }
+    }
+
+    async fn claim_yellow_compaction_reminder(&self, slot_id: &str) -> Option<YellowCompactionReminder> {
+        if let Some(service) = self.service.upgrade() {
+            return match service
+                .claim_yellow_compaction_reminder(&self.user_id, &self.team.id, slot_id)
+                .await
+            {
+                Ok(claimed) => claimed,
+                Err(error) => {
+                    warn!(
+                        team_id = %self.team.id,
+                        slot_id,
+                        error = %error,
+                        "failed to atomically claim yellow compaction reminder"
+                    );
+                    None
+                }
+            };
+        }
+
+        // Standalone unit-test fallback when TeamSession runs without a live
+        // TeamSessionService.
+        self.scheduler
+            .mutate_agent_context_governance_local(slot_id, true, claim_yellow_reminder)
+            .await
+            .ok()
+            .and_then(|(_, claimed)| claimed)
+    }
+
+    /// Records turn compaction activity into `ContextGovernanceState`: applies
+    /// any Claude/Codex `compaction_delta` observed on the turn stream and
+    /// refreshes external absolute counts for AionRS / Antigravity members.
+    pub(crate) async fn record_turn_compaction(&self, slot_id: &str, compaction_delta: u64) {
+        if let Some(service) = self.service.upgrade() {
+            if compaction_delta > 0
+                && let Err(error) = service
+                    .record_agent_compaction_delta(&self.user_id, &self.team.id, slot_id, compaction_delta)
+                    .await
+            {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    compaction_delta,
+                    error = %error,
+                    "failed to record turn compaction delta"
+                );
+            }
+            if let Ok(agent) = self.scheduler.get_agent(slot_id).await
+                && let Err(error) = service
+                    .refresh_agent_external_compaction_count(&self.user_id, &self.team.id, &agent)
+                    .await
+            {
+                warn!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    error = %error,
+                    "failed to refresh external compaction count after turn"
+                );
+            }
+            return;
+        }
+
+        if compaction_delta > 0 {
+            let _ = self
+                .scheduler
+                .mutate_agent_context_governance_local(slot_id, true, |_role, _deputy, gov| {
+                    gov.compaction_count = gov.compaction_count.saturating_add(compaction_delta);
+                })
+                .await;
         }
     }
 
@@ -579,13 +952,30 @@ impl TeamSession {
         content: &str,
         files: Option<Vec<String>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        let mut already_projected = false;
+        self.send_message_with_projection_guard(content, files, &mut already_projected)
+            .await
+    }
+
+    pub(crate) async fn send_message_with_projection_guard(
+        &self,
+        content: &str,
+        files: Option<Vec<String>>,
+        already_projected: &mut bool,
+    ) -> Result<TeamRunAckResponse, TeamError> {
         let lead_slot_id = self
             .scheduler
             .find_lead_slot_id()
             .await
             .ok_or_else(|| TeamError::AgentNotFound("no lead agent in team".into()))?;
-        self.enqueue_user_message(&lead_slot_id, TeamRunTargetRole::Lead, content, files)
-            .await
+        self.enqueue_user_message(
+            &lead_slot_id,
+            TeamRunTargetRole::Lead,
+            content,
+            files,
+            already_projected,
+        )
+        .await
     }
 
     pub async fn send_message_to_agent(
@@ -594,8 +984,20 @@ impl TeamSession {
         content: &str,
         files: Option<Vec<String>>,
     ) -> Result<TeamRunAckResponse, TeamError> {
+        let mut already_projected = false;
+        self.send_message_to_agent_with_projection_guard(slot_id, content, files, &mut already_projected)
+            .await
+    }
+
+    pub(crate) async fn send_message_to_agent_with_projection_guard(
+        &self,
+        slot_id: &str,
+        content: &str,
+        files: Option<Vec<String>>,
+        already_projected: &mut bool,
+    ) -> Result<TeamRunAckResponse, TeamError> {
         let agent = self.scheduler.get_agent(slot_id).await?;
-        self.enqueue_user_message(slot_id, target_role_for(agent.role), content, files)
+        self.enqueue_user_message(slot_id, target_role_for(agent.role), content, files, already_projected)
             .await
     }
 
@@ -609,8 +1011,12 @@ impl TeamSession {
     /// No-op when the loop already runs (the post-commit `notify` wakes it) or
     /// when an attach is already in flight (lease dedup keeps concurrent
     /// deliveries to a single attach).
-    async fn ensure_member_runtime_lazy(&self, slot_id: &str, notify_leader_on_failure: bool) -> Result<(), TeamError> {
-        if self.event_loops.has(slot_id) {
+    pub(crate) async fn ensure_member_runtime_lazy(
+        &self,
+        slot_id: &str,
+        notify_leader_on_failure: bool,
+    ) -> Result<(), TeamError> {
+        if self.event_loops.has(slot_id) || self.work_coordinator.context_reset_gate(slot_id).is_some() {
             return Ok(());
         }
         // A live service + published session are required to actually run the
@@ -658,6 +1064,7 @@ impl TeamSession {
         role: TeamRunTargetRole,
         content: &str,
         files: Option<Vec<String>>,
+        already_projected: &mut bool,
     ) -> Result<TeamRunAckResponse, TeamError> {
         // Human-direct delivery: lazily wake a dormant teammate. Failures stay
         // inline for the user, so do NOT notify the leader.
@@ -756,23 +1163,26 @@ impl TeamSession {
             }
         };
 
-        let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
-        let request = TeamProjectionRequest::user_visible(
-            &self.user_id,
-            &self.team.id,
-            slot_id,
-            &agent.conversation_id,
-            content,
-            files.unwrap_or_default(),
-        );
-        if let Err(error) = projection.project(request).await {
-            warn!(
-                team_id = %self.team.id,
+        if !*already_projected {
+            let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
+            let request = TeamProjectionRequest::user_visible(
+                &self.user_id,
+                &self.team.id,
                 slot_id,
-                conversation_id = %agent.conversation_id,
-                error = %error,
-                "failed to project user right bubble (non-fatal)"
+                &agent.conversation_id,
+                content,
+                files.unwrap_or_default(),
             );
+            match projection.project(request).await {
+                Ok(_) => *already_projected = true,
+                Err(error) => warn!(
+                    team_id = %self.team.id,
+                    slot_id,
+                    conversation_id = %agent.conversation_id,
+                    error = %error,
+                    "failed to project user right bubble (non-fatal)"
+                ),
+            }
         }
 
         let commit = self
@@ -804,6 +1214,7 @@ impl TeamSession {
     ) -> Result<(), TeamError> {
         let agent = self.scheduler.get_agent(slot_id).await?;
         let content = serde_json::to_string(&TeamContextResetNotice {
+            last_auto_idle_reset: None,
             kind: "context_reset".to_owned(),
             member_name: agent.name.clone(),
             runtime_status,
@@ -822,7 +1233,7 @@ impl TeamSession {
         Ok(())
     }
 
-    async fn publish_runtime_constraint(&self, slot_id: &str) -> Result<(), TeamError> {
+    pub(crate) async fn publish_runtime_constraint(&self, slot_id: &str) -> Result<(), TeamError> {
         let constraint = match self.member_runtimes.snapshot(slot_id) {
             MemberRuntimeSnapshot::Absent if self.event_loops.has(slot_id) => RuntimeConstraint::Ready,
             MemberRuntimeSnapshot::Absent => RuntimeConstraint::Starting { operation_id: 0 },
@@ -835,12 +1246,15 @@ impl TeamSession {
             MemberRuntimeSnapshot::Removing { operation_id } => RuntimeConstraint::Removing { operation_id },
             MemberRuntimeSnapshot::SessionStopped => RuntimeConstraint::SessionStopped,
         };
-        let update = self.work_coordinator.set_runtime_constraint(slot_id, constraint);
+        let (update, _settle_guard) = self
+            .work_coordinator
+            .set_runtime_constraint_for_settlement(slot_id, constraint);
         if !update.terminal_message_ids.is_empty() {
             self.mailbox
                 .mark_read_batch(&self.team.id, &update.terminal_message_ids)
                 .await?;
         }
+        drop(_settle_guard);
         Ok(())
     }
 
@@ -850,13 +1264,61 @@ impl TeamSession {
         to_slot_id: &str,
         content: &str,
         files: Option<Vec<String>>,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
     ) -> Result<AgentMessageQueueResult, TeamError> {
         let to_agent = self.scheduler.get_agent(to_slot_id).await?;
         let from_agent = self.scheduler.get_agent(from_slot_id).await?;
-        // Agent-triggered delivery: lazily wake a dormant teammate. On failure
-        // notify the leader so it can re-delegate the work.
+        self.verify_tool_caller(caller, "team_send_message").await?;
+        self.verify_slot_active_review_tasks_before_wake(&to_agent, content)
+            .await?;
+        self.enqueue_checked_agent_message(from_agent, to_agent, content, files, caller)
+            .await
+    }
+
+    pub(crate) async fn send_agent_broadcast_from_agent(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
+        targets: &[String],
+        content: &str,
+        files: Option<Vec<String>>,
+    ) -> Result<Vec<AgentMessageQueueResult>, TeamError> {
+        self.verify_tool_caller(Some(caller), "team_send_message").await?;
+        let from_agent = self.scheduler.get_agent(&caller.seat.slot_id).await?;
+        let tasks = self.scheduler.list_tasks().await?;
+        let service = self.upgrade_service();
+        let mut checked = Vec::with_capacity(targets.len());
+        for target in targets {
+            let agent = self.scheduler.get_agent(target).await?;
+            review_guard::verify_slot_active_review_tasks_before_wake(service.as_deref(), &agent, &tasks, content)
+                .await?;
+            checked.push(agent);
+        }
+
+        let mut results = Vec::with_capacity(checked.len());
+        for agent in checked {
+            results.push(
+                self.enqueue_checked_agent_message(from_agent.clone(), agent, content, files.clone(), Some(caller))
+                    .await?,
+            );
+        }
+        Ok(results)
+    }
+
+    async fn enqueue_checked_agent_message(
+        &self,
+        from_agent: TeamAgent,
+        to_agent: TeamAgent,
+        content: &str,
+        files: Option<Vec<String>>,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+    ) -> Result<AgentMessageQueueResult, TeamError> {
+        let from_slot_id = from_agent.slot_id.as_str();
+        let to_slot_id = to_agent.slot_id.as_str();
+        self.verify_tool_caller(caller, "team_send_message").await?;
+        // Agent-triggered delivery can lazily attach a dormant teammate.
         self.ensure_member_runtime_lazy(to_slot_id, true).await?;
         self.publish_runtime_constraint(to_slot_id).await?;
+        self.verify_tool_caller(caller, "team_send_message").await?;
         let lease = self.work_coordinator.acquire_enqueue(EnqueueRequest {
             slot_id: to_slot_id.to_owned(),
             role: target_role_for(to_agent.role),
@@ -930,6 +1392,7 @@ impl TeamSession {
         caller_slot_id: &str,
         target_slot_id: &str,
         reason: Option<String>,
+        seat: Option<&crate::tool_executor::TeamToolContext>,
     ) -> Result<(), TeamError> {
         let caller = self.scheduler.get_agent(caller_slot_id).await?;
         if caller.role != TeammateRole::Lead {
@@ -940,6 +1403,7 @@ impl TeamSession {
             return Err(TeamError::InvalidRequest("cannot shutdown the team lead".into()));
         }
         self.publish_runtime_constraint(target_slot_id).await?;
+        self.verify_tool_caller(seat, "team_shutdown_agent").await?;
         let lease = self.work_coordinator.acquire_enqueue(EnqueueRequest {
             slot_id: target_slot_id.to_owned(),
             role: target_role_for(target.role),
@@ -1048,18 +1512,65 @@ impl TeamSession {
                         error = %mark_read_error,
                         "persisted team message could not be settled after enqueue rejection"
                     );
+                    // `Y01`: surface the compensation failure rather than returning the raw
+                    // `SessionStopped` error so outer `TeamSessionService::send_message*` does
+                    // NOT auto-retry and write a duplicate unread mailbox row alongside the
+                    // unsettled row that recovery scan will pick up.
+                    return Err(TeamError::InvalidRequest(format!(
+                        "enqueue rejected ({error}) and mailbox compensation failed: {mark_read_error}"
+                    )));
                 }
                 Err(error)
             }
         }
     }
 
+    pub(crate) async fn reserve_leader_settle_signal(
+        &self,
+        batch: &WorkBatch,
+    ) -> Result<Option<SettleSignal<'_>>, TeamError> {
+        let agents = self.scheduler.list_agents().await;
+        let Some(target_id) = crate::types::report_target_slot_id(&agents, &batch.slot_id) else {
+            return Ok(None);
+        };
+        let target = agents
+            .iter()
+            .find(|agent| agent.slot_id == target_id)
+            .expect("target in roster");
+        Ok(self
+            .work_coordinator
+            .reserve_settle_signal(batch, target)?
+            .map(|lease| SettleSignal {
+                coordinator: &self.work_coordinator,
+                lease,
+            }))
+    }
+
     pub(crate) async fn enqueue_leader_settle_signal(
         &self,
-        slot_id: &str,
-        source: WorkSource,
+        source_slot: &str,
+        signal: SettleSignal<'_>,
     ) -> Result<(), TeamError> {
-        self.enqueue_system_work(slot_id, source, None, None).await?;
+        let lease = &signal.lease;
+        let ready = self
+            .scheduler
+            .with_settled_report_target(source_slot, |target, participants| {
+                target.slot_id == lease.slot_id && self.work_coordinator.confirm_settle_signal(lease, participants)
+            })
+            .await;
+        if ready != Some(true) {
+            return Ok(());
+        }
+        let unread = self.mailbox.peek_unread(&self.team.id, &lease.slot_id).await?;
+        let message_id = unread
+            .into_iter()
+            .rev()
+            .find(|message| message.msg_type == MailboxMessageType::IdleNotification)
+            .map(|message| message.id);
+        self.ensure_member_runtime_lazy(&lease.slot_id, true).await?;
+        self.publish_runtime_constraint(&lease.slot_id).await?;
+        self.work_coordinator.commit_enqueue(lease, message_id)?;
+        self.event_loops.notify(&lease.slot_id);
         Ok(())
     }
 
@@ -1074,12 +1585,13 @@ impl TeamSession {
         }
 
         let mut recovered_slots = Vec::new();
+        let has_deputy = self.scheduler.has_deputy().await;
         for agent in self.scheduler.list_agents().await {
             // First-start recovery only drains the lead slot. Teammates are
             // dormant at first start (leader-only warmup); their unread mailbox
             // rows are recovered when each is lazily woken and its event loop's
             // reconcile_mailbox back-scans them (spec 5.1).
-            if agent.role != TeammateRole::Lead {
+            if agent.role != TeammateRole::Lead || self.work_coordinator.context_reset_gate(&agent.slot_id).is_some() {
                 continue;
             }
             let unread = self
@@ -1087,7 +1599,7 @@ impl TeamSession {
                 .peek_unread(&self.team.id, &agent.slot_id)
                 .await?
                 .into_iter()
-                .filter(|message| message.from_agent_id != agent.slot_id)
+                .filter(|message| is_wakeable_message(message, &agent.slot_id, has_deputy))
                 .map(|message| message.id)
                 .collect::<Vec<_>>();
             if unread.is_empty() {
@@ -1131,7 +1643,7 @@ impl TeamSession {
         let total = input.unread.len();
 
         for msg in &input.unread {
-            if msg.from_agent_id == "user" {
+            if matches!(msg.from_agent_id.as_str(), "user" | DEPUTY_ASSIGNMENT_SENDER) {
                 continue;
             }
             if msg.msg_type == MailboxMessageType::IdleNotification {
@@ -1188,47 +1700,67 @@ impl TeamSession {
             )));
         }
         self.team_run_manager.begin_cancel(team_run_id, reason)?;
-        let result = self.work_coordinator.cancel_run(team_run_id);
-        if !result.terminal_message_ids.is_empty() {
-            self.mailbox
-                .mark_read_batch(&self.team.id, &result.terminal_message_ids)
-                .await?;
-        }
-        for target in result.cancel_targets {
-            let Some(turn_id) = target.turn_id else {
-                continue;
+        let (result, settlement) = self.work_coordinator.cancel_run_for_settlement(team_run_id);
+        let settlement = settlement.map(|guard| guard.defer_release());
+        let mailbox = Arc::clone(&self.mailbox);
+        let scheduler = Arc::clone(&self.scheduler);
+        let cancellation = Arc::clone(&self.cancellation_port);
+        let emitter = self.team_event_emitter();
+        let team_id = self.team.id.clone();
+        let team_run_id = team_run_id.to_owned();
+        let user_id = self.user_id.clone();
+        tokio::spawn(async move {
+            let mut error = if result.terminal_message_ids.is_empty() {
+                None
+            } else {
+                mailbox
+                    .mark_read_batch(&team_id, &result.terminal_message_ids)
+                    .await
+                    .err()
             };
-            let agent = self.scheduler.get_agent(&target.batch.slot_id).await?;
-            if let Err(error) = self
-                .cancellation_port
-                .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                .await
-            {
-                warn!(
-                    team_id = %self.team.id,
-                    team_run_id,
-                    slot_id = %target.batch.slot_id,
-                    turn_id,
-                    error = %error,
-                    "team run cancellation failed for active turn"
+            for target in result.cancel_targets {
+                let Some(turn_id) = target.turn_id else { continue };
+                let agent = match scheduler.get_agent(&target.batch.slot_id).await {
+                    Ok(agent) => agent,
+                    Err(lookup_error) => {
+                        error.get_or_insert(lookup_error);
+                        continue;
+                    }
+                };
+                if let Err(cancel_error) = cancellation
+                    .cancel_agent_turn(&user_id, &agent.conversation_id, &turn_id)
+                    .await
+                {
+                    warn!(%team_id, %team_run_id, slot_id = %target.batch.slot_id, %turn_id, error = %cancel_error,
+                        "team run cancellation failed for active turn");
+                    error.get_or_insert_with(|| TeamError::InvalidRequest(cancel_error.to_string()));
+                    continue;
+                }
+                emitter.broadcast_child_turn(
+                    TEAM_CHILD_TURN_CANCELLED_EVENT,
+                    TeamChildTurnPayload {
+                        team_id: team_id.clone(),
+                        team_run_id: team_run_id.clone(),
+                        slot_id: target.batch.slot_id,
+                        role: target_role_for(agent.role),
+                        conversation_id: agent.conversation_id,
+                        turn_id,
+                        status: TeamRunStatus::Cancelled,
+                        reason: None,
+                        replacement_message_id: None,
+                    },
                 );
             }
-            self.team_event_emitter().broadcast_child_turn(
-                TEAM_CHILD_TURN_CANCELLED_EVENT,
-                TeamChildTurnPayload {
-                    team_id: self.team.id.clone(),
-                    team_run_id: team_run_id.to_owned(),
-                    slot_id: target.batch.slot_id,
-                    role: target_role_for(agent.role),
-                    conversation_id: agent.conversation_id,
-                    turn_id,
-                    status: TeamRunStatus::Cancelled,
-                    reason: None,
-                    replacement_message_id: None,
-                },
-            );
-        }
-        Ok(())
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if let Some(settlement) = settlement {
+                settlement.complete();
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| TeamError::InvalidRequest("team run settlement was interrupted".into()))?
     }
 
     pub async fn cancel_child_turn(
@@ -1270,9 +1802,15 @@ impl TeamSession {
                 },
             );
         }
-        self.work_coordinator.cancel_batch(&batch, "child_cancelled");
+        let (_commit, settlement) = self
+            .work_coordinator
+            .cancel_batch_for_settlement(&batch, "child_cancelled");
+        let settlement = settlement.map(|guard| guard.defer_release());
         if snapshot.role == TeamRunTargetRole::Teammate {
             self.notify_leader_child_interrupted(slot_id, reason).await?;
+        }
+        if let Some(settlement) = settlement {
+            settlement.complete();
         }
         Ok(())
     }
@@ -1311,9 +1849,15 @@ impl TeamSession {
                     },
                 );
             }
-            self.work_coordinator.cancel_batch(&target.batch, "slot_paused");
+            let (_commit, settlement) = self
+                .work_coordinator
+                .cancel_batch_for_settlement(&target.batch, "slot_paused");
+            let settlement = settlement.map(|guard| guard.defer_release());
             if outcome.slot.role == TeamRunTargetRole::Teammate {
                 self.notify_leader_child_interrupted(slot_id, reason).await?;
+            }
+            if let Some(settlement) = settlement {
+                settlement.complete();
             }
         }
         Ok(())
@@ -1488,6 +2032,44 @@ impl TeamSession {
         Ok(())
     }
 
+    pub(crate) async fn notify_context_governance_notice(
+        &self,
+        source_slot_id: &str,
+        content: &str,
+    ) -> Result<(), TeamError> {
+        let Some(recipient_slot_id) = self.scheduler.governance_target(source_slot_id).await else {
+            return Ok(());
+        };
+        let notice = self
+            .mailbox
+            .write(
+                &self.team.id,
+                &recipient_slot_id,
+                "team_system",
+                MailboxMessageType::Message,
+                content,
+                None,
+            )
+            .await?;
+        let recipient = self.scheduler.get_agent(&recipient_slot_id).await?;
+        self.project_team_system_message(
+            &recipient_slot_id,
+            &recipient.conversation_id,
+            &notice.id,
+            &notice.content,
+        )
+        .await;
+        self.ensure_member_runtime_lazy(&recipient_slot_id, true).await?;
+        self.enqueue_system_work(
+            &recipient_slot_id,
+            WorkSource::ContextGovernanceNotice,
+            Some(notice.id),
+            Some(source_slot_id.to_owned()),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn project_team_system_message(
         &self,
         slot_id: &str,
@@ -1532,7 +2114,8 @@ impl TeamSession {
                 },
             );
         }
-        let work = self.work_coordinator.remove_slot(slot_id);
+        self.seats().revoke_and_fence(slot_id).await;
+        let (work, _settle_guard) = self.work_coordinator.remove_slot_for_settlement(slot_id);
         if !work.terminal_message_ids.is_empty() {
             self.mailbox
                 .mark_read_batch(&self.team.id, &work.terminal_message_ids)
@@ -1549,14 +2132,24 @@ impl TeamSession {
         }
         self.event_loops.remove(slot_id);
         let conversation_id = self.scheduler.remove_agent(slot_id).await?;
-        if let Some(conversation_id) = conversation_id {
-            self.task_manager
-                .kill_and_wait(&conversation_id, Some(AgentKillReason::TeamDeleted))
-                .await;
+        if let Some(conversation_id) = conversation_id
+            && let Err(err) = self
+                .task_manager
+                .kill_and_wait_checked(&conversation_id, Some(AgentKillReason::TeamDeleted))
+                .await
+        {
+            warn!(
+                team_id = %self.team.id,
+                slot_id,
+                conversation_id,
+                error = %err,
+                "team remove_agent could not confirm member process exit; slot retained in TeardownUnconfirmed"
+            );
         }
         if let BeginRemove::Start(lease) = removal {
             self.member_runtimes.finish_remove(&lease);
         }
+        drop(_settle_guard);
         Ok(())
     }
 
@@ -1564,36 +2157,46 @@ impl TeamSession {
         self.scheduler.rename_agent(slot_id, new_name).await
     }
 
-    fn start_pending_mcp_refresh(&self, slot_id: &str) -> bool {
-        let Some(fingerprint) = self.work_coordinator.claim_pending_mcp_refresh(slot_id) else {
-            return false;
-        };
+    pub(crate) fn require_team_tools_refresh(&self, slot_id: &str) {
+        if matches!(
+            self.member_runtimes.snapshot(slot_id),
+            MemberRuntimeSnapshot::Ready | MemberRuntimeSnapshot::Attaching { .. }
+        ) {
+            self.work_coordinator.require_team_tools_refresh(slot_id);
+        }
+    }
+
+    fn start_pending_mcp_refresh(&self, slot_id: &str) -> Option<JoinHandle<()>> {
+        let ready = matches!(self.member_runtimes.snapshot(slot_id), MemberRuntimeSnapshot::Ready);
+        let claim = self.work_coordinator.claim_pending_mcp_refresh(slot_id, ready)?;
         let Some(service) = self.service.upgrade() else {
-            self.work_coordinator.release_mcp_refresh(slot_id, &fingerprint);
-            return false;
+            self.work_coordinator.finish_mcp_refresh_claim(slot_id, claim, false);
+            return None;
         };
         let Some(session) = service.capture_published_session(self) else {
-            self.work_coordinator.release_mcp_refresh(slot_id, &fingerprint);
-            return false;
+            self.work_coordinator.finish_mcp_refresh_claim(slot_id, claim, false);
+            return None;
         };
         let user_id = self.user_id.clone();
         let team_id = self.team.id.clone();
         let slot_id = slot_id.to_owned();
-        tokio::spawn(async move {
-            match service
+        Some(tokio::spawn(async move {
+            let result = service
                 .restart_agent_runtime_for_mcp_refresh(&user_id, &team_id, &slot_id)
-                .await
-            {
-                Ok(()) => session
-                    .work_coordinator
-                    .settle_mcp_refresh_claim(&slot_id, &fingerprint),
-                Err(error) => {
-                    session.work_coordinator.release_mcp_refresh(&slot_id, &fingerprint);
-                    warn!(team_id, slot_id, error = %error, "deferred assistant MCP refresh failed");
-                }
+                .await;
+            // A failed fingerprint refresh stays pending for an external wake.
+            // A failed team-tools-only refresh unblocks queued work with the CLI fallback.
+            let resume_dispatch = result.is_ok() || claim.fingerprint.is_none();
+            session
+                .work_coordinator
+                .finish_mcp_refresh_claim(&slot_id, claim, result.is_ok());
+            if let Err(error) = result {
+                warn!(team_id, slot_id, error = %error, "deferred MCP tool refresh failed");
             }
-        });
-        true
+            if resume_dispatch {
+                session.event_loops().notify(&slot_id);
+            }
+        }))
     }
 
     pub async fn interrupt_agent_from_user(
@@ -1604,7 +2207,7 @@ impl TeamSession {
         reason: Option<String>,
         queued_policy: TeamQueuedPolicy,
     ) -> Result<TeamInterruptAgentResponse, TeamError> {
-        self.interrupt_agent_message(None, to_slot_id, content, files, reason, queued_policy)
+        self.interrupt_agent_message(None, to_slot_id, content, files, reason, queued_policy, None)
             .await
     }
 
@@ -1615,11 +2218,8 @@ impl TeamSession {
         content: &str,
         files: Option<Vec<String>>,
         reason: Option<String>,
+        seat: &crate::tool_executor::TeamToolContext,
     ) -> Result<TeamInterruptAgentResponse, TeamError> {
-        let caller = self.scheduler.get_agent(from_slot_id).await?;
-        if caller.role != TeammateRole::Lead {
-            return Err(TeamError::LeaderOnly("team_interrupt_agent".into()));
-        }
         self.interrupt_agent_message(
             Some(from_slot_id),
             to_slot_id,
@@ -1627,10 +2227,12 @@ impl TeamSession {
             files,
             reason,
             TeamQueuedPolicy::Retain,
+            Some(seat),
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn interrupt_agent_message(
         &self,
         from_slot_id: Option<&str>,
@@ -1639,6 +2241,7 @@ impl TeamSession {
         files: Option<Vec<String>>,
         reason: Option<String>,
         queued_policy: TeamQueuedPolicy,
+        seat: Option<&crate::tool_executor::TeamToolContext>,
     ) -> Result<TeamInterruptAgentResponse, TeamError> {
         if content.trim().is_empty() {
             return Err(TeamError::InvalidRequest("interrupt message must not be empty".into()));
@@ -1649,12 +2252,23 @@ impl TeamSession {
             ));
         }
         let target_agent = self.scheduler.get_agent(to_slot_id).await?;
+        crate::mcp::tools::authorize_tool_target(
+            seat,
+            aionui_api_types::TeamToolName::TeamInterruptAgent,
+            &target_agent,
+        )?;
         if target_agent.role == TeammateRole::Lead {
             return Err(TeamError::InvalidRequest("cannot interrupt the team lead".into()));
+        }
+        self.verify_tool_caller(seat, "team_interrupt_agent").await?;
+        if from_slot_id.is_some() {
+            self.verify_slot_active_review_tasks_before_wake(&target_agent, content)
+                .await?;
         }
         self.ensure_member_runtime_lazy(to_slot_id, from_slot_id.is_some())
             .await?;
         self.publish_runtime_constraint(to_slot_id).await?;
+        self.verify_tool_caller(seat, "team_interrupt_agent").await?;
         let active_before = self
             .work_coordinator
             .slot_snapshot(to_slot_id)
@@ -1736,95 +2350,90 @@ impl TeamSession {
             .commit_persisted_enqueue(&lease, mailbox_message.id.clone())
             .await?;
 
-        let (outcome, interrupted_turn_id) = if let Some((batch, turn_id)) = active_before {
-            let still_active = self.work_coordinator.is_active_batch(&batch, turn_id.as_deref());
-            let cancellation_result = if still_active {
-                if let Some(turn_id) = &turn_id {
-                    self.cancellation_port
-                        .cancel_agent_turn(&self.user_id, &target_agent.conversation_id, turn_id)
-                        .await
-                } else {
-                    Ok(())
+        let coordinator = Arc::clone(&self.work_coordinator);
+        let cancellation = Arc::clone(&self.cancellation_port);
+        let mailbox = Arc::clone(&self.mailbox);
+        let event_loops = Arc::clone(&self.event_loops);
+        let emitter = self.team_event_emitter();
+        let team_id = self.team.id.clone();
+        let user_id = self.user_id.clone();
+        let slot_id = to_slot_id.to_owned();
+        let message_id = mailbox_message.id;
+        tokio::spawn(async move {
+            let mut settlement_error = None;
+            let mut interrupted_settlement = None;
+            let (outcome, interrupted_turn_id) = if let Some((batch, turn_id)) = active_before {
+                let still_active = coordinator.is_active_batch(&batch, turn_id.as_deref());
+                if still_active
+                    && let Some(turn_id) = &turn_id
+                    && let Err(error) = cancellation.cancel_agent_turn(&user_id, &target_agent.conversation_id, turn_id).await
+                    && coordinator.is_active_batch(&batch, Some(turn_id))
+                {
+                    return Err(TeamError::InvalidRequest(error.to_string()));
                 }
-            } else {
-                Ok(())
-            };
-            if let Err(error) = cancellation_result
-                && self.work_coordinator.is_active_batch(&batch, turn_id.as_deref())
-            {
-                return Err(TeamError::InvalidRequest(error.to_string()));
-            }
-            let interrupted = still_active.then(|| {
-                self.work_coordinator
-                    .interrupt_batch(&batch, reason.clone(), mailbox_message.id.clone())
-            });
-            if interrupted
-                .as_ref()
-                .is_some_and(|value| value.commit_result == CommitResult::Committed)
-            {
-                let interrupted = interrupted.expect("committed interrupt result exists");
-                if !interrupted.terminal_message_ids.is_empty() {
-                    self.mailbox
-                        .mark_read_batch(&self.team.id, &interrupted.terminal_message_ids)
-                        .await?;
-                }
-                if let Some(turn_id) = &turn_id {
-                    let metadata = self.work_coordinator.take_interrupt_metadata(&batch.batch_id);
-                    for team_run_id in &batch.team_run_ids {
-                        self.team_event_emitter().broadcast_child_turn(
-                            TEAM_CHILD_TURN_CANCELLED_EVENT,
-                            TeamChildTurnPayload {
-                                team_id: self.team.id.clone(),
+                let interrupted = still_active.then(|| {
+                    coordinator.interrupt_batch_for_settlement(&batch, reason, message_id.clone())
+                });
+                if let Some((interrupted, settlement)) = interrupted
+                    && interrupted.commit_result == CommitResult::Committed
+                {
+                    interrupted_settlement = settlement.map(|guard| guard.defer_release());
+                    if !interrupted.terminal_message_ids.is_empty() {
+                        settlement_error = mailbox.mark_read_batch(&team_id, &interrupted.terminal_message_ids).await.err();
+                    }
+                    if let Some(turn_id) = &turn_id {
+                        let metadata = coordinator.take_interrupt_metadata(&batch.batch_id);
+                        for team_run_id in &batch.team_run_ids {
+                            emitter.broadcast_child_turn(TEAM_CHILD_TURN_CANCELLED_EVENT, TeamChildTurnPayload {
+                                team_id: team_id.clone(),
                                 team_run_id: team_run_id.clone(),
-                                slot_id: to_slot_id.to_owned(),
+                                slot_id: slot_id.clone(),
                                 role: target_role_for(target_agent.role),
                                 conversation_id: target_agent.conversation_id.clone(),
                                 turn_id: turn_id.clone(),
                                 status: TeamRunStatus::Cancelled,
                                 reason: metadata.as_ref().and_then(|value| value.reason.clone()),
-                                replacement_message_id: metadata
-                                    .as_ref()
-                                    .map(|value| value.replacement_message_id.clone()),
-                            },
-                        );
+                                replacement_message_id: metadata.as_ref().map(|value| value.replacement_message_id.clone()),
+                            });
+                        }
                     }
+                    (TeamInterruptOutcome::Interrupted, turn_id)
+                } else {
+                    (TeamInterruptOutcome::CompletedRace, turn_id)
                 }
-                (TeamInterruptOutcome::Interrupted, turn_id)
             } else {
-                (TeamInterruptOutcome::CompletedRace, turn_id)
-            }
-        } else {
-            (TeamInterruptOutcome::QueuedNoActiveTurn, None)
-        };
+                (TeamInterruptOutcome::QueuedNoActiveTurn, None)
+            };
 
-        // Discarding is irreversible (the rows are marked read), so it runs only
-        // after the interruption itself has settled. Doing it before the cancel
-        // meant a cancellation failure returned `Err` with the queued work
-        // already destroyed, leaving the caller nothing to retry.
-        if queued_policy == TeamQueuedPolicy::Discard {
-            let discarded = self
-                .work_coordinator
-                .discard_queued_except(to_slot_id, &mailbox_message.id);
-            if !discarded.is_empty() {
-                self.mailbox.mark_read_batch(&self.team.id, &discarded).await?;
+            let mut discard_settlement = None;
+            let mut discard_error = None;
+            if queued_policy == TeamQueuedPolicy::Discard {
+                let (discarded, settlement) = coordinator.discard_queued_except_for_settlement(&slot_id, &message_id);
+                discard_settlement = settlement.map(|guard| guard.defer_release());
+                if !discarded.is_empty() {
+                    discard_error = mailbox.mark_read_batch(&team_id, &discarded).await.err();
+                }
             }
-        }
+            event_loops.notify(&slot_id);
+            if settlement_error.is_none() && let Some(settlement) = interrupted_settlement {
+                settlement.complete();
+            }
+            if discard_error.is_none() && let Some(settlement) = discard_settlement {
+                settlement.complete();
+            }
+            if let Some(error) = settlement_error.or(discard_error) {
+                return Err(error);
+            }
 
-        self.event_loops.notify(to_slot_id);
-        let target = self.work_coordinator.slot_snapshot(to_slot_id).unwrap_or(commit.slot);
-        info!(
-            team_id = %self.team.id,
-            slot_id = to_slot_id,
-            replacement_message_id = %mailbox_message.id,
-            ?outcome,
-            "team agent interruption committed"
-        );
-        Ok(TeamInterruptAgentResponse {
-            outcome,
-            interrupted_turn_id,
-            message_id: mailbox_message.id,
-            target: TeamRunManager::slot_payload(&target),
-        })
+            let target = coordinator.slot_snapshot(&slot_id).unwrap_or(commit.slot);
+            info!(%team_id, %slot_id, replacement_message_id = %message_id, ?outcome, "team agent interruption committed");
+            Ok(TeamInterruptAgentResponse {
+                outcome,
+                interrupted_turn_id,
+                message_id,
+                target: TeamRunManager::slot_payload(&target),
+            })
+        }).await.map_err(|_| TeamError::InvalidRequest("team interruption settlement was interrupted".into()))?
     }
 
     pub async fn update_agent_model(&self, slot_id: &str, model: &str) -> Result<(), TeamError> {
@@ -1844,6 +2453,15 @@ impl TeamSession {
     /// into the new mailbox so the first wake reaches the spawned teammate
     /// with its role prompt.
     pub async fn spawn_agent(&self, caller_slot_id: &str, req: SpawnAgentRequest) -> Result<TeamAgent, TeamError> {
+        self.spawn_agent_from_caller(caller_slot_id, req, None).await
+    }
+
+    pub(crate) async fn spawn_agent_from_caller(
+        &self,
+        caller_slot_id: &str,
+        req: SpawnAgentRequest,
+        seat: Option<&crate::tool_executor::TeamToolContext>,
+    ) -> Result<TeamAgent, TeamError> {
         // Step 1: caller must be a Lead. MCP dispatch already gates by role,
         // but this method is exposed on TeamSession so every entry point
         // (including future direct service callers) re-checks.
@@ -1898,15 +2516,18 @@ impl TeamSession {
         // gate while resolving the backend/model above.
         let new_slot_id = generate_id();
         let new_agent = service
-            .persist_spawned_agent(PersistSpawnedAgentRequest {
-                team_id: self.team.id.clone(),
-                user_id: self.user_id.clone(),
-                slot_id: new_slot_id.clone(),
-                name: requested_name,
-                backend,
-                model,
-                assistant_id: Some(assistant_id.to_owned()),
-            })
+            .persist_spawned_agent_from_caller(
+                PersistSpawnedAgentRequest {
+                    team_id: self.team.id.clone(),
+                    user_id: self.user_id.clone(),
+                    slot_id: new_slot_id.clone(),
+                    name: requested_name,
+                    backend,
+                    model,
+                    assistant_id: Some(assistant_id.to_owned()),
+                },
+                seat,
+            )
             .await?;
 
         let reservation = self.reserve_dynamic_member_attach(&new_agent);
@@ -1975,31 +2596,47 @@ impl TeamSession {
         Ok(new_agent)
     }
 
-    /// Persist the team MCP stdio config into the spawned agent's conversation
-    /// row, then kill any pre-existing task and warm up the new one.
-    ///
-    /// This is a static helper suitable for use inside `tokio::spawn` (no
-    /// `&self` borrow). The caller passes all necessary context by value.
-    async fn attach_spawned_agent_process(
-        service: &TeamSessionService,
-        agent: &TeamAgent,
-        mcp_stdio_cfg: crate::mcp::TeamMcpStdioConfig,
-        user_id: &str,
-        task_manager: &Arc<dyn IWorkerTaskManager>,
-        kill_existing: bool,
-    ) -> Result<Option<String>, TeamError> {
-        service
-            .provisioner()
-            .attach_agent_process(user_id, agent, mcp_stdio_cfg, task_manager, kill_existing)
-            .await
-    }
-
     pub fn stop(&self) {
         info!(team_id = %self.team.id, generation = %self.generation(), "TeamSession stopping");
+        self.mcp_server.stop();
         self.work_coordinator.stop();
         self.member_runtimes.stop();
         self.event_loops.shutdown();
+    }
+
+    /// Atomically stop this `TeamSession` ONLY if `expected_generation` matches and
+    /// `SlotWorkCoordinator::try_stop_if_idle` confirms zero active/queued/pending/
+    /// settling/handoff work under the coordinator lock (`R6`).
+    #[allow(dead_code)]
+    pub(crate) fn try_stop_if_idle(
+        &self,
+        expected_generation: &str,
+    ) -> Result<(), crate::work_coordinator::IdleStopBusyReason> {
+        self.try_stop_if_idle_with(expected_generation, || true)
+    }
+
+    pub(crate) fn try_stop_if_idle_with<F>(
+        &self,
+        expected_generation: &str,
+        extra_idle_check: F,
+    ) -> Result<(), crate::work_coordinator::IdleStopBusyReason>
+    where
+        F: FnOnce() -> bool,
+    {
+        if self.generation() != expected_generation {
+            return Err(crate::work_coordinator::IdleStopBusyReason::GenerationMismatch);
+        }
+        self.work_coordinator
+            .try_stop_if_idle_with(expected_generation, extra_idle_check)?;
+        info!(
+            team_id = %self.team.id,
+            generation = %self.generation(),
+            "TeamSession stopping after atomic idle re-verification"
+        );
+        self.member_runtimes.stop();
+        self.event_loops.shutdown();
         self.mcp_server.stop();
+        Ok(())
     }
 
     pub fn mailbox(&self) -> &Arc<Mailbox> {
@@ -2008,6 +2645,12 @@ impl TeamSession {
 
     pub(crate) async fn peek_agent_messages(&self, slot_id: &str) -> Result<AgentInboxPeek, TeamError> {
         self.scheduler.get_agent(slot_id).await?;
+        if self.work_coordinator.context_reset_gate(slot_id).is_some() {
+            return Ok(AgentInboxPeek {
+                messages: Vec::new(),
+                batch_id: None,
+            });
+        }
         // Capture the owning batch before reading so the caller can prove a later
         // `observe_agent_messages` still refers to the turn these rows were read in.
         let batch_id = self.work_coordinator.active_batch_id(slot_id);
@@ -2018,7 +2661,18 @@ impl TeamSession {
             .into_iter()
             .filter(|message| message.from_agent_id != slot_id)
             .collect();
+        if self.work_coordinator.context_reset_gate(slot_id).is_some() {
+            return Ok(AgentInboxPeek {
+                messages: Vec::new(),
+                batch_id: None,
+            });
+        }
         Ok(AgentInboxPeek { messages, batch_id })
+    }
+
+    pub(crate) fn release_context_reset(&self, slot_id: &str, request_id: &str) {
+        self.work_coordinator.release_context_reset(slot_id, request_id);
+        self.event_loops.notify(slot_id);
     }
 
     pub(crate) async fn observe_agent_messages(
@@ -2049,8 +2703,8 @@ impl TeamSession {
             return Ok(());
         }
         let content = format!(
-            "Teammate {slot_id} could not process {abandoned_count} queued message(s) after \
-             {MAX_MESSAGE_DELIVERY_FAILURES} delivery attempts. Those messages were dropped and the \
+            "Teammate {slot_id} could not process {abandoned_count} queued message(s). \
+             Automatic delivery has stopped. Those messages were dropped and the \
              teammate is now paused: it will not pick up new work until you interrupt it with \
              team_interrupt_agent or the user intervenes. Check on it before assigning more work."
         );
@@ -2061,7 +2715,7 @@ impl TeamSession {
                 slot_id,
                 MailboxMessageType::Message,
                 &content,
-                Some("Delivery retry limit reached"),
+                Some("Delivery stopped"),
             )
             .await?;
         self.wake_leader_after_recovery_message(slot_id, WorkSource::DeliveryFailureNotification)
@@ -2144,6 +2798,7 @@ pub(crate) async fn attach_member_runtime(
         lease,
         notify_leader_on_failure,
         true,
+        None,
     )
     .await
 }
@@ -2158,7 +2813,7 @@ pub(crate) async fn attach_member_runtime_after_kill(
     agent: TeamAgent,
     task_manager: Arc<dyn IWorkerTaskManager>,
     lease: AttachLease,
-    notify_leader_on_failure: bool,
+    reset: Option<crate::provisioning::TeamResetWarmup<'_>>,
 ) -> AttachOutcome {
     attach_member_runtime_inner(
         service,
@@ -2167,8 +2822,9 @@ pub(crate) async fn attach_member_runtime_after_kill(
         agent,
         task_manager,
         lease,
-        notify_leader_on_failure,
         false,
+        false,
+        reset,
     )
     .await
 }
@@ -2183,6 +2839,7 @@ async fn attach_member_runtime_inner(
     lease: AttachLease,
     notify_leader_on_failure: bool,
     kill_existing: bool,
+    reset: Option<crate::provisioning::TeamResetWarmup<'_>>,
 ) -> AttachOutcome {
     let started_at = Instant::now();
     let operation_id = lease.operation_id();
@@ -2209,17 +2866,45 @@ async fn attach_member_runtime_inner(
         "team member runtime attach started"
     );
 
-    let attach_result = TeamSession::attach_spawned_agent_process(
-        &service,
-        &agent,
-        session.mcp_stdio_config(&agent.slot_id),
-        &user_id,
-        &task_manager,
-        kill_existing,
-    )
-    .await;
+    session
+        .member_runtimes()
+        .with_attach(&lease, || session.seats().revoke(&agent.slot_id));
+    session.seats().fence_slot(&agent.slot_id).await;
+    let attach_result = service
+        .provisioner()
+        .attach_agent_process(
+            &user_id,
+            &agent,
+            session.mcp_stdio_config(&agent.slot_id),
+            &task_manager,
+            kill_existing,
+            reset,
+            |transport| {
+                session
+                    .member_runtimes()
+                    .with_attach(&lease, || {
+                        session.seats().rotate(
+                            &agent.slot_id,
+                            &agent.conversation_id,
+                            transport == TeamToolTransport::Mcp,
+                        )
+                    })
+                    .flatten()
+                    .ok_or_else(|| TeamError::SessionNotFound(session.team_id().to_owned()))?;
+                Ok(())
+            },
+        )
+        .await;
+    session.seats().fence_slot(&agent.slot_id).await;
+    if attach_result.is_ok() {
+        let _ = session.scheduler().require_role_prompt(&agent.slot_id).await;
+    }
     let mcp_fingerprint = attach_result.as_ref().ok().and_then(|value| value.clone());
     if let Err(error) = attach_result {
+        session
+            .member_runtimes()
+            .with_attach(&lease, || session.seats().revoke(&agent.slot_id));
+        session.seats().fence_slot(&agent.slot_id).await;
         service
             .cleanup_stale_member_runtime_task(&session, &agent.conversation_id)
             .await;
@@ -2493,10 +3178,12 @@ mod tests {
                 let _ = rx.await;
             }
             Ok(crate::ports::AgentTurnOutcome {
+                delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-background".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                compaction_delta: 0,
             })
         }
     }
@@ -2545,10 +3232,12 @@ mod tests {
                 .await;
             }
             Ok(crate::ports::AgentTurnOutcome {
+                delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-test".into(),
                 status: crate::ports::AgentTurnStatus::Completed,
                 runtime: None,
+                compaction_delta: 0,
             })
         }
     }
@@ -2732,6 +3421,7 @@ mod tests {
                     slot_id: "lead-1".into(),
                     name: "Lead".into(),
                     role: TeammateRole::Lead,
+                    deputy: false,
                     conversation_id: "c1".into(),
                     backend: "acp".into(),
                     model: "claude".into(),
@@ -2739,11 +3429,14 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    driver_override: None,
+                    context_governance: Default::default(),
                 },
                 TeamAgent {
                     slot_id: "worker-1".into(),
                     name: "Worker".into(),
                     role: TeammateRole::Teammate,
+                    deputy: false,
                     conversation_id: "c2".into(),
                     backend: "acp".into(),
                     model: "claude".into(),
@@ -2751,6 +3444,8 @@ mod tests {
                     status: None,
                     conversation_type: None,
                     cli_path: None,
+                    driver_override: None,
+                    context_governance: Default::default(),
                 },
             ],
             lead_agent_id: Some("lead-1".into()),
@@ -2808,6 +3503,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_fingerprint_refresh_does_not_wake_a_second_restart() {
+        use crate::test_utils::workspace_harness::{
+            setup_with_factory_metadata_team_repo_and_conversation_repo, single_agent_team_request,
+        };
+        use futures_util::FutureExt;
+
+        let user = "user-test";
+        let (service, _, _, conversations) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let mut request = single_agent_team_request("refresh");
+        request.agents.push(aionui_api_types::TeamAgentInput {
+            name: "Worker".into(),
+            role: "teammate".into(),
+            backend: Some("acp".into()),
+            model: "claude".into(),
+            assistant_id: None,
+            conversation_id: None,
+        });
+        let team = service.create_team(user, request).await.unwrap();
+        service.ensure_session(user, &team.id).await.unwrap();
+        let session = service.published_session(&team.id).unwrap();
+        let worker = team.assistants.iter().find(|agent| agent.role == "teammate").unwrap();
+        let slot = &worker.slot_id;
+
+        conversations.mark_runtime_attach_failed(&worker.conversation_id);
+        let wake = session.event_loops().register_notification_probe(slot);
+        let work = session.work_coordinator();
+        work.defer_mcp_refresh(slot, "next-config");
+
+        session.start_pending_mcp_refresh(slot).unwrap().await.unwrap();
+        assert!(matches!(
+            session.member_runtimes().snapshot(slot),
+            MemberRuntimeSnapshot::Failed { .. }
+        ));
+        assert!(!work.mcp_refresh_in_progress(slot));
+        assert!(
+            wake.notified().now_or_never().is_none(),
+            "failed refresh scheduled its own retry"
+        );
+        let retry = work.claim_pending_mcp_refresh(slot, false).unwrap();
+        assert_eq!(retry.fingerprint.as_deref(), Some("next-config"));
+        work.finish_mcp_refresh_claim(slot, retry, false);
+        session.stop();
+    }
+
+    #[tokio::test]
     async fn event_loop_registry_rejects_duplicate_and_stopped_registration() {
         let session = Arc::new(start_session().await);
         register_test_event_loop(&session, "worker-1");
@@ -2843,7 +3583,7 @@ mod tests {
         assert_eq!(config.team_id, "t1");
         assert_eq!(config.slot_id, "lead-1");
         assert_eq!(config.port, session.mcp_server.port());
-        assert_eq!(config.token, session.mcp_server.auth_token());
+        assert!(config.token.is_empty());
 
         // Every agent shares the team's listener and token but must carry its own
         // slot_id — that is the only thing distinguishing callers on the MCP server.
@@ -2927,7 +3667,7 @@ mod tests {
         let session = start_session().await;
 
         session
-            .shutdown_agent("lead-1", "worker-1", Some("done".into()))
+            .shutdown_agent("lead-1", "worker-1", Some("done".into()), None)
             .await
             .expect("leader may shut down a teammate");
 
@@ -2954,6 +3694,7 @@ mod tests {
             slot_id: "new-1".into(),
             name: "NewAgent".into(),
             role: TeammateRole::Teammate,
+            deputy: false,
             conversation_id: "c3".into(),
             backend: "acp".into(),
             model: "claude".into(),
@@ -2961,6 +3702,8 @@ mod tests {
             status: None,
             conversation_type: None,
             cli_path: None,
+            driver_override: None,
+            context_governance: Default::default(),
         };
         session.add_agent(&new_agent).await;
 
@@ -3722,7 +4465,7 @@ mod tests {
         register_test_event_loop(&session, "worker-1");
 
         session
-            .shutdown_agent("lead-1", "worker-1", Some("background control".into()))
+            .shutdown_agent("lead-1", "worker-1", Some("background control".into()), None)
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
@@ -3791,6 +4534,564 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         session.stop();
+    }
+
+    #[tokio::test]
+    async fn worker_settlement_keeps_one_run_after_a_report_or_a_second_worker() {
+        for second_worker in [false, true] {
+            let mut team = make_team();
+            if second_worker {
+                let mut extra = team.agents[1].clone();
+                extra.slot_id = "worker-2".into();
+                extra.conversation_id = "c3".into();
+                extra.name = "Extra".into();
+                team.agents.push(extra);
+            }
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let events = Arc::new(RecordingBroadcaster::new());
+            let session = Arc::new(
+                TeamSession::start(
+                    team,
+                    Arc::new(MockTeamRepo::new()),
+                    events.clone(),
+                    backend_path(),
+                    empty_task_manager(),
+                    Arc::new(BlockingRunningTurnPort::new(started_tx, release_rx)),
+                    noop_cancellation_port(),
+                    noop_projection_store(),
+                    "user-test".into(),
+                    Weak::new(),
+                )
+                .await
+                .unwrap(),
+            );
+            register_test_event_loop(&session, "lead-1");
+            register_test_event_loop(&session, "worker-1");
+            let run = session
+                .send_message_to_agent("worker-1", "work", None)
+                .await
+                .unwrap()
+                .run;
+            tokio::time::timeout(std::time::Duration::from_secs(3), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if second_worker {
+                register_test_event_loop(&session, "worker-2");
+                let ack = session
+                    .send_message_to_agent("worker-2", "more work", None)
+                    .await
+                    .unwrap();
+                assert_eq!(ack.run.team_run_id, run.team_run_id);
+            } else {
+                let ack = session
+                    .send_agent_message_from_agent("worker-1", "lead-1", "report", None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(ack.team_run_id.as_ref(), Some(&run.team_run_id));
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !events.names().iter().any(|name| name == "team.childTurnCompleted") {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!events.names().iter().any(|name| name == "team.runCompleted"));
+                release_tx.send(()).unwrap();
+                while !events.names().iter().any(|name| name == "team.runCompleted") {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let names = events.names();
+            assert_eq!(names.iter().filter(|name| *name == "team.runAccepted").count(), 1);
+            assert_eq!(names.iter().filter(|name| *name == "team.runCompleted").count(), 1);
+            assert_eq!(
+                names.iter().filter(|name| *name == "team.childTurnCompleted").count(),
+                3
+            );
+            assert!(session.work_coordinator.snapshot().active_run_summary.is_none());
+            session.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_settlement_releases_reservation_on_rejection_or_cancellation() {
+        for reason in ["paused", "failed", "stopped", "cancelled"] {
+            let events = Arc::new(RecordingBroadcaster::new());
+            let session = Arc::new(
+                TeamSession::start(
+                    make_team(),
+                    Arc::new(MockTeamRepo::new()),
+                    events.clone(),
+                    backend_path(),
+                    empty_task_manager(),
+                    noop_turn_port(),
+                    noop_cancellation_port(),
+                    noop_projection_store(),
+                    "user-test".into(),
+                    Weak::new(),
+                )
+                .await
+                .unwrap(),
+            );
+            let run = session
+                .send_message_to_agent("worker-1", "work", None)
+                .await
+                .unwrap()
+                .run;
+            let batch = claim_active_batch(&session, "worker-1").await;
+            let signal = session.reserve_leader_settle_signal(&batch).await.unwrap().unwrap();
+            let coord = session.work_coordinator();
+            let (completion, guard) = coord.complete_batch_for_settlement(&batch);
+            assert_eq!(completion.commit_result, CommitResult::Committed);
+            coord.clear_settling_batch(&batch.slot_id, &batch.batch_id);
+            session.scheduler.record_idle("worker-1", None).await.unwrap();
+            drop(guard);
+            assert_eq!(
+                coord.snapshot().active_run_summary.unwrap().active_enqueue_lease_count,
+                1
+            );
+            assert!(!events.names().iter().any(|name| name == "team.runCompleted"));
+            match reason {
+                "paused" => {
+                    coord.pause_slot("lead-1");
+                }
+                "failed" => {
+                    let ReserveAttach::Start(lease) = session.member_runtimes.reserve_attach("lead-1", false) else {
+                        panic!("expected an unattached lead");
+                    };
+                    assert!(session.member_runtimes.commit_failed(
+                        &lease,
+                        MemberRuntimeFailure {
+                            classification: "test_runtime_failed",
+                            public_reason: "test failure".into(),
+                        }
+                    ));
+                }
+                "stopped" => session.stop(),
+                "cancelled" => {
+                    session.cancel_run(&run.team_run_id, None, None).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let result = session.enqueue_leader_settle_signal("worker-1", signal).await;
+            match reason {
+                "paused" => assert!(result.unwrap_err().to_string().contains("paused")),
+                "failed" => assert!(result.unwrap_err().to_string().contains("runtime failed")),
+                _ => result.unwrap(),
+            }
+            let names = events.names();
+            assert_eq!(names.iter().filter(|name| *name == "team.runAccepted").count(), 1);
+            assert_eq!(
+                names.iter().filter(|name| *name == "team.runCancelled").count(),
+                usize::from(reason == "cancelled")
+            );
+            assert_eq!(
+                names.iter().filter(|name| *name == "team.runCompleted").count(),
+                usize::from(reason != "cancelled")
+            );
+            assert!(coord.snapshot().active_run_summary.is_none());
+            assert!(session.team_run_manager.current_active_run_id().is_none());
+            session.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_run_preserves_settlement_and_broadcasts_only_confirmed_member_cancels() {
+        use crate::ports::{
+            AgentTurnCancellationPort, AgentTurnExecutionError, AgentTurnExecutionPort, AgentTurnOutcome,
+            AgentTurnRequest, AgentTurnStarted, AgentTurnStatus,
+        };
+        use crate::work_coordinator::IdleStopBusyReason;
+        use std::time::Duration;
+        use tokio::sync::{Notify, mpsc};
+
+        struct MemberTurns {
+            started: mpsc::UnboundedSender<AgentTurnStarted>,
+            cancel_calls: Mutex<Vec<String>>,
+            worker_cancelled: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTurnExecutionPort for MemberTurns {
+            async fn run_agent_turn(
+                &self,
+                request: AgentTurnRequest,
+            ) -> Result<AgentTurnOutcome, AgentTurnExecutionError> {
+                let turn_id = format!("turn-{}", request.slot_id);
+                let started = AgentTurnStarted {
+                    team_run_id: request.team_run_id,
+                    slot_id: request.slot_id,
+                    role: request.role,
+                    conversation_id: request.conversation_id,
+                    turn_id,
+                };
+                request.on_started.expect("coordinator registers the turn")(started.clone()).await;
+                self.started.send(started.clone()).unwrap();
+                if started.slot_id == "lead-1" {
+                    std::future::pending::<()>().await;
+                }
+                self.worker_cancelled.notified().await;
+                Ok(AgentTurnOutcome {
+                    delivery_attempts: Default::default(),
+                    conversation_id: started.conversation_id,
+                    turn_id: started.turn_id,
+                    status: AgentTurnStatus::Skipped,
+                    runtime: None,
+                    compaction_delta: 0,
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTurnCancellationPort for MemberTurns {
+            async fn cancel_agent_turn(
+                &self,
+                _user_id: &str,
+                _conversation_id: &str,
+                turn_id: &str,
+            ) -> Result<(), AgentTurnExecutionError> {
+                self.cancel_calls.lock().unwrap().push(turn_id.to_owned());
+                if turn_id == "turn-lead-1" {
+                    return Err(AgentTurnExecutionError::Failed {
+                        reason: "lead refused cancellation".into(),
+                    });
+                }
+                assert_eq!(turn_id, "turn-worker-1");
+                self.worker_cancelled.notify_one();
+                Ok(())
+            }
+        }
+
+        let (started, mut receive_started) = mpsc::unbounded_channel();
+        let turns = Arc::new(MemberTurns {
+            started,
+            cancel_calls: Mutex::new(Vec::new()),
+            worker_cancelled: Notify::new(),
+        });
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let session = Arc::new(
+            TeamSession::start(
+                make_team(),
+                Arc::new(MockTeamRepo::new()),
+                broadcaster.clone(),
+                backend_path(),
+                empty_task_manager(),
+                turns.clone(),
+                turns.clone(),
+                noop_projection_store(),
+                "user-test".into(),
+                Weak::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut run_id = None;
+        for slot in ["lead-1", "worker-1"] {
+            register_test_event_loop(&session, slot);
+            let ack = session.send_message_to_agent(slot, "active turn", None).await.unwrap();
+            let started = tokio::time::timeout(Duration::from_secs(3), receive_started.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(started.slot_id, slot);
+            assert_eq!(started.team_run_id.as_deref(), Some(ack.run.team_run_id.as_str()));
+            assert_eq!(
+                run_id.get_or_insert(ack.run.team_run_id.clone()).as_str(),
+                ack.run.team_run_id
+            );
+        }
+        let run_id = run_id.unwrap();
+        let error = session.cancel_run(&run_id, None, None).await.unwrap_err();
+        assert!(
+            matches!(error, TeamError::InvalidRequest(ref message) if message.contains("lead refused cancellation"))
+        );
+        assert_eq!(*turns.cancel_calls.lock().unwrap(), ["turn-lead-1", "turn-worker-1"]);
+        {
+            let events = broadcaster.events.lock().unwrap();
+            let cancelled: Vec<TeamChildTurnPayload> = events
+                .iter()
+                .filter(|event| event.name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+                .map(|event| serde_json::from_value(event.data.clone()).unwrap())
+                .collect();
+            assert_eq!(cancelled.len(), 1);
+            assert_eq!(cancelled[0].team_run_id, run_id);
+            assert_eq!(cancelled[0].slot_id, "worker-1");
+            assert_eq!(cancelled[0].turn_id, "turn-worker-1");
+            assert_eq!(cancelled[0].status, TeamRunStatus::Cancelled);
+        }
+        assert!(matches!(
+            session.try_stop_if_idle(session.generation()),
+            Err(IdleStopBusyReason::SettlingBatch { .. })
+        ));
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn child_cancel_and_pause_keep_settlement_when_leader_notice_fails() {
+        use crate::work_coordinator::IdleStopBusyReason;
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        for pause in [false, true] {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release, turn_release) = oneshot::channel();
+            let repo = Arc::new(MockTeamRepo::new());
+            let session = Arc::new(
+                TeamSession::start(
+                    make_team(),
+                    repo.clone(),
+                    Arc::new(NullBroadcaster),
+                    backend_path(),
+                    empty_task_manager(),
+                    Arc::new(BlockingRunningTurnPort::new(started_tx, turn_release)),
+                    noop_cancellation_port(),
+                    noop_projection_store(),
+                    "user-test".into(),
+                    Weak::new(),
+                )
+                .await
+                .unwrap(),
+            );
+            let slot = "worker-1";
+            register_test_event_loop(&session, slot);
+            let ack = session.send_message_to_agent(slot, "active turn", None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            repo.state.lock().unwrap().fail_message_writes = true;
+            let run_id = &ack.run.team_run_id;
+            let result = if pause {
+                session.pause_slot_work(run_id, slot, None).await
+            } else {
+                session.cancel_child_turn(run_id, slot, None).await
+            };
+            assert!(matches!(result, Err(TeamError::Database(_))));
+            assert!(matches!(
+                session.try_stop_if_idle(session.generation()),
+                Err(IdleStopBusyReason::SettlingBatch { .. })
+            ));
+            let _ = release.send(());
+            session.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_and_interrupt_finish_settling_after_caller_cancellation_or_db_failure() {
+        use crate::work_coordinator::IdleStopBusyReason;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::oneshot;
+
+        #[derive(Default)]
+        struct RecordingCancel(AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::ports::AgentTurnCancellationPort for RecordingCancel {
+            async fn cancel_agent_turn(
+                &self,
+                _user_id: &str,
+                _conversation_id: &str,
+                turn_id: &str,
+            ) -> Result<(), crate::ports::AgentTurnExecutionError> {
+                assert_eq!(turn_id, "turn-background");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for interrupt in [false, true] {
+            for fail_mark_read in [false, true] {
+                let (started_tx, started_rx) = oneshot::channel();
+                let (release_turn, turn_release) = oneshot::channel();
+                let repo = Arc::new(MockTeamRepo::new());
+                let broadcaster = Arc::new(RecordingBroadcaster::new());
+                let cancellation = Arc::new(RecordingCancel::default());
+                let session = Arc::new(
+                    TeamSession::start(
+                        make_team(),
+                        repo.clone(),
+                        broadcaster.clone(),
+                        backend_path(),
+                        empty_task_manager(),
+                        Arc::new(BlockingRunningTurnPort::new(started_tx, turn_release)),
+                        cancellation.clone(),
+                        noop_projection_store(),
+                        "user-test".into(),
+                        Weak::new(),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                register_test_event_loop(&session, "worker-1");
+                let first = session.send_message_to_agent("worker-1", "active", None).await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), started_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let queued = session.send_message_to_agent("worker-1", "queued", None).await.unwrap();
+                let run_id = session.team_run_manager.current_active_run_id().unwrap();
+
+                repo.state.lock().unwrap().fail_mark_read = fail_mark_read;
+                let (mark_started, mark_entered) = oneshot::channel();
+                let (release_mark, mark_release) = oneshot::channel();
+                repo.arm_mark_read_barrier(mark_started, mark_release);
+                let caller_session = Arc::clone(&session);
+                let caller = tokio::spawn(async move {
+                    if interrupt {
+                        caller_session
+                            .interrupt_agent_from_user("worker-1", "replacement", None, None, TeamQueuedPolicy::Discard)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        caller_session.cancel_run(&run_id, None, None).await
+                    }
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(3), mark_entered)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    session.try_stop_if_idle(session.generation()),
+                    Err(IdleStopBusyReason::SettlingBatch { .. })
+                ));
+                assert!(
+                    !broadcaster
+                        .names()
+                        .iter()
+                        .any(|name| name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+                );
+                if !fail_mark_read {
+                    caller.abort();
+                    assert!(caller.await.unwrap_err().is_cancelled());
+                    assert!(matches!(
+                        session.try_stop_if_idle(session.generation()),
+                        Err(IdleStopBusyReason::SettlingBatch { .. })
+                    ));
+                    release_mark.send(()).unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        while matches!(
+                            session.try_stop_if_idle(session.generation()),
+                            Err(IdleStopBusyReason::SettlingBatch { .. })
+                        ) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                } else {
+                    release_mark.send(()).unwrap();
+                    let err = caller.await.unwrap().unwrap_err();
+                    assert!(matches!(err, TeamError::Database(_)));
+                    assert!(err.to_string().contains("forced mailbox mark-read failure"));
+                    assert!(matches!(
+                        session.try_stop_if_idle(session.generation()),
+                        Err(IdleStopBusyReason::SettlingBatch { .. })
+                    ));
+                }
+                assert_eq!(cancellation.0.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    broadcaster
+                        .names()
+                        .iter()
+                        .filter(|name| *name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+                        .count(),
+                    1
+                );
+                {
+                    let db = repo.state.lock().unwrap();
+                    for message_id in [first.message_id, queued.message_id] {
+                        assert_eq!(
+                            db.messages.iter().find(|m| m.id == message_id).unwrap().read,
+                            !fail_mark_read
+                        );
+                    }
+                }
+                let _ = release_turn.send(());
+                session.stop();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_keeps_idle_barrier_when_mark_read_or_leader_notice_fails() {
+        use crate::work_coordinator::IdleStopBusyReason;
+
+        for fail_mark_read in [false, true] {
+            let repo = Arc::new(MockTeamRepo::new());
+            let session = Arc::new(
+                TeamSession::start(
+                    make_team(),
+                    repo.clone(),
+                    Arc::new(NullBroadcaster),
+                    backend_path(),
+                    empty_task_manager(),
+                    noop_turn_port(),
+                    noop_cancellation_port(),
+                    noop_projection_store(),
+                    "user-test".into(),
+                    Weak::new(),
+                )
+                .await
+                .unwrap(),
+            );
+            // A lead needs no failure notice. For the teammate case, fail the
+            // leader's mailbox write after the submitted input exists.
+            let slot = if fail_mark_read { "lead-1" } else { "worker-1" };
+            let sent = session
+                .send_message_to_agent(slot, "delivery test", None)
+                .await
+                .unwrap();
+            // No notify is pending for the newly registered listener. Drive
+            // its batch preparation directly to control the retry sequence.
+            register_test_event_loop(&session, slot);
+            let coordinator = session.work_coordinator();
+            let ctx = test_loop_context(&session, slot);
+            let mut exhausted = None;
+            for _ in 0..aionui_common::MAX_DELIVERY_ATTEMPTS {
+                let PrepareBatchResult::Execute { batch, .. } = session.prepare_next_batch(slot).await.unwrap() else {
+                    panic!("delivery batch was not claimed")
+                };
+                coordinator.mark_started(&batch, "retry-turn");
+                let (failure, guard) =
+                    coordinator.fail_batch_for_settlement(&batch, "test_failure", Default::default());
+                if !failure.exhausted_message_ids.is_empty() {
+                    exhausted = Some((batch, failure, guard));
+                    break;
+                }
+            }
+            let (batch, failure, guard) = exhausted.expect("delivery exhausted");
+            assert_eq!(
+                failure.exhausted_message_ids.as_slice(),
+                std::slice::from_ref(&sent.message_id)
+            );
+            {
+                let mut state = repo.state.lock().unwrap();
+                state.fail_mark_read = fail_mark_read;
+                state.fail_message_writes = !fail_mark_read;
+            }
+            crate::event_loop::finalize_failed_delivery(&ctx, "test-conversation", &batch, &failure).await;
+            drop(guard);
+            assert_eq!(
+                session.try_stop_if_idle(session.generation()),
+                Err(IdleStopBusyReason::SettlingBatch {
+                    slot_id: slot.into(),
+                    batch_id: batch.batch_id
+                }),
+            );
+            assert_eq!(
+                repo.state
+                    .lock()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .find(|m| m.id == sent.message_id)
+                    .unwrap()
+                    .read,
+                !fail_mark_read
+            );
+            session.stop();
+        }
     }
 
     #[tokio::test]
@@ -4454,6 +5755,191 @@ mod tests {
             "team.agentSpawned must not be emitted when guard rejects the caller; saw {:?}",
             recorder.names()
         );
+        session.stop();
+    }
+
+    #[tokio::test]
+    async fn yellow_compaction_reminder_injects_once_for_teammate_skips_commands_and_lead_and_rearms_after_reset() {
+        struct CompactCommandPort;
+
+        #[async_trait::async_trait]
+        impl NativeSlashCommandPort for CompactCommandPort {
+            async fn recognize(&self, _conversation_id: &str, content: &str) -> SlashCommandRecognition {
+                if content.trim() == "/compact" {
+                    SlashCommandRecognition::Recognized {
+                        command: "compact".into(),
+                        source: crate::ports::SlashCatalogSource::Static,
+                    }
+                } else {
+                    SlashCommandRecognition::NotCommand
+                }
+            }
+        }
+
+        let repo: Arc<dyn ITeamRepository> = Arc::new(MockTeamRepo::new());
+        let broadcaster = Arc::new(RecordingBroadcaster::new());
+        let session = TeamSession::start(
+            make_team(),
+            repo.clone(),
+            broadcaster.clone(),
+            backend_path(),
+            empty_task_manager(),
+            noop_turn_port(),
+            noop_cancellation_port(),
+            noop_projection_store(),
+            "user-test".into(),
+            Weak::<TeamSessionService>::new(),
+        )
+        .await
+        .unwrap()
+        .with_slash_command_port(Arc::new(CompactCommandPort));
+        let session = Arc::new(session);
+        session.member_runtimes.seed_ready("worker-1");
+        session.member_runtimes.seed_ready("lead-1");
+
+        // Helper: enqueue user message, prepare batch, immediately complete batch & mark read.
+        async fn next_prepared_prompt(session: &Arc<TeamSession>, slot_id: &str, content: &str) -> String {
+            session.send_message_to_agent(slot_id, content, None).await.unwrap();
+            let PrepareBatchResult::Execute { batch, input } = session.prepare_next_batch(slot_id).await.unwrap()
+            else {
+                panic!("expected Execute batch for {slot_id}");
+            };
+            let (completion, _guard) = session.work_coordinator().complete_batch_for_settlement(&batch);
+            session
+                .mailbox()
+                .mark_read_batch(session.team_id(), &completion.ack_message_ids)
+                .await
+                .unwrap();
+            session
+                .work_coordinator()
+                .clear_settling_batch(slot_id, &batch.batch_id);
+            input.first_message
+        }
+
+        // 0 compactions -> no yellow reminder.
+        let p0 = next_prepared_prompt(&session, "worker-1", "task step 0").await;
+        assert!(!p0.contains("【上下文黄灯收尾提醒】"));
+
+        // 1 compaction -> still below threshold (2), no yellow reminder.
+        session.record_turn_compaction("worker-1", 1).await;
+        let p1 = next_prepared_prompt(&session, "worker-1", "task step 1").await;
+        assert!(!p1.contains("【上下文黄灯收尾提醒】"));
+
+        // 2 compactions -> yellow threshold reached.
+        session.record_turn_compaction("worker-1", 1).await;
+
+        // Recognized slash command `/compact` MUST stay bare and MUST NOT consume yellow_reminded_epoch!
+        session
+            .scheduler()
+            .mutate_agent_context_governance_local("worker-1", false, |_, _deputy, g| {
+                g.pending_rules_delivery = Some(crate::types::PendingRulesDelivery {
+                    sha256: "pending-command-rule".into(),
+                    requested_at_ms: 1,
+                });
+            })
+            .await
+            .unwrap();
+        let cmd_prompt = next_prepared_prompt(&session, "worker-1", "/compact").await;
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("worker-1")
+                .await
+                .unwrap()
+                .context_governance
+                .pending_rules_delivery
+                .unwrap()
+                .sha256,
+            "pending-command-rule"
+        );
+        assert_eq!(cmd_prompt, "/compact");
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("worker-1")
+                .await
+                .unwrap()
+                .context_governance
+                .yellow_reminded_epoch,
+            None
+        );
+
+        // Next non-command teammate wake injects yellow reminder ONCE and persists yellow_reminded_epoch.
+        let p2 = next_prepared_prompt(&session, "worker-1", "continue finishing current module").await;
+        assert!(
+            p2.contains("【上下文黄灯收尾提醒】你当前上下文已累计触发 2 次自动压缩（达到黄灯水位 2 次）"),
+            "expected yellow reminder at 2 compactions, got:\n{p2}"
+        );
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("worker-1")
+                .await
+                .unwrap()
+                .context_governance
+                .yellow_reminded_epoch,
+            Some(0)
+        );
+
+        // 3rd compaction and subsequent wake: NEVER blocked (no red light) and MUST NOT repeat reminder!
+        session.record_turn_compaction("worker-1", 1).await;
+        let p3 = next_prepared_prompt(&session, "worker-1", "final wrap-up check").await;
+        assert!(!p3.contains("【上下文黄灯收尾提醒】"));
+        assert!(p3.contains("final wrap-up check"));
+
+        // Lead at 2+ compactions records count & broadcasts governance event, but NEVER receives teammate reminder!
+        session.record_turn_compaction("lead-1", 2).await;
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("lead-1")
+                .await
+                .unwrap()
+                .context_governance
+                .compaction_count,
+            2
+        );
+        let lead_prompt = next_prepared_prompt(&session, "lead-1", "review teammate progress").await;
+        assert!(!lead_prompt.contains("【上下文黄灯收尾提醒】"));
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("lead-1")
+                .await
+                .unwrap()
+                .context_governance
+                .yellow_reminded_epoch,
+            None
+        );
+
+        // Simulate context reset (epoch 0 -> 1, compaction_count -> 0, yellow_reminded_epoch -> None):
+        // once epoch 1 reaches 2 compactions, reminder triggers ONCE again.
+        session
+            .scheduler()
+            .mutate_agent_context_governance_local("worker-1", true, |_role, _deputy, gov| {
+                gov.context_reset_epoch += 1;
+                gov.compaction_count = 0;
+                gov.yellow_reminded_epoch = None;
+            })
+            .await
+            .unwrap();
+        session.record_turn_compaction("worker-1", 2).await;
+        let p_new_epoch = next_prepared_prompt(&session, "worker-1", "module 2 work").await;
+        assert!(p_new_epoch.contains("【上下文黄灯收尾提醒】"));
+        assert_eq!(
+            session
+                .scheduler()
+                .get_agent("worker-1")
+                .await
+                .unwrap()
+                .context_governance
+                .yellow_reminded_epoch,
+            Some(1)
+        );
+
+        let p_new_epoch_again = next_prepared_prompt(&session, "worker-1", "module 2 follow-up").await;
+        assert!(!p_new_epoch_again.contains("【上下文黄灯收尾提醒】"));
+
         session.stop();
     }
 }

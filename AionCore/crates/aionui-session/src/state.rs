@@ -370,19 +370,60 @@ fn any_subagent_active(subagents: &[SubagentState]) -> bool {
 /// transition-subscriber): keeping it here, beside `ErrorReason`, makes it
 /// unit-testable and means a backend wording change is fixed in ONE place.
 pub fn is_unrecoverable_resume_error(reason: &ErrorReason) -> bool {
-    matches!(
-        reason,
-        ErrorReason::Backend { message, .. }
-            // claude: `--resume <uuid>` against an unknown session exits with
-            // "No conversation found with session ID: <uuid>".
-            if message.contains("No conversation found") || message.contains("error_during_execution")
-            // codex: thread/resume against a threadId with no on-disk rollout
-            // ("no rollout found for thread id <uuid>") and turn/start against a
-            // threadId unknown to the process ("thread not found: <uuid>").
-            // verified: samples/codex-cli/0.144.1/dead_resume.jsonl
-            || message.contains("no rollout found for thread id")
-            || message.contains("thread not found:")
-    )
+    let ErrorReason::Backend {
+        api_error_status,
+        message,
+    } = reason
+    else {
+        return false;
+    };
+
+    // HTTP timeout / rate-limit / 5xx status codes are transient by definition and
+    // must NEVER wipe a persisted conversation anchor.
+    if matches!(api_error_status, Some(408 | 429 | 500..=599)) {
+        return false;
+    }
+
+    let lower = message.to_ascii_lowercase();
+    // Guard against transient lock / I/O / retryable failures (closed-loop R5):
+    // `agy acp` returns `Failed to read session <id>; retry, or load it with session/load`
+    // both on transient SQLite WAL lock contention (e.g. external reader / busy disk)
+    // and on unreadable files. Ambiguous `failed to read session` or any message
+    // carrying retry/lock/timeout hints MUST preserve the anchor for retry or explicit
+    // user reset rather than silently wiping conversation history.
+    let has_transient_or_ambiguous_hint = lower.contains("failed to read session")
+        || lower.contains("sqlite_busy")
+        || lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("resource busy")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("please retry")
+        || lower.contains("; retry");
+    if has_transient_or_ambiguous_hint {
+        return false;
+    }
+
+    // claude: `--resume <uuid>` against an unknown session exits with
+    // "No conversation found with session ID: <uuid>" or subtype
+    // `error_during_execution`.
+    message.contains("No conversation found")
+        || message.contains("error_during_execution")
+        // codex: thread/resume against a threadId with no on-disk rollout
+        // ("no rollout found for thread id <uuid>") and turn/start against a
+        // threadId unknown to the process ("thread not found: <uuid>").
+        || message.contains("no rollout found for thread id")
+        || message.contains("thread not found:")
+        // Explicit non-existent / permanently corrupted session diagnostics
+        // (ACP `-32602 session not found`, direct-CLI unknown conversation, or
+        // SQLite header/page corruption).
+        || lower.contains("session not found")
+        || lower.contains("conversation not found")
+        || lower.contains("unknown session")
+        || lower.contains("unknown conversation")
+        || lower.contains("database disk image is malformed")
+        || lower.contains("session file is corrupted")
 }
 
 #[cfg(test)]
@@ -672,5 +713,41 @@ mod tests {
         // Non-Backend error reasons never self-heal the session id.
         assert!(!is_unrecoverable_resume_error(&ErrorReason::Crashed));
         assert!(!is_unrecoverable_resume_error(&ErrorReason::EmptyTurn));
+
+        // Closed-loop R5: `agy acp` transient/ambiguous read failures and SQLite
+        // lock contention MUST NOT wipe the persisted resume anchor.
+        assert!(
+            !is_unrecoverable_resume_error(&backend(
+                None,
+                "Failed to read session 00000000-0000-0000-0000-000000000000; retry, or load it with session/load"
+            )),
+            "agy acp 'Failed to read session ...; retry' may be transient lock contention — keep anchor"
+        );
+        assert!(!is_unrecoverable_resume_error(&backend(
+            None,
+            "Failed to read session 33ba7fc1-978b-4d67-96bd-9a1e6451a83f"
+        )));
+        assert!(!is_unrecoverable_resume_error(&backend(
+            None,
+            "session load error: database is locked (SQLITE_BUSY)"
+        )));
+        assert!(!is_unrecoverable_resume_error(&backend(
+            Some(503),
+            "session not found due to upstream service unavailable"
+        )));
+
+        // Confirmed non-existent or permanently corrupted session diagnostics → true.
+        assert!(is_unrecoverable_resume_error(&backend(
+            None,
+            "session not found: 00000000-0000-0000-0000-000000000000"
+        )));
+        assert!(is_unrecoverable_resume_error(&backend(
+            None,
+            "Conversation not found: dead-conv-id"
+        )));
+        assert!(is_unrecoverable_resume_error(&backend(
+            None,
+            "SQLite error: database disk image is malformed"
+        )));
     }
 }

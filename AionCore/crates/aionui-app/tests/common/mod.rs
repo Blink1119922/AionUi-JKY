@@ -142,6 +142,7 @@ pub async fn build_app_with_mock_agents() -> (axum::Router, AppServices) {
         Box::pin(async move {
             Ok(AgentInstance::Mock(std::sync::Arc::new(NoopMockAgent {
                 conversation_id: opts.conversation_id().to_owned(),
+                anchor_ticket: opts.context.anchor_ticket().cloned(),
             })))
         })
     });
@@ -157,6 +158,7 @@ pub async fn build_app_with_mock_agents() -> (axum::Router, AppServices) {
 
 struct NoopMockAgent {
     conversation_id: String,
+    anchor_ticket: Option<aionui_db::AcpAnchorTicket>,
 }
 
 #[async_trait::async_trait]
@@ -169,6 +171,11 @@ impl IAgentTask for NoopMockAgent {
     }
     fn workspace(&self) -> &str {
         "/tmp/test"
+    }
+    async fn matches_anchor_attempt(&self, ticket: &aionui_db::AcpAnchorTicket) -> bool {
+        self.anchor_ticket
+            .as_ref()
+            .is_some_and(|captured| captured.same_attempt(ticket))
     }
     fn status(&self) -> Option<aionui_common::ConversationStatus> {
         None

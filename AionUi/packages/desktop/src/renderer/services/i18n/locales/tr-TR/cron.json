@@ -176,5 +176,33 @@
     "conversationNotFound": "Konuşma bulunamadı",
     "scheduledTimePassed": "Zamanlanmış saat geçti",
     "conversationBusy": "Konuşma meşgul, {{count}} denemeden sonra atlandı"
+  },
+  "delivery": {
+    "title": "WeChat gönderimi",
+    "notSentYet": "Henüz gönderilmedi",
+    "redelivered": "Yeniden gönderme denemesi",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "Kod {{code}}",
+    "partialWithParts": "Kısmi gönderim ({{count}} parça kabul edildi)",
+    "partsCount": "{{count}} parça",
+    "waitingRetryUntil": "Yeniden gönderim bekliyor (sonraki WeChat mesajında), son tarih {{time}}",
+    "status": {
+      "sending": "Gönderiliyor",
+      "accepted": "WeChat tarafından kabul edildi (alımı telefondan kontrol edin)",
+      "failed": "Gönderim başarısız",
+      "unknown": "Sonuç bilinmiyor"
+    },
+    "reason": {
+      "rejected": "WeChat tarafından reddedildi",
+      "http_error": "HTTP hatası",
+      "not_running": "WeChat kanalı çalışmıyor",
+      "unreachable": "WeChat hizmetine ulaşılamıyor",
+      "no_context": "Kullanılabilir WeChat sohbet bağlamı yok",
+      "unauthorized": "Alıcı yetkisiz veya yetkisi iptal edilmiş",
+      "bot_changed": "WeChat bot hesabı değişti",
+      "no_text": "Gönderilecek mesaj metni yok",
+      "unconfirmed": "WeChat yanıtı onaylanamadı",
+      "interrupted": "Gönderim kesildi"
+    }
   }
 }

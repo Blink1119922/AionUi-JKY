@@ -4,7 +4,7 @@ use base64::Engine;
 use reqwest::Client;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::constants::{WEIXIN_API_TIMEOUT, WEIXIN_POLL_TIMEOUT};
@@ -53,36 +53,37 @@ impl WeixinApi {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    async fn authenticated_post<T: DeserializeOwned>(
-        &self,
-        endpoint: &str,
-        body: &impl Serialize,
-        timeout: Duration,
-    ) -> Result<T, ChannelError> {
-        let url = format!("{}/{}", self.base_url, endpoint);
-
-        let resp = self
-            .client
-            .post(&url)
+    fn post(&self, endpoint: &str, body: &impl Serialize, timeout: Duration) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/{}", self.base_url, endpoint))
             .header("Content-Type", "application/json")
             .header("AuthorizationType", "ilink_bot_token")
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .header("X-WECHAT-UIN", &self.wechat_uin)
             .timeout(timeout)
             .json(body)
+    }
+
+    async fn authenticated_post<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        body: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<T, ChannelError> {
+        let resp = self
+            .post(endpoint, body, timeout)
             .send()
             .await
-            .map_err(|e| ChannelError::PlatformApi(format!("{endpoint} request failed: {e}")))?;
+            .map_err(|_| ChannelError::PlatformApi(format!("{endpoint} request failed")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ChannelError::PlatformApi(format!("{endpoint} HTTP {status}: {text}")));
+            return Err(ChannelError::PlatformApi(format!("{endpoint} HTTP {status}")));
         }
 
         resp.json()
             .await
-            .map_err(|e| ChannelError::PlatformApi(format!("{endpoint} parse failed: {e}")))
+            .map_err(|_| ChannelError::PlatformApi(format!("{endpoint} parse failed")))
     }
 
     async fn ilink_get<T: DeserializeOwned>(&self, endpoint: &str, query: &[(&str, &str)]) -> Result<T, ChannelError> {
@@ -95,17 +96,16 @@ impl WeixinApi {
             .query(query)
             .send()
             .await
-            .map_err(|e| ChannelError::PlatformApi(format!("{endpoint} request failed: {e}")))?;
+            .map_err(|_| ChannelError::PlatformApi(format!("{endpoint} request failed")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ChannelError::PlatformApi(format!("{endpoint} HTTP {status}: {text}")));
+            return Err(ChannelError::PlatformApi(format!("{endpoint} HTTP {status}")));
         }
 
         resp.json()
             .await
-            .map_err(|e| ChannelError::PlatformApi(format!("{endpoint} parse failed: {e}")))
+            .map_err(|_| ChannelError::PlatformApi(format!("{endpoint} parse failed")))
     }
 
     // -----------------------------------------------------------------------
@@ -186,12 +186,25 @@ impl WeixinApi {
         text: &str,
         context_token: Option<&str>,
     ) -> Result<(), ChannelError> {
-        debug!(to_user_id, "Sending WeChat message");
+        self.send_request(&Self::request(
+            to_user_id,
+            text,
+            context_token,
+            Uuid::new_v4().to_string(),
+        ))
+        .await
+    }
 
-        let body = SendMessageRequest {
+    pub(super) fn request(
+        to_user_id: &str,
+        text: &str,
+        context_token: Option<&str>,
+        client_id: String,
+    ) -> SendMessageRequest {
+        SendMessageRequest {
             msg: SendMessageMsg {
                 to_user_id: to_user_id.to_string(),
-                client_id: Uuid::new_v4().to_string(),
+                client_id,
                 message_type: 2,
                 message_state: 2,
                 item_list: vec![SendMessageItem {
@@ -201,23 +214,183 @@ impl WeixinApi {
                 context_token: context_token.map(String::from),
             },
             base_info: serde_json::json!({}),
-        };
+        }
+    }
 
-        let _resp: serde_json::Value = self
-            .authenticated_post("ilink/bot/sendmessage", &body, WEIXIN_API_TIMEOUT)
+    pub(crate) async fn send_segment(&self, to: &str, remaining: &str, token: &str) -> Result<usize, ChannelError> {
+        let (body, consumed) = super::segment::next_request(to, remaining, token)
+            .ok_or_else(|| ChannelError::InvalidConfig("no WeChat segment fits".into()))?;
+        self.send_request(&body).await?;
+        Ok(consumed)
+    }
+
+    async fn send_request(&self, body: &SendMessageRequest) -> Result<(), ChannelError> {
+        let response = self
+            .post("ilink/bot/sendmessage", body, WEIXIN_API_TIMEOUT)
+            .send()
             .await
-            .map_err(|e| {
-                warn!(to_user_id, error = %e, "sendmessage failed");
-                ChannelError::MessageSendFailed(format!("sendmessage failed: {e}"))
+            .map_err(|err| {
+                if err.is_connect() && !err.is_timeout() {
+                    ChannelError::Unreachable
+                } else {
+                    ChannelError::Unconfirmed
+                }
             })?;
-
-        Ok(())
+        let status = response.status();
+        let http = status.as_u16();
+        if status.is_client_error() {
+            return Err(ChannelError::Rejected {
+                status: http,
+                code: i64::from(http),
+            });
+        }
+        if !status.is_success() && !status.is_server_error() {
+            return Err(ChannelError::Unconfirmed);
+        }
+        let parsed = response.json::<serde_json::Value>().await.ok();
+        if let Some(object) = parsed.as_ref().and_then(serde_json::Value::as_object) {
+            let mut valid = true;
+            for field in ["ret", "errcode"] {
+                if let Some(value) = object.get(field) {
+                    match value.as_i64() {
+                        Some(0) => (),
+                        Some(code) => return Err(ChannelError::Rejected { status: http, code }),
+                        None => valid = false,
+                    }
+                }
+            }
+            if status.is_success() && valid {
+                return Ok(());
+            }
+        }
+        if status.is_server_error() {
+            Err(ChannelError::HttpError { status: http })
+        } else {
+            Err(ChannelError::Unconfirmed)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn send_rejection_is_not_success_and_does_not_leak_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/ilink/bot/sendmessage",
+            axum::routing::post(|| async { r#"{"ret":-2,"errmsg":"secret-token"}"# }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = WeixinApi::new(Client::builder().no_proxy().build().unwrap(), &url, "secret-bot");
+        let error = api
+            .send_message("wx", "secret-text", Some("secret-token"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("-2"));
+        assert!(!format!("{error} {error:?}").contains("secret"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_classifies_wire_responses() {
+        use ChannelError::*;
+        use axum::{Router, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let cases = [
+            (200, "{}", "accepted"),
+            (200, r#"{"ret":0,"errcode":0}"#, "accepted"),
+            (200, r#"{"ret":0,"errcode":-3}"#, "rejected"),
+            (200, r#"{"ret":null}"#, "unknown"),
+            (200, r#"{"ret":"0"}"#, "unknown"),
+            (200, r#"{"ret":0.5}"#, "unknown"),
+            (200, "", "unknown"),
+            (200, "secret", "unknown"),
+            (200, "[]", "unknown"),
+            (204, "", "unknown"),
+            (302, "{}", "unknown"),
+            (403, r#"{"ret":-3}"#, "forbidden"),
+            (500, r#"{"errcode":-3}"#, "rejected"),
+            (503, r#"{"ret":0}"#, "http"),
+            (503, "secret", "http"),
+        ];
+        let mut app = Router::new();
+        for (i, (status, body, _)) in cases.into_iter().enumerate() {
+            app = app.route(
+                &format!("/{i}/ilink/bot/sendmessage"),
+                post(move || async move { (StatusCode::from_u16(status).unwrap(), body) }),
+            );
+        }
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        for (i, (status, _, expected)) in cases.into_iter().enumerate() {
+            let api = WeixinApi::new(client.clone(), &format!("{base}/{i}"), "secret");
+            let result = api.send_message("wx", "secret", Some("secret")).await;
+            assert!(!format!("{result:?}").contains("secret"));
+            let actual = match result {
+                Ok(()) => "accepted",
+                Err(Rejected { status: 403, code: 403 }) => "forbidden",
+                Err(Rejected { status: s, code: -3 }) if s == status => "rejected",
+                Err(HttpError { status: 503 }) => "http",
+                Err(Unconfirmed) => "unknown",
+                other => panic!("case {i}: {other:?}"),
+            };
+            assert_eq!(actual, expected, "case {i}");
+        }
+        server.abort();
+        let _ = server.await;
+        let api = WeixinApi::new(client, &base, "secret");
+        assert!(matches!(api.send_message("wx", "hello", None).await, Err(Unreachable)));
+    }
+
+    #[test]
+    fn debug_masks_inbound_and_outbound_secrets() {
+        let raw = super::super::types::WeixinRawMessage {
+            context_token: Some("secret".into()),
+            ..Default::default()
+        };
+        let outgoing = SendMessageMsg {
+            to_user_id: "wx".into(),
+            client_id: "client".into(),
+            message_type: 2,
+            message_state: 2,
+            item_list: vec![],
+            context_token: Some("secret".into()),
+        };
+        let credentials: crate::types::PluginCredentials = serde_json::from_str(r#"{"bot_token":"secret"}"#).unwrap();
+        for debug in [format!("{raw:?}"), format!("{outgoing:?}"), format!("{credentials:?}")] {
+            assert!(debug.contains("<redacted>"));
+            assert!(!debug.contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_timeout_are_unconfirmed() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for hang in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                assert!(socket.read(&mut buffer).await.unwrap() > 0);
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        let api = WeixinApi::new(Client::builder().no_proxy().build().unwrap(), &url, "secret");
+        for _ in 0..2 {
+            assert!(matches!(
+                api.send_message("wx", "hello", None).await,
+                Err(ChannelError::Unconfirmed)
+            ));
+        }
+        server.abort();
+    }
 
     #[test]
     fn api_stores_credentials() {

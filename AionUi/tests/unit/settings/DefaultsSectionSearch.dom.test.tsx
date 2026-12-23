@@ -11,7 +11,10 @@ import DefaultsSection from '@/renderer/pages/settings/AssistantSettings/editor/
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key,
+    t: (key: string, options?: Record<string, unknown>) => {
+      const template = typeof options?.defaultValue === 'string' ? options.defaultValue : key;
+      return template.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(options?.[k] ?? ''));
+    },
   }),
 }));
 
@@ -57,7 +60,21 @@ vi.mock('@arco-design/web-react', () => {
   );
 
   return {
-    Button: ({ children }: { children?: React.ReactNode }) => <button type='button'>{children}</button>,
+    Button: ({
+      children,
+      onClick,
+      disabled,
+      'data-testid': testId,
+    }: {
+      children?: React.ReactNode;
+      onClick?: () => void;
+      disabled?: boolean;
+      'data-testid'?: string;
+    }) => (
+      <button type='button' onClick={onClick} disabled={disabled} data-testid={testId}>
+        {children}
+      </button>
+    ),
     Select,
     Tooltip: ({ children }: { children?: React.ReactNode }) => <span>{children}</span>,
   };
@@ -140,5 +157,43 @@ describe('DefaultsSection dropdown search', () => {
     // The mock runs filterOption with input 'SKILL-1' over every option:
     // only skill-1 matches by label, plus the always-visible __AUTO__ option.
     expect(screen.getByTestId('select-assistant-default-skills')).toHaveAttribute('data-filtered', '__AUTO__,skill-1');
+  });
+
+  it('renders role classification selector, template diff summary, align button, and preserves 017 select-all actions', () => {
+    const setDefaultSkillsMode = vi.fn();
+    const handleSkillSelectionChange = vi.fn();
+    const onAlignToRoleTemplate = vi.fn();
+
+    renderDefaultsSection({
+      isBuiltin: true,
+      isReadOnlyAssistant: true,
+      editableSkillOptions: [
+        { value: 'builtin-a', label: 'builtin-a', source: 'builtin' },
+        { value: 'custom-1', label: 'custom-1', source: 'custom' },
+        { value: 'custom-2', label: 'custom-2', source: 'custom' },
+      ],
+      selectedSkillValues: ['custom-1', 'custom-2'],
+      setDefaultSkillsMode,
+      handleSkillSelectionChange,
+      skillRole: 'executor',
+      setSkillRole: vi.fn(),
+      roleTemplateEffectiveSkills: ['custom-1', 'builtin-a'],
+      onAlignToRoleTemplate,
+    });
+
+    // Built-in assistants can see & edit role dropdown and template diff (+1 custom-2 / -1 builtin-a)
+    expect(screen.getByTestId('select-assistant-role')).toBeInTheDocument();
+    expect(screen.getByTestId('assistant-role-template-status')).toHaveTextContent('Overrides +1 / -1');
+
+    screen.getByTestId('btn-assistant-align-role-template').click();
+    expect(onAlignToRoleTemplate).toHaveBeenCalledTimes(1);
+
+    // 017 select-all and select-all-excluding-builtin actions stay intact
+    screen.getByTestId('btn-assistant-skills-select-all').click();
+    expect(setDefaultSkillsMode).toHaveBeenCalledWith('fixed');
+    expect(handleSkillSelectionChange).toHaveBeenCalledWith(['builtin-a', 'custom-1', 'custom-2']);
+
+    screen.getByTestId('btn-assistant-skills-select-all-exclude-builtin').click();
+    expect(handleSkillSelectionChange).toHaveBeenLastCalledWith(['custom-1', 'custom-2']);
   });
 });

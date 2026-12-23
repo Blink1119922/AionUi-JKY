@@ -222,21 +222,60 @@ async fn persistent_npm_version_failure_still_reports_bundled_resource_invalid()
 async fn managed_runtime_validation_uses_real_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("node-v24.11.0-test");
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-
-    let node = bin.join("node");
-    std::fs::write(&node, "#!/bin/sh\necho v24.11.0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&node, perms).unwrap();
-    }
+    let runtime = fake_managed_runtime(&root).await;
+    write_version_wrapper(&runtime.npm_path, false);
 
     let err = validate_managed_runtime(&root, None).await.unwrap_err();
     assert!(err.to_string().to_ascii_lowercase().contains("npm"));
+}
+
+pub(in crate::node_runtime) async fn fake_managed_runtime(root: &Path) -> ResolvedNodeRuntime {
+    let layout = current_managed_node_archive_layout();
+    let node = managed_node_path_for_layout(root, layout);
+    std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+    #[cfg(windows)]
+    {
+        // The managed Windows layout specifically requires a real node.exe.
+        let source = root.join("fake_node.rs");
+        std::fs::write(
+            &source,
+            r#"fn main() {
+    assert_eq!(std::env::args().nth(1).as_deref(), Some("--version"));
+    println!("v24.11.0");
+}"#,
+        )
+        .unwrap();
+        let executable = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut compiler = crate::Builder::clean_cli(executable);
+        compiler
+            .args(["--crate-name", "fake_node"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&node);
+        let output = compiler.output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    #[cfg(unix)]
+    write_version_wrapper(&node, true);
+    for tool in ["npm", "npx"] {
+        write_version_wrapper(&managed_wrapper_path_for_layout(root, layout, tool), true);
+    }
+    runtime_from_root(root, ResolvedNodeSource::Managed).expect("test runtime")
+}
+
+fn write_version_wrapper(path: &Path, success: bool) {
+    let body = match (cfg!(windows), success) {
+        (true, true) => "@echo 24.11.0\r\n",
+        (true, false) => "@exit /b 1\r\n",
+        (false, true) => "#!/bin/sh\necho 24.11.0\n",
+        (false, false) => "#!/bin/sh\nexit 1\n",
+    };
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 #[test]
@@ -461,11 +500,13 @@ fn managed_runtime_checksum_verification_detects_mismatch() {
 fn managed_runtime_injects_npm_state_under_runtime_root() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("node-v24.11.0-test");
-    let bin = root.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("node"), b"").unwrap();
-    std::fs::write(bin.join("npm"), b"").unwrap();
-    std::fs::write(bin.join("npx"), b"").unwrap();
+    let layout = current_managed_node_archive_layout();
+    let node = managed_node_path_for_layout(&root, layout);
+    std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+    std::fs::write(node, b"").unwrap();
+    for tool in ["npm", "npx"] {
+        std::fs::write(managed_wrapper_path_for_layout(&root, layout, tool), b"").unwrap();
+    }
 
     let runtime = runtime_from_root(&root, ResolvedNodeSource::Managed).expect("runtime");
     let env: std::collections::HashMap<_, _> = runtime

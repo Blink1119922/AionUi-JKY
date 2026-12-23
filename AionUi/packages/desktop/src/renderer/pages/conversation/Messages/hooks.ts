@@ -8,8 +8,13 @@ import { ipcBridge } from '@/common';
 import type { AgentStreamErrorInfo, IMessageText, IMessageTips, TMessage } from '@/common/chat/chatLib';
 import {
   composeMessage,
-  mergeAcpToolCallContent,
-  mergeTextMessageContent,
+  findLatestNonPlanIndex,
+  isEmptyTextCloseFrame,
+  mergeAcpToolCallMessage,
+  mergeCreatedAt,
+  mergeTextMessage,
+  mergeThinkingMessage,
+  mergeToolCallMessage,
   normalizeAgentStreamError,
   normalizeTextMessageContent,
   preferTextMessageVersion,
@@ -149,6 +154,9 @@ export function composeMessageWithIndex(
   }
 
   if (!list?.length) {
+    if (message.type === 'text' && isEmptyTextCloseFrame(message)) {
+      return list || [];
+    }
     const firstMessage = sanitizeMessageForList(message);
     // Update index when adding first message
     const msgIndexKey = getMessageIndexKey(firstMessage);
@@ -205,8 +213,7 @@ export function composeMessageWithIndex(
       const existingMsg = list[existingIdx];
       if (existingMsg.type === 'tool_call') {
         const newList = list.slice();
-        const merged = { ...existingMsg.content, ...message.content };
-        newList[existingIdx] = { ...existingMsg, content: merged };
+        newList[existingIdx] = mergeToolCallMessage(existingMsg, message);
         return newList;
       }
     }
@@ -259,8 +266,7 @@ export function composeMessageWithIndex(
       const existingMsg = list[existingIdx];
       if (existingMsg.type === 'acp_tool_call') {
         const newList = list.slice();
-        const merged = mergeAcpToolCallContent(existingMsg.content, message.content);
-        newList[existingIdx] = { ...existingMsg, content: merged };
+        newList[existingIdx] = mergeAcpToolCallMessage(existingMsg, message);
         return newList;
       }
     }
@@ -308,13 +314,31 @@ export function composeMessageWithIndex(
       }
     }
 
-    if (last.type === 'text' && last.msg_id === message.msg_id) {
-      const newList = list.slice();
-      newList[newList.length - 1] = {
-        ...last,
-        content: mergeTextMessageContent(last.content, message.content),
-      };
-      return newList;
+    const latestNonPlanIdx = findLatestNonPlanIndex(list);
+    if (latestNonPlanIdx >= 0) {
+      const candidate = list[latestNonPlanIdx];
+      if (candidate.type === 'text' && candidate.msg_id === message.msg_id) {
+        const newList = list.slice();
+        newList[latestNonPlanIdx] = mergeTextMessage(candidate, message);
+        return newList;
+      }
+    }
+
+    if (isEmptyTextCloseFrame(message)) {
+      if (existingIdx !== undefined && existingIdx < list.length && list[existingIdx].type === 'text') {
+        const newList = list.slice();
+        newList[existingIdx] = mergeTextMessage(list[existingIdx] as IMessageText, message);
+        return newList;
+      }
+      for (let i = list.length - 1; i >= 0; i--) {
+        const candidate = list[i];
+        if (candidate.type === 'text' && candidate.msg_id === message.msg_id) {
+          const newList = list.slice();
+          newList[i] = mergeTextMessage(candidate, message);
+          return newList;
+        }
+      }
+      return list;
     }
 
     const newIdx = list.length;
@@ -332,31 +356,20 @@ export function composeMessageWithIndex(
         const existingMsg = list[existingIdx];
         if (existingMsg.type === 'thinking') {
           const newList = list.slice();
-          newList[existingIdx] = {
-            ...existingMsg,
-            content: {
-              ...existingMsg.content,
-              status: 'done' as const,
-              duration: message.content.duration,
-              subject: message.content.subject || existingMsg.content.subject,
-            },
-          };
+          newList[existingIdx] = mergeThinkingMessage(existingMsg, message);
           return newList;
         }
       }
     }
 
-    if (last.type === 'thinking' && last.msg_id === message.msg_id) {
-      const newList = list.slice();
-      newList[newList.length - 1] = {
-        ...last,
-        content: {
-          ...last.content,
-          content: last.content.content + message.content.content,
-          subject: message.content.subject || last.content.subject,
-        },
-      };
-      return newList;
+    const latestNonPlanIdx = findLatestNonPlanIndex(list);
+    if (latestNonPlanIdx >= 0) {
+      const candidate = list[latestNonPlanIdx];
+      if (candidate.type === 'thinking' && candidate.msg_id === message.msg_id) {
+        const newList = list.slice();
+        newList[latestNonPlanIdx] = mergeThinkingMessage(candidate, message);
+        return newList;
+      }
     }
 
     const newIdx = list.length;
@@ -413,7 +426,12 @@ export function composeMessageWithIndex(
   // Merge other message types with same msg_id
   const newList = list.slice();
   const lastIdx = newList.length - 1;
-  newList[lastIdx] = { ...last, ...message };
+  const mergedCreatedAt = mergeCreatedAt(last.created_at, message.created_at);
+  newList[lastIdx] = {
+    ...last,
+    ...message,
+    ...(mergedCreatedAt !== undefined ? { created_at: mergedCreatedAt } : {}),
+  };
   return newList;
 }
 

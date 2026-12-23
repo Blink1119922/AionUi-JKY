@@ -25,10 +25,18 @@ import {
   recordAutoUpdateStatus,
 } from './autoUpdateDiagnostics';
 import { buildCdnFeedOptions } from './updateFeed';
+import { LOCAL_SAFE_BUILD_UPDATE_GUARD_ACTIVE } from './updateGuard';
 
 const FORCE_DEV_AUTO_UPDATE_ENV = 'AIONUI_FORCE_DEV_AUTO_UPDATE';
 const DEBUG_AUTO_UPDATE_CURRENT_VERSION_ENV = 'AIONUI_DEBUG_AUTO_UPDATE_CURRENT_VERSION';
 const MAC_NATIVE_INSTALL_READY_TIMEOUT_MS = 60_000;
+
+/**
+ * Inherent build-layer update protection for local safe builds.
+ * Permanently disables startup checks, manual checks, downloads, and quit-installs.
+ */
+export const LOCAL_SAFE_BUILD_UPDATES_DISABLED: boolean = true;
+export const LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE = '自建版已停用更新';
 
 /**
  * Returns the appropriate update channel name based on the current platform and architecture.
@@ -127,9 +135,13 @@ class AutoUpdaterService extends EventEmitter {
     autoUpdater.logger = log;
     (autoUpdater.logger as typeof log).transports.file.level = 'debug';
 
-    // Disable auto-download for manual control
+    // Disable auto-download and app-quit install in local safe builds
     autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.autoInstallOnAppQuit = false;
+    if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+      log.info('[auto-update] Updates permanently disabled in local safe build');
+      return;
+    }
     this.configureDevAutoUpdateDebug();
     const cdnFeedOptions = buildCdnFeedOptions();
 
@@ -257,6 +269,14 @@ class AutoUpdaterService extends EventEmitter {
    */
   get isInitialized(): boolean {
     return this._isInitialized;
+  }
+
+  get isUpdateDisabledByBuild(): boolean {
+    return LOCAL_SAFE_BUILD_UPDATES_DISABLED;
+  }
+
+  get updateDisabledMessage(): string {
+    return LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE;
   }
 
   /**
@@ -605,6 +625,10 @@ class AutoUpdaterService extends EventEmitter {
 
   async checkForUpdates(): Promise<{ success: boolean; updateInfo?: UpdateInfo; error?: string }> {
     try {
+      if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+        log.info('[auto-update] Manual update check blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+        return { success: false, error: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE };
+      }
       if (!this._isInitialized) {
         throw new Error('AutoUpdaterService not initialized');
       }
@@ -675,6 +699,14 @@ class AutoUpdaterService extends EventEmitter {
     error?: string;
   }> {
     try {
+      if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+        log.info('[auto-update] Restore downloaded update blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+        return {
+          success: false,
+          data: { ready: false },
+          error: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE,
+        };
+      }
       if (!this._isInitialized) {
         throw new Error('AutoUpdaterService not initialized');
       }
@@ -789,6 +821,10 @@ class AutoUpdaterService extends EventEmitter {
   }
 
   async downloadUpdate(): Promise<{ success: boolean; error?: string }> {
+    if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+      log.info('[auto-update] Update download blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+      return { success: false, error: LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE };
+    }
     if (this._activeDownloadPromise) {
       log.debug('[auto-update] downloadUpdate reused active download');
       return this._activeDownloadPromise;
@@ -842,6 +878,10 @@ class AutoUpdaterService extends EventEmitter {
   }
 
   async quitAndInstall(): Promise<void> {
+    if (LOCAL_SAFE_BUILD_UPDATES_DISABLED && LOCAL_SAFE_BUILD_UPDATE_GUARD_ACTIVE) {
+      log.warn('[auto-update] quitAndInstall blocked:', LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+      throw new Error(LOCAL_SAFE_BUILD_UPDATE_DISABLED_MESSAGE);
+    }
     await this.waitForNativeInstallReady();
 
     if (this._beforeQuitAndInstallCallback) {
@@ -903,6 +943,10 @@ class AutoUpdaterService extends EventEmitter {
    * Check for updates and notify (for startup)
    */
   async checkForUpdatesAndNotify(): Promise<void> {
+    if (LOCAL_SAFE_BUILD_UPDATES_DISABLED) {
+      log.info('[auto-update] Startup update check blocked: local safe build updates disabled');
+      return;
+    }
     try {
       // Ensure clean state: prevent stale allowDowngrade=true from prior setAllowPrerelease(true) calls
       autoUpdater.allowDowngrade = false;

@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_types)]
 
 use aionui_common::ApiError;
+use axum::http::StatusCode;
 
 use crate::error::AgentError;
 use crate::protocol::error::AcpError;
@@ -8,11 +9,25 @@ use crate::protocol::error::AcpError;
 pub(crate) fn agent_error_to_api_error(err: AgentError) -> ApiError {
     match err {
         AgentError::BadRequest(message) => ApiError::BadRequest(message),
+        AgentError::ModelNotFound(message) => ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "USER_LLM_PROVIDER_MODEL_NOT_FOUND",
+            message,
+            None,
+        ),
         AgentError::Unauthorized(message) => ApiError::Unauthorized(message),
         AgentError::Forbidden(message) => ApiError::Forbidden(message),
         AgentError::NotFound(message) => ApiError::NotFound(message),
         AgentError::Conflict(message) => ApiError::Conflict(message),
-        AgentError::BadGateway(message) => ApiError::BadGateway(message),
+        AgentError::AnchorCasConflict => ApiError::coded(
+            http::StatusCode::CONFLICT,
+            aionui_api_types::ContextResetDiagnostic::AnchorCasConflict.as_str(),
+            err.public_message(),
+            None,
+        ),
+        AgentError::BadGateway(message) | AgentError::AntigravityUnavailable { message, .. } => {
+            ApiError::BadGateway(message)
+        }
         AgentError::Timeout(message) => ApiError::Timeout(message),
         AgentError::RateLimited => ApiError::RateLimited,
         AgentError::ConversationArchived(message) => ApiError::ConversationArchived(message),

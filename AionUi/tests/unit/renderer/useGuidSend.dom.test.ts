@@ -112,14 +112,17 @@ describe('useGuidSend', () => {
     expect(swrMutateMock).toHaveBeenCalledWith('assistants.list');
   });
 
-  it('falls back to assistant default skill and MCP ids for preset conversations before local Guid overrides exist', async () => {
+  it('omits skill and MCP overrides before local Guid overrides exist so AionCore authoritatively reads fixed assistant defaults', async () => {
     const deps = createDeps();
     deps.guidEnabledSkills = undefined;
     deps.guidDisabledBuiltinSkills = undefined;
+    deps.assistantDefaultSkillsMode = 'fixed';
     deps.assistantDefaultSkillIds = ['assistant-skill'];
     deps.assistantDefaultDisabledBuiltinSkillIds = ['builtin-skill'];
     deps.selectedMcpServerIds = undefined;
+    deps.assistantDefaultMcpMode = 'fixed';
     deps.assistantDefaultMcpIds = ['mcp-user'];
+    deps.mcpCatalogReady = true;
 
     const { result } = renderHook(() => useGuidSend(deps));
 
@@ -128,10 +131,71 @@ describe('useGuidSend', () => {
     });
 
     const payload = createConversationInvokeMock.mock.calls[0][0];
-    expect(payload.assistant?.conversation_overrides?.skill_ids).toEqual(['assistant-skill']);
-    expect(payload.assistant?.conversation_overrides?.disabled_builtin_skill_ids).toEqual(['builtin-skill']);
-    expect(payload.assistant?.conversation_overrides?.mcp_ids).toEqual(['mcp-user']);
-    expect(payload.extra.selected_mcp_server_ids).toEqual(['mcp-user']);
+    expect(payload.assistant?.conversation_overrides?.skill_ids).toBeUndefined();
+    expect(payload.assistant?.conversation_overrides?.disabled_builtin_skill_ids).toBeUndefined();
+    expect(payload.assistant?.conversation_overrides?.mcp_ids).toBeUndefined();
+    expect(payload.extra.selected_mcp_server_ids).toBeUndefined();
+    expect(payload.extra.selected_session_mcp_servers).toBeUndefined();
+  });
+
+  it('never sends empty selected_mcp_server_ids for a fixed-MCP assistant when MCP catalog has not loaded yet (ACP and aionrs)', async () => {
+    for (const backend of ['claude', 'aionrs'] as const) {
+      createConversationInvokeMock.mockClear();
+      const deps = createDeps();
+      deps.selectedAssistantBackend = backend;
+      deps.current_model =
+        backend === 'aionrs'
+          ? ({ provider_id: 'openai', model: 'gemini-2.5-pro', use_model: 'gemini-2.5-pro' } as never)
+          : undefined;
+      deps.guidEnabledSkills = undefined;
+      deps.guidDisabledBuiltinSkills = undefined;
+      deps.assistantDefaultSkillsMode = 'fixed';
+      deps.assistantDefaultSkillIds = ['fixed-skill'];
+      deps.assistantDefaultDisabledBuiltinSkillIds = ['auto-skill'];
+      deps.availableMcpServers = [];
+      deps.mcpCatalogReady = false;
+      deps.selectedMcpServerIds = undefined;
+      deps.assistantDefaultMcpMode = 'fixed';
+      deps.assistantDefaultMcpIds = ['fixed-user-mcp'];
+
+      const { result } = renderHook(() => useGuidSend(deps));
+
+      await act(async () => {
+        await result.current.handleSend();
+      });
+
+      const payload = createConversationInvokeMock.mock.calls[0][0];
+      expect(payload.assistant?.conversation_overrides?.skill_ids).toBeUndefined();
+      expect(payload.assistant?.conversation_overrides?.disabled_builtin_skill_ids).toBeUndefined();
+      expect(payload.assistant?.conversation_overrides?.mcp_ids).toBeUndefined();
+      expect(payload.extra.selected_mcp_server_ids).toBeUndefined();
+      expect(payload.extra.selected_session_mcp_servers).toBeUndefined();
+    }
+  });
+
+  it('attaches desktop builtin session MCP metadata when catalog is ready while still omitting selected_mcp_server_ids for unedited fixed defaults', async () => {
+    const deps = createDeps();
+    deps.guidEnabledSkills = undefined;
+    deps.guidDisabledBuiltinSkills = undefined;
+    deps.selectedMcpServerIds = undefined;
+    deps.assistantDefaultMcpMode = 'fixed';
+    deps.assistantDefaultMcpIds = ['mcp-user', 'builtin-mcp'];
+    deps.mcpCatalogReady = true;
+    deps.availableMcpServers = [
+      { id: 'mcp-user', name: 'User MCP', enabled: true, builtin: false } as IMcpServer,
+      { id: 'builtin-mcp', name: 'Builtin MCP', enabled: true, builtin: true } as IMcpServer,
+    ];
+
+    const { result } = renderHook(() => useGuidSend(deps));
+
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    const payload = createConversationInvokeMock.mock.calls[0][0];
+    expect(payload.assistant?.conversation_overrides?.mcp_ids).toBeUndefined();
+    expect(payload.extra.selected_mcp_server_ids).toBeUndefined();
+    expect(payload.extra.selected_session_mcp_servers).toEqual([expect.objectContaining({ id: 'builtin-mcp' })]);
   });
 
   it('preserves builtin MCP ids in assistant overrides while only sending user MCP ids to runtime selection', async () => {
@@ -377,5 +441,53 @@ describe('useGuidSend', () => {
     expect(deps.navigate).toHaveBeenCalledWith('/conversation/conv-1');
     expect(setItemSpy).not.toHaveBeenCalledWith('aionrs_initial_message_conv-1', expect.anything());
     setItemSpy.mockRestore();
+  });
+
+  it('omits skill and MCP conversation_overrides when assistant defaults are auto and user has not overridden them in Guid', async () => {
+    const deps = createDeps();
+    deps.guidEnabledSkills = undefined;
+    deps.guidDisabledBuiltinSkills = undefined;
+    deps.assistantDefaultSkillsMode = 'auto';
+    deps.assistantDefaultSkillIds = [];
+    deps.assistantDefaultDisabledBuiltinSkillIds = [];
+    deps.selectedMcpServerIds = undefined;
+    deps.assistantDefaultMcpMode = 'auto';
+    deps.assistantDefaultMcpIds = [];
+
+    const { result } = renderHook(() => useGuidSend(deps));
+
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    const payload = createConversationInvokeMock.mock.calls[0][0];
+    expect(payload.assistant?.conversation_overrides?.skill_ids).toBeUndefined();
+    expect(payload.assistant?.conversation_overrides?.disabled_builtin_skill_ids).toBeUndefined();
+    expect(payload.assistant?.conversation_overrides?.mcp_ids).toBeUndefined();
+    expect(payload.extra.selected_mcp_server_ids).toBeUndefined();
+  });
+
+  it('sends only the overridden lane when user modifies skills in Guid without touching auto MCP defaults', async () => {
+    const deps = createDeps();
+    deps.guidEnabledSkills = ['custom-skill'];
+    deps.guidDisabledBuiltinSkills = undefined;
+    deps.assistantDefaultSkillsMode = 'auto';
+    deps.assistantDefaultSkillIds = ['custom-skill', 'builtin-opt'];
+    deps.assistantDefaultDisabledBuiltinSkillIds = [];
+    deps.selectedMcpServerIds = undefined;
+    deps.assistantDefaultMcpMode = 'auto';
+    deps.assistantDefaultMcpIds = ['mcp-user'];
+
+    const { result } = renderHook(() => useGuidSend(deps));
+
+    await act(async () => {
+      await result.current.handleSend();
+    });
+
+    const payload = createConversationInvokeMock.mock.calls[0][0];
+    expect(payload.assistant?.conversation_overrides?.skill_ids).toEqual(['custom-skill']);
+    expect(payload.assistant?.conversation_overrides?.disabled_builtin_skill_ids).toEqual([]);
+    expect(payload.assistant?.conversation_overrides?.mcp_ids).toBeUndefined();
+    expect(payload.extra.selected_mcp_server_ids).toBeUndefined();
   });
 });

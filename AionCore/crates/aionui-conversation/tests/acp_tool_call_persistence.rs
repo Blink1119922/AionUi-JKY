@@ -57,6 +57,8 @@ async fn run_acp_tool_call_update_without_insert_creates_placeholder() {
     tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
         session_id: "sess-1".into(),
         update: AcpToolCallUpdateData {
+            started_at: None,
+            completed_at: None,
             session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
             tool_call_id: "atc-late".into(),
             status: Some(AcpToolCallStatus::Completed),
@@ -136,6 +138,8 @@ async fn run_acp_tool_call_late_initial_event_merges_with_update_placeholder() {
     tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
         session_id: "sess-1".into(),
         update: AcpToolCallUpdateData {
+            started_at: None,
+            completed_at: None,
             session_update: AcpToolCallSessionUpdateKind::ToolCallUpdate,
             tool_call_id: "atc-out-of-order".into(),
             status: Some(AcpToolCallStatus::Completed),
@@ -152,6 +156,8 @@ async fn run_acp_tool_call_late_initial_event_merges_with_update_placeholder() {
     tx.send(AgentStreamEvent::AcpToolCall(AcpToolCallEventData {
         session_id: "sess-1".into(),
         update: AcpToolCallUpdateData {
+            started_at: None,
+            completed_at: None,
             session_update: AcpToolCallSessionUpdateKind::ToolCall,
             tool_call_id: "atc-out-of-order".into(),
             status: Some(AcpToolCallStatus::InProgress),

@@ -64,7 +64,12 @@ fn emit_kill_terminal(
 ) {
     if matches!(
         reason,
-        Some(AgentKillReason::UserCancelTimeout | AgentKillReason::RuntimeRestart)
+        Some(
+            AgentKillReason::UserCancelTimeout
+                | AgentKillReason::RuntimeRestart
+                | AgentKillReason::TeamContextReset
+                | AgentKillReason::ConversationContextReset
+        )
     ) {
         record_close_reason(CloseReason::UserCancel);
         runtime.emit_finish(None);
@@ -239,98 +244,120 @@ async fn spawn_and_connect_acp_once(
             .await
             .map_err(AcpStartupConnectError::Agent)?,
     );
-    register_spawned_process(
-        &params.data_dir,
-        &process,
-        params.conversation_id.clone(),
-        AgentType::Acp,
-        params.metadata.backend.clone(),
-        Some(format!(
-            "{} {}",
-            params.command_spec.command.display(),
-            params.command_spec.args.join(" ")
-        )),
-    )
-    .map_err(AcpStartupConnectError::Agent)?;
-    let (stdin, stdout) = process.take_stdio().await.ok_or_else(|| {
-        error!(conversation_id = %params.conversation_id, "Failed to take stdio from CLI process");
-        process.force_kill_tree();
-        let _ = unregister_agent_process(&params.data_dir, process.pid());
-        AcpStartupConnectError::Agent(AgentError::internal("Failed to take stdio from CLI process"))
-    })?;
+    let startup_process = Arc::clone(&process);
+    let startup_data_dir = params.data_dir.clone();
+    aionui_session::StartupCleanup::register(move || {
+        let process = Arc::clone(&startup_process);
+        let data_dir = startup_data_dir.clone();
+        async move { confirm_startup_process_exit(&process, &data_dir).await }
+    });
 
-    let (notification_tx, notification_rx) = mpsc::channel::<SessionNotification>(256);
-    let (permission_tx, permission_rx) = mpsc::channel(32);
+    let handshake = async {
+        register_spawned_process(
+            &params.data_dir,
+            &process,
+            params.conversation_id.clone(),
+            AgentType::Acp,
+            params.metadata.backend.clone(),
+            Some(format!(
+                "{} {}",
+                params.command_spec.command.display(),
+                params.command_spec.args.join(" ")
+            )),
+        )
+        .map_err(AcpStartupConnectError::Agent)?;
+        let (stdin, stdout) = process.take_stdio().await.ok_or_else(|| {
+            error!(conversation_id = %params.conversation_id, "Failed to take stdio from CLI process");
+            AcpStartupConnectError::Agent(AgentError::internal("Failed to take stdio from CLI process"))
+        })?;
 
-    // Race the handshake against process exit. The SDK's stdout EOF
-    // detection can lag (observed: 30s on Windows when the agent dies
-    // 70ms in — ELECTRON-1BT), so we explicitly watch the child. If
-    // it dies before init completes, surface a `StartupCrash` carrying
-    // the buffered stderr instead of waiting out the timeout.
-    let connect_fut = AcpProtocol::connect(
-        stdin,
-        stdout,
-        runtime.event_sender(),
-        permission_tx,
-        notification_tx,
-        &params.conversation_id,
-        Some(std::path::PathBuf::from(&params.workspace.path)),
-        crate::protocol::acp_init_budget::init_budget(&params.command_spec),
-    );
-    tokio::pin!(connect_fut);
-    let protocol = tokio::select! {
-        biased;
-        exit = process.wait_for_exit() => {
-            let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
-            let (exit_code, signal) = exit_status_parts(exit);
-            error!(
-                conversation_id = %params.conversation_id,
-                exit_code = ?exit_code,
-                signal = ?signal,
-                stderr = %stderr,
-                "Agent process exited before ACP handshake completed"
-            );
-            let _ = unregister_agent_process(&params.data_dir, process.pid());
-            return Err(AcpStartupConnectError::StartupCrash { exit_code, signal, stderr });
-        }
-        res = &mut connect_fut => match res {
-            Ok(protocol) => protocol,
-            Err(e) => {
-                // The handshake future can WIN the race against `wait_for_exit`
-                // even when the child is what died: a crashing agent closes the
-                // pipe first, so connect fails with `incoming_transport_closed`
-                // before the exit is observed. The `wait_for_exit` arm above then
-                // never runs, and its `peek_stderr_tail` — the only record of WHY
-                // — is lost, leaving the user a bare "upstream error"
-                // (AIONUI-DESKTOP-9D). Peek here too.
-                //
-                // stderr is for OUR logs only — never folded into the error that
-                // reaches the client ("stderr intentionally NOT included — may
-                // carry secrets", `protocol::error`).
+        let (notification_tx, notification_rx) = mpsc::channel::<SessionNotification>(256);
+        let (permission_tx, permission_rx) = mpsc::channel(32);
+
+        // Race the handshake against process exit. The SDK's stdout EOF
+        // detection can lag (observed: 30s on Windows when the agent dies
+        // 70ms in — ELECTRON-1BT), so we explicitly watch the child. If
+        // it dies before init completes, surface a `StartupCrash` carrying
+        // the buffered stderr instead of waiting out the timeout.
+        let connect_fut = AcpProtocol::connect(
+            stdin,
+            stdout,
+            runtime.event_sender(),
+            permission_tx,
+            notification_tx,
+            &params.conversation_id,
+            Some(std::path::PathBuf::from(&params.workspace.path)),
+            crate::protocol::acp_init_budget::init_budget(&params.command_spec),
+        );
+        tokio::pin!(connect_fut);
+        let protocol = tokio::select! {
+            biased;
+            exit = process.wait_for_exit() => {
                 let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
+                let (exit_code, signal) = exit_status_parts(exit);
                 error!(
                     conversation_id = %params.conversation_id,
-                    error = %ErrorChain(&e),
+                    exit_code = ?exit_code,
+                    signal = ?signal,
                     stderr = %stderr,
-                    "Failed to establish ACP protocol connection"
+                    "Agent process exited before ACP handshake completed"
                 );
-                process.force_kill_tree();
-                let _ = unregister_agent_process(&params.data_dir, process.pid());
-                // Classify STRUCTURALLY. `AgentError::from(e)` would flatten this
-                // into a string, and `classify_upstream_detail` then has to guess
-                // the cause back out of that string by substring match — which
-                // fails for a transport close and lands on the catch-all
-                // UNKNOWN_UPSTREAM_ERROR (AIONUI-DESKTOP-9D). We already KNOW the
-                // structural fact: the handshake did not complete. Say so, and
-                // `from_acp_error_ref` maps it to USER_AGENT_STARTUP_FAILED with
-                // UserAgent ownership and a CheckAgentInstallation resolution.
-                return Err(AcpStartupConnectError::StartupCrash {
-                    exit_code: None,
-                    signal: None,
-                    stderr,
-                });
+                    return Err(AcpStartupConnectError::StartupCrash { exit_code, signal, stderr });
             }
-        },
+            res = &mut connect_fut => match res {
+                Ok(protocol) => protocol,
+                Err(e) => {
+                    // The handshake future can WIN the race against `wait_for_exit`
+                    // even when the child is what died: a crashing agent closes the
+                    // pipe first, so connect fails with `incoming_transport_closed`
+                    // before the exit is observed. The `wait_for_exit` arm above then
+                    // never runs, and its `peek_stderr_tail` — the only record of WHY
+                    // — is lost, leaving the user a bare "upstream error"
+                    // (AIONUI-DESKTOP-9D). Peek here too.
+                    //
+                    // stderr is for OUR logs only — never folded into the error that
+                    // reaches the client ("stderr intentionally NOT included — may
+                    // carry secrets", `protocol::error`).
+                    let stderr = process.peek_stderr_tail(STARTUP_STDERR_PEEK_LINES).await;
+                    error!(
+                        conversation_id = %params.conversation_id,
+                        error = %ErrorChain(&e),
+                        stderr = %stderr,
+                        "Failed to establish ACP protocol connection"
+                    );
+                                    // Classify STRUCTURALLY. `AgentError::from(e)` would flatten this
+                    // into a string, and `classify_upstream_detail` then has to guess
+                    // the cause back out of that string by substring match — which
+                    // fails for a transport close and lands on the catch-all
+                    // UNKNOWN_UPSTREAM_ERROR (AIONUI-DESKTOP-9D). We already KNOW the
+                    // structural fact: the handshake did not complete. Say so, and
+                    // `from_acp_error_ref` maps it to USER_AGENT_STARTUP_FAILED with
+                    // UserAgent ownership and a CheckAgentInstallation resolution.
+                    return Err(AcpStartupConnectError::StartupCrash {
+                        exit_code: None,
+                        signal: None,
+                        stderr,
+                    });
+                }
+            },
+        };
+
+        Ok::<_, AcpStartupConnectError>((protocol, permission_rx, notification_rx))
+    }
+    .await;
+    let (protocol, permission_rx, notification_rx) = match handshake {
+        Ok(connection) => connection,
+        Err(error) => {
+            let teardown = confirm_startup_process_exit(&process, &params.data_dir).await;
+            aionui_session::StartupCleanup::record_current_confirmation(&teardown);
+            if let Err(teardown) = teardown {
+                return Err(AcpStartupConnectError::Agent(AgentError::bad_gateway(format!(
+                    "{}; startup process teardown unconfirmed: {teardown}",
+                    error.into_agent_error(),
+                ))));
+            }
+            return Err(error);
+        }
     };
 
     Ok(AcpStartupConnection {
@@ -339,6 +366,15 @@ async fn spawn_and_connect_acp_once(
         permission_rx,
         notification_rx,
     })
+}
+
+async fn confirm_startup_process_exit(process: &CliAgentProcess, data_dir: &Path) -> Result<(), String> {
+    process
+        .kill(Duration::from_millis(ACP_KILL_GRACE_MS))
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = unregister_agent_process(data_dir, process.pid());
+    Ok(())
 }
 
 fn initial_mode_from_params(params: &AcpSessionParams) -> Option<ModeId> {
@@ -381,12 +417,9 @@ fn has_persisted_config_for_category(
     match category {
         SessionConfigOptionCategory::Mode => initial_config.keys().any(|key| key.as_str() == "mode"),
         SessionConfigOptionCategory::Model => initial_config.keys().any(|key| key.as_str() == "model"),
-        SessionConfigOptionCategory::ThoughtLevel => initial_config.keys().any(|key| {
-            matches!(
-                key.as_str(),
-                "thought_level" | "reasoning_effort" | "effort" | "thinking_budget" | "thinking"
-            )
-        }),
+        SessionConfigOptionCategory::ThoughtLevel => initial_config
+            .keys()
+            .any(|key| aionui_common::thought_level::is_thought_level_config_key(key.as_str())),
         _ => false,
     }
 }
@@ -565,6 +598,11 @@ pub enum RequiredFullAutoApplication {
 }
 
 pub struct AcpAgentManager {
+    binding: crate::anchor_binding::BindingPublication,
+    anchor_persistence: std::sync::OnceLock<(
+        Arc<dyn aionui_db::IAcpSessionRepository>,
+        Arc<crate::session_agent::SessionAnchorGuard>,
+    )>,
     /// Pre-computed, immutable session parameters assembled by the factory.
     pub(super) params: Arc<AcpSessionParams>,
 
@@ -609,6 +647,9 @@ pub struct AcpAgentManager {
 
     /// Mutex for serializing session operations (new/load/send).
     session_lock: Mutex<()>,
+
+    /// Monotonic catalog producer version (`B14`) assigned at manager creation.
+    catalog_source_epoch: u64,
 }
 
 impl AcpAgentManager {
@@ -701,8 +742,24 @@ impl AcpAgentManager {
             skill_manager,
             domain_event_tx,
             pipeline,
+            catalog_source_epoch: crate::registry::next_catalog_source_epoch(),
+            binding: Default::default(),
+            anchor_persistence: Default::default(),
         };
         Ok((manager, domain_event_rx, notification_rx))
+    }
+
+    pub fn catalog_source(&self) -> crate::registry::CatalogSource {
+        let gate = self.runtime.idle_gate().clone();
+        crate::registry::CatalogSource::session(
+            Some(self.params.conversation_id.clone()),
+            self.catalog_source_epoch,
+            Arc::new(move || gate.is_revoked()),
+        )
+    }
+
+    pub(crate) fn idle_gate(&self) -> &crate::agent_runtime::IdleAdmissionGate {
+        self.runtime.idle_gate()
     }
 
     async fn init(&self, catalog_tx: &CatalogSender) {
@@ -712,10 +769,11 @@ impl AcpAgentManager {
             ..Default::default()
         };
         if init_handshake.agent_capabilities.is_some() || init_handshake.auth_methods.is_some() {
-            catalog_tx.send_partial(
+            catalog_tx.send_partial_with_source(
                 self.params.user_id.clone(),
                 self.params.metadata.id.clone(),
                 init_handshake,
+                self.catalog_source(),
             );
         }
 
@@ -901,7 +959,32 @@ impl AcpAgentManager {
         // returns. Its Drop resets the lease on every exit path — Ok, Err, the
         // inner RPC timing out, and this future being cancelled or unwinding —
         // so a hung config RPC can no longer wedge the lease (ELECTRON-3MS).
-        self.set_config_option_confirmed_inner(option_id, value).await
+        let response = self.set_config_option_confirmed_inner(option_id, value).await?;
+        if let Some((repo, anchor)) = self.anchor_persistence.get() {
+            let selected = response
+                .config_options
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|option| option.id == option_id)
+                .and_then(|option| option.current_value.as_deref())
+                .unwrap_or(value);
+            anchor
+                .save_runtime_state(
+                    repo.as_ref(),
+                    &self.params.user_id,
+                    &self.params.conversation_id,
+                    aionui_db::SaveRuntimeStateParams {
+                        current_mode_id: (option_id == "mode").then_some(Some(selected)),
+                        current_model_id: (option_id == "model").then_some(Some(selected)),
+                        config_selection: Some((option_id, selected)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(map_anchor_binding_error)?;
+        }
+        Ok(response)
     }
 
     async fn set_config_option_confirmed_inner(
@@ -1216,6 +1299,49 @@ impl AcpAgentManager {
 }
 
 impl AcpAgentManager {
+    pub(crate) fn attach_anchor_persistence(
+        &self,
+        repo: Arc<dyn aionui_db::IAcpSessionRepository>,
+        anchor: Arc<crate::session_agent::SessionAnchorGuard>,
+    ) {
+        assert!(
+            self.anchor_persistence.set((repo, anchor)).is_ok(),
+            "anchor persistence already attached"
+        );
+    }
+
+    pub(super) async fn confirm_anchor_binding(&self, sid: &str) -> Result<(), AgentError> {
+        if let Some((repo, anchor)) = self.anchor_persistence.get() {
+            return anchor
+                .try_bind_session_id(
+                    Some(repo.as_ref()),
+                    &self.params.user_id,
+                    &self.params.conversation_id,
+                    sid,
+                    Some(&self.binding),
+                )
+                .await
+                .map_err(map_anchor_binding_error);
+        }
+        self.binding.publish(sid, &Default::default(), false);
+        Ok(())
+    }
+
+    pub(super) async fn clear_disowned_anchor(&self) -> Result<(), AgentError> {
+        if let Some((repo, anchor)) = self.anchor_persistence.get() {
+            anchor
+                .try_clear_dead_anchor(
+                    repo.as_ref(),
+                    &self.params.user_id,
+                    &self.params.conversation_id,
+                    Some(&self.binding),
+                )
+                .await
+                .map_err(map_anchor_binding_error)?;
+        }
+        Ok(())
+    }
+
     /// Current ACP session ID, if a session has been established.
     pub async fn session_id(&self) -> Option<String> {
         self.session.read().await.session_id().map(ToOwned::to_owned)
@@ -1353,7 +1479,7 @@ impl AcpAgentManager {
             },
             "preset_context": self.params.preset_context.as_deref(),
             "skills": &self.params.config.skills,
-            "mcp_servers": serde_json::to_value(&self.params.mcp_servers).unwrap_or(Value::Null),
+            "mcp_servers": self.params.mcp_servers.len(),
             "config": serde_json::to_value(&self.params.config).unwrap_or(Value::Null),
         });
         let value = build_acp_final_input_dump_value(
@@ -1445,6 +1571,13 @@ fn log_idle_acp_cancel_skipped(conversation_id: &str, backend: &str, pid: u32) {
     );
 }
 
+fn map_anchor_binding_error(error: crate::AnchorBindingError) -> AgentError {
+    match error {
+        crate::AnchorBindingError::AnchorCasConflict => AgentError::AnchorCasConflict,
+        _ => AgentError::internal(error.to_string()),
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::agent_task::IAgentTask for AcpAgentManager {
     fn agent_type(&self) -> AgentType {
@@ -1467,6 +1600,26 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
         self.runtime.last_activity_at()
     }
 
+    async fn matches_anchor_attempt(&self, ticket: &aionui_db::AcpAnchorTicket) -> bool {
+        match self.anchor_persistence.get() {
+            Some((_, anchor)) => anchor.matches_attempt(ticket).await,
+            None => false,
+        }
+    }
+
+    async fn acp_anchor_ticket(&self) -> Option<aionui_db::AcpAnchorTicket> {
+        let (_, anchor) = self.anchor_persistence.get()?;
+        anchor.ticket().await
+    }
+
+    fn bound_session_watch(&self) -> tokio::sync::watch::Receiver<Option<crate::BoundSessionInfo>> {
+        self.binding.bound_watch()
+    }
+
+    fn binding_result_watch(&self) -> tokio::sync::watch::Receiver<Option<crate::AnchorBindingResult>> {
+        self.binding.result_watch()
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
         self.runtime.subscribe()
     }
@@ -1485,6 +1638,11 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
 
     #[tracing::instrument(skip_all, fields(conversation_id = %self.params.conversation_id, msg_id = %data.msg_id))]
     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        let Some(_send_guard) = self.runtime.idle_gate().enter_send() else {
+            return Err(AgentSendError::from_agent_error(AgentError::timeout(
+                "Agent session was recycled right before send; retrying on fresh runtime",
+            )));
+        };
         self.runtime.bump_activity();
         info!(
             conversation_id = %self.params.conversation_id,
@@ -1596,6 +1754,7 @@ impl crate::agent_task::IAgentTask for AcpAgentManager {
     }
 
     fn kill(&self, reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        self.runtime.idle_gate().revoke();
         info!(
             conversation_id = %self.params.conversation_id,
             ?reason,
@@ -1684,12 +1843,20 @@ impl AcpAgentManager {
         &self,
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let checked = self.kill_and_wait_checked(reason);
+        Box::pin(async move {
+            let _ = checked.await;
+        })
+    }
+
+    pub fn kill_and_wait_checked(
+        &self,
+        reason: Option<AgentKillReason>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
         let _ = crate::agent_task::IAgentTask::kill(self, reason);
         let process = Arc::clone(&self.process);
         let grace = Duration::from_millis(ACP_KILL_GRACE_MS);
-        Box::pin(async move {
-            let _ = process.kill(grace).await;
-        })
+        Box::pin(async move { process.kill(grace).await.map_err(|e| e.to_string()) })
     }
 
     /// Pending ACP permission prompts recoverable through the conversation

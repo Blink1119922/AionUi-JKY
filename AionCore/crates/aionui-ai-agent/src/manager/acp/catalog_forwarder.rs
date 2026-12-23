@@ -31,15 +31,39 @@ impl CatalogForwarder {
     pub fn spawn(
         user_id: String,
         agent_id: String,
+        event_rx: broadcast::Receiver<AgentStreamEvent>,
+        catalog_tx: CatalogSender,
+    ) -> JoinHandle<()> {
+        Self::spawn_with_source(
+            user_id,
+            agent_id,
+            event_rx,
+            catalog_tx,
+            crate::registry::CatalogSource::unscoped(),
+        )
+    }
+
+    pub fn spawn_with_source(
+        user_id: String,
+        agent_id: String,
         mut event_rx: broadcast::Receiver<AgentStreamEvent>,
         catalog_tx: CatalogSender,
+        source: crate::registry::CatalogSource,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 match event_rx.recv().await {
                     Ok(event) => {
+                        if source.is_revoked() {
+                            break;
+                        }
                         if let Some(partial) = catalog_partial_from_event(&event) {
-                            catalog_tx.send_partial(user_id.clone(), agent_id.clone(), partial);
+                            catalog_tx.send_partial_with_source(
+                                user_id.clone(),
+                                agent_id.clone(),
+                                partial,
+                                source.clone(),
+                            );
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -186,7 +210,7 @@ mod tests {
         assert_eq!(cfg.config_options, Some(json!([{"id":"mode"}])));
 
         // An unrelated event emits no update.
-        assert!(catalog_partial_from_event(&AgentStreamEvent::Start(StartEventData { session_id: None })).is_none());
+        assert!(catalog_partial_from_event(&AgentStreamEvent::Start(StartEventData::default())).is_none());
     }
 
     /// The probe route and the event route write the SAME `agent_metadata`

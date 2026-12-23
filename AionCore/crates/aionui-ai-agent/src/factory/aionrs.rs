@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aion_agent::session::{ForkBoundary, Session, SessionManager};
@@ -91,6 +94,7 @@ pub(super) async fn build(
         &skill_index_text(&deps, &ctx.user_id, &resolved_skills).await,
     );
 
+    ctx.hydrate_team_mcp(&deps.team_seats, &mut overrides.team_mcp_stdio_config);
     let mut extra_mcp_servers = resolve_mcp_servers(&overrides);
     if let Some(repo) = deps.mcp_server_repo.as_ref() {
         for (name, config) in load_user_mcp_servers(
@@ -113,6 +117,10 @@ pub(super) async fn build(
         deps.broadcaster.clone(),
     )
     .await;
+
+    if overrides.team_mcp_stdio_config.is_none() {
+        extra_mcp_servers.remove(TEAM_MCP_SERVER_NAME);
+    }
 
     if !extra_mcp_servers.is_empty() {
         info!(
@@ -181,6 +189,7 @@ pub(super) async fn build(
         &ctx.conversation_id,
         overrides.fork.as_ref(),
     )?;
+    let context_window = resolve_aionrs_context_window(&model_id, &row.model_settings, row.context_limit);
 
     let config = AionrsResolvedConfig {
         provider,
@@ -189,6 +198,7 @@ pub(super) async fn build(
         base_url,
         system_prompt: overrides.system_prompt,
         max_tokens: None,
+        context_window,
         max_turns: overrides.max_turns,
         max_tool_call_malformed_turns: overrides.max_tool_call_malformed_turns,
         max_tool_call_failure_turns: overrides.max_tool_call_failure_turns,
@@ -234,8 +244,284 @@ pub(super) async fn build(
         }
     }
 
-    let agent = AionrsAgentManager::new(ctx.conversation_id, ctx.workspace, config, resume_session).await?;
+    let agent = AionrsAgentManager::new(ctx.conversation_id, ctx.workspace, config, resume_session)
+        .await?
+        .with_anchor_ticket(build_context.anchor_ticket)
+        .with_usage_persistence(
+            ctx.user_id,
+            deps.conversation_repo.clone(),
+            Some(deps.broadcaster.clone()),
+        );
+    agent.sync_initial_context_usage().await;
     Ok(AgentInstance::Aionrs(Arc::new(agent)))
+}
+
+/// Resolve an optional context window override for an AionRS session.
+///
+/// Checks per-model `model_settings[model_id].context_limit` first, then falls
+/// back to the provider-level `providers.context_limit`. Non-positive or absent
+/// values return `None` so `aion-agent` retains its built-in `200_000` default.
+pub(crate) fn resolve_aionrs_context_window(
+    model_id: &str,
+    model_settings_json: &str,
+    provider_context_limit: Option<i64>,
+) -> Option<usize> {
+    let model_limit = serde_json::from_str::<Value>(model_settings_json)
+        .ok()
+        .and_then(|v| v.get(model_id)?.get("context_limit")?.as_i64())
+        .filter(|&limit| limit > 0);
+    model_limit
+        .or_else(|| provider_context_limit.filter(|&limit| limit > 0))
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+/// Percent-encode a session identifier using the exact rule in
+/// `aion-agent/src/session.rs` (`encode_session_id`).
+fn encode_aionrs_session_id(session_id: &str) -> String {
+    let mut encoded = String::with_capacity(session_id.len());
+    for byte in session_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            let _ = write!(&mut encoded, "{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Archive an AionRS conversation's persisted session directories/files out of
+/// the active session path so the next engine boot starts with an empty
+/// history (`compact_count == 0`) while keeping old files intact under
+/// `<data_dir>/aionrs-sessions/.reset-archive/<encoded>.reset-<request_id>/`.
+///
+/// Must be called after the old `AionrsAgentManager` has stopped.
+/// Returns `Ok(Some(archive_dir))` if any files were archived (or if an
+/// existing archive for the same `request_id` already settled this reset),
+/// or `Ok(None)` when the conversation had no persisted session yet.
+pub fn archive_aionrs_session_for_reset(
+    data_dir: &Path,
+    workspace: &str,
+    conversation_id: &str,
+    request_id: &str,
+) -> Result<Option<PathBuf>, AgentError> {
+    if conversation_id.trim().is_empty() || request_id.trim().is_empty() {
+        return Err(AgentError::bad_request(
+            "conversation_id and request_id are required to archive an aionrs session",
+        ));
+    }
+
+    let encoded_conv = encode_aionrs_session_id(conversation_id);
+    let encoded_req = encode_aionrs_session_id(request_id);
+    let session_root = data_dir.join("aionrs-sessions");
+    let archive_root = session_root.join(".reset-archive");
+    let archive_dir = archive_root.join(format!("{encoded_conv}.reset-{encoded_req}"));
+
+    let mut dir_sources: Vec<(&str, PathBuf)> = Vec::new();
+    let primary_dir = session_root.join("sessions").join(&encoded_conv);
+    if primary_dir.exists() {
+        dir_sources.push(("primary", primary_dir));
+    }
+
+    let trimmed_workspace = workspace.trim();
+    if !trimmed_workspace.is_empty() {
+        let legacy_root = Path::new(trimmed_workspace).join(".aionrs").join("sessions");
+        let legacy_direct = legacy_root.join(&encoded_conv);
+        if legacy_direct.exists() {
+            dir_sources.push(("workspace-legacy-direct", legacy_direct));
+        }
+        let legacy_nested = legacy_root.join("sessions").join(&encoded_conv);
+        if legacy_nested.exists() {
+            dir_sources.push(("workspace-legacy", legacy_nested));
+        }
+    }
+
+    let mut legacy_json_sources: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(path) = find_legacy_aionrs_json(&session_root, conversation_id)? {
+        legacy_json_sources.push(("primary-legacy-json", path));
+    }
+    if !trimmed_workspace.is_empty() {
+        let legacy_root = Path::new(trimmed_workspace).join(".aionrs").join("sessions");
+        if let Some(path) = find_legacy_aionrs_json(&legacy_root, conversation_id)? {
+            legacy_json_sources.push(("workspace-legacy-json", path));
+        }
+    }
+
+    if dir_sources.is_empty() && legacy_json_sources.is_empty() {
+        if archive_dir.exists() {
+            return Ok(Some(archive_dir));
+        }
+        return Ok(None);
+    }
+
+    fs::create_dir_all(&archive_dir)
+        .map_err(|e| AgentError::internal(format!("Failed to create aionrs reset archive directory: {e}")))?;
+
+    for (slot_name, source) in dir_sources {
+        let target = unique_archive_slot(&archive_dir, slot_name);
+        move_path_with_copy_fallback(&source, &target)?;
+    }
+
+    for (slot_name, source) in legacy_json_sources {
+        let file_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session.json");
+        let target_dir = unique_archive_slot(&archive_dir, slot_name);
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| AgentError::internal(format!("Failed to create aionrs legacy archive slot: {e}")))?;
+        let target = target_dir.join(file_name);
+        move_path_with_copy_fallback(&source, &target)?;
+    }
+
+    info!(
+        conversation_id = %conversation_id,
+        request_id = %request_id,
+        archive_dir = %archive_dir.display(),
+        "Archived aionrs session for context reset"
+    );
+    Ok(Some(archive_dir))
+}
+
+fn unique_archive_slot(archive_dir: &Path, base_name: &str) -> PathBuf {
+    let candidate = archive_dir.join(base_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    for idx in 1..1000_u32 {
+        let fallback = archive_dir.join(format!("{base_name}-{idx}"));
+        if !fallback.exists() {
+            return fallback;
+        }
+    }
+    archive_dir.join(format!("{base_name}-overflow"))
+}
+
+fn find_legacy_aionrs_json(directory: &Path, conversation_id: &str) -> Result<Option<PathBuf>, AgentError> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(AgentError::internal(format!(
+                "Failed to scan aionrs legacy session directory '{}': {error}",
+                directory.display()
+            )));
+        }
+    };
+
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| AgentError::internal(format!("Failed to read aionrs legacy session entry: {e}")))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| AgentError::internal(format!("Failed to stat aionrs legacy session entry: {e}")))?;
+        if !file_type.is_file() || entry.file_name() == "index.json" {
+            continue;
+        }
+        if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        if parsed.get("id").and_then(Value::as_str) == Some(conversation_id) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn move_path_with_copy_fallback(src: &Path, dst: &Path) -> Result<(), AgentError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| AgentError::internal(format!("Failed to create archive parent directory: {e}")))?;
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            warn!(
+                src = %src.display(),
+                dst = %dst.display(),
+                error = %rename_err,
+                "aionrs archive rename failed; falling back to copy+remove"
+            );
+            copy_then_remove_path(src, dst)
+        }
+    }
+}
+
+fn copy_then_remove_path(src: &Path, dst: &Path) -> Result<(), AgentError> {
+    let meta = fs::symlink_metadata(src).map_err(|e| {
+        AgentError::internal(format!(
+            "Failed to inspect aionrs session source '{}': {e}",
+            src.display()
+        ))
+    })?;
+    let staging = dst.with_extension("copy-tmp");
+    if staging.exists() {
+        let _ = if staging.is_dir() {
+            fs::remove_dir_all(&staging)
+        } else {
+            fs::remove_file(&staging)
+        };
+    }
+
+    if meta.is_dir() {
+        copy_dir_recursive(src, &staging)?;
+        fs::rename(&staging, dst).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging);
+            AgentError::internal(format!("Failed to finalize archived aionrs session directory: {e}"))
+        })?;
+        fs::remove_dir_all(src).map_err(|e| {
+            AgentError::internal(format!(
+                "Archived aionrs session to '{}' but could not remove source '{}': {e}",
+                dst.display(),
+                src.display()
+            ))
+        })?;
+    } else {
+        fs::copy(src, &staging).map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            AgentError::internal(format!("Failed to copy aionrs session file: {e}"))
+        })?;
+        fs::rename(&staging, dst).map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            AgentError::internal(format!("Failed to finalize archived aionrs session file: {e}"))
+        })?;
+        fs::remove_file(src).map_err(|e| {
+            AgentError::internal(format!(
+                "Archived aionrs session file to '{}' but could not remove source '{}': {e}",
+                dst.display(),
+                src.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), AgentError> {
+    fs::create_dir_all(dst)
+        .map_err(|e| AgentError::internal(format!("Failed to create archive copy dir '{}': {e}", dst.display())))?;
+    for entry in fs::read_dir(src)
+        .map_err(|e| AgentError::internal(format!("Failed to read aionrs session dir '{}': {e}", src.display())))?
+    {
+        let entry = entry.map_err(|e| AgentError::internal(format!("Failed to read dir entry: {e}")))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| AgentError::internal(format!("Failed to read entry type: {e}")))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|e| AgentError::internal(format!("Failed to copy '{}': {e}", from.display())))?;
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the session an aionrs build starts from.
@@ -575,13 +861,7 @@ async fn load_user_mcp_servers(
 
     let mut servers = HashMap::new();
     for row in rows {
-        let selected = selected_ids
-            .map(|ids| ids.iter().any(|id| id == &row.id))
-            .unwrap_or(row.enabled);
-        // `aionui-team` is the reserved team coordination MCP name; a user row
-        // that collides with it is never injected here (the team bridge is
-        // folded in separately and must win).
-        if !selected || row.builtin || row.name == TEAM_MCP_SERVER_NAME {
+        if !crate::mcp_resolve::is_selected_for_runtime(&row, selected_ids) {
             continue;
         }
 
@@ -850,7 +1130,11 @@ async fn ensure_stdio_launch(
 }
 
 fn resolve_mcp_servers(overrides: &AionrsBuildExtra) -> HashMap<String, McpServerConfig> {
-    if let Some(cfg) = &overrides.team_mcp_stdio_config {
+    if let Some(cfg) = overrides
+        .team_mcp_stdio_config
+        .as_ref()
+        .filter(|cfg| !cfg.token.is_empty())
+    {
         return team_mcp_to_config(cfg);
     }
     HashMap::new()
@@ -1097,8 +1381,22 @@ mod tests {
             false,
         );
         row.id = "mcp-docs".into();
-        let repo = MockMcpRepo { rows: vec![row] };
-        let selected = vec!["mcp-docs".to_owned()];
+        let builtin = McpServerRow {
+            id: "builtin-picked".into(),
+            name: "builtin-picked".into(),
+            builtin: true,
+            ..row.clone()
+        };
+        let team = McpServerRow {
+            id: "internal-team".into(),
+            name: TEAM_MCP_SERVER_NAME.into(),
+            builtin: true,
+            ..row.clone()
+        };
+        let selected = [row.id.clone(), builtin.id.clone(), team.id.clone()];
+        let repo = MockMcpRepo {
+            rows: vec![row, builtin, team],
+        };
 
         let extra_mcp_servers = load_user_mcp_servers(
             &repo,
@@ -1109,8 +1407,13 @@ mod tests {
         )
         .await;
 
-        assert!(extra_mcp_servers.contains_key("mcp-docs"));
+        assert_eq!(extra_mcp_servers.len(), 2);
         assert_eq!(extra_mcp_servers["mcp-docs"].transport, TransportType::StreamableHttp);
+        assert_eq!(
+            extra_mcp_servers["builtin-picked"].transport,
+            TransportType::StreamableHttp
+        );
+        assert!(!extra_mcp_servers.contains_key(TEAM_MCP_SERVER_NAME));
     }
 
     #[cfg(unix)]
@@ -2401,5 +2704,87 @@ mod tests {
         }
 
         assert_eq!(overrides.system_prompt.as_deref(), Some("Be concise."));
+    }
+
+    #[test]
+    fn encode_aionrs_session_id_matches_aion_agent_rules() {
+        assert_eq!(encode_aionrs_session_id("conv-123_abc.def"), "conv-123_abc.def");
+        assert_eq!(encode_aionrs_session_id("conv/a:b c"), "conv%2Fa%3Ab%20c");
+    }
+
+    #[test]
+    fn archive_aionrs_session_moves_primary_and_legacy_dirs_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let workspace = dir.path().join("workspace");
+        let conv_id = "conv:team/aionrs-1";
+        let request_id = "req:1/alpha";
+        let encoded = encode_aionrs_session_id(conv_id);
+
+        let session_dir = data_dir.join("aionrs-sessions");
+        let mgr = SessionManager::new(session_dir.clone(), 100);
+        let mut session = mgr
+            .create("openai", "gpt-5", workspace.to_str().unwrap(), Some(conv_id))
+            .unwrap();
+        session.context_state.compact_count = 3;
+        mgr.save(&session).unwrap();
+
+        // Also seed both legacy workspace layouts (direct `<encoded>` and nested `sessions/<encoded>`).
+        let legacy_direct = workspace.join(".aionrs/sessions").join(&encoded);
+        fs::create_dir_all(&legacy_direct).unwrap();
+        fs::write(legacy_direct.join("state.json"), r#"{"id":"legacy-direct"}"#).unwrap();
+
+        let legacy_nested = workspace.join(".aionrs/sessions/sessions").join(&encoded);
+        fs::create_dir_all(&legacy_nested).unwrap();
+        fs::write(legacy_nested.join("state.json"), r#"{"id":"legacy-nested"}"#).unwrap();
+
+        let archived = archive_aionrs_session_for_reset(&data_dir, workspace.to_str().unwrap(), conv_id, request_id)
+            .unwrap()
+            .expect("archive path should be returned");
+
+        assert!(archived.starts_with(session_dir.join(".reset-archive")));
+        assert!(!session_dir.join("sessions").join(&encoded).exists());
+        assert!(!legacy_direct.exists());
+        assert!(!legacy_nested.exists());
+        assert!(archived.join("primary/state.json").is_file());
+        assert!(archived.join("workspace-legacy-direct/state.json").is_file());
+        assert!(archived.join("workspace-legacy/state.json").is_file());
+        assert!(mgr.load(conv_id).is_err(), "archived session must not resume");
+
+        // Idempotent retry with the same request_id succeeds even after source is gone.
+        let retried =
+            archive_aionrs_session_for_reset(&data_dir, workspace.to_str().unwrap(), conv_id, request_id).unwrap();
+        assert_eq!(retried, Some(archived.clone()));
+        assert!(archived.join("primary/state.json").is_file());
+
+        // Fresh session after archive has empty history and compact_count == 0.
+        let fresh = mgr
+            .create("openai", "gpt-5", workspace.to_str().unwrap(), Some(conv_id))
+            .unwrap();
+        assert!(fresh.messages.is_empty());
+        assert_eq!(fresh.context_state.compact_count, 0);
+    }
+
+    #[test]
+    fn archive_aionrs_session_is_noop_when_no_session_exists_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = archive_aionrs_session_for_reset(dir.path(), "", "conv-fresh", "req-fresh").unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn copy_then_remove_fallback_preserves_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src-session");
+        let dst = dir.path().join("archive/primary");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("state.json"), r#"{"ok":true}"#).unwrap();
+        fs::write(src.join("nested/blob.txt"), "hello").unwrap();
+
+        copy_then_remove_path(&src, &dst).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read_to_string(dst.join("state.json")).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(fs::read_to_string(dst.join("nested/blob.txt")).unwrap(), "hello");
     }
 }

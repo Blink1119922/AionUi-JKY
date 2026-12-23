@@ -9,6 +9,9 @@ use crate::models::AcpSessionRow;
 use crate::repository::acp_session::{
     CreateAcpSessionParams, IAcpSessionRepository, PersistedSessionState, SaveRuntimeStateParams,
 };
+use crate::repository::anchor_control::{
+    AcpAnchorControl, AcpAnchorTicket, AcpAnchorWrite, AcpResetConfigSeed, lock_acp_session_anchor,
+};
 
 #[derive(Clone, Debug)]
 pub struct SqliteAcpSessionRepository {
@@ -65,7 +68,7 @@ impl SqliteAcpSessionRepository {
             return Ok(None);
         };
 
-        Ok(Some(decode_runtime_state(&raw)?))
+        Ok(Some(PersistedSessionState::decode(&raw)?))
     }
 
     #[cfg(test)]
@@ -110,22 +113,34 @@ fn is_unique_violation(err: &dyn sqlx::error::DatabaseError) -> bool {
     err.code().is_some_and(|c| c == "2067" || c == "1555")
 }
 
-fn decode_runtime_state(raw: &str) -> Result<PersistedSessionState, DbError> {
-    let parsed: Value =
-        serde_json::from_str(raw).map_err(|e| DbError::Init(format!("invalid session_config JSON: {e}")))?;
-    let runtime = parsed.get("runtime");
-
-    let mut state = PersistedSessionState::default();
-    if let Some(rt) = runtime {
-        state.current_mode_id = rt.get("current_mode_id").and_then(Value::as_str).map(ToOwned::to_owned);
-        state.current_model_id = rt
-            .get("current_model_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        state.config_selections_json = rt.get("config_selections").map(serde_json::Value::to_string);
-        state.context_usage_json = rt.get("context_usage").map(serde_json::Value::to_string);
+fn context_reset_config(raw: &str) -> Result<Value, DbError> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|error| DbError::Init(format!("invalid session_config: {error}")))?;
+    if !value.is_object() {
+        return Err(DbError::Init("session_config is not a JSON object".into()));
     }
-    Ok(state)
+    Ok(value)
+}
+
+fn has_pending_bound_handoff(config: &Value, sid: Option<&str>) -> bool {
+    config["context_reset_receipt"]["backend_session_id"].as_str() == sid && has_pending_handoff(config)
+}
+
+fn has_pending_handoff(config: &Value) -> bool {
+    let receipt = &config["context_reset_receipt"];
+    receipt["handoff_path"].is_string()
+        && !matches!(receipt["handoff_state"].as_str(), Some("version_read" | "skipped"))
+}
+
+fn update_context_binding(config: &mut Value, sid: &str) -> Result<(), DbError> {
+    let receipt = &mut config["context_reset_receipt"];
+    let version = receipt["state_version"]
+        .as_u64()
+        .and_then(|version| version.checked_add(1))
+        .ok_or_else(|| DbError::Init("invalid context reset state version".into()))?;
+    receipt["state_version"] = Value::from(version);
+    receipt["backend_session_id"] = Value::from(sid);
+    Ok(())
 }
 
 fn merge_runtime_state(raw: &str, params: &SaveRuntimeStateParams<'_>) -> Result<String, DbError> {
@@ -171,6 +186,44 @@ fn merge_runtime_state(raw: &str, params: &SaveRuntimeStateParams<'_>) -> Result
             }
         }
     }
+    if let Some((key, value)) = params.config_selection {
+        let selections = runtime
+            .entry("config_selections")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if selections.is_null() {
+            *selections = Value::Object(Default::default());
+        }
+        let selections = selections
+            .as_object_mut()
+            .ok_or_else(|| DbError::Init("session_config.runtime.config_selections is not an object".into()))?;
+        if matches!(key, "effort" | "thought_level" | "reasoning_effort") {
+            for alias in ["effort", "thought_level", "reasoning_effort"] {
+                selections.remove(alias);
+            }
+        }
+        selections.insert(key.to_owned(), Value::String(value.to_owned()));
+    }
+    if params.config_selections_json.is_none()
+        && let Some(selections) = runtime.get_mut("config_selections").and_then(Value::as_object_mut)
+    {
+        for (key, update) in [("mode", params.current_mode_id), ("model", params.current_model_id)] {
+            if params
+                .config_selection
+                .is_some_and(|(selected_key, _)| selected_key == key)
+            {
+                continue;
+            }
+            match update {
+                Some(Some(value)) if selections.contains_key(key) => {
+                    selections.insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+                Some(None) => {
+                    selections.remove(key);
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(outer) = params.context_usage_json {
         match outer {
             Some(json) => {
@@ -187,6 +240,67 @@ fn merge_runtime_state(raw: &str, params: &SaveRuntimeStateParams<'_>) -> Result
     serde_json::to_string(&parsed).map_err(|e| DbError::Init(format!("encode session_config: {e}")))
 }
 
+fn lock_runtime_choices(raw: &str, seed: &AcpResetConfigSeed) -> Result<String, DbError> {
+    let current = PersistedSessionState::decode(raw)?;
+    let mut selections: std::collections::HashMap<String, String> = match current.config_selections_json.as_deref() {
+        None | Some("null") => Default::default(),
+        Some(json) => {
+            serde_json::from_str(json).map_err(|error| DbError::Init(format!("invalid config_selections: {error}")))?
+        }
+    };
+    let model = [
+        selections.get("model").map(String::as_str),
+        seed.assistant_snapshot_model_id.as_deref(),
+        current.current_model_id.as_deref(),
+        seed.current_model_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+    .map(str::to_owned);
+    let mode = [
+        selections.get("mode").map(String::as_str),
+        current.current_mode_id.as_deref(),
+        seed.current_mode_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+    .map(str::to_owned);
+    let effort = ["effort", "thought_level", "reasoning_effort"];
+    let has_effort = effort
+        .iter()
+        .any(|key| selections.get(*key).is_some_and(|value| !value.trim().is_empty()));
+    for (key, value) in &seed.config_selections {
+        if !(has_effort && effort.contains(&key.as_str())) {
+            let choice = selections.entry(key.clone()).or_default();
+            if choice.trim().is_empty() {
+                choice.clone_from(value);
+            }
+        }
+    }
+    if let Some(value) = &model {
+        selections.insert("model".into(), value.clone());
+    }
+    if let Some(value) = &mode {
+        selections.insert("mode".into(), value.clone());
+    }
+    let selections = serde_json::to_string(&selections)
+        .map_err(|error| DbError::Init(format!("encode config_selections: {error}")))?;
+    merge_runtime_state(
+        raw,
+        &SaveRuntimeStateParams {
+            current_mode_id: Some(mode.as_deref()),
+            current_model_id: Some(model.as_deref()),
+            config_selections_json: Some(Some(&selections)),
+            context_usage_json: Some(None),
+            ..Default::default()
+        },
+    )
+}
+
 #[async_trait::async_trait]
 impl IAcpSessionRepository for SqliteAcpSessionRepository {
     async fn get_for_user(&self, user_id: &str, conversation_id: &str) -> Result<Option<AcpSessionRow>, DbError> {
@@ -200,6 +314,150 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn list_with_context_reset(&self) -> Result<Vec<AcpSessionRow>, DbError> {
+        Ok(sqlx::query_as::<_, AcpSessionRow>(
+            "SELECT a.* FROM acp_session a JOIN conversations c ON c.id = a.conversation_id
+             WHERE CASE WHEN json_valid(a.session_config)
+                        THEN json_extract(a.session_config, '$.context_reset_receipt') IS NOT NULL
+                        ELSE 0 END",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn compare_and_swap_anchor_for_user(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        expected: &AcpAnchorTicket,
+        write: AcpAnchorWrite<'_>,
+    ) -> Result<bool, DbError> {
+        let Some(row) = self.get_for_user(user_id, conversation_id).await? else {
+            return Ok(false);
+        };
+        let raw = &row.session_config;
+        let mut new_sid = row.session_id.as_deref();
+        let mut config = None;
+        let mut new_control = None;
+        let cleared_control;
+        let idle = match &write {
+            AcpAnchorWrite::ClearForContextReset { idle, .. } => *idle,
+            _ => None,
+        };
+        let receipt = match &write {
+            AcpAnchorWrite::ClearForContextReset { receipt, .. } | AcpAnchorWrite::SaveContextResetReceipt(receipt) => {
+                Some(*receipt)
+            }
+            _ => None,
+        };
+        match write {
+            AcpAnchorWrite::Bind(sid) => {
+                if sid.is_empty() {
+                    return Ok(false);
+                }
+                if new_sid != Some(sid) {
+                    let mut metadata = context_reset_config(raw)?;
+                    if new_sid.is_some()
+                        && (has_pending_bound_handoff(&metadata, new_sid)
+                            || super::anchor_control::acp_handoff_anchor_is_pinned(conversation_id, expected))
+                    {
+                        return Ok(false);
+                    }
+                    if expected.request_id.as_deref().is_some_and(|request_id| {
+                        metadata["context_reset_receipt"]["request_id"].as_str() == Some(request_id)
+                    }) {
+                        if metadata["context_reset_receipt"]["previous_backend_session_id"].as_str() == Some(sid) {
+                            return Ok(false);
+                        }
+                        update_context_binding(&mut metadata, sid)?;
+                        config = Some(metadata.to_string());
+                    }
+                }
+                new_sid = Some(sid);
+            }
+            AcpAnchorWrite::ClearDeadAnchor => {
+                let metadata = context_reset_config(raw)?;
+                if has_pending_handoff(&metadata)
+                    || super::anchor_control::acp_handoff_anchor_is_pinned(conversation_id, expected)
+                {
+                    return Ok(false);
+                }
+                new_sid = None;
+                // Keep the inactive receipt as the version and idempotency history.
+                config = Some(merge_runtime_state(
+                    raw,
+                    &SaveRuntimeStateParams {
+                        context_usage_json: Some(None),
+                        ..Default::default()
+                    },
+                )?);
+                cleared_control = AcpAnchorControl {
+                    anchor_epoch: expected.anchor_epoch,
+                    ..Default::default()
+                };
+                new_control = Some(&cleared_control);
+            }
+            AcpAnchorWrite::SaveRuntime(params) => {
+                config = Some(merge_runtime_state(raw, &params)?);
+            }
+            AcpAnchorWrite::ClearForReset { control, seed }
+            | AcpAnchorWrite::ClearForContextReset { control, seed, .. } => {
+                new_sid = None;
+                config = Some(lock_runtime_choices(raw, seed)?);
+                new_control = Some(control);
+            }
+            AcpAnchorWrite::SaveContextResetReceipt(_) => {}
+            AcpAnchorWrite::AdvanceAttempt(control) => new_control = Some(control),
+        }
+        if let Some(receipt) = receipt {
+            let mut metadata = context_reset_config(config.as_deref().unwrap_or(raw))?;
+            metadata["context_reset_receipt"] = receipt.clone();
+            config = Some(metadata.to_string());
+        }
+        let control_json = new_control
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| DbError::Init(format!("encode anchor_control: {error}")))?;
+        let epoch = i64::try_from(expected.anchor_epoch)
+            .map_err(|_| DbError::Init("anchor epoch exceeds SQLite integer range".into()))?;
+        let attempt = i64::try_from(expected.attach_attempt)
+            .map_err(|_| DbError::Init("attach attempt exceeds SQLite integer range".into()))?;
+        let query = sqlx::query(
+            "UPDATE acp_session
+             SET session_id = ?, last_active_at = ?,
+                 session_config = CASE WHEN ? = 0 THEN ?
+                                       ELSE json_set(?, '$.anchor_control', json(?)) END
+             WHERE conversation_id = ? AND session_config = ? AND session_id IS ?
+               AND json_extract(session_config, '$.anchor_control.active_reset_request_id') IS ?
+               AND COALESCE(json_extract(session_config, '$.anchor_control.anchor_epoch'), 0) = ?
+               AND COALESCE(json_extract(session_config, '$.anchor_control.active_attach_attempt'), 0) = ?
+               AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
+        )
+        .bind(new_sid)
+        .bind(now_ms())
+        .bind(i32::from(control_json.is_some()))
+        .bind(config.as_ref().unwrap_or(raw))
+        .bind(config.as_ref().unwrap_or(raw))
+        .bind(control_json)
+        .bind(conversation_id)
+        .bind(raw)
+        .bind(expected.expected_prev_session_id.as_deref())
+        .bind(expected.request_id.as_deref())
+        .bind(epoch)
+        .bind(attempt)
+        .bind(user_id);
+        let Some(idle) = idle else {
+            return Ok(query.execute(&self.pool).await?.rows_affected() == 1);
+        };
+        let mut tx = self.pool.begin().await?;
+        if query.execute(&mut *tx).await?.rows_affected() != 1 || !idle.apply(&mut tx, user_id).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn create(&self, params: &CreateAcpSessionParams<'_>) -> Result<AcpSessionRow, DbError> {
@@ -280,6 +538,50 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn update_session_id_if_matches_for_user(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        expected_previous: Option<&str>,
+        session_id: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_ms();
+        let result = match expected_previous {
+            Some(prev) => {
+                sqlx::query(
+                    "UPDATE acp_session SET session_id = ?, last_active_at = ? \
+                     WHERE conversation_id = ? \
+                       AND (session_id = ? OR session_id = ?) \
+                       AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
+                )
+                .bind(session_id)
+                .bind(now)
+                .bind(conversation_id)
+                .bind(prev)
+                .bind(session_id)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE acp_session SET session_id = ?, last_active_at = ? \
+                     WHERE conversation_id = ? \
+                       AND (session_id IS NULL OR session_id = ?) \
+                       AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
+                )
+                .bind(session_id)
+                .bind(now)
+                .bind(conversation_id)
+                .bind(session_id)
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn clear_session_id_for_user(&self, user_id: &str, conversation_id: &str) -> Result<bool, DbError> {
         let now = now_ms();
         let result = sqlx::query(
@@ -289,6 +591,28 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
         )
         .bind(now)
         .bind(conversation_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn clear_session_id_if_matches_for_user(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        expected_session_id: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_ms();
+        let result = sqlx::query(
+            "UPDATE acp_session SET session_id = NULL, last_active_at = ? \
+             WHERE conversation_id = ? \
+               AND session_id = ? \
+               AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
+        )
+        .bind(now)
+        .bind(conversation_id)
+        .bind(expected_session_id)
         .bind(user_id)
         .execute(&self.pool)
         .await?;
@@ -327,7 +651,7 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
             return Ok(None);
         };
 
-        Ok(Some(decode_runtime_state(&raw)?))
+        Ok(Some(PersistedSessionState::decode(&raw)?))
     }
 
     async fn save_runtime_state_for_user(
@@ -340,34 +664,25 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
             return Ok(true);
         }
 
-        let raw: Option<String> = sqlx::query_scalar(
-            "SELECT a.session_config FROM acp_session a \
-             WHERE a.conversation_id = ? \
-               AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = a.conversation_id AND c.user_id = ?)",
-        )
-        .bind(conversation_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(raw) = raw else {
+        let _commit = lock_acp_session_anchor(conversation_id).await;
+        let Some(row) = self.get_for_user(user_id, conversation_id).await? else {
             return Ok(false);
         };
-
-        let new_config = merge_runtime_state(&raw, params)?;
+        let new_config = merge_runtime_state(&row.session_config, params)?;
         let now = now_ms();
         let result = sqlx::query(
             "UPDATE acp_session SET session_config = ?, last_active_at = ? \
-             WHERE conversation_id = ? \
+             WHERE conversation_id = ? AND session_config = ? \
                AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = acp_session.conversation_id AND c.user_id = ?)",
         )
         .bind(new_config)
         .bind(now)
         .bind(conversation_id)
+        .bind(row.session_config)
         .bind(user_id)
         .execute(&self.pool)
         .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(result.rows_affected() == 1)
     }
 }
 
@@ -375,6 +690,346 @@ impl IAcpSessionRepository for SqliteAcpSessionRepository {
 mod tests {
     use super::*;
     use crate::init_database_memory;
+
+    #[tokio::test]
+    async fn anchor_cas_rejects_each_stale_field_and_keeps_other_json_sections() {
+        use crate::AcpAnchorControl;
+
+        let (repo, _db) = setup().await;
+        let user = "user-1";
+        let cid = "conv-1";
+        let _commit = lock_acp_session_anchor(cid).await;
+        let initial = AcpAnchorTicket::default();
+        assert!(
+            !repo
+                .compare_and_swap_anchor_for_user(user, cid, &initial, AcpAnchorWrite::Bind("missing"))
+                .await
+                .unwrap()
+        );
+        repo.create(&create_params(cid)).await.unwrap();
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, cid, &initial, AcpAnchorWrite::Bind("old"))
+                .await
+                .unwrap()
+        );
+        let bound = AcpAnchorControl::default().ticket(Some("old".into()));
+        let picked = SaveRuntimeStateParams {
+            current_model_id: Some(Some("confirmed-model")),
+            config_selections_json: Some(Some(r#"{"theme":"dark","thought_level":"high"}"#)),
+            context_usage_json: Some(Some(r#"{"used":123}"#)),
+            ..Default::default()
+        };
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, cid, &bound, AcpAnchorWrite::SaveRuntime(picked))
+                .await
+                .unwrap()
+        );
+        let control = AcpAnchorControl {
+            anchor_epoch: 1,
+            active_attach_attempt: 1,
+            active_reset_request_id: Some("one".into()),
+            idempotency_key: Some("same".into()),
+            idempotency_scope: Some("team".into()),
+        };
+        let seed = AcpResetConfigSeed {
+            current_model_id: Some("old-seed".into()),
+            current_mode_id: Some("plan".into()),
+            config_selections: [("effort".into(), "low".into())].into(),
+            ..Default::default()
+        };
+        let reset = || AcpAnchorWrite::ClearForReset {
+            control: &control,
+            seed: &seed,
+        };
+        assert!(
+            !repo
+                .compare_and_swap_anchor_for_user(user, cid, &initial, reset())
+                .await
+                .unwrap()
+        );
+        let wrong_epoch = AcpAnchorTicket {
+            anchor_epoch: 4,
+            ..bound.clone()
+        };
+        assert!(
+            !repo
+                .compare_and_swap_anchor_for_user(user, cid, &wrong_epoch, reset())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_for_user(user, cid)
+                .await
+                .unwrap()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("old")
+        );
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, cid, &bound, reset())
+                .await
+                .unwrap()
+        );
+        let expected = control.ticket(None);
+        for stale in [
+            AcpAnchorTicket {
+                request_id: Some("different".into()),
+                ..expected.clone()
+            },
+            AcpAnchorTicket {
+                anchor_epoch: 0,
+                ..expected.clone()
+            },
+            AcpAnchorTicket {
+                attach_attempt: 0,
+                ..expected.clone()
+            },
+            AcpAnchorTicket {
+                expected_prev_session_id: Some("old".into()),
+                ..expected.clone()
+            },
+        ] {
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, cid, &stale, AcpAnchorWrite::Bind("stale"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, cid, &stale, AcpAnchorWrite::ClearDeadAnchor)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(
+                        user,
+                        cid,
+                        &stale,
+                        AcpAnchorWrite::SaveRuntime(SaveRuntimeStateParams {
+                            current_model_id: Some(Some("stale")),
+                            ..Default::default()
+                        })
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !repo
+                .compare_and_swap_anchor_for_user("other", cid, &expected, AcpAnchorWrite::Bind("wrong-user"))
+                .await
+                .unwrap()
+        );
+        let row = repo.get_for_user(user, cid).await.unwrap().unwrap();
+        assert_eq!(AcpAnchorControl::decode(&row.session_config).unwrap(), control);
+        assert_eq!(row.session_id, None);
+        let state = PersistedSessionState::decode(&row.session_config).unwrap();
+        assert_eq!(state.current_model_id.as_deref(), Some("confirmed-model"));
+        assert_eq!(state.current_mode_id.as_deref(), Some("plan"));
+        assert_eq!(state.context_usage_json, None);
+        let selections: Value = serde_json::from_str(&state.config_selections_json.unwrap()).unwrap();
+        assert_eq!(selections["theme"], "dark");
+        assert_eq!(selections["thought_level"], "high");
+        assert_eq!(selections.get("effort"), None);
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, cid, &expected, AcpAnchorWrite::Bind("new"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            repo.get_for_user(user, cid)
+                .await
+                .unwrap()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("new")
+        );
+    }
+
+    #[tokio::test]
+    async fn context_reset_binding_is_versioned_and_dead_anchor_recovery_clears_request() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (repo, _db) = setup().await;
+            let user = "user-1";
+            let cid = "conv-1";
+            let _commit = lock_acp_session_anchor(cid).await;
+            repo.create(&create_params(cid)).await.unwrap();
+            let initial = AcpAnchorTicket::default();
+            assert!(
+                repo.compare_and_swap_anchor_for_user(user, cid, &initial, AcpAnchorWrite::Bind("old"))
+                    .await
+                    .unwrap()
+            );
+            let control = AcpAnchorControl {
+                anchor_epoch: 1,
+                active_reset_request_id: Some("reset-key".into()),
+                active_attach_attempt: 1,
+                idempotency_key: Some("reset-key".into()),
+                idempotency_scope: Some("conversation".into()),
+            };
+            let mut receipt = serde_json::json!({
+                "request_id":"reset-key", "state_version":1, "backend_session_id":null,
+                "previous_backend_session_id":"old", "handoff_path":"handoff.md", "handoff_state":"none",
+            });
+            let old = AcpAnchorControl::default().ticket(Some("old".into()));
+            assert!(
+                repo.compare_and_swap_anchor_for_user(
+                    user,
+                    cid,
+                    &old,
+                    AcpAnchorWrite::ClearForContextReset {
+                        idle: None,
+                        control: &control,
+                        seed: &AcpResetConfigSeed::default(),
+                        receipt: &receipt,
+                    }
+                )
+                .await
+                .unwrap()
+            );
+            let cleared = control.ticket(None);
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, cid, &cleared, AcpAnchorWrite::Bind("old"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                repo.compare_and_swap_anchor_for_user(user, cid, &cleared, AcpAnchorWrite::Bind("new"))
+                    .await
+                    .unwrap()
+            );
+            let bound = control.ticket(Some("new".into()));
+            let row = repo.get_for_user(user, cid).await.unwrap().unwrap();
+            let binding = context_reset_config(&row.session_config).unwrap();
+            assert_eq!(binding["context_reset_receipt"]["state_version"], 2);
+            assert_eq!(binding["context_reset_receipt"]["backend_session_id"], "new");
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, cid, &bound, AcpAnchorWrite::ClearDeadAnchor)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, cid, &bound, AcpAnchorWrite::Bind("wrong"))
+                    .await
+                    .unwrap()
+            );
+            receipt["backend_session_id"] = Value::from("new");
+            receipt["handoff_state"] = Value::from("version_read");
+            receipt["state_version"] = Value::from(3);
+            assert!(
+                repo.compare_and_swap_anchor_for_user(
+                    user,
+                    cid,
+                    &bound,
+                    AcpAnchorWrite::SaveContextResetReceipt(&receipt)
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                repo.compare_and_swap_anchor_for_user(user, cid, &bound, AcpAnchorWrite::ClearDeadAnchor)
+                    .await
+                    .unwrap()
+            );
+            let row = repo.get_for_user(user, cid).await.unwrap().unwrap();
+            assert_eq!(row.session_id, None);
+            assert_eq!(
+                AcpAnchorControl::decode(&row.session_config).unwrap(),
+                AcpAnchorControl {
+                    anchor_epoch: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                context_reset_config(&row.session_config).unwrap()["context_reset_receipt"],
+                receipt
+            );
+            let fresh = AcpAnchorControl::decode(&row.session_config).unwrap().ticket(None);
+            assert!(
+                repo.compare_and_swap_anchor_for_user(user, cid, &fresh, AcpAnchorWrite::Bind("healed"))
+                    .await
+                    .unwrap()
+            );
+            let row = repo.get_for_user(user, cid).await.unwrap().unwrap();
+            assert_eq!(row.session_id.as_deref(), Some("healed"));
+            assert_eq!(
+                context_reset_config(&row.session_config).unwrap()["context_reset_receipt"],
+                receipt
+            );
+        })
+        .await
+        .expect("dead anchor recovery");
+    }
+
+    #[tokio::test]
+    async fn team_handoff_pin_blocks_anchor_switch_and_later_allows_ordinary_dead_anchor_recovery() {
+        let (repo, _db) = setup().await;
+        let (user, id) = ("user-1", "conv-1");
+        let _commit = lock_acp_session_anchor(id).await;
+        repo.create(&create_params(id)).await.unwrap();
+        let control = AcpAnchorControl {
+            anchor_epoch: 1,
+            active_reset_request_id: Some("team-handoff".into()),
+            active_attach_attempt: 1,
+            idempotency_scope: Some("team".into()),
+            ..Default::default()
+        };
+        assert!(
+            repo.compare_and_swap_anchor_for_user(
+                user,
+                id,
+                &AcpAnchorTicket::default(),
+                AcpAnchorWrite::ClearForReset {
+                    control: &control,
+                    seed: &AcpResetConfigSeed::default()
+                }
+            )
+            .await
+            .unwrap()
+        );
+        let pin = crate::pin_acp_handoff_anchor(id, "team-handoff");
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, id, &control.ticket(None), AcpAnchorWrite::Bind("new"))
+                .await
+                .unwrap()
+        );
+        let bound = control.ticket(Some("new".into()));
+        for write in [AcpAnchorWrite::ClearDeadAnchor, AcpAnchorWrite::Bind("replacement")] {
+            assert!(
+                !repo
+                    .compare_and_swap_anchor_for_user(user, id, &bound, write)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            repo.get_for_user(user, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("new")
+        );
+        drop(pin);
+        assert!(
+            repo.compare_and_swap_anchor_for_user(user, id, &bound, AcpAnchorWrite::ClearDeadAnchor)
+                .await
+                .unwrap()
+        );
+        let healed = repo.get_for_user(user, id).await.unwrap().unwrap();
+        assert_eq!(healed.session_id, None);
+        let healed = AcpAnchorControl::decode(&healed.session_config).unwrap();
+        assert_eq!(healed.anchor_epoch, control.anchor_epoch);
+        assert_eq!(healed.active_reset_request_id, None);
+    }
 
     async fn setup() -> (SqliteAcpSessionRepository, crate::Database) {
         let db = init_database_memory().await.unwrap();
@@ -590,6 +1245,7 @@ mod tests {
                     current_model_id: Some(Some("claude-sonnet-4")),
                     config_selections_json: Some(Some(r#"{"reasoning":"high"}"#)),
                     context_usage_json: Some(Some(r#"{"used":10,"total":100}"#)),
+                    ..Default::default()
                 },
             )
             .await

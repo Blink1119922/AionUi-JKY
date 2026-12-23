@@ -28,11 +28,12 @@ import TeamWarmupOverlay from '@/renderer/pages/team/components/TeamWarmupOverla
 import type { TeamAssistant, TeamAgentRuntimeStatus } from '@/common/types/team/teamTypes';
 import type { TeamWarmupMemberState } from '@/renderer/pages/team/hooks/useTeamWarmup';
 
-function assistant(slot_id: string, role: 'leader' | 'teammate', name: string): TeamAssistant {
+function assistant(slot_id: string, role: 'leader' | 'teammate', name: string, deputy = false): TeamAssistant {
   return {
     slot_id,
     conversation_id: `conv-${slot_id}`,
     role,
+    deputy,
     assistant_backend: 'codex',
     assistant_name: name,
     status: 'idle',
@@ -118,5 +119,60 @@ describe('TeamWarmupOverlay failure states', () => {
       <TeamWarmupOverlay phase='ready' assistants={[]} runtimeStatus={runtime([])} colorOf={colorOf} />
     );
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it('marks deputy avatar with teammate role + deputy duty and distinguishes deputy failures while keeping removal hint (022)', () => {
+    const { rerender } = render(
+      <TeamWarmupOverlay
+        phase='error'
+        assistants={[
+          assistant('l', 'leader', 'Codex'),
+          assistant('d', 'teammate', 'Claude Deputy', true),
+          assistant('m', 'teammate', 'Worker'),
+        ]}
+        runtimeStatus={runtime([
+          ['l', 'ready'],
+          ['d', 'failed', 'Bad request: Timeout'],
+          ['m', 'ready'],
+        ])}
+        colorOf={colorOf}
+        onRetry={() => {}}
+      />
+    );
+
+    const deputyAvatar = screen.getByTestId('team-warmup-avatar-d');
+    expect(deputyAvatar).toHaveAttribute('data-team-tab-role', 'teammate');
+    expect(deputyAvatar).toHaveAttribute('data-team-tab-duty', 'deputy');
+    expect(screen.getByTestId('team-warmup-deputy-d')).toBeInTheDocument();
+
+    const leadAvatar = screen.getByTestId('team-warmup-avatar-l');
+    expect(leadAvatar).toHaveAttribute('data-team-tab-role', 'leader');
+    expect(leadAvatar).not.toHaveAttribute('data-team-tab-duty');
+
+    expect(screen.getByText('Deputy Claude Deputy failed to start')).toBeInTheDocument();
+    // Deputy is still a removable teammate (unlike the main leader).
+    expect(screen.getByText(/remove the member/i)).toBeInTheDocument();
+
+    // Multi-failure list labels both leader and deputy suffixes clearly.
+    rerender(
+      <TeamWarmupOverlay
+        phase='error'
+        assistants={[
+          assistant('l', 'leader', 'Codex'),
+          assistant('d', 'teammate', 'Claude Deputy', true),
+          assistant('m', 'teammate', 'Worker'),
+        ]}
+        runtimeStatus={runtime([
+          ['l', 'failed', 'Lead ACP error'],
+          ['d', 'failed', 'Deputy error'],
+          ['m', 'ready'],
+        ])}
+        colorOf={colorOf}
+        onRetry={() => {}}
+      />
+    );
+    const box = screen.getByTestId('team-warmup-error');
+    expect(box).toHaveTextContent('Codex (Lead)');
+    expect(box).toHaveTextContent('Claude Deputy (Deputy)');
   });
 });

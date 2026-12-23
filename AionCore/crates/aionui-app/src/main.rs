@@ -6,8 +6,6 @@ mod process_report;
 
 use std::process::ExitCode;
 
-use clap::Parser;
-
 use aionui_app::AppServices;
 use cli::{Cli, Command};
 
@@ -27,7 +25,16 @@ fn main() -> ExitCode {
 }
 
 fn run_main() -> Result<ExitCode, MainError> {
-    let cli = Cli::parse();
+    // `R02`: capture the monotonic process entry timestamp BEFORE CLI parsing,
+    // PATH probing, or Tokio runtime creation so `antigravity-hook` shares one
+    // true end-to-end 25s deadline across process init, stdin, HTTP, and stdout.
+    let process_started_at = std::time::Instant::now();
+    let cli = Cli::parse_process_args();
+    if matches!(cli.command, Some(Command::McpTeamStdio)) {
+        // SAFETY: no other threads have started. Clear the credential before
+        // the stdio helper constructs its runtime.
+        return Ok(unsafe { commands::run_team_stdio() });
+    }
 
     // mcp-* subcommands route into short-lived stdio helpers that live entirely
     // outside the main HTTP server. They share the global flags so clap can
@@ -44,16 +51,32 @@ fn run_main() -> Result<ExitCode, MainError> {
         aionui_runtime::init(&cli.data_dir);
     }
 
+    let is_antigravity_hook = matches!(cli.command, Some(Command::AntigravityHook(_)));
     // SAFETY: called before any worker thread exists (including the tokio
     // runtime constructed below). Rust 2024 requires `unsafe` for
     // `std::env::set_var` invoked inside `enhance_process_path`.
-    let merged_path = unsafe { aionui_runtime::enhance_process_path() };
+    // Skip PATH enhancement for `antigravity-hook` (`R02`): the hook only speaks
+    // stdin/HTTP/stdout and must never burn its 25s approval budget on shell PATH probes.
+    let merged_path = if is_antigravity_hook {
+        String::new()
+    } else {
+        unsafe { aionui_runtime::enhance_process_path() }
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| runtime_init_error_for_command(&cli.command, error))?;
-    runtime.block_on(async_main(merged_path, cli))
+    let result = runtime.block_on(async_main(merged_path, cli, process_started_at));
+    if is_antigravity_hook {
+        // `B03`: `tokio::io::stdin()` / `stdout()` use Tokio's blocking thread pool.
+        // If stdin stalled without EOF and timed out under `END_TO_END_HOOK_BUDGET`,
+        // a normal `Runtime::drop` would block indefinitely waiting for that thread,
+        // blowing past agy's 30s PreToolUse hook deadline. Shut down in background so
+        // the process exits immediately after flushing the fail-closed `deny` JSON.
+        runtime.shutdown_background();
+    }
+    result
 }
 
 fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Error) -> MainError {
@@ -75,18 +98,22 @@ fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Err
     ))
 }
 
-async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError> {
+async fn async_main(
+    merged_path: String,
+    cli: Cli,
+    process_started_at: std::time::Instant,
+) -> Result<ExitCode, MainError> {
     // MCP stdio helpers must not touch the database, logging setup, or `AppServices`.
     match cli.command {
         Some(Command::Capabilities) => Ok(commands::run_capabilities()),
-        Some(Command::Config(args)) => Ok(commands::run_config(args).await),
+        Some(Command::Config(args)) => Ok(commands::run_config(args, &cli.data_dir).await),
         Some(Command::Diagnose(args)) => Ok(commands::run_diagnose(args).await),
         Some(Command::Team(args)) => Ok(commands::run_team(args).await),
         Some(Command::Session(args)) => Ok(commands::run_session(args).await),
         Some(Command::Conversation(args)) => Ok(commands::run_conversation(args).await),
         Some(Command::Skills(args)) => Ok(commands::run_skills(args).await),
-        Some(Command::AntigravityHook) => Ok(commands::run_antigravity_hook().await),
-        Some(Command::McpTeamStdio) => Ok(commands::run_team_stdio().await),
+        Some(Command::AntigravityHook(args)) => Ok(commands::run_antigravity_hook(args, process_started_at).await),
+        Some(Command::McpTeamStdio) => unreachable!("stdio helper runs before async dispatch"),
         Some(Command::Doctor) => Ok(commands::run_doctor(&cli, &merged_path).await?),
         Some(Command::User(ref args)) => Ok(commands::run_user(&cli, args).await?),
         Some(Command::Secret(ref args)) => Ok(commands::run_secret(&cli, args).await?),
@@ -149,7 +176,7 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
 
             let listener = commands::bind_http_listener(&mut env.config).await?;
             let database = bootstrap::init_data_layer(&env.config).await?;
-            let services = AppServices::from_config(database, &env.config).await.map_err(|error| {
+            let mut services = AppServices::from_config(database, &env.config).await.map_err(|error| {
                 bootstrap::BootstrapError::new(
                     bootstrap::BootstrapErrorCode::ServiceInitFailed,
                     "services.init",
@@ -157,6 +184,7 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
                 )
                 .with_source(error)
             })?;
+            services.instance_guard_held = _instance_guard.is_some();
             let parent_exit = parent_exit_signal(cli.parent_pid);
             Ok(commands::run_server(env, services, listener, parent_exit).await?)
         }

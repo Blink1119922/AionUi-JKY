@@ -29,10 +29,14 @@ import type {
 import type {
   Assistant,
   AssistantDetail,
+  AssistantDriverProfile,
+  AssistantDriverProfilesResponse,
   CreateAssistantRequest,
+  DeleteAssistantDriverProfileResponse,
   ImportAssistantsRequest,
   ImportAssistantsResult,
   SetAssistantStateRequest,
+  UpdateAssistantDriverProfileRequest,
   UpdateAssistantRequest,
 } from '../types/agent/assistantTypes';
 import type {
@@ -49,6 +53,19 @@ import type {
   ProviderHealthCheckResponse,
   UpdateProviderRequest,
 } from '../types/provider/providerApi';
+import {
+  buildContextResetRequestBody,
+  buildHandoffSkipRequestBody,
+  fromOptionalContextResetState,
+  parseContextResetState,
+  type IConversationContextResetParams,
+  type IConversationContextResetStatusParams,
+  type IConversationHandoffRetryParams,
+  type IConversationHandoffSkipParams,
+  type ITeamSlotContextResetParams,
+  type ITeamSlotHandoffRetryParams,
+  type ITeamSlotHandoffSkipParams,
+} from '../types/contextReset';
 import type {
   ITeamAgentRemovedEvent,
   ITeamAgentRenamedEvent,
@@ -77,12 +94,25 @@ import type {
   IPauseTeamSlotParams,
   ISendTeamAgentMessageParams,
   ISendTeamMessageParams,
+  ISetTeamDeputyParams,
+  ISetTeamLeaderIdleResetPolicyParams,
   ITeamTeammateMessageEvent,
   ITeamInterruptAgentResponse,
+  LeaderIdleResetGlobalPolicy,
   TTeam,
+  TeamAgentGovernanceChangedPayload,
+  TeamApplyAllAssistantRulesResponse,
+  TeamApplyAssistantRulesSlotResult,
   TeamAssistant,
+  TeamAssistantRulesStatusResponse,
   TeamContextResetResponse,
+  TeamDeputyChangedEvent,
+  TeamDriverOptionsResponse,
+  TeamLeaderIdleResetPolicy,
+  TeamSwitchDriverParams,
+  TeamSwitchDriverResponse,
 } from '../types/team/teamTypes';
+import type { CrossTeamInboxSnapshot, CrossTeamInboxState } from '../types/team/crossTeamInbox';
 import type {
   AutoUpdateReadyResult,
   AutoUpdateStatus,
@@ -96,6 +126,37 @@ import type {
 } from '../update/updateTypes';
 import type { AgentMetadata } from '@/renderer/utils/model/agentTypes';
 import type { Theme } from '@/common/theme/types';
+import type {
+  QuotaSnapshot,
+  RefreshQuotaRequest,
+  RemoveQuotaAccountRequest,
+  SwitchQuotaAccountRequest,
+} from '@/common/types/quota';
+import type {
+  BackgroundTaskActionResponse,
+  BackgroundTaskDetailResponse,
+  BackgroundTaskMutationResponse,
+  BackgroundTasksStatusResponse,
+  BackgroundTaskSummaryResponse,
+  CreateBackgroundTaskRequest,
+  DeleteBackgroundTaskRequest,
+  GetBackgroundTaskDetailRequest,
+  RefreshBackgroundTasksRequest,
+  ResetSeedBackgroundTasksRequest,
+  RunBackgroundTaskActionRequest,
+  UpdateBackgroundTaskRequest,
+} from '@/common/types/backgroundTasks';
+import type {
+  SkillGovernanceActionRequest,
+  SkillGovernanceApplyResponse,
+  SkillGovernanceColdStandbyRequest,
+  SkillGovernanceColdStandbyResponse,
+  SkillGovernanceOverview,
+  SkillGovernancePreviewResponse,
+  SkillGovernanceRefreshSuggestionsResponse,
+  SkillGovernanceRollbackRequest,
+  SkillGovernanceRollbackResponse,
+} from '@/common/types/skillGovernance';
 import type { AttachFolderRequest, ProjectDetailDto, ProjectEntryDto } from '@/common/types/project';
 import type { ChatFileRef, ContentEncoding } from '@/common/types/chatFile';
 import type { ProtocolDetectionRequest, ProtocolDetectionResponse } from '../utils/protocolDetector';
@@ -112,6 +173,7 @@ import {
   httpPost,
   httpPut,
   httpRequest,
+  resolveCoreCsrfToken,
   stubProvider,
   withResponseMap,
   wsEmitter,
@@ -121,10 +183,14 @@ import { fromApiSearchResult, type ApiMessageSearchItem } from './searchMapper';
 import { fromApiSidebar, fromApiSidebarItems } from './sidebarMapper';
 import type { IAddTeamAssistantParams, ICreateTeamParams } from './teamMapper';
 import {
+  buildLeaderIdleResetGlobalPolicyBody,
+  buildTeamLeaderIdleResetPolicyBody,
   fromBackendAssistant,
   fromBackendTeam,
   fromBackendTeamList,
   fromBackendTeamOptional,
+  normalizeLeaderIdleResetGlobalPolicy,
+  normalizeTeamLeaderIdleResetPolicy,
   toBackendAssistant,
 } from './teamMapper';
 import {
@@ -183,6 +249,25 @@ export const assistants = {
     }
   ),
   import: httpPost<ImportAssistantsResult, ImportAssistantsRequest>('/api/assistants/import'),
+  getDriverProfiles: httpGet<AssistantDriverProfilesResponse, { id: string }>(
+    (p) => `/api/assistants/${encodeURIComponent(p.id)}/driver-profiles`
+  ),
+  updateDriverProfile: httpPut<
+    AssistantDriverProfile,
+    { id: string; driverId: string } & UpdateAssistantDriverProfileRequest
+  >(
+    (p) => `/api/assistants/${encodeURIComponent(p.id)}/driver-profiles/${encodeURIComponent(p.driverId)}`,
+    (p) => {
+      const body: UpdateAssistantDriverProfileRequest = {};
+      if (p.ruleContent !== undefined) body.ruleContent = p.ruleContent;
+      if (p.defaultModelMode !== undefined) body.defaultModelMode = p.defaultModelMode;
+      if (p.defaultModelValue !== undefined) body.defaultModelValue = p.defaultModelValue;
+      return body;
+    }
+  ),
+  deleteDriverProfile: httpDelete<DeleteAssistantDriverProfileResponse, { id: string; driverId: string }>(
+    (p) => `/api/assistants/${encodeURIComponent(p.id)}/driver-profiles/${encodeURIComponent(p.driverId)}`
+  ),
 };
 
 // ---------------------------------------------------------------------------
@@ -326,6 +411,47 @@ export const conversation = {
   ),
   reset: httpPost<void, IResetConversationParams>((p) => `/api/conversations/${p.id}/reset`),
   /**
+   * Start a new backend session in-place for a standalone Antigravity single chat
+   * (`ADR-0003` / `需求1-设计.md` §4.1), preserving chat history, artifacts, model,
+   * permission mode, thinking level, and workspace. Strictly isolated from legacy `/reset`.
+   */
+  resetContext: withResponseMap(
+    httpPost<unknown, IConversationContextResetParams>(
+      (p) => `/api/conversations/${p.id}/context/reset`,
+      (p) => buildContextResetRequestBody(p)
+    ),
+    parseContextResetState
+  ),
+  /**
+   * Read the latest `(boot_generation, state_version)` context-reset & handoff status
+   * for a standalone conversation. Returns `null` when no reset state is active.
+   */
+  getContextResetStatus: withResponseMap(
+    httpGet<unknown, IConversationContextResetStatusParams>((p) => `/api/conversations/${p.id}/context/reset-status`),
+    fromOptionalContextResetState
+  ),
+  /**
+   * Retry handoff delivery on the ALREADY-bound new session (`handoff_state` in
+   * `failed_awaiting_retry` or `pending_probe_confirmation`) without clearing the anchor again.
+   */
+  retryContextHandoff: withResponseMap(
+    httpPost<unknown, IConversationHandoffRetryParams>(
+      (p) => `/api/conversations/${p.id}/context/handoff/retry`,
+      (p) => buildContextResetRequestBody(p)
+    ),
+    parseContextResetState
+  ),
+  /**
+   * Owner-only: skip handoff on the ALREADY-bound new session and release queued messages.
+   */
+  skipContextHandoff: withResponseMap(
+    httpPost<unknown, IConversationHandoffSkipParams>(
+      (p) => `/api/conversations/${p.id}/context/handoff/skip`,
+      (p) => buildHandoffSkipRequestBody(p)
+    ),
+    parseContextResetState
+  ),
+  /**
    * Fork the conversation at a message (inclusive) into a new conversation.
    * The backend session materializes on the fork's first open — callers should
    * follow up with `ensureRuntime` on the returned id to surface failures
@@ -387,8 +513,9 @@ export const conversation = {
   // Null until the agent reports usage.
   getUsage: httpGet<
     {
-      used: number;
-      size: number;
+      used?: number;
+      size?: number | null;
+      reset?: boolean;
       cost?: { amount: number; currency: string };
       _meta?: Record<string, unknown>;
     } | null,
@@ -1475,6 +1602,99 @@ export const deepLink = {
 };
 
 // ---------------------------------------------------------------------------
+// Subscription Quota & Saved Accounts — routed to /api/quota/* (Desktop + WebUI)
+// ---------------------------------------------------------------------------
+
+const refreshQuota = httpPost<QuotaSnapshot, RefreshQuotaRequest>('/api/quota/refresh');
+
+export const quota = {
+  get: httpGet<QuotaSnapshot, undefined>('/api/quota'),
+  refresh: {
+    provider: refreshQuota.provider,
+    invoke: (params?: RefreshQuotaRequest) => refreshQuota.invoke(params ?? {}),
+  },
+  switchAccount: httpPost<QuotaSnapshot, SwitchQuotaAccountRequest>('/api/quota/accounts/switch'),
+  removeAccount: httpDelete<QuotaSnapshot, RemoveQuotaAccountRequest>(
+    (params) => `/api/quota/accounts/${encodeURIComponent(params.provider)}/${encodeURIComponent(params.accountKey)}`
+  ),
+};
+
+// ---------------------------------------------------------------------------
+// Background Tasks Monitor & Control — routed to /api/background-tasks/* (Desktop + WebUI)
+// ---------------------------------------------------------------------------
+
+const refreshBackgroundTasks = httpPost<BackgroundTasksStatusResponse, RefreshBackgroundTasksRequest>(
+  '/api/background-tasks/refresh'
+);
+const resetBackgroundTasksSeed = httpPost<BackgroundTaskMutationResponse, ResetSeedBackgroundTasksRequest>(
+  '/api/background-tasks/registry/reset-seed'
+);
+
+export const backgroundTasks = {
+  summary: httpGet<BackgroundTaskSummaryResponse, undefined>('/api/background-tasks/summary'),
+  status: httpGet<BackgroundTasksStatusResponse, undefined>('/api/background-tasks/status'),
+  refresh: {
+    provider: refreshBackgroundTasks.provider,
+    invoke: (params?: RefreshBackgroundTasksRequest) => refreshBackgroundTasks.invoke(params ?? {}),
+  },
+  getTask: httpGet<BackgroundTaskDetailResponse, GetBackgroundTaskDetailRequest>(
+    (params) => `/api/background-tasks/tasks/${encodeURIComponent(params.id)}`
+  ),
+  createTask: httpPost<BackgroundTaskMutationResponse, CreateBackgroundTaskRequest>(
+    '/api/background-tasks/tasks',
+    (params) =>
+      params.expectedRevision !== undefined
+        ? { spec: params.spec, expectedRevision: params.expectedRevision }
+        : { spec: params.spec }
+  ),
+  updateTask: httpPut<BackgroundTaskMutationResponse, UpdateBackgroundTaskRequest>(
+    (params) => `/api/background-tasks/tasks/${encodeURIComponent(params.id)}`,
+    (params) =>
+      params.expectedRevision !== undefined
+        ? { spec: params.spec, expectedRevision: params.expectedRevision }
+        : { spec: params.spec }
+  ),
+  deleteTask: httpDelete<BackgroundTaskMutationResponse, DeleteBackgroundTaskRequest>(
+    (params) => `/api/background-tasks/tasks/${encodeURIComponent(params.id)}`,
+    (params) => (params.expectedRevision !== undefined ? { expectedRevision: params.expectedRevision } : undefined)
+  ),
+  resetSeed: {
+    provider: resetBackgroundTasksSeed.provider,
+    invoke: (params?: ResetSeedBackgroundTasksRequest) =>
+      resetBackgroundTasksSeed.invoke(
+        params?.expectedRevision !== undefined ? { expectedRevision: params.expectedRevision } : {}
+      ),
+  },
+  runAction: httpPost<BackgroundTaskActionResponse, RunBackgroundTaskActionRequest>(
+    (params) =>
+      `/api/background-tasks/tasks/${encodeURIComponent(params.id)}/actions/${encodeURIComponent(params.action)}`,
+    (params) => (params.confirm !== undefined ? { confirm: params.confirm } : {})
+  ),
+};
+
+// ---------------------------------------------------------------------------
+// Skill Governance — routed to /api/skill-governance/* (Desktop + WebUI)
+// ---------------------------------------------------------------------------
+
+const refreshSkillGovernanceSuggestions = httpPost<SkillGovernanceRefreshSuggestionsResponse, Record<string, never>>(
+  '/api/skill-governance/suggestions/refresh'
+);
+
+export const skillGovernance = {
+  overview: httpGet<SkillGovernanceOverview, undefined>('/api/skill-governance/overview'),
+  preview: httpPost<SkillGovernancePreviewResponse, SkillGovernanceActionRequest>('/api/skill-governance/preview'),
+  apply: httpPost<SkillGovernanceApplyResponse, SkillGovernanceActionRequest>('/api/skill-governance/apply'),
+  rollback: httpPost<SkillGovernanceRollbackResponse, SkillGovernanceRollbackRequest>('/api/skill-governance/rollback'),
+  refreshSuggestions: {
+    provider: refreshSkillGovernanceSuggestions.provider,
+    invoke: () => refreshSkillGovernanceSuggestions.invoke({}),
+  },
+  coldStandby: httpPost<SkillGovernanceColdStandbyResponse, SkillGovernanceColdStandbyRequest>(
+    '/api/skill-governance/cold-standby'
+  ),
+};
+
+// ---------------------------------------------------------------------------
 // Window Controls — stays IPC (Electron-native)
 // ---------------------------------------------------------------------------
 
@@ -1526,6 +1746,17 @@ export const systemSettings = {
   setCrossSessionMessageEnabled: httpPatch<void, { enabled: boolean }>('/api/settings', (p) => ({
     cross_session_message_enabled: p.enabled,
   })),
+  getLeaderIdleResetPolicy: withResponseMap(
+    httpGet<LeaderIdleResetGlobalPolicy, void>('/api/settings/leader-idle-reset-policy'),
+    normalizeLeaderIdleResetGlobalPolicy
+  ),
+  setLeaderIdleResetPolicy: withResponseMap(
+    httpPut<LeaderIdleResetGlobalPolicy, LeaderIdleResetGlobalPolicy>(
+      '/api/settings/leader-idle-reset-policy',
+      buildLeaderIdleResetGlobalPolicyBody
+    ),
+    normalizeLeaderIdleResetGlobalPolicy
+  ),
   languageChanged: wsEmitter<{ language: string }>('system-settings:language-changed'),
   getSaveUploadToWorkspace: httpGetClientSetting<boolean>('saveUploadToWorkspace'),
   setSaveUploadToWorkspace: httpPut<void, { enabled: boolean }>('/api/settings/client', (p) => ({
@@ -1549,16 +1780,55 @@ export const systemSettings = {
 // Notification — stays IPC (Electron-native Notification API)
 // ---------------------------------------------------------------------------
 
+export type NotificationNavigationTarget = {
+  conversation_id?: string;
+  team_id?: string;
+};
+
 export type INotificationOptions = {
   title: string;
   body: string;
   icon?: string;
   conversation_id?: string;
+  team_id?: string;
+  /**
+   * Optional kind-scoped deduplication key (e.g. `team-completion:<team_id>:<run_id>`
+   * or `cross-team:<team_id>:<event_id>`). Distinct notification kinds use distinct
+   * prefixes so they never suppress each other.
+   */
+  dedupe_key?: string;
+  /** Only whole-team completion outside the viewed team opts in. */
+  allow_when_focused?: boolean;
 };
 
 export const notification = {
   show: bridge.buildProvider<void, INotificationOptions>('notification.show'),
-  clicked: bridge.buildEmitter<{ conversation_id?: string }>('notification.clicked'),
+  clicked: bridge.buildEmitter<NotificationNavigationTarget>('notification.clicked'),
+};
+
+// ---------------------------------------------------------------------------
+// Cross-Team Inbox (033) — owner snapshot + explicit mark-read + Electron single poller IPC
+// ---------------------------------------------------------------------------
+
+export const crossTeamInbox = {
+  /** Direct HTTP snapshot fetch (used by WebUI single poller and Electron main-process single poller). */
+  getSnapshot: httpGet<CrossTeamInboxSnapshot, undefined>('/api/cross-team-inbox', {
+    silentStatuses: [503],
+  }),
+  /** Explicit mark-read mutation (`PUT /api/cross-team-inbox/{notice_id}/read` with `{}` and optional CSRF). */
+  markRead: httpPut<CrossTeamInboxSnapshot, { notice_id: string }>(
+    (p) => `/api/cross-team-inbox/${encodeURIComponent(p.notice_id)}/read`,
+    () => ({}),
+    () => {
+      const csrf = resolveCoreCsrfToken();
+      return csrf ? { 'x-csrf-token': csrf } : undefined;
+    }
+  ),
+  /** Electron desktop single-poller IPC bridge (main process owns the sole 15s timer & OS notifications). */
+  desktopGetState: bridge.buildProvider<CrossTeamInboxState, void>('cross-team-inbox:get-state'),
+  desktopRefresh: bridge.buildProvider<CrossTeamInboxState, void>('cross-team-inbox:refresh'),
+  desktopMarkRead: bridge.buildProvider<CrossTeamInboxState, { notice_id: string }>('cross-team-inbox:mark-read'),
+  desktopStateChanged: bridge.buildEmitter<CrossTeamInboxState>('cross-team-inbox:state-changed'),
 };
 
 // ---------------------------------------------------------------------------
@@ -1694,7 +1964,7 @@ export interface ICronJob {
     updated_at: number;
     agent_config?: ICronAgentConfigRead;
   };
-  state: {
+  readonly state: {
     next_run_at_ms?: number;
     last_run_at_ms?: number;
     last_status?: 'ok' | 'error' | 'skipped' | 'missed';
@@ -1704,6 +1974,42 @@ export interface ICronJob {
     max_retries: number;
     queue_enabled: boolean;
   };
+  /** Read-only WeChat delivery binding and latest outcome (never sent back on write). */
+  readonly delivery?: ICronDelivery;
+}
+
+export type ICronDeliveryChannel = 'weixin';
+
+export type ICronDeliveryStatus = 'sending' | 'accepted' | 'failed' | 'unknown';
+
+export type ICronDeliveryReason =
+  | 'rejected'
+  | 'http_error'
+  | 'not_running'
+  | 'unreachable'
+  | 'no_context'
+  | 'unauthorized'
+  | 'bot_changed'
+  | 'no_text'
+  | 'unconfirmed'
+  | 'interrupted';
+
+export interface ICronDeliveryLast {
+  readonly at_ms: number;
+  readonly status: ICronDeliveryStatus;
+  readonly reason?: ICronDeliveryReason;
+  readonly http_status?: number;
+  readonly code?: number;
+  readonly partial: boolean;
+  readonly accepted_parts: number;
+  readonly redelivered: boolean;
+  readonly waiting_until_ms?: number;
+}
+
+export interface ICronDelivery {
+  readonly channel: ICronDeliveryChannel;
+  readonly user_id: string;
+  readonly last?: ICronDeliveryLast;
 }
 
 export interface ICronAgentConfigRead {
@@ -2306,6 +2612,26 @@ export const team = {
     (p) => `/api/teams/${p.id}/name`,
     (p) => ({ name: p.name })
   ),
+  setDeputy: withResponseMap(
+    httpPut<TTeam, ISetTeamDeputyParams>(
+      (p) => `/api/teams/${encodeURIComponent(p.team_id)}/deputy`,
+      (p) => ({ slot_id: p.slot_id })
+    ),
+    fromBackendTeam
+  ),
+  getLeaderIdleResetPolicy: withResponseMap(
+    httpGet<TeamLeaderIdleResetPolicy, { team_id: string }>(
+      (p) => `/api/teams/${encodeURIComponent(p.team_id)}/leader-idle-reset-policy`
+    ),
+    normalizeTeamLeaderIdleResetPolicy
+  ),
+  setLeaderIdleResetPolicy: withResponseMap(
+    httpPut<TeamLeaderIdleResetPolicy, ISetTeamLeaderIdleResetPolicyParams>(
+      (p) => `/api/teams/${encodeURIComponent(p.team_id)}/leader-idle-reset-policy`,
+      (p) => buildTeamLeaderIdleResetPolicyBody(p.policy)
+    ),
+    normalizeTeamLeaderIdleResetPolicy
+  ),
   setSessionMode: httpPost<void, { team_id: string; session_mode: string }>(
     (p) => `/api/teams/${p.team_id}/session-mode`,
     (p) => ({ mode: p.session_mode })
@@ -2371,8 +2697,21 @@ export const team = {
   restartAgentRuntime: httpPost<void, { team_id: string; slot_id: string }>(
     (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/runtime/restart`
   ),
-  resetAgentContext: httpPost<TeamContextResetResponse, { team_id: string; slot_id: string }>(
-    (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/context/reset`
+  resetAgentContext: httpPost<TeamContextResetResponse, ITeamSlotContextResetParams>(
+    (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/context/reset`,
+    (p) => buildContextResetRequestBody(p)
+  ),
+  selfResetAgentContext: httpPost<TeamContextResetResponse, ITeamSlotContextResetParams>(
+    (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/context/self-reset`,
+    (p) => buildContextResetRequestBody(p)
+  ),
+  retryAgentContextHandoff: httpPost<TeamContextResetResponse, ITeamSlotHandoffRetryParams>(
+    (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/context/handoff/retry`,
+    (p) => buildContextResetRequestBody(p)
+  ),
+  skipAgentContextHandoff: httpPost<TeamContextResetResponse, ITeamSlotHandoffSkipParams>(
+    (p) => `/api/teams/${p.team_id}/agents/${p.slot_id}/context/handoff/skip`,
+    (p) => buildHandoffSkipRequestBody(p)
   ),
   cancelRun: httpPost<void, ICancelTeamRunParams>(
     (p) => `/api/teams/${p.team_id}/runs/${p.team_run_id}/cancel`,
@@ -2393,11 +2732,44 @@ export const team = {
       reason: p.reason,
     })
   ),
+  getDriverOptions: httpGet<TeamDriverOptionsResponse, { assistant_id?: string } | undefined>((p) =>
+    p?.assistant_id
+      ? `/api/teams/driver-options?assistant_id=${encodeURIComponent(p.assistant_id)}`
+      : '/api/teams/driver-options'
+  ),
+  switchAgentDriver: httpPost<TeamSwitchDriverResponse, TeamSwitchDriverParams>(
+    (p) => `/api/teams/${encodeURIComponent(p.team_id)}/agents/${encodeURIComponent(p.slot_id)}/driver`,
+    (p) => {
+      const body: {
+        backend: string;
+        model?: string | null;
+        handoffPath?: string | null;
+        interruptRunning?: boolean;
+      } = { backend: p.backend };
+      if (p.model !== undefined) body.model = p.model;
+      if (p.handoffPath !== undefined) body.handoffPath = p.handoffPath;
+      if (p.interruptRunning !== undefined) body.interruptRunning = p.interruptRunning;
+      return body;
+    }
+  ),
+  getAssistantRulesStatus: httpGet<TeamAssistantRulesStatusResponse, { team_id: string }>(
+    (p) => `/api/teams/${encodeURIComponent(p.team_id)}/assistant-rules/status`
+  ),
+  applyAgentAssistantRules: httpPost<TeamApplyAssistantRulesSlotResult, { team_id: string; slot_id: string }>(
+    (p) => `/api/teams/${encodeURIComponent(p.team_id)}/agents/${encodeURIComponent(p.slot_id)}/assistant-rules/apply`,
+    () => ({})
+  ),
+  applyTeamAssistantRules: httpPost<TeamApplyAllAssistantRulesResponse, { team_id: string; slotIds?: string[] }>(
+    (p) => `/api/teams/${encodeURIComponent(p.team_id)}/assistant-rules/apply`,
+    (p) => (p.slotIds !== undefined ? { slotIds: p.slotIds } : {})
+  ),
   agentStatusChanged: wsEmitter<ITeamAgentStatusEvent>('team.agentStatusChanged'),
   agentSpawned: wsEmitter<ITeamAgentSpawnedEvent>('team.agentSpawned'),
   agentRemoved: wsEmitter<ITeamAgentRemovedEvent>('team.agentRemoved'),
   agentRenamed: wsEmitter<ITeamAgentRenamedEvent>('team.agentRenamed'),
   agentRuntimeStatusChanged: wsEmitter<ITeamAgentRuntimeStatusEvent>('team.agentRuntimeStatusChanged'),
+  agentGovernanceChanged: wsEmitter<TeamAgentGovernanceChangedPayload>('team.agentGovernanceChanged'),
+  deputyChanged: wsEmitter<TeamDeputyChangedEvent>('team.deputyChanged'),
   listChanged: wsEmitter<ITeamListChangedEvent>('team.listChanged'),
   created: wsEmitter<ITeamCreatedEvent>('team.created'),
   removed: wsEmitter<ITeamRemovedEvent>('team.removed'),

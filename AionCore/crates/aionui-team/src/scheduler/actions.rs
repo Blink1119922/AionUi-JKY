@@ -1,6 +1,7 @@
 use super::TeammateManager;
 use crate::error::TeamError;
-use crate::types::{MailboxMessage, MailboxMessageType, TeammateRole};
+use crate::task_board::TaskUpdate;
+use crate::types::{MailboxMessage, MailboxMessageType, TeamTask, TeammateRole};
 
 impl TeammateManager {
     pub async fn create_task(
@@ -15,6 +16,37 @@ impl TeammateManager {
             .await
     }
 
+    pub async fn create_task_with_metadata(
+        &self,
+        subject: &str,
+        description: Option<&str>,
+        owner: Option<&str>,
+        blocked_by: &[String],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<TeamTask, TeamError> {
+        self.task_board
+            .create_task_with_metadata(&self.team_id, subject, description, owner, blocked_by, metadata)
+            .await
+    }
+
+    pub(crate) async fn update_task_with_metadata(
+        &self,
+        task_id: &str,
+        update: &TaskUpdate,
+    ) -> Result<TeamTask, TeamError> {
+        self.task_board.update_task(&self.team_id, task_id, update).await
+    }
+
+    pub(crate) async fn update_task_matching(
+        &self,
+        task: &TeamTask,
+        update: &TaskUpdate,
+    ) -> Result<Option<TeamTask>, TeamError> {
+        self.task_board
+            .update_task_matching(&self.team_id, &task.id, update, Some(task))
+            .await
+    }
+
     pub async fn update_task(
         &self,
         task_id: &str,
@@ -23,7 +55,6 @@ impl TeammateManager {
         owner: Option<String>,
         blocked_by: Option<Vec<String>>,
     ) -> Result<crate::types::TeamTask, TeamError> {
-        use crate::task_board::TaskUpdate;
         use crate::types::TaskStatus;
 
         let update = TaskUpdate {
@@ -33,7 +64,7 @@ impl TeammateManager {
             blocked_by,
             ..Default::default()
         };
-        self.task_board.update_task(&self.team_id, task_id, &update).await
+        self.update_task_with_metadata(task_id, &update).await
     }
 
     /// Finalizes an agent turn by marking the slot idle. The leader re-wake and

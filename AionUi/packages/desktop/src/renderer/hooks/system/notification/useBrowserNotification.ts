@@ -10,7 +10,11 @@ import { useTranslation } from 'react-i18next';
 import { ipcBridge } from '@/common';
 import { configService } from '@/common/config/configService';
 import { isElectronDesktop } from '@/renderer/utils/platform';
-import { getSnapshotConversationName } from '@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync';
+import {
+  getSnapshotConversationName,
+  isSnapshotTeamConversation,
+} from '@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync';
+import { resolveTeamAssistantConversation } from '@/renderer/pages/team/hooks/useTeamCompletionStore';
 import {
   createBrowserNotificationController,
   shouldShowNotification,
@@ -50,6 +54,8 @@ export const useBrowserNotification = (): void => {
           settingEnabled: configService.get('system.notificationEnabled') !== false,
           documentHidden: document.hidden,
         }),
+      isTeamMemberConversation: (conversationId) =>
+        isSnapshotTeamConversation(conversationId) || resolveTeamAssistantConversation(conversationId),
       bodyFor: (kind, conversationId) => {
         const name = conversationId ? getSnapshotConversationName(conversationId) : undefined;
         if (kind === 'confirmation') {
@@ -77,6 +83,7 @@ export const useBrowserNotification = (): void => {
 
     const disposeStream = streamEmitter.on(controller.onStreamMessage);
     return () => {
+      controller.dispose();
       disposeStream();
     };
   }, [navigate, t]);

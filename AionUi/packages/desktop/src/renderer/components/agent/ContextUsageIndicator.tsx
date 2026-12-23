@@ -11,7 +11,7 @@ import { useTranslation } from 'react-i18next';
 import type { TokenUsageCost, TokenUsageData } from '@/common/config/storage';
 import { formatCurrency, formatNumber } from '@/renderer/services/i18n/format';
 
-interface ContextUsageIndicatorProps {
+type ContextUsageIndicatorProps = {
   tokenUsage: TokenUsageData | null;
   /**
    * Agent-reported context window size. Without it (<= 0) the ring stays a
@@ -19,13 +19,23 @@ interface ContextUsageIndicatorProps {
    * percentage — never a percentage against a guessed denominator.
    */
   context_limit: number;
+  /**
+   * Display mode: `'single'` keeps the 70%/90% warning/danger thresholds;
+   * `'team'` removes red danger coloring and highlights gentle amber when
+   * auto-compaction reaches 2 or more times.
+   */
+  mode?: 'single' | 'team';
+  /** Cumulative auto-compaction count for the current team context epoch. */
+  compactionCount?: number;
   className?: string;
   size?: number;
-}
+};
 
 const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   tokenUsage,
   context_limit,
+  mode = 'single',
+  compactionCount = 0,
   className = '',
   size = 20,
 }) => {
@@ -33,14 +43,19 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   const locale = i18n.language;
 
   const hasWindow = context_limit > 0;
+  const hasOccupancy = (tokenUsage?.total_tokens ?? 0) > 0;
+  const hasProgressArc = hasWindow && hasOccupancy;
+  const isTeamMode = mode === 'team';
+  const normalizedCompactionCount =
+    Number.isFinite(compactionCount) && compactionCount > 0 ? Math.trunc(compactionCount) : 0;
 
   const { percentage, displayTotal, displayLimit, isWarning, isDanger } = useMemo(() => {
-    if (!tokenUsage) {
+    if (!hasOccupancy || !tokenUsage) {
       return {
         percentage: 0,
         displayTotal: '0',
-        displayLimit: '0',
-        isWarning: false,
+        displayLimit: hasWindow ? formatTokenCount(context_limit, locale, true) : '0',
+        isWarning: isTeamMode && normalizedCompactionCount >= 2,
         isDanger: false,
       };
     }
@@ -51,7 +66,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
         percentage: 0,
         displayTotal: formatTokenCount(total, locale),
         displayLimit: '0',
-        isWarning: false,
+        isWarning: isTeamMode && normalizedCompactionCount >= 2,
         isDanger: false,
       };
     }
@@ -62,34 +77,12 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       percentage: pct,
       displayTotal: formatTokenCount(total, locale),
       displayLimit: formatTokenCount(context_limit, locale, true),
-      isWarning: pct > 70,
-      isDanger: pct > 90,
+      isWarning: isTeamMode ? normalizedCompactionCount >= 2 : pct > 70,
+      isDanger: isTeamMode ? false : pct > 90,
     };
-  }, [tokenUsage, context_limit, hasWindow, locale]);
+  }, [tokenUsage, context_limit, hasWindow, hasOccupancy, isTeamMode, normalizedCompactionCount, locale]);
 
-  if (!tokenUsage) {
-    return null;
-  }
-
-  // 计算圆环参数
-  const strokeWidth = 2;
-  const radius = (size - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (percentage / 100) * circumference;
-
-  // 根据状态获取颜色
-  const getStrokeColor = () => {
-    if (isDanger) return 'rgb(var(--danger-6))';
-    if (isWarning) return 'rgb(var(--warning-6))';
-    return 'rgb(var(--primary-6))';
-  };
-
-  // 背景圆环颜色 - 适配深浅主题
-  const getTrackColor = () => {
-    return 'var(--color-fill-3)';
-  };
-
-  const breakdown = tokenUsage.breakdown;
+  const breakdown = tokenUsage?.breakdown;
   const breakdownParts: string[] = [];
   if (breakdown) {
     if (typeof breakdown.input_tokens === 'number') {
@@ -119,9 +112,38 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
     }
   }
 
+  const isEstimated = tokenUsage?.estimated === true || tokenUsage?.source === 'local_projected';
+  const hasMetadata = Boolean(tokenUsage?.cost || breakdownParts.length > 0 || isEstimated);
+  const hasTeamWarningOnly = isTeamMode && normalizedCompactionCount >= 2;
+
+  if (!hasOccupancy && !hasMetadata && !hasTeamWarningOnly) {
+    return null;
+  }
+
+  // 计算圆环参数
+  const strokeWidth = 2;
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const strokeDashoffset = circumference - (percentage / 100) * circumference;
+
+  // 根据状态获取颜色
+  const getStrokeColor = () => {
+    if (isDanger) return 'rgb(var(--danger-6))';
+    if (isWarning) return 'rgb(var(--warning-6))';
+    return 'rgb(var(--primary-6))';
+  };
+
+  // 背景圆环颜色 - 适配深浅主题；团队模式在无进度弧（窗口上限或占用读数未知）且已达到 >=2 次压缩阈值时，空环直接着色为温和琥珀色
+  const getTrackColor = () => {
+    if (!hasProgressArc && isTeamMode && isWarning) {
+      return getStrokeColor();
+    }
+    return 'var(--color-fill-3)';
+  };
+
   const details = (
     <>
-      {tokenUsage.cost && (
+      {tokenUsage?.cost && (
         <div className='text-12px text-t-secondary mt-4px'>
           {t('conversation.contextUsage.sessionCost', 'Session cost')} ≈ {formatCostAmount(tokenUsage.cost, locale)}
         </div>
@@ -129,13 +151,37 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       {breakdownParts.length > 0 && (
         <div className='text-12px text-t-secondary mt-4px'>{breakdownParts.join(' · ')}</div>
       )}
+      {isEstimated && (
+        <div className='text-12px text-t-secondary mt-4px'>
+          {t('conversation.contextUsage.estimatedHint', 'Estimated from local context tracking')}
+        </div>
+      )}
+      {isTeamMode && (
+        <>
+          <div className='text-12px text-t-secondary mt-4px'>
+            {t('conversation.contextUsage.compactionCount', 'Auto-compacted: {{count}} time(s)', {
+              count: normalizedCompactionCount,
+            })}
+          </div>
+          <div className={`text-12px mt-4px ${normalizedCompactionCount >= 2 ? 'text-warning' : 'text-t-secondary'}`}>
+            {normalizedCompactionCount >= 2
+              ? t(
+                  'conversation.contextUsage.teamCompactionWarningHint',
+                  'Auto-compacted multiple times. Focus on wrapping up the current module cleanly, then start a new context after closing it.'
+                )
+              : t(
+                  'conversation.contextUsage.teamNormalHint',
+                  'Current module can continue to completion; context auto-compacts near the limit.'
+                )}
+          </div>
+        </>
+      )}
     </>
   );
 
-  // Percentages are only honest against an agent-reported window size —
-  // never substitute a hardcoded per-model default here. Without a window
-  // the popover reports the raw count and says the window is unknown.
-  const popoverContent = hasWindow ? (
+  // Percentages are only honest against BOTH an agent-reported window size
+  // AND a positive occupancy count — never fabricate 0% or guess a denominator.
+  const popoverContent = hasProgressArc ? (
     <div className='p-8px min-w-160px'>
       <div className='text-14px font-medium text-t-primary'>
         {formatPercentage(percentage, locale)} · {displayTotal} / {displayLimit}{' '}
@@ -143,7 +189,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       </div>
       {details}
     </div>
-  ) : (
+  ) : hasOccupancy ? (
     <div className='p-8px min-w-160px'>
       <div className='text-14px font-medium text-t-primary'>
         {t('conversation.contextUsage.tokensUsed', '{{tokens}} tokens used', { tokens: displayTotal })}
@@ -153,6 +199,8 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       </div>
       {details}
     </div>
+  ) : (
+    <div className='p-8px min-w-160px'>{details}</div>
   );
 
   return (
@@ -171,8 +219,8 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
             stroke={getTrackColor()}
             strokeWidth={strokeWidth}
           />
-          {/* 进度圆环 — only when the denominator is known; otherwise the hollow track alone signals "count available, window unknown" */}
-          {hasWindow && (
+          {/* 进度圆环 — only when both denominator and current occupancy are known */}
+          {hasProgressArc && (
             <circle
               cx={size / 2}
               cy={size / 2}

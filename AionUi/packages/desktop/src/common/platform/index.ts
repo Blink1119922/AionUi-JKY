@@ -1,4 +1,10 @@
+import fs from 'fs';
 import path from 'path';
+import {
+  isIsolatedDesktopRuntime,
+  resolveVerifiedIsolatedSubpath,
+  resolveVerifiedIsolatedUserDataDir,
+} from '@/process/utils/isolatedRuntime';
 import type { IPlatformServices } from './IPlatformServices';
 import { NodePlatformServices } from './NodePlatformServices';
 
@@ -36,10 +42,53 @@ export function getPlatformServices(): IPlatformServices {
       } else {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { app, net } = require('electron') as typeof import('electron');
-        // Dev isolation: set app name before any getPath('userData') call.
-        // Rollup may load this chunk before configureChromium.ts runs, so we
-        // must apply the dev name here as a safety net.
-        if (!app.isPackaged) {
+        // Dev & isolated safety net: Rollup may load this chunk before configureChromium.ts runs.
+        if (isIsolatedDesktopRuntime(process.env, process.argv)) {
+          try {
+            let realAppDataDir: string | undefined;
+            let realHomeDir: string | undefined;
+            let realTempDir: string | undefined;
+            try {
+              realAppDataDir = app.getPath('appData');
+            } catch {
+              realAppDataDir = undefined;
+            }
+            try {
+              realHomeDir = app.getPath('home');
+            } catch {
+              realHomeDir = undefined;
+            }
+            try {
+              realTempDir = app.getPath('temp');
+            } catch {
+              realTempDir = undefined;
+            }
+            const verifiedIsolatedDir = resolveVerifiedIsolatedUserDataDir({
+              env: process.env,
+              argv: process.argv,
+              realAppDataDir,
+              realHomeDir,
+              realTempDir,
+            });
+            fs.mkdirSync(verifiedIsolatedDir, { recursive: true });
+            app.setPath('userData', verifiedIsolatedDir);
+            app.setPath('sessionData', verifiedIsolatedDir);
+            const isolatedLogsDir = resolveVerifiedIsolatedSubpath(
+              verifiedIsolatedDir,
+              path.join(verifiedIsolatedDir, 'logs'),
+              { label: 'isolatedLogsDir' }
+            );
+            fs.mkdirSync(isolatedLogsDir, { recursive: true });
+            if (typeof app.setAppLogsPath === 'function') {
+              app.setAppLogsPath(isolatedLogsDir);
+            } else {
+              app.setPath('logs', isolatedLogsDir);
+            }
+          } catch (error) {
+            app.exit(1);
+            throw error;
+          }
+        } else if (!app.isPackaged) {
           const devAppName = getDevAppName();
           app.setName(devAppName);
           app.setPath('userData', path.join(path.dirname(app.getPath('userData')), devAppName));

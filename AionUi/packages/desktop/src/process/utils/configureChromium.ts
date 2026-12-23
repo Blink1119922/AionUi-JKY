@@ -5,24 +5,72 @@
  */
 
 import { app } from 'electron';
-import http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import os from 'os';
 import { getDevAppName } from '@/common/platform';
 import { applyGpuRecoveryFlags } from './gpuRecovery';
+import {
+  cleanupLegacyCdpRegistryFile,
+  isIsolatedDesktopRuntime,
+  readVerifiedIsolatedFileSync,
+  resolveVerifiedIsolatedSubpath,
+  resolveVerifiedIsolatedUserDataDir,
+  tryResolveVerifiedIsolatedUserDataDir,
+  writeVerifiedIsolatedFileSync,
+} from './isolatedRuntime';
 
-// ============ E2E test isolation ============
-// When running under E2E with an explicit sandbox dir, redirect userData there
-// BEFORE any getPath() call so the whole data tree (config, aioncore DB, logs)
-// lives in a disposable directory. This keeps tests off the developer's real
-// database — critical because AionCore refuses to boot when a shared DB fails
-// migration. Guarded by AIONUI_E2E_TEST so it never affects dev/production.
-// 仅 E2E：把 userData 指向一次性沙箱目录，避免测试读写真实数据库。
-const e2eUserDataDir = process.env.AIONUI_E2E_TEST === '1' ? process.env.AIONUI_E2E_USER_DATA_DIR : undefined;
-if (e2eUserDataDir && e2eUserDataDir.trim() !== '') {
-  fs.mkdirSync(e2eUserDataDir, { recursive: true });
-  app.setPath('userData', e2eUserDataDir);
+// ============ E2E & isolated test isolation ============
+// When running under ANY isolated signal (E2E, isolated-* namespace, or explicit --user-data-dir),
+// compute and validate the single authoritative isolated userData path BEFORE any file/config
+// operation. If an isolation signal is set without a valid non-production directory, abort immediately.
+const isolatedRuntimeActive = isIsolatedDesktopRuntime(process.env, process.argv);
+if (isolatedRuntimeActive) {
+  try {
+    let realAppDataDir: string | undefined;
+    let realHomeDir: string | undefined;
+    let realTempDir: string | undefined;
+    try {
+      realAppDataDir = app.getPath('appData');
+    } catch {
+      realAppDataDir = undefined;
+    }
+    try {
+      realHomeDir = app.getPath('home');
+    } catch {
+      realHomeDir = undefined;
+    }
+    try {
+      realTempDir = app.getPath('temp');
+    } catch {
+      realTempDir = undefined;
+    }
+    const verifiedIsolatedDir = resolveVerifiedIsolatedUserDataDir({
+      env: process.env,
+      argv: process.argv,
+      realAppDataDir,
+      realHomeDir,
+      realTempDir,
+    });
+    fs.mkdirSync(verifiedIsolatedDir, { recursive: true });
+    app.setPath('userData', verifiedIsolatedDir);
+    app.setPath('sessionData', verifiedIsolatedDir);
+    const isolatedLogsDir = resolveVerifiedIsolatedSubpath(
+      verifiedIsolatedDir,
+      path.join(verifiedIsolatedDir, 'logs'),
+      { label: 'isolatedLogsDir' }
+    );
+    fs.mkdirSync(isolatedLogsDir, { recursive: true });
+    if (typeof app.setAppLogsPath === 'function') {
+      app.setAppLogsPath(isolatedLogsDir);
+    } else {
+      app.setPath('logs', isolatedLogsDir);
+    }
+  } catch (error) {
+    console.error('[Isolation] Fatal isolated userData validation failure:', error);
+    app.exit(1);
+    throw error;
+  }
 }
 
 // ============ Environment Separation ============
@@ -30,8 +78,8 @@ if (e2eUserDataDir && e2eUserDataDir.trim() !== '') {
 // Note: getPlatformServices() auto-registration also applies this as a safety net
 // in case Rollup loads initStorage's chunk before this module runs.
 // 开发模式下设置独立 app 名称，userData 目录将与正式版隔离，允许同时运行
-// E2E 沙箱已显式设置 userData 时跳过，避免被 dev app 名覆盖。
-if (!app.isPackaged && !e2eUserDataDir) {
+// 隔离运行态已显式锁定 userData 时跳过，避免被 dev app 名覆盖。
+if (!app.isPackaged && !isolatedRuntimeActive) {
   const devAppName = getDevAppName();
   app.setName(devAppName);
   // In Electron 28+, setName alone no longer updates userData path on macOS.
@@ -142,14 +190,18 @@ export interface CdpStatus {
  * Best-effort: failure is harmless.
  */
 function removeLegacyCdpRegistryFile(): void {
+  let realAppDataDir: string | undefined;
   try {
-    const legacyRegistry = path.join(os.homedir(), '.aionui-cdp-registry.json');
-    if (fs.existsSync(legacyRegistry)) {
-      fs.unlinkSync(legacyRegistry);
-    }
+    realAppDataDir = app.getPath('appData');
   } catch {
-    // Nothing depends on this succeeding.
+    realAppDataDir = undefined;
   }
+  cleanupLegacyCdpRegistryFile({
+    realAppDataDir,
+    homeDir: os.homedir(),
+    env: process.env,
+    argv: process.argv,
+  });
 }
 
 /**
@@ -158,16 +210,13 @@ function removeLegacyCdpRegistryFile(): void {
  */
 function loadCdpConfig(): CdpConfig {
   try {
-    // Try to get userData path - this works even before app.ready
-    const userDataPath = app.getPath('userData');
-    const configPath = path.join(userDataPath, CDP_CONFIG_FILE);
-
-    if (!fs.existsSync(configPath)) {
-      return {};
-    }
-
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const configPath = path.join(verifiedRoot ?? app.getPath('userData'), CDP_CONFIG_FILE);
+    const raw = verifiedRoot
+      ? readVerifiedIsolatedFileSync(verifiedRoot, configPath, { label: 'cdpConfigFile' })
+      : fs.readFileSync(configPath);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw.toString('utf8'));
     if (parsed && typeof parsed === 'object') {
       return parsed as CdpConfig;
     }
@@ -182,9 +231,14 @@ function loadCdpConfig(): CdpConfig {
  */
 export function saveCdpConfig(config: CdpConfig): void {
   try {
-    const userDataPath = app.getPath('userData');
-    const configPath = path.join(userDataPath, CDP_CONFIG_FILE);
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    const verifiedRoot = tryResolveVerifiedIsolatedUserDataDir();
+    const configPath = path.join(verifiedRoot ?? app.getPath('userData'), CDP_CONFIG_FILE);
+    const payload = JSON.stringify(config, null, 2);
+    if (verifiedRoot) {
+      writeVerifiedIsolatedFileSync(verifiedRoot, configPath, payload, { label: 'cdpConfigFile' });
+    } else {
+      fs.writeFileSync(configPath, payload, 'utf8');
+    }
   } catch (error) {
     console.warn('[CDP] Failed to save CDP config:', error);
   }

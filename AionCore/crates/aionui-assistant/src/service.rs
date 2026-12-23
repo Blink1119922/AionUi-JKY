@@ -1,6 +1,7 @@
 //! Assistant service — unified built-in + user assistant CRUD, state
 //! overlays, import, and source-dispatched rule/skill read/write helpers.
 
+pub mod governance;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -12,15 +13,16 @@ use aionui_api_types::{
     AssistantDetailResponse, AssistantEngineResponse, AssistantMcpBindingChanged, AssistantPreferencesResponse,
     AssistantProfileResponse, AssistantPromptsResponse, AssistantResponse, AssistantRulesResponse, AssistantSource,
     AssistantStateResponse, CreateAssistantRequest, ImportAssistantsRequest, ImportAssistantsResult, ImportError,
-    SetAssistantStateRequest, UpdateAssistantRequest, WebSocketMessage, assistant_avatar_response_value_with_version,
-    assistant_mcp_binding_fingerprint, is_local_avatar_value,
+    SetAssistantStateRequest, TEAM_MCP_SERVER_NAME, UpdateAssistantRequest, WebSocketMessage,
+    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint, is_local_avatar_value,
 };
 use aionui_common::{generate_prefixed_id, now_ms};
 use aionui_db::{
     AssistantDefinitionRow, AssistantOverlayRow, AssistantRow, CreateAssistantParams, IAssistantDefinitionRepository,
     IAssistantOverlayRepository, IAssistantOverrideRepository, IAssistantPreferenceRepository, IAssistantRepository,
-    IProviderRepository, SqlitePool, UpdateAssistantParams, UpsertAssistantDefinitionParams,
-    UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams, resolve_agent_binding_for_user,
+    IMcpServerRepository, IProviderRepository, SqliteMcpServerRepository, SqlitePool, UpdateAssistantParams,
+    UpsertAssistantDefinitionParams, UpsertAssistantOverlayParams, UpsertAssistantPreferenceParams,
+    resolve_agent_binding_for_user,
 };
 use aionui_extension::{AssistantClassifier, AssistantRuleDispatcher, ExtensionError};
 use aionui_realtime::EventBroadcaster;
@@ -31,7 +33,10 @@ use crate::agent_catalog::AssistantAgentCatalogPort;
 #[cfg(test)]
 use crate::builtin::BuiltinAssistant;
 use crate::builtin::{AvatarAsset, BuiltinAssistantRegistry};
+use crate::driver_profiles::{DriverProfiles, check_driver};
 use crate::error::AssistantError;
+use crate::{EffectiveRule, EffectiveRuleSource};
+use aionui_api_types::{AssistantDriverProfiles, DriverProfileDto, UpdateDriverProfileRequest};
 
 /// Max attempts (initial + retries) and per-retry backoff for a bootstrap step
 /// contended by a concurrent startup (Sentry 135525166 Option B).
@@ -332,7 +337,7 @@ impl AssistantService {
                     default_permission_value,
                     default_thought_level_mode,
                     default_thought_level_value,
-                    default_skills_mode: "fixed",
+                    default_skills_mode: "auto",
                     default_skill_ids: &default_skill_ids,
                     custom_skill_names: &custom_skill_names,
                     default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
@@ -608,9 +613,6 @@ impl AssistantService {
         let avatar_value = row.icon.as_deref().filter(|value| !value.trim().is_empty());
         let (definition, should_upsert) = if let Some(mut definition) = existing_definition {
             let avatar_type = if avatar_value.is_some() { "emoji" } else { "none" };
-            let should_upgrade_skill_defaults = definition.default_skills_mode == "auto"
-                && decode_str_list(Some(definition.default_skill_ids.as_str()))?.is_empty()
-                && decode_str_list(Some(definition.default_disabled_builtin_skill_ids.as_str()))?.is_empty();
             let identity_changed = definition.name != row.name
                 || definition.avatar_type != avatar_type
                 || definition.avatar_value.as_deref() != avatar_value
@@ -626,10 +628,7 @@ impl AssistantService {
             definition.source_ref = Some(row.id.clone());
             definition.rule_resource_type = "user_file".into();
             definition.rule_resource_ref = Some(assistant_id.clone());
-            if should_upgrade_skill_defaults {
-                definition.default_skills_mode = "fixed".into();
-            }
-            (definition, identity_changed || should_upgrade_skill_defaults)
+            (definition, identity_changed)
         } else {
             (
                 AssistantDefinitionRow {
@@ -659,7 +658,7 @@ impl AssistantService {
                     default_permission_value: None,
                     default_thought_level_mode: "auto".into(),
                     default_thought_level_value: None,
-                    default_skills_mode: "fixed".into(),
+                    default_skills_mode: "auto".into(),
                     default_skill_ids: "[]".into(),
                     custom_skill_names: "[]".into(),
                     default_disabled_builtin_skill_ids: "[]".into(),
@@ -746,12 +745,18 @@ impl AssistantService {
             .await?;
         let agent_id = match requested_agent_id {
             Some(agent_id) => agent_id.to_string(),
-            None => match existing_definition {
-                Some(definition) => definition.agent_id,
+            None => match &existing_definition {
+                Some(definition) => definition.agent_id.clone(),
                 None => self.resolve_default_agent_id_for_user(user_id).await?,
             },
         };
         self.resolve_runtime_backend_for_agent_id(user_id, &agent_id).await?;
+        let existing = existing_definition.as_ref();
+        let legacy_skills_mode = if row.enabled_skills.is_some() || row.disabled_builtin_skills.is_some() {
+            "fixed"
+        } else {
+            "auto"
+        };
 
         self.definition_repo
             .upsert_for_user(
@@ -779,12 +784,14 @@ impl AssistantService {
                     default_permission_value: None,
                     default_thought_level_mode: "auto",
                     default_thought_level_value: None,
-                    default_skills_mode: "fixed",
-                    default_skill_ids: &default_skill_ids,
-                    custom_skill_names: &custom_skill_names,
-                    default_disabled_builtin_skill_ids: &default_disabled_builtin_skill_ids,
-                    default_mcps_mode: "auto",
-                    default_mcp_ids: "[]",
+                    default_skills_mode: existing.map_or(legacy_skills_mode, |row| &row.default_skills_mode),
+                    default_skill_ids: existing.map_or(&default_skill_ids, |row| &row.default_skill_ids),
+                    custom_skill_names: existing.map_or(&custom_skill_names, |row| &row.custom_skill_names),
+                    default_disabled_builtin_skill_ids: existing.map_or(&default_disabled_builtin_skill_ids, |row| {
+                        &row.default_disabled_builtin_skill_ids
+                    }),
+                    default_mcps_mode: existing.map_or("auto", |row| &row.default_mcps_mode),
+                    default_mcp_ids: existing.map_or("[]", |row| &row.default_mcp_ids),
                 },
             )
             .await
@@ -820,10 +827,27 @@ impl AssistantService {
         }
         apply_detail_patch_to_definition(&mut patched, &overrides, reset_model_and_permission);
 
-        self.definition_repo
+        match self
+            .definition_repo
             .upsert_for_user(user_id, &upsert_params_from_definition(&patched))
             .await
-            .map_err(|e| AssistantError::Internal(format!("upsert patched assistant definition: {e}")))?;
+        {
+            Err(aionui_db::DbError::Conflict(_)) if patched.id != existing.id => {
+                let mut winner = self
+                    .definition_repo
+                    .get_by_assistant_id_for_user(user_id, assistant_id)
+                    .await?
+                    .filter(|row| row.owner_type == "user")
+                    .ok_or_else(|| AssistantError::Conflict("assistant clone conflict".into()))?;
+                apply_detail_patch_to_definition(&mut winner, &overrides, reset_model_and_permission);
+                self.definition_repo
+                    .upsert_for_user(user_id, &upsert_params_from_definition(&winner))
+                    .await?;
+            }
+            result => {
+                result?;
+            }
+        }
 
         Ok(())
     }
@@ -1090,22 +1114,27 @@ impl AssistantService {
         else {
             return Ok(());
         };
-        let selected_ids = if definition.default_mcps_mode == "fixed" {
-            decode_str_list(Some(definition.default_mcp_ids.as_str()))?
-        } else {
-            self.preference_repo
-                .get_for_user(user_id, &definition.id)
-                .await?
-                .map(|row| decode_str_list(Some(row.last_mcp_ids.as_str())))
-                .transpose()?
-                .unwrap_or_default()
-        };
         let broadcaster = self
             .event_broadcaster
             .read()
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         if let Some(broadcaster) = broadcaster {
+            let repo = SqliteMcpServerRepository::new(self.pool.clone());
+            let selected_ids = if definition.default_mcps_mode == "fixed" {
+                let mut ids = decode_str_list(Some(definition.default_mcp_ids.as_str()))?;
+                if let Some(team) = repo.find_by_name_any(user_id, TEAM_MCP_SERVER_NAME).await? {
+                    ids.retain(|id| id != &team.id);
+                }
+                ids
+            } else {
+                repo.list(user_id)
+                    .await?
+                    .into_iter()
+                    .filter(|row| row.enabled && row.name != TEAM_MCP_SERVER_NAME)
+                    .map(|row| row.id)
+                    .collect()
+            };
             let payload = AssistantMcpBindingChanged {
                 user_id: user_id.to_owned(),
                 assistant_id: assistant_id.to_owned(),
@@ -1204,22 +1233,11 @@ impl AssistantService {
         match self.classify_source_for_user(user_id, id).await {
             AssistantSource::Builtin => {
                 let detail_overrides = SerializedDetailOverrides::from_update(&req)?;
-                let builtin_defaults_forbidden = req
-                    .defaults
-                    .as_ref()
-                    .is_some_and(|defaults| defaults.skills.is_some() || defaults.mcps.is_some());
-
-                // Built-in rows are sourced from the embedded bundle and can't
-                // be mutated. Users may still override `agent_id`, and
-                // product-defined governance allows model/permission/thought
-                // defaults to vary per built-in assistant. Any other field on the
-                // request is rejected so callers don't silently lose data.
+                // Identity fields come from the embedded bundle. Defaults and
+                // capability selections are stored in a user-scoped definition.
                 if req.name.is_some()
                     || req.description.is_some()
                     || req.avatar.is_some()
-                    || req.enabled_skills.is_some()
-                    || req.custom_skill_names.is_some()
-                    || req.disabled_builtin_skills.is_some()
                     || req.prompts.is_some()
                     || req.models.is_some()
                     || req.name_i18n.is_some()
@@ -1227,10 +1245,9 @@ impl AssistantService {
                     || req.prompts_i18n.is_some()
                     || req.recommended_prompts.is_some()
                     || req.recommended_prompts_i18n.is_some()
-                    || builtin_defaults_forbidden
                 {
                     return Err(AssistantError::Forbidden(
-                        "Only 'agent_id', 'defaults.model', 'defaults.permission', and 'defaults.thought_level' can be overridden on built-in assistants".into(),
+                        "Built-in assistant identity and prompts cannot be edited".into(),
                     ));
                 }
 
@@ -1245,13 +1262,12 @@ impl AssistantService {
                 let sort_order = existing.as_ref().map(|o| o.sort_order).unwrap_or(0);
                 let last_used_at = existing.as_ref().and_then(|o| o.last_used_at);
                 let requested_agent_id = req.agent_id.as_deref().map(|agent_id| agent_id.trim().to_string());
-                let current_agent_id = self
+                let state = self
                     .state_repo
                     .get_for_user(user_id, &definition.id)
                     .await
-                    .map_err(|e| AssistantError::Internal(format!("get assistant overlay: {e}")))?
-                    .and_then(|row| row.agent_id_override)
-                    .unwrap_or_else(|| definition.agent_id.clone());
+                    .map_err(|e| AssistantError::Internal(format!("get assistant overlay: {e}")))?;
+                let current_agent_id = effective_agent_id_for_definition(&definition, state.as_ref());
                 let reset_model_and_permission = requested_agent_id
                     .as_deref()
                     .is_some_and(|agent_id| agent_id != current_agent_id);
@@ -1261,21 +1277,24 @@ impl AssistantService {
                 }
                 self.apply_detail_overrides_for_user(user_id, id, detail_overrides, reset_model_and_permission)
                     .await?;
+                let previous_definition = definition;
                 let definition = self
                     .definition_repo
                     .get_by_assistant_id_for_user(user_id, id)
                     .await?
                     .ok_or_else(|| AssistantError::NotFound(format!("assistant '{id}' not found")))?;
-                if let Some(requested_agent_id) = requested_agent_id.as_deref() {
+                if requested_agent_id.is_some() || (definition.id != previous_definition.id && state.is_some()) {
                     self.state_repo
                         .upsert_for_user(
                             user_id,
                             &UpsertAssistantOverlayParams {
                                 assistant_definition_id: &definition.id,
-                                enabled,
-                                sort_order,
-                                agent_id_override: Some(requested_agent_id),
-                                last_used_at,
+                                enabled: state.as_ref().map_or(enabled, |row| row.enabled),
+                                sort_order: state.as_ref().map_or(sort_order, |row| row.sort_order),
+                                agent_id_override: requested_agent_id
+                                    .as_deref()
+                                    .or_else(|| state.as_ref().and_then(|row| row.agent_id_override.as_deref())),
+                                last_used_at: state.as_ref().map_or(last_used_at, |row| row.last_used_at),
                             },
                         )
                         .await
@@ -1284,7 +1303,7 @@ impl AssistantService {
                 self.sync_preferences_from_defaults_request_for_user(
                     user_id,
                     &definition,
-                    Some(&definition),
+                    Some(&previous_definition),
                     req.defaults.as_ref(),
                 )
                 .await?;
@@ -1324,16 +1343,6 @@ impl AssistantService {
                 }
                 if let Some(value) = serialized.prompts_i18n {
                     patched.recommended_prompts_i18n = value;
-                }
-                if let Some(value) = serialized.enabled_skills {
-                    patched.default_skills_mode = "fixed".to_string();
-                    patched.default_skill_ids = value;
-                }
-                if let Some(value) = serialized.custom_skill_names {
-                    patched.custom_skill_names = value;
-                }
-                if let Some(value) = serialized.disabled_builtin_skills {
-                    patched.default_disabled_builtin_skill_ids = value;
                 }
                 apply_detail_patch_to_definition(&mut patched, &detail_overrides, false);
 
@@ -1419,13 +1428,16 @@ impl AssistantService {
         previous_definition: Option<&AssistantDefinitionRow>,
         defaults: Option<&AssistantDefaultsRequest>,
     ) -> Result<(), AssistantError> {
-        let Some(defaults) = defaults else {
+        let previous_id = previous_definition.map_or(definition.id.as_str(), |row| row.id.as_str());
+        if defaults.is_none() && previous_id == definition.id {
             return Ok(());
-        };
+        }
+        let empty_defaults = AssistantDefaultsRequest::default();
+        let defaults = defaults.unwrap_or(&empty_defaults);
 
         let existing = self
             .preference_repo
-            .get_for_user(user_id, &definition.id)
+            .get_for_user(user_id, previous_id)
             .await
             .map_err(|e| AssistantError::Internal(format!("get assistant preference: {e}")))?;
 
@@ -1597,8 +1609,11 @@ impl AssistantService {
             AssistantSource::User => {}
         }
 
+        let profiles = DriverProfiles::open(&self.user_data_dir, user_id, id, true).await?;
         let removed = self.repo.delete_for_user(user_id, id).await?;
         if !removed {
+            // A previous delete may have committed in SQLite before disk cleanup.
+            profiles.remove_assistant()?;
             return Err(AssistantError::NotFound(format!("assistant '{id}' not found")));
         }
 
@@ -1624,6 +1639,7 @@ impl AssistantService {
 
         // Best-effort filesystem cleanup.
         self.cleanup_user_assets_for_user(user_id, id);
+        profiles.remove_assistant()?;
 
         Ok(())
     }
@@ -1864,6 +1880,92 @@ impl AssistantService {
     // Rule / skill dispatch helpers
     // -----------------------------------------------------------------------
 
+    pub async fn list_driver_profiles_for_user(
+        &self,
+        user_id: &str,
+        id: &str,
+    ) -> Result<AssistantDriverProfiles, AssistantError> {
+        let storage = DriverProfiles::open(&self.user_data_dir, user_id, id, false).await?;
+        let assistant = self.get_for_user(user_id, id).await?;
+        let default_driver = match assistant.agent {
+            Some(agent) => agent
+                .acp_backend
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| agent.r#type.serde_name().to_owned()),
+            None => resolve_agent_binding_for_user(&self.pool, user_id, &assistant.agent_id)
+                .await?
+                .map(|binding| binding.runtime_backend)
+                .unwrap_or(assistant.agent_id),
+        };
+        Ok(AssistantDriverProfiles {
+            assistant_id: id.to_owned(),
+            default_driver,
+            profiles: storage.list()?,
+        })
+    }
+
+    async fn ensure_profile_assistant_for_user(&self, user_id: &str, id: &str) -> Result<(), AssistantError> {
+        if let Some(definition) = self.definition_repo.get_by_assistant_id_for_user(user_id, id).await?
+            && definition.source != "generated"
+        {
+            return Ok(());
+        }
+        // Generated assistants may be materialized lazily, or their agent may
+        // have been uninstalled since the definition was saved.
+        self.get_for_user(user_id, id).await.map(|_| ())
+    }
+
+    pub async fn put_driver_profile_for_user(
+        &self,
+        user_id: &str,
+        id: &str,
+        driver_id: &str,
+        request: UpdateDriverProfileRequest,
+    ) -> Result<DriverProfileDto, AssistantError> {
+        check_driver(driver_id)?;
+        let storage = DriverProfiles::open(&self.user_data_dir, user_id, id, true).await?;
+        self.ensure_profile_assistant_for_user(user_id, id).await?;
+        storage.put(driver_id, request)
+    }
+
+    pub async fn delete_driver_profile_for_user(
+        &self,
+        user_id: &str,
+        id: &str,
+        driver_id: &str,
+    ) -> Result<bool, AssistantError> {
+        check_driver(driver_id)?;
+        let storage = DriverProfiles::open(&self.user_data_dir, user_id, id, true).await?;
+        self.ensure_profile_assistant_for_user(user_id, id).await?;
+        storage.delete(driver_id)
+    }
+
+    pub async fn read_effective_rule_for_user(
+        &self,
+        user_id: &str,
+        id: &str,
+        driver_id: Option<&str>,
+        locale: Option<&str>,
+    ) -> Result<EffectiveRule, AssistantError> {
+        // Legacy default-rule reads return an empty string for unknown IDs. Team
+        // refresh needs to distinguish a deleted assistant from a valid empty rule.
+        let storage = match driver_id {
+            Some(driver) if crate::driver_profiles::DRIVERS.contains(&driver) => Some((
+                DriverProfiles::open(&self.user_data_dir, user_id, id, false).await?,
+                driver,
+            )),
+            _ => None,
+        };
+        self.ensure_profile_assistant_for_user(user_id, id).await?;
+        if let Some((storage, driver)) = &storage
+            && let Some(content) = storage.rule(driver)?
+        {
+            return Ok(EffectiveRule::new(content, EffectiveRuleSource::DriverSpecific));
+        }
+        let content = self.read_rule_for_user(user_id, id, locale).await?;
+        Ok(EffectiveRule::new(content, EffectiveRuleSource::Default))
+    }
+
     /// Read an assistant rule file, dispatching by source.
     pub async fn read_rule(&self, id: &str, locale: Option<&str>) -> Result<String, AssistantError> {
         self.read_rule_for_user(DEFAULT_USER_ID, id, locale).await
@@ -1877,74 +1979,83 @@ impl AssistantService {
         locale: Option<&str>,
     ) -> Result<String, AssistantError> {
         match self.classify_source_for_user(user_id, id).await {
-            AssistantSource::Builtin => Ok(self.read_builtin_rule_with_fallback(id, locale)),
+            AssistantSource::Builtin => self.read_builtin_rule_with_fallback(id, locale),
             AssistantSource::Generated | AssistantSource::User => {
-                Ok(self.read_user_rule_with_fallback(user_id, id, locale))
+                self.read_user_rule_with_fallback(user_id, id, locale)
             }
         }
     }
 
-    fn read_builtin_rule_with_fallback(&self, id: &str, locale: Option<&str>) -> String {
+    fn read_builtin_rule_with_fallback(&self, id: &str, locale: Option<&str>) -> Result<String, AssistantError> {
         const DEFAULT_LOCALE: &str = "en-US";
 
         let requested = locale.map(str::trim).filter(|value| !value.is_empty());
         if let Some(locale) = requested
-            && let Some(content) = self.read_builtin_rule(id, locale)
+            && let Some(content) = self.read_builtin_rule(id, locale)?
         {
-            return content;
+            return Ok(content);
         }
 
         if requested != Some(DEFAULT_LOCALE)
-            && let Some(content) = self.read_builtin_rule(id, DEFAULT_LOCALE)
+            && let Some(content) = self.read_builtin_rule(id, DEFAULT_LOCALE)?
         {
-            return content;
+            return Ok(content);
         }
 
-        String::new()
+        Ok(String::new())
     }
 
-    fn read_builtin_rule(&self, id: &str, locale: &str) -> Option<String> {
+    fn read_builtin_rule(&self, id: &str, locale: &str) -> Result<Option<String>, AssistantError> {
         self.builtin
-            .rule_bytes(id, locale)
-            .and_then(|b| String::from_utf8(b).ok())
+            .try_rule_bytes(id, locale)
+            .map_err(rule_io_error)?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| AssistantError::Internal(format!("Invalid UTF-8 in built-in assistant rule: {error}")))
     }
 
     /// Read a user assistant's rule, falling back to any saved `<id>.*.md` file
     /// when the locale-specific `<id>.<locale>.md` is absent. Scheduled/cron runs
     /// create the conversation with `assistant: None`, so no UI locale reaches
     /// rule resolution and the localized file would otherwise be missed.
-    fn read_user_rule_with_fallback(&self, user_id: &str, id: &str, locale: Option<&str>) -> String {
+    fn read_user_rule_with_fallback(
+        &self,
+        user_id: &str,
+        id: &str,
+        locale: Option<&str>,
+    ) -> Result<String, AssistantError> {
+        let read = |dir: &Path, locale| try_read_assistant_md_with_legacy(dir, id, locale, read_rule_file);
         let rules_dir = self.user_rules_dir_for_user(user_id);
-        let content = read_assistant_md_with_legacy(&rules_dir, id, locale);
+        let content = read(&rules_dir, locale)?;
         if !content.is_empty() {
-            return content;
+            return Ok(content);
         }
 
         if locale.is_some_and(|value| !value.is_empty()) {
-            let locale_less = read_assistant_md_with_legacy(&rules_dir, id, None);
+            let locale_less = read(&rules_dir, None)?;
             if !locale_less.is_empty() {
-                return locale_less;
+                return Ok(locale_less);
             }
         }
 
-        let content = read_first_assistant_md(&rules_dir, id);
+        let content = read_first_assistant_md(&rules_dir, id)?;
         if !content.is_empty() || user_id != DEFAULT_USER_ID {
-            return content;
+            return Ok(content);
         }
 
         let legacy_rules_dir = self.user_rules_root_dir();
-        let content = read_assistant_md_with_legacy(&legacy_rules_dir, id, locale);
+        let content = read(&legacy_rules_dir, locale)?;
         if !content.is_empty() {
-            return content;
+            return Ok(content);
         }
 
         // Mirror the scoped-dir fallback: a requested locale falls back to
         // the locale-less file (migrating any legacy-named copy) before the
         // glob-any last resort, which has no migration side effect.
         if locale.is_some_and(|value| !value.is_empty()) {
-            let locale_less = read_assistant_md_with_legacy(&legacy_rules_dir, id, None);
+            let locale_less = read(&legacy_rules_dir, None)?;
             if !locale_less.is_empty() {
-                return locale_less;
+                return Ok(locale_less);
             }
         }
         read_first_assistant_md(&legacy_rules_dir, id)
@@ -2464,6 +2575,18 @@ impl AssistantClassifier for AssistantService {
 
 #[async_trait::async_trait]
 impl AssistantRuleDispatcher for AssistantService {
+    async fn read_effective_rule(
+        &self,
+        user_id: &str,
+        id: &str,
+        driver_id: Option<&str>,
+        locale: Option<&str>,
+    ) -> Result<EffectiveRule, ExtensionError> {
+        self.read_effective_rule_for_user(user_id, id, driver_id, locale)
+            .await
+            .map_err(assistant_error_to_extension_error)
+    }
+
     async fn read_rule(&self, user_id: &str, id: &str, locale: Option<&str>) -> Result<String, ExtensionError> {
         AssistantService::read_rule_for_user(self, user_id, id, locale)
             .await
@@ -2558,6 +2681,19 @@ impl AssistantService {
             .map(|builtin| (builtin.sort_order, builtin.default_enabled))
     }
 
+    fn listing_state(&self, definition: &AssistantDefinitionRow, state: Option<&AssistantOverlayRow>) -> (i32, bool) {
+        let builtin = self.builtin_listing_default(definition);
+        let order = builtin
+            .map(|(order, _)| order)
+            .or_else(|| state.map(|row| row.sort_order))
+            .unwrap_or_default();
+        let enabled = state
+            .map(|row| row.enabled)
+            .or_else(|| builtin.map(|(_, enabled)| enabled))
+            .unwrap_or(true);
+        (order, enabled)
+    }
+
     fn definition_to_response(
         &self,
         user_id: &str,
@@ -2565,7 +2701,7 @@ impl AssistantService {
         state: Option<&AssistantOverlayRow>,
         projection: &AssistantRuntimeProjection,
     ) -> Result<AssistantResponse, AssistantError> {
-        let builtin_default = self.builtin_listing_default(definition);
+        let (sort_order, enabled) = self.listing_state(definition, state);
         let source = match definition.source.as_str() {
             "builtin" => AssistantSource::Builtin,
             "generated" => AssistantSource::Generated,
@@ -2590,13 +2726,8 @@ impl AssistantService {
             // For builtins: enabled = overlay if the user has one, else the
             // manifest default (butler on, others off). sort_order = always the
             // manifest value (users can't reorder official assistants).
-            enabled: match state {
-                Some(row) => row.enabled,
-                None => builtin_default.map(|(_, en)| en).unwrap_or(true),
-            },
-            sort_order: builtin_default
-                .map(|(so, _)| so)
-                .unwrap_or_else(|| state.map(|row| row.sort_order).unwrap_or(0)),
+            enabled,
+            sort_order,
             agent_id: projection.agent_id.clone(),
             agent: projection.agent.clone(),
             enabled_skills: decode_str_list(Some(definition.default_skill_ids.as_str()))?,
@@ -2625,7 +2756,7 @@ impl AssistantService {
         rules_content: &str,
         projection: &AssistantRuntimeProjection,
     ) -> Result<AssistantDetailResponse, AssistantError> {
-        let builtin_default = self.builtin_listing_default(definition);
+        let (sort_order, enabled) = self.listing_state(definition, state);
         let default_skill_ids = decode_str_list(Some(definition.default_skill_ids.as_str()))?;
         let custom_skill_names = decode_str_list(Some(definition.custom_skill_names.as_str()))?;
         let default_disabled_builtin_skill_ids =
@@ -2664,13 +2795,8 @@ impl AssistantService {
                 avatar: self.avatar_display_value(user_id, definition),
             },
             state: AssistantStateResponse {
-                enabled: match state {
-                    Some(row) => row.enabled,
-                    None => builtin_default.map(|(_, en)| en).unwrap_or(true),
-                },
-                sort_order: builtin_default
-                    .map(|(so, _)| so)
-                    .unwrap_or_else(|| state.map(|row| row.sort_order).unwrap_or_default()),
+                enabled,
+                sort_order,
                 last_used_at: state.and_then(|row| row.last_used_at),
             },
             engine: AssistantEngineResponse {
@@ -2988,6 +3114,8 @@ struct SerializedDetailOverrides {
     default_thought_level_value: Option<Option<String>>,
     default_skills_mode: Option<String>,
     default_skill_ids: Option<String>,
+    custom_skill_names: Option<String>,
+    default_disabled_builtin_skill_ids: Option<String>,
     default_mcps_mode: Option<String>,
     default_mcp_ids: Option<String>,
 }
@@ -3002,11 +3130,18 @@ impl SerializedDetailOverrides {
     }
 
     fn from_update(req: &UpdateAssistantRequest) -> Result<Self, AssistantError> {
-        Self::from_parts(
+        let mut patch = Self::from_parts(
             req.recommended_prompts.as_deref(),
             req.recommended_prompts_i18n.as_ref(),
             req.defaults.as_ref(),
-        )
+        )?;
+        if patch.default_skills_mode.is_none() && req.enabled_skills.is_some() {
+            patch.default_skills_mode = Some("fixed".to_owned());
+            patch.default_skill_ids = encode_str_list(req.enabled_skills.as_deref())?;
+        }
+        patch.custom_skill_names = encode_str_list(req.custom_skill_names.as_deref())?;
+        patch.default_disabled_builtin_skill_ids = encode_str_list(req.disabled_builtin_skills.as_deref())?;
+        Ok(patch)
     }
 
     fn from_parts(
@@ -3064,6 +3199,8 @@ impl SerializedDetailOverrides {
             || self.default_thought_level_value.is_some()
             || self.default_skills_mode.is_some()
             || self.default_skill_ids.is_some()
+            || self.custom_skill_names.is_some()
+            || self.default_disabled_builtin_skill_ids.is_some()
             || self.default_mcps_mode.is_some()
             || self.default_mcp_ids.is_some()
     }
@@ -3111,6 +3248,12 @@ fn apply_detail_patch_to_definition(
     }
     if let Some(value) = overrides.default_skill_ids.as_deref() {
         definition.default_skill_ids = value.to_string();
+    }
+    if let Some(value) = overrides.custom_skill_names.as_deref() {
+        definition.custom_skill_names = value.to_string();
+    }
+    if let Some(value) = overrides.default_disabled_builtin_skill_ids.as_deref() {
+        definition.default_disabled_builtin_skill_ids = value.to_string();
     }
     if let Some(value) = overrides.default_mcps_mode.as_deref() {
         definition.default_mcps_mode = value.to_string();
@@ -3287,28 +3430,48 @@ fn encode_filename_component(value: &str) -> String {
     encoded
 }
 
-fn read_file_or_empty(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+fn rule_io_error(error: std::io::Error) -> AssistantError {
+    AssistantError::Internal(format!("Could not read assistant rule: {error}"))
+}
+
+fn read_rule_file(path: &Path) -> Result<String, AssistantError> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(rule_io_error(error)),
+    }
 }
 
 fn read_assistant_md_with_legacy(dir: &Path, id: &str, locale: Option<&str>) -> String {
+    try_read_assistant_md_with_legacy(dir, id, locale, |path| {
+        Ok(std::fs::read_to_string(path).unwrap_or_default())
+    })
+    .unwrap_or_default()
+}
+
+fn try_read_assistant_md_with_legacy(
+    dir: &Path,
+    id: &str,
+    locale: Option<&str>,
+    read_file: impl Fn(&Path) -> Result<String, AssistantError>,
+) -> Result<String, AssistantError> {
     let path = assistant_md_path(dir, id, locale);
-    let content = read_file_or_empty(&path);
+    let content = read_file(&path)?;
     if !content.is_empty() {
-        return content;
+        return Ok(content);
     }
 
     if !legacy_filename_component_is_safe(id) || locale.is_some_and(|value| !legacy_filename_component_is_safe(value)) {
-        return String::new();
+        return Ok(String::new());
     }
 
     let legacy_path = legacy_assistant_md_path(dir, id, locale);
     if legacy_path == path {
-        return String::new();
+        return Ok(String::new());
     }
-    let legacy_content = read_file_or_empty(&legacy_path);
+    let legacy_content = read_file(&legacy_path)?;
     if legacy_content.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
 
     match std::fs::write(&path, &legacy_content) {
@@ -3336,15 +3499,17 @@ fn read_assistant_md_with_legacy(dir: &Path, id: &str, locale: Option<&str>) -> 
             );
         }
     }
-    legacy_content
+    Ok(legacy_content)
 }
 
 /// Read the first available assistant markdown file in `dir`, preferring the
 /// locale-less file. Both encoded filenames and pre-encoding legacy filenames
 /// are recognized.
-fn read_first_assistant_md(dir: &Path, id: &str) -> String {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return String::new();
+fn read_first_assistant_md(dir: &Path, id: &str) -> Result<String, AssistantError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(rule_io_error(error)),
     };
     let encoded_id = encode_filename_component(id);
     let encoded_prefix = format!("{encoded_id}.");
@@ -3352,7 +3517,8 @@ fn read_first_assistant_md(dir: &Path, id: &str) -> String {
     let legacy_prefix = format!("{id}.");
     let legacy_exact = format!("{id}.md");
     let mut candidates = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(rule_io_error)?;
         let name = entry.file_name();
         let name = name.to_string_lossy().into_owned();
         let priority = if name == encoded_exact || name == legacy_exact {
@@ -3368,12 +3534,12 @@ fn read_first_assistant_md(dir: &Path, id: &str) -> String {
     }
     candidates.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
     for (_, _, path) in candidates {
-        let content = read_file_or_empty(&path);
+        let content = read_rule_file(&path)?;
         if !content.is_empty() {
-            return content;
+            return Ok(content);
         }
     }
-    String::new()
+    Ok(String::new())
 }
 
 /// Remove encoded and pre-encoding legacy markdown files for an assistant.
@@ -4320,7 +4486,7 @@ mod tests {
         assert!(!bare.deletable);
 
         let detail = fx.service.get_detail("bare:agent-claude", Some("en-US")).await.unwrap();
-        assert_eq!(detail.defaults.skills.mode, "fixed");
+        assert_eq!(detail.defaults.skills.mode, "auto");
         assert!(detail.defaults.skills.value.is_empty());
         assert!(detail.capabilities.default_disabled_builtin_skill_ids.is_empty());
     }
@@ -4966,7 +5132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_upgrades_empty_generated_auto_skill_defaults_to_fixed() {
+    async fn reconcile_preserves_empty_generated_auto_skill_defaults() {
         let fx = fixture_with_options(FixtureOpts {
             agent_rows: vec![mk_agent_row(
                 "agent-claude",
@@ -4994,7 +5160,7 @@ mod tests {
 
         let detail = fx.service.get_detail("bare:agent-claude", Some("en-US")).await.unwrap();
 
-        assert_eq!(detail.defaults.skills.mode, "fixed");
+        assert_eq!(detail.defaults.skills.mode, "auto");
         assert!(detail.defaults.skills.value.is_empty());
         assert!(detail.capabilities.default_disabled_builtin_skill_ids.is_empty());
     }
@@ -5525,6 +5691,166 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AssistantError::Forbidden(_)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_builtin_detail_clone_retries_preserving_other_defaults() {
+        let fx = fixture_with_options(FixtureOpts {
+            builtins: vec![mk_builtin("builtin-office", "Office")],
+            ..Default::default()
+        })
+        .await;
+        let apply = |patch| {
+            fx.service
+                .apply_detail_overrides_for_user(DEFAULT_USER_ID, "builtin-office", patch, false)
+        };
+        let (a, b) = tokio::join!(
+            apply(SerializedDetailOverrides {
+                default_skill_ids: Some(r#"["first"]"#.into()),
+                ..Default::default()
+            }),
+            apply(SerializedDetailOverrides {
+                default_mcp_ids: Some(r#"["second"]"#.into()),
+                ..Default::default()
+            })
+        );
+        a.unwrap();
+        b.unwrap();
+        let row = fx
+            .definition_repo
+            .get_by_assistant_id("builtin-office")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.default_skill_ids, r#"["first"]"#);
+        assert_eq!(row.default_mcp_ids, r#"["second"]"#);
+        assert_eq!(row.owner_type, "user");
+    }
+
+    #[tokio::test]
+    async fn update_skill_and_mcp_selections_for_all_assistant_sources() {
+        let fx = fixture_with_options(FixtureOpts {
+            builtins: vec![mk_builtin("builtin-office", "Office")],
+            agent_rows: vec![mk_agent_row(
+                "agent-claude",
+                "claude",
+                aionui_api_types::AgentManagementStatus::Online,
+            )],
+            ..Default::default()
+        })
+        .await;
+        fx.service
+            .create(CreateAssistantRequest {
+                id: Some("user-office".into()),
+                name: "User Office".into(),
+                ..req_default()
+            })
+            .await
+            .unwrap();
+
+        fx.service
+            .set_state(
+                "builtin-office",
+                SetAssistantStateRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let event_bus = Arc::new(BroadcastEventBus::new(8));
+        let mut events = event_bus.subscribe();
+        fx.service.with_event_broadcaster(event_bus);
+
+        for (id, source) in [
+            ("builtin-office", AssistantSource::Builtin),
+            ("bare:agent-claude", AssistantSource::Generated),
+            ("user-office", AssistantSource::User),
+        ] {
+            assert_eq!(
+                fx.service.get_detail(id, None).await.unwrap().defaults.skills.mode,
+                "auto",
+                "{source:?}"
+            );
+            for (skill_names, disabled) in [
+                (vec!["custom-tool", "optional-builtin"], vec![]),
+                (vec!["custom-tool"], vec!["auto-builtin"]),
+                (vec!["custom-tool", "optional-builtin"], vec![]),
+            ] {
+                let skill_ids: Vec<String> = skill_names.into_iter().map(str::to_owned).collect();
+                let disabled_ids: Vec<String> = disabled.into_iter().map(str::to_owned).collect();
+                let mcp_ids = vec!["search".to_owned(), "notes".to_owned()];
+                fx.service
+                    .update(
+                        id,
+                        UpdateAssistantRequest {
+                            enabled_skills: Some(skill_ids.clone()),
+                            custom_skill_names: Some(vec!["custom-tool".into()]),
+                            disabled_builtin_skills: Some(disabled_ids.clone()),
+                            defaults: Some(AssistantDefaultsRequest {
+                                skills: Some(AssistantDefaultListRequest {
+                                    mode: "fixed".into(),
+                                    value: skill_ids.clone(),
+                                }),
+                                mcps: Some(AssistantDefaultListRequest {
+                                    mode: "fixed".into(),
+                                    value: mcp_ids.clone(),
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                let event = events.try_recv().unwrap();
+                let event: AssistantMcpBindingChanged = serde_json::from_value(event.data).unwrap();
+                assert_eq!(event.assistant_id, id);
+                assert_eq!(event.fingerprint, r#"["notes","search"]"#);
+
+                fx.service.update(id, UpdateAssistantRequest::default()).await.unwrap();
+                fx.service.bootstrap_assistant_storage().await.unwrap();
+                let detail = fx.service.get_detail(id, None).await.unwrap();
+                assert_eq!(detail.defaults.skills.mode, "fixed");
+                assert_eq!(detail.defaults.skills.value, skill_ids);
+                assert_eq!(detail.defaults.mcps.mode, "fixed");
+                assert_eq!(detail.defaults.mcps.value, mcp_ids);
+
+                let found = fx.service.get(id).await.unwrap();
+                let listed = fx
+                    .service
+                    .list()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|item| item.id == id);
+                let listed = listed.collect::<Vec<_>>();
+                assert_eq!(listed.len(), 1, "{source:?}");
+                for response in [&found, &listed[0]] {
+                    assert_eq!(response.source, source);
+                    if source == AssistantSource::Builtin {
+                        assert!(!response.enabled, "saving defaults must preserve assistant state");
+                    }
+                    assert_eq!(response.enabled_skills, skill_ids);
+                    assert_eq!(response.custom_skill_names, ["custom-tool"]);
+                    assert_eq!(response.disabled_builtin_skills, disabled_ids);
+                }
+            }
+        }
+
+        let other_id = create_test_user(&fx._db, "another-user").await;
+        let other_user = fx.service.get_for_user(&other_id, "builtin-office").await.unwrap();
+        assert!(other_user.enabled_skills.is_empty());
+        assert!(other_user.custom_skill_names.is_empty());
+        assert!(other_user.disabled_builtin_skills.is_empty());
+        let other_detail = fx
+            .service
+            .get_detail_for_user(&other_id, "builtin-office", None)
+            .await
+            .unwrap();
+        assert_eq!(other_detail.defaults.skills.mode, "auto");
+        assert_eq!(other_detail.defaults.mcps.mode, "auto");
     }
 
     #[tokio::test]
@@ -6255,6 +6581,302 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn driver_profile_http_round_trip() {
+        use axum::{Extension, body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let fx = fixture_with_builtins(vec![mk_builtin("builtin-office", "Office")]).await;
+        let router = crate::assistant_routes(crate::AssistantRouterState {
+            service: Arc::new(fx.service),
+        })
+        .layer(Extension(aionui_auth::CurrentUser::local_default()));
+        let request = |method: &'static str, path: &'static str, body: serde_json::Value| {
+            let app = router.clone();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.oneshot(req).await.unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"].clone()
+            }
+        };
+        const LIST: &str = "/api/assistants/builtin-office/driver-profiles";
+        const ITEM: &str = "/api/assistants/builtin-office/driver-profiles/codex";
+        let saved = request(
+            "PUT",
+            ITEM,
+            json!({"ruleContent":"abc","defaultModelMode":"fixed","defaultModelValue":"m"}),
+        )
+        .await;
+        let time = saved["updatedAt"].as_i64().unwrap();
+        assert_eq!(
+            saved,
+            json!({"driverId":"codex","ruleContent":"abc","hasCustomRule":true,"defaultModelMode":"fixed","defaultModelValue":"m","updatedAt":time})
+        );
+        let listed = request("GET", LIST, json!(null)).await;
+        assert_eq!(listed["assistantId"], "builtin-office");
+        assert_eq!(listed["defaultDriver"], "gemini");
+        assert_eq!(listed["profiles"]["codex"], saved);
+        assert_eq!(
+            request("PUT", ITEM, json!({"defaultModelMode":"auto"})).await["ruleContent"],
+            "abc"
+        );
+        let cleared = request("PUT", ITEM, json!({"ruleContent":null})).await;
+        assert_eq!(cleared["hasCustomRule"], false);
+        assert_eq!(cleared["defaultModelValue"], json!(null));
+        assert_eq!(request("DELETE", ITEM, json!(null)).await, json!({"deleted":true}));
+        assert_eq!(request("DELETE", ITEM, json!(null)).await, json!({"deleted":false}));
+        assert!(
+            request("GET", LIST, json!(null)).await["profiles"]
+                .get("codex")
+                .is_none()
+        );
+        for (path, body, status) in [
+            (ITEM, json!({"defaultModelMode":"fixed","defaultModelValue":null}), 400),
+            (ITEM, json!({"defaultModelMode":"other"}), 400),
+            (ITEM, json!({"defaultModelMode":null}), 400),
+            (ITEM, json!({"rule_content":"misspelled"}), 400),
+            (
+                "/api/assistants/builtin-office/driver-profiles/unsupported",
+                json!({}),
+                400,
+            ),
+            ("/api/assistants/missing/driver-profiles/codex", json!({}), 404),
+        ] {
+            let req = Request::put(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(router.clone().oneshot(req).await.unwrap().status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn user_session_driver_profile_routes_require_authentication_and_csrf() {
+        use aionui_auth::{AuthIdentityMode, AuthState, CookieConfig, JwtService, auth_middleware, csrf_middleware};
+        use axum::{body::Body, http::Request, middleware::from_fn_with_state};
+        use tower::ServiceExt;
+        let fx = fixture().await;
+        let auth = AuthState {
+            jwt_service: Arc::new(JwtService::new(uuid::Uuid::now_v7().to_string())),
+            user_repo: Arc::new(aionui_db::SqliteUserRepository::new(fx._db.pool().clone())),
+            identity_mode: AuthIdentityMode::UserSession,
+            runtime_token_verifier: None,
+        };
+        let router = crate::assistant_routes(crate::AssistantRouterState {
+            service: Arc::new(fx.service),
+        })
+        .route_layer(from_fn_with_state(auth, auth_middleware))
+        .layer(from_fn_with_state(
+            Arc::new(CookieConfig {
+                secure: false,
+                same_site: "Lax",
+            }),
+            csrf_middleware,
+        ));
+        for (method, path, status) in [
+            ("GET", "/api/assistants/missing/driver-profiles", 401),
+            ("PUT", "/api/assistants/missing/driver-profiles/codex", 403),
+            ("DELETE", "/api/assistants/missing/driver-profiles/codex", 403),
+        ] {
+            let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+            assert_eq!(router.clone().oneshot(request).await.unwrap().status(), status);
+        }
+    }
+
+    fn driver_request(json: serde_json::Value) -> UpdateDriverProfileRequest {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn effective_driver_rules_are_isolated_and_fall_back_to_default_locale() {
+        use serde_json::json;
+        let fx = fixture_with_builtins(vec![mk_builtin("builtin-office", "Office")]).await;
+        let other = create_test_user(&fx._db, "other").await;
+        fx.service
+            .put_driver_profile_for_user(
+                DEFAULT_USER_ID,
+                "builtin-office",
+                "codex",
+                driver_request(json!({"ruleContent":"abc","defaultModelMode":"fixed","defaultModelValue":"model-a"})),
+            )
+            .await
+            .unwrap();
+        let dispatcher: &dyn AssistantRuleDispatcher = &fx.service;
+        let effective = dispatcher
+            .read_effective_rule(DEFAULT_USER_ID, "builtin-office", Some("codex"), None)
+            .await
+            .unwrap();
+        assert_eq!(effective.content, "abc");
+        assert_eq!(effective.source, EffectiveRuleSource::DriverSpecific);
+        assert_eq!(
+            effective.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let other_profile = fx
+            .service
+            .list_driver_profiles_for_user(&other, "builtin-office")
+            .await
+            .unwrap();
+        assert!(!other_profile.profiles.contains_key("codex"));
+        let inherited = dispatcher
+            .read_effective_rule(&other, "builtin-office", Some("codex"), None)
+            .await
+            .unwrap();
+        assert_eq!(inherited.source, EffectiveRuleSource::Default);
+        assert_eq!(inherited.content, "");
+        assert_eq!(
+            inherited.sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let id = "custom-driver-check";
+        fx.service
+            .create(CreateAssistantRequest {
+                id: Some(id.into()),
+                name: "A".into(),
+                ..req_default()
+            })
+            .await
+            .unwrap();
+        let save = |driver, body| {
+            fx.service
+                .put_driver_profile_for_user(DEFAULT_USER_ID, id, driver, driver_request(body))
+        };
+        let (rule, other_driver, model) = tokio::join!(
+            save("codex", json!({"ruleContent":"private"})),
+            save("claude", json!({"ruleContent":"other driver"})),
+            save("codex", json!({"defaultModelMode":"fixed","defaultModelValue":"astro"})),
+        );
+        rule.unwrap();
+        other_driver.unwrap();
+        model.unwrap();
+        let listed = fx
+            .service
+            .list_driver_profiles_for_user(DEFAULT_USER_ID, id)
+            .await
+            .unwrap();
+        assert_eq!(listed.profiles["codex"].rule_content, "private");
+        assert_eq!(listed.profiles["codex"].default_model_value.as_deref(), Some("astro"));
+        assert_eq!(listed.profiles["claude"].rule_content, "other driver");
+        assert!(matches!(
+            fx.service.list_driver_profiles_for_user(&other, id).await,
+            Err(AssistantError::NotFound(_))
+        ));
+        assert_eq!(fx.service.read_rule(id, None).await.unwrap(), "");
+        let dir = fx
+            ._tmp
+            .path()
+            .join("assistant-driver-profiles/users/system_default_user")
+            .join(id);
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("profile.json")).unwrap()).unwrap();
+        assert_eq!(index["schemaVersion"], 1);
+        assert_eq!(
+            index["drivers"]["codex"],
+            json!({"defaultModelMode":"fixed","defaultModelValue":"astro","updatedAt":listed.profiles["codex"].updated_at})
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("codex.md")).unwrap(), "private");
+        fx.service.write_rule(id, Some("zh-CN"), "通用规则").await.unwrap();
+        save("codex", json!({"ruleContent":"  \n "})).await.unwrap();
+        assert!(!dir.join("codex.md").exists());
+        for driver in [Some("codex"), Some("antigravity"), None] {
+            let result = fx
+                .service
+                .read_effective_rule_for_user(DEFAULT_USER_ID, id, driver, Some("zh-CN"))
+                .await
+                .unwrap();
+            assert_eq!(result.content, "通用规则");
+            assert_eq!(result.source, EffectiveRuleSource::Default);
+        }
+        fx.service.delete(id).await.unwrap();
+        assert!(!dir.exists());
+        assert!(matches!(
+            fx.service
+                .read_effective_rule_for_user(DEFAULT_USER_ID, id, Some("claude"), None)
+                .await,
+            Err(AssistantError::NotFound(_))
+        ));
+        assert!(
+            fx.service
+                .list_driver_profiles_for_user(DEFAULT_USER_ID, "builtin-office")
+                .await
+                .unwrap()
+                .profiles
+                .contains_key("codex")
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_driver_profile_recovers_interrupted_pair_and_retains_generated_id() {
+        use serde_json::json;
+        let fx = fixture_with_options(FixtureOpts {
+            agent_rows: vec![mk_agent_row(
+                "agent-claude",
+                "claude",
+                aionui_api_types::AgentManagementStatus::Online,
+            )],
+            ..Default::default()
+        })
+        .await;
+        let id = "bare:agent-claude";
+        let dir = fx
+            ._tmp
+            .path()
+            .join("assistant-driver-profiles/users/system_default_user/bare%3Aagent-claude");
+        let index = dir.join("profile.json");
+        std::fs::create_dir_all(&index).unwrap();
+        // A corrupt index must be reported before any files are changed.
+        let invalid_index = fx
+            .service
+            .put_driver_profile_for_user(
+                DEFAULT_USER_ID,
+                id,
+                "aionrs",
+                driver_request(json!({"ruleContent":"generated"})),
+            )
+            .await;
+        assert!(matches!(invalid_index, Err(AssistantError::Internal(_))));
+        std::fs::remove_dir(&index).unwrap();
+        let rule_path = dir.join("aionrs.md");
+        // Block Markdown replacement after the update intent was written.
+        std::fs::create_dir(&rule_path).unwrap();
+        let update = fx
+            .service
+            .put_driver_profile_for_user(
+                DEFAULT_USER_ID,
+                id,
+                "aionrs",
+                driver_request(
+                    json!({"ruleContent":"generated","defaultModelMode":"fixed","defaultModelValue":"local-model"}),
+                ),
+            )
+            .await;
+        assert!(matches!(update, Err(AssistantError::Internal(_))));
+        std::fs::remove_dir(&rule_path).unwrap();
+        let listed = fx
+            .service
+            .list_driver_profiles_for_user(DEFAULT_USER_ID, id)
+            .await
+            .unwrap();
+        assert_eq!(listed.default_driver, "claude");
+        assert_eq!(listed.profiles["aionrs"].rule_content, "generated");
+        assert_eq!(
+            listed.profiles["aionrs"].default_model_value.as_deref(),
+            Some("local-model")
+        );
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+        assert_eq!(fx.service.read_rule(id, None).await.unwrap(), "");
+    }
+
+    #[tokio::test]
     async fn delete_builtin_rejects() {
         let fx = fixture_with_builtins(vec![mk_builtin("builtin-office", "Office")]).await;
         let err = fx.service.delete("builtin-office").await.unwrap_err();
@@ -6410,6 +7032,31 @@ mod tests {
             .unwrap();
         let content = fx.service.read_rule("u1", Some("en-US")).await.unwrap();
         assert!(content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_rule_reports_corrupt_files_and_directories() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let fx = fixture().await;
+            let id = "disk-rule";
+            let path = fx.service.user_rule_path_for_user(DEFAULT_USER_ID, id, Some("fr-FR"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [0xff, 0xfe, 0x80]).unwrap();
+            for locale in [Some("fr-FR"), None] {
+                assert!(matches!(
+                    fx.service.read_rule(id, locale).await,
+                    Err(AssistantError::Internal(_))
+                ));
+            }
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(matches!(
+                fx.service.read_rule(id, Some("fr-FR")).await,
+                Err(AssistantError::Internal(_))
+            ));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -6750,6 +7397,11 @@ mod tests {
         assert_eq!(content_without_locale, "office rules");
         let content_missing_locale = service.read_rule("builtin-office", Some("zh-CN")).await.unwrap();
         assert_eq!(content_missing_locale, "office rules");
+        std::fs::write(rules_dir.join("office.en-US.md"), [0xff, 0xfe, 0x80]).unwrap();
+        assert!(matches!(
+            service.read_rule("builtin-office", Some("zh-CN")).await,
+            Err(AssistantError::Internal(_))
+        ));
     }
 
     #[tokio::test]

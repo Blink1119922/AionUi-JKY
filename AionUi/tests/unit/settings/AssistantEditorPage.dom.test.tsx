@@ -6,7 +6,7 @@
 
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { ConfigProvider } from '@arco-design/web-react';
 import AssistantEditorPage from '@/renderer/pages/settings/AssistantSettings/AssistantEditorPage';
 import type { AssistantEditorViewModel } from '@/renderer/pages/settings/AssistantSettings/types';
@@ -160,5 +160,131 @@ describe('AssistantEditorPage', () => {
 
     expect(screen.queryByTestId('btn-delete-assistant')).not.toBeInTheDocument();
     expect(screen.getByTestId('btn-save-assistant')).not.toBeDisabled();
+  });
+
+  it('disables the save button while assistant resources are still loading and blocks clicks', () => {
+    const editor = createEditor();
+    editor.isCreating = false;
+    editor.profile.name = 'Builtin Fixed';
+    editor.loadState = {
+      isReady: false,
+      isLoading: true,
+      error: null,
+    };
+
+    render(
+      <ConfigProvider>
+        <AssistantEditorPage
+          editor={editor}
+          activeAssistant={{
+            id: 'builtin-1',
+            name: 'Builtin Fixed',
+            source: 'builtin',
+            enabled: true,
+            sort_order: 1,
+            name_i18n: {},
+            description_i18n: {},
+            context_i18n: {},
+            prompts_i18n: {},
+            enabled_skills: [],
+            custom_skill_names: [],
+            disabled_builtin_skills: [],
+            preset_agent_type: 'claude',
+            models: [],
+          }}
+          onBack={vi.fn()}
+        />
+      </ConfigProvider>
+    );
+
+    const saveButton = screen.getByTestId('btn-save-assistant');
+    expect(saveButton).toBeDisabled();
+    fireEvent.click(saveButton);
+    expect(editor.actions.save).not.toHaveBeenCalled();
+  });
+
+  it('disables the save button and renders an alert when assistant resource loading fails', () => {
+    const editor = createEditor();
+    editor.isCreating = false;
+    editor.profile.name = 'Custom Fixed';
+    editor.loadState = {
+      isReady: false,
+      isLoading: false,
+      error: 'MCP catalog failed',
+    };
+
+    render(
+      <ConfigProvider>
+        <AssistantEditorPage
+          editor={editor}
+          activeAssistant={{
+            id: 'user-1',
+            name: 'Custom Fixed',
+            source: 'user',
+            enabled: true,
+            sort_order: 1,
+            name_i18n: {},
+            description_i18n: {},
+            context_i18n: {},
+            prompts_i18n: {},
+            enabled_skills: [],
+            custom_skill_names: [],
+            disabled_builtin_skills: [],
+            preset_agent_type: 'claude',
+            models: [],
+          }}
+          onBack={vi.fn()}
+        />
+      </ConfigProvider>
+    );
+
+    const saveButton = screen.getByTestId('btn-save-assistant');
+    expect(saveButton).toBeDisabled();
+    expect(screen.getByTestId('assistant-editor-load-error')).toHaveTextContent('MCP catalog failed');
+    fireEvent.click(saveButton);
+    expect(editor.actions.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the save button enabled when a newly created assistant has a verified save target even if activeAssistant is null, and disables it without a verified target', () => {
+    const verifiedEditor = createEditor();
+    verifiedEditor.isCreating = false;
+    verifiedEditor.profile.name = 'Created Retry';
+    verifiedEditor.loadState = {
+      isReady: true,
+      isLoading: false,
+      error: null,
+      hasVerifiedTarget: true,
+    };
+
+    const { rerender } = render(
+      <ConfigProvider>
+        <AssistantEditorPage editor={verifiedEditor} activeAssistant={null} onBack={vi.fn()} />
+      </ConfigProvider>
+    );
+
+    const saveButton = screen.getByTestId('btn-save-assistant');
+    expect(saveButton).not.toBeDisabled();
+    fireEvent.click(saveButton);
+    expect(verifiedEditor.actions.save).toHaveBeenCalledTimes(1);
+
+    const unverifiedEditor = createEditor();
+    unverifiedEditor.isCreating = false;
+    unverifiedEditor.profile.name = 'Missing Catalog Entry';
+    unverifiedEditor.loadState = {
+      isReady: true,
+      isLoading: false,
+      error: null,
+      hasVerifiedTarget: false,
+    };
+
+    rerender(
+      <ConfigProvider>
+        <AssistantEditorPage editor={unverifiedEditor} activeAssistant={null} onBack={vi.fn()} />
+      </ConfigProvider>
+    );
+
+    expect(screen.getByTestId('btn-save-assistant')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('btn-save-assistant'));
+    expect(unverifiedEditor.actions.save).not.toHaveBeenCalled();
   });
 });

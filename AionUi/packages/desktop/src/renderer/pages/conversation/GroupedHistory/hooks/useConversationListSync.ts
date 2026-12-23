@@ -6,8 +6,10 @@
 
 import { ipcBridge } from '@/common';
 import type { TChatConversation } from '@/common/config/storage';
+import { resolveAuthScopeKey, subscribeAuthScope, useOptionalAuth } from '@/renderer/hooks/context/AuthContext';
+import type { AuthContextValue } from '@/renderer/hooks/context/AuthContext';
 import { addEventListener } from '@/renderer/utils/emitter';
-import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useSyncExternalStore } from 'react';
 
 /**
  * Whitelist of message types that indicate content generation is in progress.
@@ -230,9 +232,23 @@ type ConversationListSyncSnapshot = {
  */
 const MANUAL_UNREAD_STORAGE_KEY = 'conversation-manual-unread-ids';
 
-const readStoredManualUnread = (): Set<string> => {
+const getManualUnreadStorageKey = (scopeKey: string | null): string | null => {
+  if (scopeKey === '') {
+    return null;
+  }
+  if (scopeKey && scopeKey !== '__local__') {
+    return `${MANUAL_UNREAD_STORAGE_KEY}:${scopeKey}`;
+  }
+  return MANUAL_UNREAD_STORAGE_KEY;
+};
+
+const readStoredManualUnread = (scopeKey: string | null): Set<string> => {
+  const storageKey = getManualUnreadStorageKey(scopeKey);
+  if (!storageKey) {
+    return new Set();
+  }
   try {
-    const raw = localStorage.getItem(MANUAL_UNREAD_STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return new Set();
     const arr = JSON.parse(raw) as unknown;
     return new Set(Array.isArray(arr) ? arr.filter((id): id is string => typeof id === 'string') : []);
@@ -242,8 +258,12 @@ const readStoredManualUnread = (): Set<string> => {
 };
 
 const persistManualUnread = () => {
+  const storageKey = getManualUnreadStorageKey(currentUserScopeKey);
+  if (!storageKey) {
+    return;
+  }
   try {
-    localStorage.setItem(MANUAL_UNREAD_STORAGE_KEY, JSON.stringify([...manualUnreadConversationIdsState]));
+    localStorage.setItem(storageKey, JSON.stringify([...manualUnreadConversationIdsState]));
   } catch {
     // ignore
   }
@@ -252,6 +272,12 @@ const persistManualUnread = () => {
 const listeners = new Set<() => void>();
 
 let isStoreInitialized = false;
+let storeDisposers: Array<() => void> = [];
+let storeEpoch = 0;
+let currentUserScopeKey: string | null = null;
+let inFlightRefresh: Promise<void> | null = null;
+let pendingRefresh = false;
+const requestedUnknownIds = new Set<string>();
 let conversationsState: TChatConversation[] = [];
 let generatingConversationIdsState = new Set<string>();
 // Per-conversation set of pending confirmation ids (permission / acp_permission
@@ -261,9 +287,10 @@ let generatingConversationIdsState = new Set<string>();
 let waitingConfirmationIdsByConversationState = new Map<string, Set<string>>();
 let waitingConfirmationConversationIdsState = new Set<string>();
 let completionUnreadConversationIdsState = new Set<string>();
-let manualUnreadConversationIdsState = readStoredManualUnread();
+let manualUnreadConversationIdsState = readStoredManualUnread(null);
 let completedConversationIdsState = new Set<string>();
 let conversation_idsState = new Set<string>();
+let teamConversationIdsState = new Set<string>();
 // Full id → owning project_id map over ALL loaded conversations (incl. the team
 // member rows filtered out of `conversationsState`). Every row from
 // GET /api/conversations carries project_id, so this lets the route publish the
@@ -332,41 +359,153 @@ export const getSnapshotConversationName = (conversation_id: string): string | u
   return name ? name : undefined;
 };
 
+/**
+ * Synchronous lookup of whether a conversation belongs to a team member
+ * session (tagged with `extra.team_id` / `extra.teamId` on backend rows).
+ */
+export const isSnapshotTeamConversation = (conversation_id: string): boolean => {
+  return teamConversationIdsState.has(conversation_id);
+};
+
+const resolveUserScopeKey = (auth: AuthContextValue | undefined): string | null => {
+  if (!auth) {
+    return null;
+  }
+  return resolveAuthScopeKey(auth.status, auth.user?.id);
+};
+
+const syncManualUnreadForScope = (scopeKey: string | null) => {
+  manualUnreadConversationIdsState = readStoredManualUnread(scopeKey);
+  emitStoreChange();
+};
+
+const resetStoreForEpochChange = (nextScopeKey: string | null = '') => {
+  storeEpoch += 1;
+  inFlightRefresh = null;
+  pendingRefresh = false;
+  requestedUnknownIds.clear();
+  conversationsState = [];
+  teamConversationIdsState = new Set();
+  conversation_idsState = new Set();
+  projectIdByIdState = new Map();
+  generatingConversationIdsState = new Set();
+  waitingConfirmationIdsByConversationState = new Map();
+  waitingConfirmationConversationIdsState = new Set();
+  completionUnreadConversationIdsState = new Set();
+  manualUnreadConversationIdsState = nextScopeKey ? readStoredManualUnread(nextScopeKey) : new Set();
+  completedConversationIdsState = new Set();
+  completedTurnIdByConversation.clear();
+  activeConversationIdState = null;
+  emitStoreChange();
+};
+
+/**
+ * Resets in-memory conversation list sync state and advances the store epoch so
+ * any in-flight `getUserConversations` request from the previous epoch is
+ * discarded on arrival (neither writing back state nor scheduling a trailing
+ * refresh).
+ */
+export const resetConversationListSyncStore = (): void => {
+  resetStoreForEpochChange('');
+};
+
+/** Test hook: fully resets listeners, user scope, and module-level store state. */
+export const resetConversationListSyncStoreForTest = (): void => {
+  for (const dispose of storeDisposers) {
+    dispose();
+  }
+  storeDisposers = [];
+  isStoreInitialized = false;
+  currentUserScopeKey = null;
+  resetStoreForEpochChange('');
+};
+
+const applyRefreshResult = (result: { items?: TChatConversation[] } | null | undefined): void => {
+  const items = result?.items;
+  if (!Array.isArray(items)) {
+    console.error('[WorkspaceGroupedHistory] Received malformed conversations response:', result);
+    return;
+  }
+
+  const nextTeamConversationIds = new Set<string>();
+  const filteredData = items.filter((conv) => {
+    // Legacy rows from the pre-provider-probe health check flow are hidden
+    // from normal history. New health checks must not create conversations.
+    const extra = conv.extra as { is_health_check?: boolean; team_id?: string; teamId?: string } | undefined;
+    if (extra?.team_id || extra?.teamId) {
+      nextTeamConversationIds.add(conv.id);
+    }
+    return extra?.is_health_check !== true && !extra?.team_id && !extra?.teamId;
+  });
+  const nextConversationIds = new Set(items.map((conversation) => conversation.id));
+  const nextProjectIdById = new Map(items.map((conversation) => [conversation.id, conversation.project_id ?? null]));
+
+  for (const id of requestedUnknownIds) {
+    if (nextConversationIds.has(id)) {
+      requestedUnknownIds.delete(id);
+    }
+  }
+
+  conversationsState = filteredData;
+  teamConversationIdsState = nextTeamConversationIds;
+  // Use ALL conversation IDs (including team/legacy health-check rows) so the
+  // responseStream listener recognises them as known and doesn't
+  // trigger an infinite refreshConversations loop.
+  conversation_idsState = nextConversationIds;
+  // Map ALL rows (unfiltered) so a team member conversation's project_id is
+  // resolvable too — the team route looks up its leader conversation here.
+  projectIdByIdState = nextProjectIdById;
+  emitStoreChange();
+};
+
 const refreshConversations = () => {
-  void ipcBridge.database.getUserConversations
-    .invoke({ limit: 10000 })
+  if (currentUserScopeKey === '') {
+    return;
+  }
+  if (inFlightRefresh) {
+    pendingRefresh = true;
+    return;
+  }
+
+  const epoch = storeEpoch;
+  let resolveRun!: () => void;
+  const runPromise = new Promise<void>((resolve) => {
+    resolveRun = resolve;
+  });
+  inFlightRefresh = runPromise;
+
+  let request: Promise<{ items?: TChatConversation[] } | null | undefined>;
+  try {
+    request = Promise.resolve(ipcBridge.database.getUserConversations.invoke({ limit: 10000 }));
+  } catch (error) {
+    request = Promise.reject(error);
+  }
+
+  void request
     .then((result) => {
-      const items = result?.items;
-      if (items && Array.isArray(items)) {
-        const filteredData = items.filter((conv) => {
-          // Legacy rows from the pre-provider-probe health check flow are hidden
-          // from normal history. New health checks must not create conversations.
-          const extra = conv.extra as { is_health_check?: boolean; team_id?: string; teamId?: string } | undefined;
-          return extra?.is_health_check !== true && !extra?.team_id && !extra?.teamId;
-        });
-        conversationsState = filteredData;
-        // Use ALL conversation IDs (including team/legacy health-check rows) so the
-        // responseStream listener recognises them as known and doesn't
-        // trigger an infinite refreshConversations loop.
-        conversation_idsState = new Set(items.map((conversation) => conversation.id));
-        // Map ALL rows (unfiltered) so a team member conversation's project_id is
-        // resolvable too — the team route looks up its leader conversation here.
-        projectIdByIdState = new Map(items.map((conversation) => [conversation.id, conversation.project_id ?? null]));
-        emitStoreChange();
+      if (epoch !== storeEpoch) {
         return;
       }
-
-      conversationsState = [];
-      conversation_idsState = new Set();
-      projectIdByIdState = new Map();
-      emitStoreChange();
+      applyRefreshResult(result);
     })
     .catch((error) => {
+      if (epoch !== storeEpoch) {
+        return;
+      }
       console.error('[WorkspaceGroupedHistory] Failed to load conversations:', error);
-      conversationsState = [];
-      conversation_idsState = new Set();
-      projectIdByIdState = new Map();
-      emitStoreChange();
+    })
+    .finally(() => {
+      resolveRun();
+      if (epoch !== storeEpoch) {
+        return;
+      }
+      if (inFlightRefresh === runPromise) {
+        inFlightRefresh = null;
+      }
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        refreshConversations();
+      }
     });
 };
 
@@ -521,6 +660,9 @@ const clearCompletionUnreadState = (conversation_id: string) => {
 };
 
 const markManualUnreadState = (conversation_id: string) => {
+  if (currentUserScopeKey === '') {
+    return;
+  }
   if (manualUnreadConversationIdsState.has(conversation_id)) {
     return;
   }
@@ -531,6 +673,9 @@ const markManualUnreadState = (conversation_id: string) => {
 };
 
 const clearManualUnreadState = (conversation_id: string) => {
+  if (currentUserScopeKey === '') {
+    return;
+  }
   if (!manualUnreadConversationIdsState.has(conversation_id)) {
     return;
   }
@@ -580,93 +725,203 @@ const setActiveConversationState = (conversation_id: string | null) => {
   activeConversationIdState = conversation_id;
 };
 
+const registerStoreDisposer = (maybeDispose: unknown) => {
+  if (typeof maybeDispose === 'function') {
+    storeDisposers.push(maybeDispose as () => void);
+  }
+};
+
+const handleAuthScopeChange = (scopeKey: string) => {
+  if (scopeKey === '') {
+    if (currentUserScopeKey !== '') {
+      currentUserScopeKey = '';
+      resetStoreForEpochChange('');
+    }
+    return;
+  }
+
+  // If AuthProvider switches to another authenticated user while all consumers
+  // are unmounted, immediately invalidate the previous user's epoch so stale
+  // in-flight responses cannot write back. Mounted consumers update
+  // `currentUserScopeKey` in their own useLayoutEffect before AuthProvider's.
+  if (currentUserScopeKey !== null && currentUserScopeKey !== '' && currentUserScopeKey !== scopeKey) {
+    currentUserScopeKey = '';
+    resetStoreForEpochChange('');
+  }
+};
+
 const initializeConversationListSyncStore = () => {
   if (isStoreInitialized) {
     return;
   }
 
   isStoreInitialized = true;
-  refreshConversations();
+  syncManualUnreadForScope(currentUserScopeKey);
 
-  addEventListener('chat.history.refresh', refreshConversations);
-  ipcBridge.conversation.listChanged.on((event) => {
-    if (event.action === 'deleted') {
-      clearGenerating(event.conversation_id, 'deleted');
-      clearAllWaitingConfirmation(event.conversation_id);
-      clearCompletionUnreadState(event.conversation_id);
-      clearManualUnreadState(event.conversation_id);
-      clearCompleted(event.conversation_id);
-    }
-    refreshConversations();
-  });
-  ipcBridge.conversation.confirmation.remove.on((event) => {
-    if (!event?.conversation_id || !event.id) {
-      return;
-    }
-    clearWaitingConfirmationById(event.conversation_id, event.id);
-  });
-  ipcBridge.conversation.responseStream.on((message) => {
-    const conversation_id = message.conversation_id;
-    if (!conversation_id) {
-      return;
-    }
-
-    if (!conversation_idsState.has(conversation_id)) {
+  registerStoreDisposer(subscribeAuthScope(handleAuthScopeChange));
+  registerStoreDisposer(
+    addEventListener('chat.history.refresh', () => {
+      if (currentUserScopeKey === '') {
+        return;
+      }
+      requestedUnknownIds.clear();
       refreshConversations();
-    }
-
-    if (isTerminalStreamMessage(message)) {
-      const wasGenerating = generatingConversationIdsState.has(conversation_id);
-      if (wasGenerating && activeConversationIdState !== conversation_id) {
-        markCompletionUnread(conversation_id);
+    })
+  );
+  registerStoreDisposer(
+    ipcBridge.conversation.listChanged.on((event) => {
+      if (currentUserScopeKey === '') {
+        return;
       }
-      clearGenerating(conversation_id, 'terminal');
-      clearAllWaitingConfirmation(conversation_id);
-      return;
-    }
-
-    // A permission/acp_permission/ask frame pauses the turn on the user — light
-    // the distinct "waiting" icon. This is independent of the generating guard
-    // (an `ask` frame is not in the generating whitelist, and waiting takes
-    // display precedence over the spinner regardless).
-    if (isWaitingConfirmationStreamMessage(message.type)) {
-      const confirmationId = extractConfirmationId(message);
-      if (confirmationId) {
-        markWaitingConfirmation(conversation_id, confirmationId);
+      if (event?.conversation_id) {
+        requestedUnknownIds.delete(event.conversation_id);
+      } else {
+        requestedUnknownIds.clear();
       }
-    }
+      if (event.action === 'deleted') {
+        clearGenerating(event.conversation_id, 'deleted');
+        clearAllWaitingConfirmation(event.conversation_id);
+        clearCompletionUnreadState(event.conversation_id);
+        clearManualUnreadState(event.conversation_id);
+        clearCompleted(event.conversation_id);
+      }
+      refreshConversations();
+    })
+  );
+  registerStoreDisposer(
+    ipcBridge.conversation.confirmation.remove.on((event) => {
+      if (currentUserScopeKey === '') {
+        return;
+      }
+      if (!event?.conversation_id || !event.id) {
+        return;
+      }
+      clearWaitingConfirmationById(event.conversation_id, event.id);
+    })
+  );
+  registerStoreDisposer(
+    ipcBridge.conversation.responseStream.on((message) => {
+      if (currentUserScopeKey === '') {
+        return;
+      }
+      const conversation_id = message.conversation_id;
+      if (!conversation_id) {
+        return;
+      }
 
-    const decision = getSidebarStreamGuardDecision({
-      type: message.type,
-      completed: completedConversationIdsState.has(conversation_id),
-      completedTurnId: completedTurnIdByConversation.get(conversation_id) ?? null,
-      streamTurnId: message.turn_id ?? null,
-    });
-    if (decision.clearCompleted) {
-      clearCompleted(conversation_id);
-    }
-    if (decision.lateIgnored) {
-      logLateStreamIgnored(conversation_id, message.type);
-      return;
-    }
-    if (decision.markGenerating) {
-      markGenerating(conversation_id, 'stream');
-    }
-  });
-  ipcBridge.conversation.turnCompleted.on((event) => {
-    if (isTerminalTurnState(event.state) && activeConversationIdState !== event.session_id) {
-      markCompletionUnread(event.session_id);
-    }
-    markCompleted(event.session_id, event.turn_id);
-    clearGenerating(event.session_id, 'turnCompleted');
-    refreshConversations();
-  });
+      if (!conversation_idsState.has(conversation_id) && !requestedUnknownIds.has(conversation_id)) {
+        requestedUnknownIds.add(conversation_id);
+        refreshConversations();
+      }
+
+      if (isTerminalStreamMessage(message)) {
+        const wasGenerating = generatingConversationIdsState.has(conversation_id);
+        if (wasGenerating && activeConversationIdState !== conversation_id) {
+          markCompletionUnread(conversation_id);
+        }
+        clearGenerating(conversation_id, 'terminal');
+        clearAllWaitingConfirmation(conversation_id);
+        return;
+      }
+
+      // A permission/acp_permission/ask frame pauses the turn on the user — light
+      // the distinct "waiting" icon. This is independent of the generating guard
+      // (an `ask` frame is not in the generating whitelist, and waiting takes
+      // display precedence over the spinner regardless).
+      if (isWaitingConfirmationStreamMessage(message.type)) {
+        const confirmationId = extractConfirmationId(message);
+        if (confirmationId) {
+          markWaitingConfirmation(conversation_id, confirmationId);
+        }
+      }
+
+      const decision = getSidebarStreamGuardDecision({
+        type: message.type,
+        completed: completedConversationIdsState.has(conversation_id),
+        completedTurnId: completedTurnIdByConversation.get(conversation_id) ?? null,
+        streamTurnId: message.turn_id ?? null,
+      });
+      if (decision.clearCompleted) {
+        clearCompleted(conversation_id);
+      }
+      if (decision.lateIgnored) {
+        logLateStreamIgnored(conversation_id, message.type);
+        return;
+      }
+      if (decision.markGenerating) {
+        markGenerating(conversation_id, 'stream');
+      }
+    })
+  );
+  registerStoreDisposer(
+    ipcBridge.conversation.turnCompleted.on((event) => {
+      if (currentUserScopeKey === '') {
+        return;
+      }
+      if (event?.session_id) {
+        requestedUnknownIds.delete(event.session_id);
+      } else {
+        requestedUnknownIds.clear();
+      }
+      if (isTerminalTurnState(event.state) && activeConversationIdState !== event.session_id) {
+        markCompletionUnread(event.session_id);
+      }
+      markCompleted(event.session_id, event.turn_id);
+      clearGenerating(event.session_id, 'turnCompleted');
+      refreshConversations();
+    })
+  );
+
+  refreshConversations();
 };
 
 export const useConversationListSync = () => {
-  useEffect(() => {
+  const auth = useOptionalAuth();
+  const userScopeKey = resolveUserScopeKey(auth);
+
+  useLayoutEffect(() => {
+    if (userScopeKey === null) {
+      initializeConversationListSyncStore();
+      return;
+    }
+
+    if (userScopeKey === '') {
+      if (currentUserScopeKey !== '') {
+        currentUserScopeKey = '';
+        resetStoreForEpochChange('');
+      }
+      return;
+    }
+
+    if (currentUserScopeKey !== userScopeKey) {
+      const canAdoptInitialUnscopedFetch =
+        currentUserScopeKey === null &&
+        isStoreInitialized &&
+        inFlightRefresh !== null &&
+        conversation_idsState.size === 0;
+      const hadPreviousScope = currentUserScopeKey !== null || isStoreInitialized;
+
+      currentUserScopeKey = userScopeKey;
+
+      if (canAdoptInitialUnscopedFetch) {
+        syncManualUnreadForScope(userScopeKey);
+        return;
+      }
+
+      if (hadPreviousScope) {
+        resetStoreForEpochChange(userScopeKey);
+      }
+
+      if (!isStoreInitialized) {
+        initializeConversationListSyncStore();
+      } else {
+        refreshConversations();
+      }
+      return;
+    }
+
     initializeConversationListSyncStore();
-  }, []);
+  }, [userScopeKey]);
 
   const {
     conversations,

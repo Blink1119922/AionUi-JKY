@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { LayoutContext } from '@/renderer/hooks/context/LayoutContext';
@@ -21,6 +21,8 @@ const {
   resolveGuidAssistantDefaultsMock,
   sendMock,
   navigateMock,
+  getClientBusinessSettingMock,
+  mcpListServersMock,
 } = vi.hoisted(() => ({
   modelSelectionMock: {
     modelList: [],
@@ -123,6 +125,8 @@ const {
     isButtonDisabled: false,
   },
   navigateMock: vi.fn(),
+  getClientBusinessSettingMock: vi.fn(),
+  mcpListServersMock: vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -145,8 +149,14 @@ vi.mock('@/common', () => ({
   },
 }));
 
-vi.mock('@/renderer/hooks/mcp/catalog', () => ({
-  ensureBackendMcpCatalog: vi.fn().mockResolvedValue({ allServers: [] }),
+vi.mock('@/common/adapter/ipcBridge', () => ({
+  mcpService: {
+    listServers: { invoke: mcpListServersMock },
+  },
+}));
+
+vi.mock('@/renderer/services/clientBusinessSettings', () => ({
+  getClientBusinessSetting: getClientBusinessSettingMock,
 }));
 
 vi.mock('@/renderer/hooks/chat/useInputFocusRing', () => ({
@@ -305,6 +315,10 @@ describe('GuidPage', () => {
     locationMock.state = null;
     locationMock.key = 'guid-location';
     navigateMock.mockReset();
+    getClientBusinessSettingMock.mockReset();
+    getClientBusinessSettingMock.mockResolvedValue([]);
+    mcpListServersMock.mockReset();
+    mcpListServersMock.mockResolvedValue([]);
     swrMock.useSWRMock.mockReturnValue({ data: null });
     capturedGuidActionRowProps.length = 0;
     capturedAssistantSelectionAreaProps.length = 0;
@@ -676,6 +690,185 @@ describe('GuidPage', () => {
 
     // Restore shared mock state for later tests.
     sendMock.isButtonDisabled = false;
+  });
+
+  it('keeps auto skill/MCP overrides undefined in useGuidSend until toggled while displaying resolved all-selected defaults in GuidActionRow', async () => {
+    swrMock.useSWRMock.mockReturnValue({ data: assistantDetailFixture });
+    resolveGuidAssistantDefaultsMock.mockReturnValue({
+      skillsMode: 'auto',
+      mcpsMode: 'auto',
+      disabledBuiltinSkillIds: [],
+      skillIds: ['custom-a', 'builtin-opt'],
+      mcpIds: ['mcp-1'],
+    });
+
+    render(<GuidPage />);
+
+    await vi.waitFor(() => {
+      const latestActionRowProps = capturedGuidActionRowProps.at(-1);
+      expect(latestActionRowProps).toMatchObject({
+        enabledSkills: ['custom-a', 'builtin-opt'],
+        disabledBuiltinSkills: [],
+        selectedMcpServerIds: ['mcp-1'],
+      });
+
+      const latestDeps = capturedGuidSendDeps.at(-1);
+      expect(latestDeps).toMatchObject({
+        guidEnabledSkills: undefined,
+        guidDisabledBuiltinSkills: undefined,
+        selectedMcpServerIds: undefined,
+        assistantDefaultSkillsMode: 'auto',
+        assistantDefaultMcpMode: 'auto',
+        assistantDefaultSkillIds: ['custom-a', 'builtin-opt'],
+        assistantDefaultMcpIds: ['mcp-1'],
+      });
+    });
+  });
+
+  it('keeps selectedMcpServerIds undefined and mcpCatalogReady false while MCP catalog is pending or fails for fixed assistants', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fixedDetail = {
+      ...assistantDetailFixture,
+      defaults: {
+        ...assistantDetailFixture.defaults,
+        mcps: { mode: 'fixed', value: ['fixed-user-mcp'] },
+      },
+    };
+    swrMock.useSWRMock.mockReturnValue({ data: fixedDetail });
+    resolveGuidAssistantDefaultsMock.mockReturnValue({
+      skillsMode: 'fixed',
+      mcpsMode: 'fixed',
+      disabledBuiltinSkillIds: [],
+      skillIds: ['fixed-skill'],
+      mcpIds: ['fixed-user-mcp'],
+    });
+
+    let resolveCatalog!: (value: unknown[]) => void;
+    getClientBusinessSettingMock.mockResolvedValueOnce([
+      {
+        id: 'fixed-builtin-mcp',
+        name: 'Fixed Builtin MCP',
+        enabled: true,
+        transport: { type: 'stdio', command: 'builtin', args: [] },
+        created_at: 1,
+        updated_at: 1,
+        original_json: '{}',
+        builtin: true,
+      },
+    ]);
+    mcpListServersMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveCatalog = resolve;
+      })
+    );
+
+    const { unmount } = render(<GuidPage />);
+
+    expect(capturedGuidSendDeps.at(-1)).toMatchObject({
+      selectedMcpServerIds: undefined,
+      mcpCatalogReady: false,
+      availableMcpServers: [],
+      assistantDefaultMcpMode: 'fixed',
+      assistantDefaultMcpIds: ['fixed-user-mcp'],
+    });
+
+    await act(async () => {
+      resolveCatalog([
+        {
+          id: 'fixed-user-mcp',
+          name: 'Fixed MCP',
+          enabled: true,
+          transport: { type: 'stdio', command: 'fixed', args: [] },
+          created_at: 2,
+          updated_at: 2,
+          original_json: '{}',
+          builtin: false,
+        },
+      ]);
+    });
+
+    await vi.waitFor(() => {
+      expect(capturedGuidSendDeps.at(-1)).toMatchObject({
+        selectedMcpServerIds: undefined,
+        mcpCatalogReady: true,
+        availableMcpServers: [
+          expect.objectContaining({ id: 'fixed-user-mcp', builtin: false }),
+          expect.objectContaining({ id: 'fixed-builtin-mcp', builtin: true }),
+        ],
+      });
+    });
+
+    unmount();
+
+    mcpListServersMock.mockRejectedValueOnce(new Error('catalog unavailable'));
+    render(<GuidPage />);
+
+    await vi.waitFor(() => {
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        '[GuidPage] Failed to load MCP catalog:',
+        expect.objectContaining({ message: 'catalog unavailable' })
+      );
+    });
+    expect(capturedGuidSendDeps.at(-1)).toMatchObject({
+      selectedMcpServerIds: undefined,
+      mcpCatalogReady: false,
+      availableMcpServers: [],
+      assistantDefaultMcpIds: ['fixed-user-mcp'],
+    });
+
+    consoleErrorSpy.mockRestore();
+  });
+
+  it('keeps mcpCatalogReady false when builtin MCP config read fails even if user MCP list succeeds', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fixedDetail = {
+      ...assistantDetailFixture,
+      defaults: {
+        ...assistantDetailFixture.defaults,
+        mcps: { mode: 'fixed', value: ['fixed-builtin-mcp'] },
+      },
+    };
+    swrMock.useSWRMock.mockReturnValue({ data: fixedDetail });
+    resolveGuidAssistantDefaultsMock.mockReturnValue({
+      skillsMode: 'fixed',
+      mcpsMode: 'fixed',
+      disabledBuiltinSkillIds: [],
+      skillIds: [],
+      mcpIds: ['fixed-builtin-mcp'],
+    });
+
+    getClientBusinessSettingMock.mockRejectedValueOnce(new Error('builtin mcp config unavailable'));
+    mcpListServersMock.mockResolvedValueOnce([
+      {
+        id: 'fixed-user-mcp',
+        name: 'Fixed User MCP',
+        enabled: true,
+        transport: { type: 'stdio', command: 'fixed', args: [] },
+        created_at: 2,
+        updated_at: 2,
+        original_json: '{}',
+        builtin: false,
+      },
+    ]);
+
+    render(<GuidPage />);
+
+    await vi.waitFor(() => {
+      expect(consoleErrorSpy).toHaveBeenCalledWith(
+        '[GuidPage] Failed to load MCP catalog:',
+        expect.objectContaining({ message: 'builtin mcp config unavailable' })
+      );
+    });
+
+    expect(getClientBusinessSettingMock).toHaveBeenCalledWith('mcp.config');
+    expect(capturedGuidSendDeps.at(-1)).toMatchObject({
+      selectedMcpServerIds: undefined,
+      mcpCatalogReady: false,
+      availableMcpServers: [],
+      assistantDefaultMcpIds: ['fixed-builtin-mcp'],
+    });
+
+    consoleErrorSpy.mockRestore();
   });
 });
 

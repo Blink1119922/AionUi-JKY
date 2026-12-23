@@ -22,7 +22,7 @@
 //! `emit`) are now production-reachable via `open_session`'s live spawn (R4) and
 //! independently contract-tested via the `build_with_io` seam.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,6 +45,7 @@ use crate::event::{CancelReason, ProvisioningPhase, SessionEvent, StopReason, Su
 use futures_util::stream::{BoxStream, StreamExt};
 
 const CODEX_CONFIG_FLAG: &str = "-c";
+const CODEX_TURN_REJECTED_PREFIX: &str = "codex rejected the turn request: ";
 const CODEX_ENV_POLICY_INHERIT_ALL: &str = "shell_environment_policy.inherit=all";
 const CODEX_ENV_POLICY_CLEAR_INCLUDE_ONLY: &str = "shell_environment_policy.include_only=[]";
 
@@ -143,6 +144,8 @@ impl BackendConnection for CodexConnection {
         // spawner + config so it is logically continuous (§4.1). idle_ttl=None
         // (default) → never suspends → identical to pre-F-4.
         let wake = CodexWakeRecipe {
+            #[cfg(any(test, feature = "test-support"))]
+            test_wake_io: None,
             spawner: Some(self.spawner.clone()),
             config: config.clone(),
         };
@@ -243,7 +246,9 @@ impl BackendConnection for CodexConnection {
                 last_turn_id: at_turn_id.as_deref(),
             },
         };
-        backend.run_handshake(handshake_mode).await?;
+        if let Err(error) = backend.run_handshake(handshake_mode).await {
+            return Err(super::close_failed_open(&backend, error).await);
+        }
 
         // codex-model-gating: `thread/start` intentionally did NOT bind `config.model`
         // (see `thread_start_params`), nor a permission tier (`thread/start` carries no
@@ -460,6 +465,16 @@ impl HandshakeParams {
 /// echoes the request_id back verbatim, so the prefix survives the round-trip.
 const ELICIT_PREFIX: &str = "elicit:";
 
+pub(super) fn catalog_initialize() -> Value {
+    initialize_params().into_frame(1, "initialize")
+}
+
+pub(super) fn catalog_models(result: &Value) -> Vec<crate::capability::ModelInfo> {
+    let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
+    fill_discovery(DiscoveryKind::Models, result, &discovered);
+    std::mem::take(&mut discovered.lock().unwrap_or_else(|e| e.into_inner()).models)
+}
+
 /// `initialize` params (REAL codex 0.137.0). ⚠️ `capabilities.experimentalApi:true`
 /// is REQUIRED, not optional: the experimental methods we advertise + use
 /// (thread/settings/update for SetMode/SetModel, thread/turns/list for
@@ -566,8 +581,9 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
     }
     // NB: `config.model` is intentionally NOT written here — see the doc comment
     // above. It is applied post-discovery by `reconcile_codex_model` (validated).
-    if !config.init.mcp_servers.is_empty() {
-        params["config"] = json!({ "mcp_servers": build_codex_mcp_servers(&config.init.mcp_servers) });
+    let servers = config.resolved_mcp_servers();
+    if !servers.is_empty() {
+        params["config"] = json!({ "mcp_servers": build_codex_mcp_servers(&servers) });
     }
     if let Some(preset) = &config.init.preset_context {
         params["developerInstructions"] = json!(preset);
@@ -741,6 +757,7 @@ pub fn codex_capabilities() -> Capabilities {
         // :3252 handle_prompt). We replicate that table here; dispatch(Send)
         // performs the same slash→native-op translation.
         slash_commands: builtin_slash_commands(),
+        ..Default::default()
     }
 }
 
@@ -786,12 +803,39 @@ fn builtin_slash_commands() -> Vec<crate::capability::SlashCommandInfo> {
 /// from blocking the send path indefinitely.
 const STEER_ACK_TIMEOUT_MS: u64 = 5_000;
 
+enum PendingSetting {
+    Interactive(String),
+    Required(tokio::sync::oneshot::Sender<Result<(), String>>),
+}
+
+/// Default maximum wait for an in-flight turn's `turn/started` (or `turn/start`
+/// response) to bind `active_turn_id` when a follow-up `Steer`, `Send`, or
+/// `Cancel` arrives in the narrow post-`turn/start` window.
+const TURN_BIND_WAIT_MS: u64 = 1_000;
+
+/// Broadcast ring capacity for `CodexSessionBackend::event_tx`. Sized to absorb
+/// bursty command/tool stdout deltas and subagent roster updates while downstream
+/// consumers flush SQLite segments; paired with [`StickyTerminal`] so a terminal
+/// `TurnResult` / `Detached` is still recovered even if a burst exceeds the ring.
+const EVENT_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Sticky record of the most recent terminal envelope (`TurnResult` / `Detached`),
+/// keyed by a monotonic sequence number so a lagging `events()` subscriber can
+/// recover a terminal that fell off `event_tx`'s ring buffer without replaying
+/// terminals that occurred before the subscriber attached.
+#[derive(Clone)]
+struct StickyTerminal {
+    seq: u64,
+    envelope: SessionEnvelope,
+}
+
 /// Per-session codex handle. `&self`-concurrent (stdin write behind a Mutex).
 pub struct CodexSessionBackend {
     session_id: String,
     capabilities: Capabilities,
-    /// JSON-RPC request id counter (outbound client requests).
-    rpc_id: AtomicU64,
+    /// JSON-RPC request id counter (outbound client requests; shared with reader
+    /// for deferred `cancel_on_bind` `turn/interrupt` frames).
+    rpc_id: Arc<AtomicU64>,
     /// Live turn epoch (set on dispatch(Send), read by the reader to stamp).
     turn_gen: Arc<AtomicU64>,
     /// stdin shared with the reader task: dispatch writes client requests; the
@@ -836,6 +880,7 @@ pub struct CodexSessionBackend {
     /// and the conversation's recovery (anchor clear + auto-replay) takes over.
     /// Reset at the start of every handshake (a re-spawn is a fresh chance).
     resume_poison: Arc<Mutex<Option<String>>>,
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
     /// The rpc id of the in-flight `thread/fork` (Fork handshakes only,
     /// `pending_resume`'s sibling). The reader claims the response: an ERROR
     /// (parent rollout gone, parent turn in flight, …) poisons the bound-thread
@@ -900,7 +945,7 @@ pub struct CodexSessionBackend {
     /// converges via the separate `thread/settings/updated` notification (handled in
     /// `map_notification` → ConfigChanged, live-verified), so emitting here too would
     /// duplicate the ConfigChanged. The codex analogue of acp_conn's `pending_set`.
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSetting>>>,
     /// B5 mid-turn delivery: rpc-id → in-flight `turn/steer` ack correlation.
     /// dispatch(Steer) inserts and AWAITS the oneshot so the caller learns the
     /// synchronous accept/reject (codex acks a steer with `{turnId}` ~0ms,
@@ -912,6 +957,35 @@ pub struct CodexSessionBackend {
     /// How long dispatch(Steer) waits for the ack before degrading to
     /// fire-and-forget (Ok + warn). Milliseconds; injectable for tests.
     steer_ack_timeout_ms: AtomicU64,
+    /// How long `Steer` / `Send` / `Cancel` wait for an unbound in-flight turn to
+    /// publish its `active_turn_id`. Milliseconds; injectable for tests.
+    turn_bind_wait_ms: AtomicU64,
+    /// True from `dispatch(Send)` opening a wire turn until `active_turn_id` binds
+    /// or the turn terminates/fails/resets, distinguishing a genuinely pending wire
+    /// turn from an orphaned stale `turn_in_flight` mark.
+    turn_bind_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Armed when `Command::Cancel` arrives while a wire turn is still binding its
+    /// `active_turn_id`; consumed atomically once `active_turn_id` binds so
+    /// `turn/interrupt` is guaranteed to fire even if `turn/started` lands after
+    /// the bounded `Cancel` wait window.
+    cancel_on_bind: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes waiters in `wait_active_turn_id` whenever `active_turn_id` binds or
+    /// `turn_in_flight` / `turn_bind_pending` clears.
+    turn_bind_notify: Arc<tokio::sync::Notify>,
+    /// Monotonic counter incremented on each terminal envelope (`TurnResult` /
+    /// `Detached`) emitted by the reader, paired with `last_terminal`.
+    terminal_seq: Arc<AtomicU64>,
+    /// Sticky last terminal envelope for lag recovery in `events()`.
+    last_terminal: Arc<std::sync::Mutex<Option<StickyTerminal>>>,
+    /// True as soon as the current stdout reader hits EOF/read-error (before
+    /// `wait_for_exit`), so `Command::Send` / `wait_active_turn_id` know no
+    /// `turn/started` can ever arrive from that dead stdout stream unless
+    /// `ensure_awake` respawns a new reader.
+    reader_eof: Arc<std::sync::atomic::AtomicBool>,
+    /// True once the current stdout reader has hit EOF/exit, with `reader_done_notify`
+    /// waking any in-flight steer-ack wait immediately in hermetic EOF fixtures.
+    reader_done: Arc<std::sync::atomic::AtomicBool>,
+    reader_done_notify: Arc<tokio::sync::Notify>,
 }
 
 /// One in-flight `turn/steer` awaiting its synchronous RPC ack (B5).
@@ -926,6 +1000,10 @@ struct PendingSteer {
     /// (§6甲.6), so arming it would risk claiming an unrelated background
     /// continuation (#758).
     client_msg_id: Option<String>,
+    /// Set when `Command::Send` steers into a live turn (`Admission::NoTurn`):
+    /// `reader_task` emits `SessionEvent::PromptAccepted` inline upon claiming the
+    /// ack, strictly before reading any subsequent `turn/completed` stdout line.
+    emit_prompt_accepted_cmid: Option<String>,
     ack: tokio::sync::oneshot::Sender<Option<String>>,
 }
 
@@ -973,6 +1051,8 @@ struct Discovered {
 /// after an idle suspend and replay the resume handshake. `inert()` (no spawner)
 /// is used for test-built backends, which never suspend, so it is never consulted.
 struct CodexWakeRecipe {
+    #[cfg(any(test, feature = "test-support"))]
+    test_wake_io: Option<Arc<dyn Fn() -> Box<dyn AgentIo> + Send + Sync>>,
     spawner: Option<Arc<dyn Spawner>>,
     config: SessionConfig,
 }
@@ -983,9 +1063,54 @@ impl CodexWakeRecipe {
     #[cfg(any(test, feature = "test-support"))]
     fn inert() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            test_wake_io: None,
             spawner: None,
             config: SessionConfig::default(),
         }
+    }
+}
+
+/// Connection-level deduplication state for Codex context compaction signals.
+///
+/// Verified against `codex-cli 0.172.0` app-server schema:
+/// - `item/started` with `item.type == "contextCompaction"` is a start bracket
+///   and must never be counted.
+/// - `item/completed` with `item.type == "contextCompaction"` is authoritative,
+///   deduplicated by `item.id`, and registers `(threadId, turnId)`.
+/// - Legacy `thread/compacted` carries only `{threadId, turnId}` (no `item.id`)
+///   and serves as a single-shot fallback only when `(threadId, turnId)` has not
+///   already been counted by `item/completed` (or a prior `thread/compacted`).
+#[derive(Default)]
+struct CompactionDedupState {
+    seen_item_ids: HashSet<String>,
+    item_counted_turns: HashSet<(String, String)>,
+    legacy_only_turns: HashSet<(String, String)>,
+}
+
+impl CompactionDedupState {
+    fn record_item_completed(&mut self, item_id: &str, thread_id: &str, turn_id: &str) -> bool {
+        if !item_id.is_empty() && !self.seen_item_ids.insert(item_id.to_owned()) {
+            return false;
+        }
+        if !thread_id.is_empty() || !turn_id.is_empty() {
+            let key = (thread_id.to_owned(), turn_id.to_owned());
+            self.item_counted_turns.insert(key.clone());
+            // Absorb the first `item/completed` if a legacy `thread/compacted`
+            // arrived out-of-order ahead of it for the exact same turn.
+            if self.legacy_only_turns.remove(&key) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_thread_compacted(&mut self, thread_id: &str, turn_id: &str) -> bool {
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        if self.item_counted_turns.contains(&key) {
+            return false;
+        }
+        self.legacy_only_turns.insert(key)
     }
 }
 
@@ -995,6 +1120,7 @@ impl CodexWakeRecipe {
 #[derive(Clone)]
 struct CodexReaderState {
     session_id: String,
+    rpc_id: Arc<AtomicU64>,
     turn_gen: Arc<AtomicU64>,
     event_tx: broadcast::Sender<SessionEnvelope>,
     thread_binding: Arc<Mutex<Option<String>>>,
@@ -1003,10 +1129,11 @@ struct CodexReaderState {
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSetting>>>,
     pending_steers: Arc<Mutex<HashMap<u64, PendingSteer>>>,
     pending_resume: Arc<Mutex<Option<u64>>>,
     resume_poison: Arc<Mutex<Option<String>>>,
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
     pending_fork: Arc<Mutex<Option<u64>>>,
     discovered: Arc<std::sync::Mutex<Discovered>>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
@@ -1014,10 +1141,21 @@ struct CodexReaderState {
     /// terminal (TurnResult / Detached). The idle timer reads it so a streaming turn
     /// is never suspended mid-flight.
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    turn_bind_pending: Arc<std::sync::atomic::AtomicBool>,
+    cancel_on_bind: Arc<std::sync::atomic::AtomicBool>,
+    turn_bind_notify: Arc<tokio::sync::Notify>,
     /// First-turn session-title latch. Fired by the reader on a successful turn
     /// terminal; runs on its OWN process (see `codex_title`), so nothing here
     /// touches `thread_binding` / `turn_in_flight` / the R8 `terminated` flag.
     title_gen: Arc<TitleGen>,
+    terminal_seq: Arc<AtomicU64>,
+    last_terminal: Arc<std::sync::Mutex<Option<StickyTerminal>>>,
+    reader_eof: Arc<std::sync::atomic::AtomicBool>,
+    reader_done: Arc<std::sync::atomic::AtomicBool>,
+    reader_done_notify: Arc<tokio::sync::Notify>,
+    /// Connection-level dedup table for `contextCompaction` items and legacy
+    /// `thread/compacted` notifications (survives idle suspend/wake).
+    compaction_dedup: Arc<std::sync::Mutex<CompactionDedupState>>,
 }
 
 /// Spawn a codex JSON-RPC reader over `stdout`/`io` using the shared state. Used
@@ -1027,10 +1165,13 @@ fn start_codex_reader(
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
 ) -> tokio::task::JoinHandle<()> {
+    state.reader_eof.store(false, Ordering::SeqCst);
+    state.reader_done.store(false, Ordering::SeqCst);
     let state = state.clone();
     tokio::spawn(async move {
         reader_task(
             state.session_id,
+            state.rpc_id,
             stdout,
             io,
             state.turn_gen,
@@ -1045,11 +1186,21 @@ fn start_codex_reader(
             state.pending_steers,
             state.pending_resume,
             state.resume_poison,
+            state.resume_error_flag,
             state.pending_fork,
             state.discovered,
             state.stdin,
             state.turn_in_flight,
+            state.turn_bind_pending,
+            state.cancel_on_bind,
+            state.turn_bind_notify,
             state.title_gen,
+            state.terminal_seq,
+            state.last_terminal,
+            state.reader_eof,
+            state.reader_done,
+            state.reader_done_notify,
+            state.compaction_dedup,
         )
         .await;
     })
@@ -1142,6 +1293,8 @@ impl CodexSessionBackend {
         idle_ttl_ms: i64,
     ) -> Self {
         let wake = CodexWakeRecipe {
+            #[cfg(any(test, feature = "test-support"))]
+            test_wake_io: None,
             spawner: Some(spawner),
             config: SessionConfig::default(),
         };
@@ -1169,7 +1322,9 @@ impl CodexSessionBackend {
     /// pending-interrupt path in dispatch(Cancel).
     #[cfg(any(test, feature = "test-support"))]
     pub fn mark_turn_in_flight_for_test(&self) {
+        self.reader_eof.store(false, Ordering::SeqCst);
         self.turn_in_flight.store(true, Ordering::SeqCst);
+        self.turn_bind_pending.store(true, Ordering::SeqCst);
     }
 
     /// Test-support seam: bind the active turn id (simulating the reader applying a
@@ -1178,6 +1333,8 @@ impl CodexSessionBackend {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn bind_active_turn_for_test(&self, turn_id: impl Into<String>) {
         *self.active_turn_id.lock().await = Some(turn_id.into());
+        self.turn_bind_pending.store(false, Ordering::SeqCst);
+        self.turn_bind_notify.notify_waiters();
     }
 
     /// Test-support seam: register a pending `model/list` discovery id so a test
@@ -1198,7 +1355,10 @@ impl CodexSessionBackend {
     /// live path `dispatch(SetMode/SetModel)` registers it.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn set_pending_set_for_test(&self, rpc_id: u64, label: impl Into<String>) {
-        self.pending_set.lock().await.insert(rpc_id, label.into());
+        self.pending_set
+            .lock()
+            .await
+            .insert(rpc_id, PendingSetting::Interactive(label.into()));
     }
 
     /// Test-support seam: register a pending `thread/resume` rpc id so a hermetic
@@ -1210,12 +1370,25 @@ impl CodexSessionBackend {
         *self.pending_resume.lock().await = Some(rpc_id);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn register_pending_fork_for_test(&self, rpc_id: u64) {
+        *self.pending_fork.lock().await = Some(rpc_id);
+    }
+
     /// Test-support seam: shrink the steer-ack await so a fixture without a
     /// scripted `turn/steer` response exercises the fire-and-forget degradation
     /// without stalling the test for the production timeout.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_steer_ack_timeout_for_test(&self, ms: u64) {
         self.steer_ack_timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Test-support seam: shrink or widen the `wait_active_turn_id` budget so
+    /// unbound-turn races (`Steer`, `Send`, `Cancel`) can be exercised in tens of
+    /// milliseconds without sleeping through the 1s production budget.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_turn_bind_wait_for_test(&self, ms: u64) {
+        self.turn_bind_wait_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Test-only convenience: spawn an inert (never-suspending, no-spawner)
@@ -1244,6 +1417,8 @@ impl CodexSessionBackend {
         title_gen: Arc<TitleGen>,
     ) -> Self {
         let io: Arc<dyn AgentIo> = Arc::from(io);
+        crate::StartupCleanup::register_io(&io);
+        let rpc_id = Arc::new(AtomicU64::new(0));
         let turn_gen = Arc::new(AtomicU64::new(0));
         let thread_binding = Arc::new(Mutex::new(None));
         let active_turn_id = Arc::new(Mutex::new(None));
@@ -1256,10 +1431,20 @@ impl CodexSessionBackend {
         let pending_steers = Arc::new(Mutex::new(HashMap::new()));
         let pending_resume = Arc::new(Mutex::new(None));
         let resume_poison = Arc::new(Mutex::new(None));
+        let resume_error_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pending_fork = Arc::new(Mutex::new(None));
         let discovered = Arc::new(std::sync::Mutex::new(Discovered::default()));
         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (event_tx, _) = broadcast::channel(1024);
+        let turn_bind_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_on_bind = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let turn_bind_notify = Arc::new(tokio::sync::Notify::new());
+        let terminal_seq = Arc::new(AtomicU64::new(0));
+        let last_terminal = Arc::new(std::sync::Mutex::new(None));
+        let reader_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_done_notify = Arc::new(tokio::sync::Notify::new());
+        let compaction_dedup = Arc::new(std::sync::Mutex::new(CompactionDedupState::default()));
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
 
         let (stdin, stdout) = match io.take_stdio().await {
             Some((stdin, stdout)) => (Some(stdin), Some(stdout)),
@@ -1269,6 +1454,7 @@ impl CodexSessionBackend {
 
         let reader_state = CodexReaderState {
             session_id: session_id.clone(),
+            rpc_id: rpc_id.clone(),
             turn_gen: turn_gen.clone(),
             event_tx: event_tx.clone(),
             thread_binding: thread_binding.clone(),
@@ -1281,11 +1467,21 @@ impl CodexSessionBackend {
             pending_steers: pending_steers.clone(),
             pending_resume: pending_resume.clone(),
             resume_poison: resume_poison.clone(),
+            resume_error_flag: resume_error_flag.clone(),
             pending_fork: pending_fork.clone(),
             discovered: discovered.clone(),
             stdin: stdin.clone(),
             turn_in_flight: turn_in_flight.clone(),
+            turn_bind_pending: turn_bind_pending.clone(),
+            cancel_on_bind: cancel_on_bind.clone(),
+            turn_bind_notify: turn_bind_notify.clone(),
             title_gen: title_gen.clone(),
+            terminal_seq: terminal_seq.clone(),
+            last_terminal: last_terminal.clone(),
+            reader_eof: reader_eof.clone(),
+            reader_done: reader_done.clone(),
+            reader_done_notify: reader_done_notify.clone(),
+            compaction_dedup,
         };
         let reader = start_codex_reader(&reader_state, stdout, io.clone());
 
@@ -1294,6 +1490,7 @@ impl CodexSessionBackend {
             idle_ttl_ms,
             aionui_common::now_ms(),
         ));
+        suspend.register_startup();
         let idle_timer = {
             let tif = turn_in_flight.clone();
             // 009 R6 cleanup path 3: emit BackendSuspended on idle-reap → orchestrator
@@ -1320,7 +1517,7 @@ impl CodexSessionBackend {
         Self {
             session_id,
             capabilities: codex_capabilities(),
-            rpc_id: AtomicU64::new(0),
+            rpc_id,
             turn_gen,
             stdin,
             event_tx,
@@ -1340,9 +1537,19 @@ impl CodexSessionBackend {
             pending_steers,
             pending_resume,
             resume_poison,
+            resume_error_flag,
             pending_fork,
             discovered,
             steer_ack_timeout_ms: AtomicU64::new(STEER_ACK_TIMEOUT_MS),
+            turn_bind_wait_ms: AtomicU64::new(TURN_BIND_WAIT_MS),
+            turn_bind_pending,
+            cancel_on_bind,
+            turn_bind_notify,
+            terminal_seq,
+            last_terminal,
+            reader_eof,
+            reader_done,
+            reader_done_notify,
         }
     }
 
@@ -1364,6 +1571,60 @@ impl CodexSessionBackend {
             .await
             .map_err(|e| BackendError::Transport(e.to_string()))?;
         Ok(())
+    }
+
+    async fn apply_required_setting(
+        &self,
+        command: Command,
+        budget: std::time::Duration,
+    ) -> Result<CommandReceipt, BackendError> {
+        let (key, value) = match command {
+            Command::SetModel { model } => ("model", model),
+            Command::SetConfigOption { option_id, value }
+                if aionui_common::thought_level::is_thought_level_config_key(&option_id) =>
+            {
+                ("effort", value)
+            }
+            _ => {
+                return Err(BackendError::CommandNotSupported {
+                    command: "required_config",
+                });
+            }
+        };
+        self.suspend
+            .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+            .await?;
+        let thread_id = self.bound_thread().await?;
+        let id = self.next_rpc_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending_set.lock().await.insert(id, PendingSetting::Required(tx));
+        let result = tokio::time::timeout(budget, async {
+            if self.reader_eof.load(Ordering::SeqCst) {
+                return Err(BackendError::Transport(
+                    "settings response lost: reader disconnected".into(),
+                ));
+            }
+            self.write_frame(json!({
+                "jsonrpc":"2.0","id":id,"method":"thread/settings/update",
+                "params":{"threadId":thread_id,(key): &value}
+            }))
+            .await?;
+            rx.await
+                .map_err(|_| BackendError::Transport("settings response lost".into()))?
+                .map_err(BackendError::Transport)
+        })
+        .await;
+        self.pending_set.lock().await.remove(&id);
+        result.map_err(|_| BackendError::Transport(format!("no confirmation for {key} '{value}'")))??;
+        if key == "model" {
+            *self.current_model.lock().await = Some(value.clone());
+            self.reader_state.title_gen.set_model(Some(value));
+        }
+        Ok(CommandReceipt {
+            accepted: true,
+            admission: Admission::NoTurn,
+            turn_gen: self.turn_gen.load(Ordering::SeqCst),
+        })
     }
 
     fn next_rpc_id(&self) -> u64 {
@@ -1420,7 +1681,10 @@ impl CodexSessionBackend {
     async fn run_handshake(&self, mode: HandshakeMode<'_>) -> Result<(), BackendError> {
         // A handshake is a fresh chance: any prior resume rejection belonged to
         // the previous process/attempt.
+        *self.pending_resume.lock().await = None;
+        *self.pending_fork.lock().await = None;
         *self.resume_poison.lock().await = None;
+        self.resume_error_flag.store(false, Ordering::SeqCst);
         self.write_frame(initialize_params().into_frame(self.next_rpc_id(), "initialize"))
             .await?;
 
@@ -1538,11 +1802,27 @@ impl CodexSessionBackend {
             env: self.wake.config.spawn_env.clone(),
             cwd: self.wake.config.cwd.clone(),
         };
-        let proc = spawner
-            .spawn(cmd, &[], "aionui-session")
-            .await
-            .map_err(|e| BackendError::from_spawn("codex resume-spawn failed", e))?;
-        let io: Arc<dyn AgentIo> = Arc::from(Box::new(crate::adapter::ManagedProcessIo::new(proc)) as Box<dyn AgentIo>);
+        let spawn = async {
+            let proc = self
+                .suspend
+                .spawn_waking(spawner.spawn(cmd, &[], "aionui-session"))
+                .await
+                .map_err(|e| BackendError::from_spawn("codex resume-spawn failed", e))?;
+            Ok::<Arc<dyn AgentIo>, BackendError>(Arc::from(
+                Box::new(crate::adapter::ManagedProcessIo::new(proc)) as Box<dyn AgentIo>
+            ))
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let io = spawn.await?;
+        #[cfg(any(test, feature = "test-support"))]
+        let io = if let Some(fake) = &self.wake.test_wake_io {
+            Arc::from(fake())
+        } else {
+            spawn.await?
+        };
+        // `R06`: register the freshly spawned process BEFORE any stdio/handshake
+        // `.await` so cancellation or `terminate_checked()` always reaps it cleanly.
+        self.suspend.register_waking_process(None, io.clone())?;
         let (stdin, stdout) = match io.take_stdio().await {
             Some((stdin, stdout)) => (Some(stdin), Some(stdout)),
             None => (None, None),
@@ -1552,7 +1832,17 @@ impl CodexSessionBackend {
         // Clearing it prevents a steer/interrupt right after wake from targeting a
         // stale turn id (the reader re-binds active_turn_id on the next turn/started).
         *self.active_turn_id.lock().await = None;
+        self.reader_eof.store(false, Ordering::SeqCst);
+        self.turn_in_flight.store(false, Ordering::SeqCst);
+        self.turn_bind_pending.store(false, Ordering::SeqCst);
+        self.cancel_on_bind.store(false, Ordering::SeqCst);
+        self.pending_sends.lock().await.clear();
+        self.turn_bind_notify.notify_waiters();
+        // Clear any sticky terminal from the prior process epoch so a post-wake
+        // broadcast lag never replays an old process's `Detached` into a live turn.
+        *self.last_terminal.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let reader = start_codex_reader(&self.reader_state, stdout, io.clone());
+        self.suspend.attach_waking_reader(reader.abort_handle())?;
         // Replay the handshake against the bound threadId (resume re-attach). On a
         // handshake failure, abort the just-started reader so its AgentIo clone
         // releases and the freshly-spawned child is reaped (kill_on_drop) — else it
@@ -1581,6 +1871,7 @@ impl CodexSessionBackend {
 #[allow(clippy::too_many_arguments)]
 async fn reader_task(
     session_id: String,
+    rpc_id: Arc<AtomicU64>,
     stdout: Option<aionui_process::BoxedStdout>,
     io: Arc<dyn AgentIo>,
     turn_gen: Arc<AtomicU64>,
@@ -1591,22 +1882,46 @@ async fn reader_task(
     pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
-    pending_set: Arc<Mutex<HashMap<u64, String>>>,
+    pending_set: Arc<Mutex<HashMap<u64, PendingSetting>>>,
     pending_steers: Arc<Mutex<HashMap<u64, PendingSteer>>>,
     pending_resume: Arc<Mutex<Option<u64>>>,
     resume_poison: Arc<Mutex<Option<String>>>,
+    resume_error_flag: Arc<std::sync::atomic::AtomicBool>,
     pending_fork: Arc<Mutex<Option<u64>>>,
     discovered: Arc<std::sync::Mutex<Discovered>>,
     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    turn_bind_pending: Arc<std::sync::atomic::AtomicBool>,
+    cancel_on_bind: Arc<std::sync::atomic::AtomicBool>,
+    turn_bind_notify: Arc<tokio::sync::Notify>,
     title_gen: Arc<TitleGen>,
+    terminal_seq: Arc<AtomicU64>,
+    last_terminal: Arc<std::sync::Mutex<Option<StickyTerminal>>>,
+    reader_eof: Arc<std::sync::atomic::AtomicBool>,
+    reader_done: Arc<std::sync::atomic::AtomicBool>,
+    reader_done_notify: Arc<tokio::sync::Notify>,
+    compaction_dedup: Arc<std::sync::Mutex<CompactionDedupState>>,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let Some(stdout) = stdout else {
-        emit(
+    let emit_ev = |turn_gen_val: u64, event: SessionEvent| {
+        emit_with_sticky(
             &event_tx,
             &session_id,
+            turn_gen_val,
+            event,
+            &terminal_seq,
+            &last_terminal,
+        );
+    };
+
+    let Some(stdout) = stdout else {
+        reader_eof.store(true, Ordering::SeqCst);
+        turn_in_flight.store(false, Ordering::SeqCst);
+        turn_bind_pending.store(false, Ordering::SeqCst);
+        cancel_on_bind.store(false, Ordering::SeqCst);
+        turn_bind_notify.notify_waiters();
+        emit_ev(
             turn_gen.load(Ordering::SeqCst),
             // Startup double-take guard: stdio was never available, so there is
             // no meaningful stderr to attribute — G2 summary stays None.
@@ -1615,6 +1930,8 @@ async fn reader_task(
                 redacted_summary: None,
             },
         );
+        reader_done.store(true, Ordering::SeqCst);
+        reader_done_notify.notify_waiters();
         return;
     };
 
@@ -1659,9 +1976,11 @@ async fn reader_task(
                         system_error_deadline = None;
                         *active_turn_id.lock().await = None;
                         turn_in_flight.store(false, Ordering::SeqCst);
-                        emit(
-                            &event_tx,
-                            &session_id,
+                        turn_bind_pending.store(false, Ordering::SeqCst);
+                        cancel_on_bind.store(false, Ordering::SeqCst);
+                        pending_sends.lock().await.retain(|_, s| !s.opens_turn);
+                        turn_bind_notify.notify_waiters();
+                        emit_ev(
                             turn_gen.load(Ordering::SeqCst),
                             synth_error_terminal("codex reported a system error".into()),
                         );
@@ -1725,21 +2044,91 @@ async fn reader_task(
                         let cur = turn_gen.load(Ordering::SeqCst);
                         let params = frame.get("params").unwrap_or(&Value::Null);
                         if m == "thread/started" {
-                            // bind threadId (backend transport key, kept private).
+                            // Pin the root threadId (Fresh / Fork bind from `None`;
+                            // Resume pre-seeds the same `tid` and re-confirms here).
+                            // Child subagent threads spawned via `collabAgentToolCall`
+                            // share this `app-server` connection and emit their own
+                            // `thread/started` — they MUST NOT overwrite `thread_binding`
+                            // or persist as the conversation's resume anchor.
                             if let Some(tid) = params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
-                                *thread_binding.lock().await = Some(tid.to_string());
-                                // Addendum 9: lower the binding downstream so the
-                                // conversation persists backend_session_id (the
-                                // resume/rewind anchor). This covers fresh + fork +
-                                // resume re-attach (all surface a thread/started).
-                                emit(
-                                    &event_tx,
-                                    &session_id,
+                                let is_root = {
+                                    let mut guard = thread_binding.lock().await;
+                                    match guard.as_deref() {
+                                        None => {
+                                            *guard = Some(tid.to_string());
+                                            true
+                                        }
+                                        Some(bound) if bound == tid => true,
+                                        Some(bound) => {
+                                            tracing::debug!(
+                                                conversation_id = %session_id,
+                                                root_thread_id = %bound,
+                                                subagent_thread_id = %tid,
+                                                "codex ignoring non-root thread/started notification"
+                                            );
+                                            false
+                                        }
+                                    }
+                                };
+                                if !is_root {
+                                    continue;
+                                }
+                                emit_ev(
                                     cur,
                                     SessionEvent::BackendBound {
                                         backend_session_id: Some(tid.to_string()),
                                     },
                                 );
+                            }
+                        }
+                        // serverRequest/resolved: codex's confirmation that a
+                        // ServerRequest (approval or auth-refresh) was answered →
+                        // PermissionResolved so the reducer decrements the matching
+                        // counter (R9/R15). Kept above the threadId filter so any
+                        // approval surfaced by `handle_reverse_rpc` resolves 1:1.
+                        if m == "serverRequest/resolved" {
+                            let req_id = params.get("request_id").or_else(|| params.get("requestId")).cloned();
+                            let kind = {
+                                let pending = pending_auth_id.lock().await;
+                                match (pending.as_ref(), req_id.as_ref()) {
+                                    (Some(p), Some(r)) if p == r => crate::event::PermissionKind::Auth,
+                                    _ => crate::event::PermissionKind::Tool,
+                                }
+                            };
+                            if matches!(kind, crate::event::PermissionKind::Auth) {
+                                *pending_auth_id.lock().await = None;
+                            }
+                            let resolved_id = req_id.map(|v| v.to_string()).unwrap_or_default();
+                            remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
+                            emit_ev(
+                                cur,
+                                SessionEvent::PermissionResolved {
+                                    request_id: resolved_id,
+                                    kind,
+                                },
+                            );
+                            continue;
+                        }
+                        // Isolate root-thread lifecycle & content from subagent threads:
+                        // Codex 0.172.0 stamps `threadId` on all thread/turn/item/error
+                        // notifications. Once `thread_binding` holds the root `threadId`,
+                        // any notification explicitly naming a different `threadId`
+                        // belongs to a child subagent and must not touch root turn state
+                        // (`active_turn_id`, `terminated`, `turn_in_flight`) or stream text.
+                        if let Some(frame_tid) = params.get("threadId").and_then(Value::as_str) {
+                            let is_foreign_thread = thread_binding
+                                .lock()
+                                .await
+                                .as_deref()
+                                .is_some_and(|bound_tid| bound_tid != frame_tid);
+                            if is_foreign_thread {
+                                tracing::debug!(
+                                    conversation_id = %session_id,
+                                    method = %m,
+                                    frame_thread_id = %frame_tid,
+                                    "codex ignoring notification from non-root thread"
+                                );
+                                continue;
                             }
                         }
                         if m == "turn/started" {
@@ -1750,14 +2139,34 @@ async fn reader_task(
                             // Capture the active turn id (optimistic token needed by
                             // turn/interrupt{turnId} + turn/steer{expectedTurnId}).
                             if let Some(tid) = params.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str) {
-                                *active_turn_id.lock().await = Some(tid.to_string());
+                                let should_interrupt = {
+                                    let mut guard = active_turn_id.lock().await;
+                                    *guard = Some(tid.to_string());
+                                    turn_bind_pending.store(false, Ordering::SeqCst);
+                                    cancel_on_bind.swap(false, Ordering::SeqCst)
+                                };
+                                if should_interrupt {
+                                    let bound_tid = match thread_binding.lock().await.clone() {
+                                        Some(t) => Some(t),
+                                        None => params.get("threadId").and_then(Value::as_str).map(str::to_owned),
+                                    };
+                                    if let Some(bound_tid) = bound_tid {
+                                        let irq_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let irq_frame = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": irq_id,
+                                            "method": "turn/interrupt",
+                                            "params": { "threadId": bound_tid, "turnId": tid }
+                                        });
+                                        write_stdin_frame(&stdin, &irq_frame).await;
+                                    }
+                                }
+                                turn_bind_notify.notify_waiters();
                                 // Fork anchoring: lower codex's OWN turn id so the
                                 // conversation layer stamps it onto this turn's
                                 // message rows (`messages.backend_turn_id`) — the
                                 // lookup key for `thread/fork`'s `lastTurnId`.
-                                emit(
-                                    &event_tx,
-                                    &session_id,
+                                emit_ev(
                                     cur,
                                     SessionEvent::BackendTurnBound {
                                         backend_turn_id: tid.to_string(),
@@ -1783,6 +2192,10 @@ async fn reader_task(
                                 // F-4: turn terminal → clear the turn-active flag so the
                                 // idle timer may suspend the now-idle process.
                                 turn_in_flight.store(false, Ordering::SeqCst);
+                                turn_bind_pending.store(false, Ordering::SeqCst);
+                                cancel_on_bind.store(false, Ordering::SeqCst);
+                                pending_sends.lock().await.retain(|_, s| !s.opens_turn);
+                                turn_bind_notify.notify_waiters();
                                 // First-turn title: every SUCCESSFUL turn fires
                                 // while the latch is armed (an error turn keeps it
                                 // armed for the next one). Detached onto its own
@@ -1795,7 +2208,7 @@ async fn reader_task(
                                 {
                                     title_gen.fire(&session_id, result_text, &event_tx, cur);
                                 }
-                                emit(&event_tx, &session_id, cur, ev);
+                                emit_ev(cur, ev);
                             } else if system_error_pending && !was_pending {
                                 // systemError was just deferred: arm the bounded grace
                                 // for the rich follow-up (error{willRetry:false} /
@@ -1804,54 +2217,10 @@ async fn reader_task(
                             }
                             continue;
                         }
-                        // serverRequest/resolved: codex's confirmation that a
-                        // ServerRequest (approval or auth-refresh) was answered →
-                        // PermissionResolved so the reducer decrements the matching
-                        // counter (R9/R15). We can't know Tool-vs-Auth from this
-                        // bookkeeping notif alone, so resolve against the pending
-                        // auth id if it matches, else default Tool (the common case).
-                        if m == "serverRequest/resolved" {
-                            let req_id = params.get("request_id").or_else(|| params.get("requestId")).cloned();
-                            let kind = {
-                                let pending = pending_auth_id.lock().await;
-                                match (pending.as_ref(), req_id.as_ref()) {
-                                    (Some(p), Some(r)) if p == r => crate::event::PermissionKind::Auth,
-                                    _ => crate::event::PermissionKind::Tool,
-                                }
-                            };
-                            if matches!(kind, crate::event::PermissionKind::Auth) {
-                                *pending_auth_id.lock().await = None;
-                            }
-                            let resolved_id = req_id.map(|v| v.to_string()).unwrap_or_default();
-                            // Drop the recovered-card entry: codex resolved this approval
-                            // (answered elsewhere or retracted), so it is no longer a
-                            // pending confirmation for REST recovery. The registry keys
-                            // by the surfaced request_id (raw for tool/file approvals,
-                            // ELICIT_PREFIX-tagged for elicitation), matching the id shape
-                            // stored on the requestApproval emit below.
-                            remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
-                            emit(
-                                &event_tx,
-                                &session_id,
-                                cur,
-                                SessionEvent::PermissionResolved {
-                                    request_id: resolved_id,
-                                    kind,
-                                },
-                            );
-                            continue;
-                        }
                         // FATAL error terminal (#codex-no-terminal): a codex
                         // `error{willRetry:false}` is the turn's terminal cause, but
                         // codex does NOT reliably follow it with `turn/completed`
-                        // (and may instead go silent). Previously we emitted nothing
-                        // here and bet on a completed that might never come → the FSM
-                        // hung Running forever → permanent UI spinner. Now we synthesize
-                        // an is_error terminal so the turn ends; if a real
-                        // `turn/completed` DOES arrive later, `terminated`/I10 absorb it
-                        // (no double terminal). `willRetry:true` is a transient retry →
-                        // still falls through to map_notification → Heartbeat (NOT a
-                        // terminal). See protocols/design/aioncore-codex-turn-no-terminal-hang-prompt.md.
+                        // (and may instead go silent).
                         if m == "error"
                             && params.get("willRetry").and_then(Value::as_bool) != Some(true)
                             && turn_in_flight.load(Ordering::SeqCst)
@@ -1862,6 +2231,10 @@ async fn reader_task(
                                 system_error_deadline = None;
                                 *active_turn_id.lock().await = None;
                                 turn_in_flight.store(false, Ordering::SeqCst);
+                                turn_bind_pending.store(false, Ordering::SeqCst);
+                                cancel_on_bind.store(false, Ordering::SeqCst);
+                                pending_sends.lock().await.retain(|_, s| !s.opens_turn);
+                                turn_bind_notify.notify_waiters();
                                 let message = params
                                     .get("error")
                                     .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
@@ -1872,12 +2245,93 @@ async fn reader_task(
                                     turn_gen = cur,
                                     "codex error{{willRetry:false}} → synthesizing is_error terminal (no turn/completed guaranteed)"
                                 );
-                                emit(&event_tx, &session_id, cur, synth_error_terminal(message));
+                                emit_ev(cur, synth_error_terminal(message));
+                            }
+                            continue;
+                        }
+                        // Context compaction counting (verified against codex-cli 0.172.0 schema):
+                        // - `item/started` with `item.type == "contextCompaction"`: ignore.
+                        // - `item/completed` with `item.type == "contextCompaction"`: dedup by
+                        //   `item.id`, record `(threadId, turnId)`, and emit `ContextCompacted`.
+                        // - Legacy `thread/compacted` (`{threadId, turnId}`): fallback single
+                        //   emission only when `(threadId, turnId)` was not already counted.
+                        if (m == "item/started" || m == "item/completed")
+                            && params
+                                .get("item")
+                                .and_then(|item| item.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("contextCompaction")
+                        {
+                            if m == "item/completed" {
+                                let item_id = params
+                                    .get("item")
+                                    .and_then(|item| item.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let bound_thread = thread_binding.lock().await.clone();
+                                let active_turn = active_turn_id.lock().await.clone();
+                                let thread_id = params
+                                    .get("threadId")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .or(bound_thread.as_deref())
+                                    .unwrap_or("");
+                                let turn_id = params
+                                    .get("turnId")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .or(active_turn.as_deref())
+                                    .unwrap_or("");
+                                let should_emit = compaction_dedup
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_item_completed(item_id, thread_id, turn_id);
+                                if should_emit {
+                                    emit_ev(
+                                        cur,
+                                        SessionEvent::ContextCompacted {
+                                            trigger: Some("auto".into()),
+                                            pre_tokens: None,
+                                            post_tokens: None,
+                                        },
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if m == "thread/compacted" {
+                            let bound_thread = thread_binding.lock().await.clone();
+                            let active_turn = active_turn_id.lock().await.clone();
+                            let thread_id = params
+                                .get("threadId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or(bound_thread.as_deref())
+                                .unwrap_or("");
+                            let turn_id = params
+                                .get("turnId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or(active_turn.as_deref())
+                                .unwrap_or("");
+                            let should_emit = compaction_dedup
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_thread_compacted(thread_id, turn_id);
+                            if should_emit {
+                                emit_ev(
+                                    cur,
+                                    SessionEvent::ContextCompacted {
+                                        trigger: Some("auto".into()),
+                                        pre_tokens: None,
+                                        post_tokens: None,
+                                    },
+                                );
                             }
                             continue;
                         }
                         for ev in map_notification(m, params) {
-                            emit(&event_tx, &session_id, cur, scope_notice_to_turn(ev, cur));
+                            emit_ev(cur, scope_notice_to_turn(ev, cur));
                         }
                     }
                     _ => {
@@ -1908,20 +2362,29 @@ async fn reader_task(
                                 let mut pending = pending_resume.lock().await;
                                 match *pending {
                                     Some(prid) if prid == rid => {
+                                        if let Some(msg) = error_message.as_deref() {
+                                            let mut poison = resume_poison.lock().await;
+                                            *thread_binding.lock().await = None;
+                                            *poison = Some(format!("codex thread/resume failed: {msg}"));
+                                            if is_codex_missing_resume_anchor(msg) {
+                                                resume_error_flag.store(true, Ordering::SeqCst);
+                                            }
+                                        }
                                         *pending = None;
                                         true
                                     }
                                     _ => false,
                                 }
                             };
+                            if is_resume {
+                                turn_bind_notify.notify_waiters();
+                            }
                             if is_resume && let Some(msg) = error_message.as_deref() {
                                 tracing::warn!(
                                     conversation_id = %session_id,
                                     error = %msg,
                                     "codex thread/resume rejected — clearing poisoned thread binding (dead resume anchor)"
                                 );
-                                *thread_binding.lock().await = None;
-                                *resume_poison.lock().await = Some(format!("codex thread/resume failed: {msg}"));
                                 continue;
                             }
                             // Claim the thread/fork response (pending_resume's
@@ -1955,6 +2418,39 @@ async fn reader_task(
                             let pending_send = pending_sends.lock().await.remove(&rid);
                             if let Some(send) = pending_send {
                                 if frame.get("result").is_some() {
+                                    if send.opens_turn
+                                        && turn_in_flight.load(Ordering::SeqCst)
+                                        && let Some(tid) = frame
+                                            .get("result")
+                                            .and_then(|r| r.get("turn"))
+                                            .and_then(|t| t.get("id"))
+                                            .and_then(Value::as_str)
+                                    {
+                                        let should_interrupt = {
+                                            let mut guard = active_turn_id.lock().await;
+                                            if guard.is_none() {
+                                                terminated = false;
+                                                idle_pending = false;
+                                                system_error_pending = false;
+                                                system_error_deadline = None;
+                                                *guard = Some(tid.to_string());
+                                            }
+                                            turn_bind_pending.store(false, Ordering::SeqCst);
+                                            cancel_on_bind.swap(false, Ordering::SeqCst)
+                                        };
+                                        if should_interrupt && let Some(bound_tid) = thread_binding.lock().await.clone()
+                                        {
+                                            let irq_id = rpc_id.fetch_add(1, Ordering::SeqCst) + 1;
+                                            let irq_frame = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": irq_id,
+                                                "method": "turn/interrupt",
+                                                "params": { "threadId": bound_tid, "turnId": tid }
+                                            });
+                                            write_stdin_frame(&stdin, &irq_frame).await;
+                                        }
+                                        turn_bind_notify.notify_waiters();
+                                    }
                                     if let Some(client_msg_id) = send.client_msg_id {
                                         emit(
                                             &event_tx,
@@ -1973,21 +2469,38 @@ async fn reader_task(
                                     // terminal is absorbed by I10). NoTurn (/logout) →
                                     // no turn to end; surface a Notice instead.
                                     if send.opens_turn {
+                                        *active_turn_id.lock().await = None;
+                                        turn_in_flight.store(false, Ordering::SeqCst);
+                                        turn_bind_pending.store(false, Ordering::SeqCst);
+                                        cancel_on_bind.store(false, Ordering::SeqCst);
+                                        turn_bind_notify.notify_waiters();
                                         if !terminated {
                                             terminated = true;
-                                            *active_turn_id.lock().await = None;
-                                            turn_in_flight.store(false, Ordering::SeqCst);
                                             tracing::warn!(
                                                 conversation_id = %session_id,
                                                 error = %msg,
                                                 "codex rejected the turn request — synthesizing is_error terminal"
                                             );
-                                            emit(
-                                                &event_tx,
-                                                &session_id,
-                                                turn_gen.load(Ordering::SeqCst),
-                                                synth_error_terminal(format!("codex rejected the turn request: {msg}")),
-                                            );
+                                            let cause = if resume_error_flag.load(Ordering::SeqCst) {
+                                                resume_poison.lock().await.clone()
+                                            } else {
+                                                None
+                                            };
+                                            let resume_failed = cause.is_some()
+                                                || (resume_error_flag.load(Ordering::SeqCst)
+                                                    && is_codex_missing_resume_anchor(msg));
+                                            let event = if resume_failed {
+                                                SessionEvent::TurnResult {
+                                                    is_error: true,
+                                                    api_error_status: None,
+                                                    result_text: cause.unwrap_or_else(|| msg.to_owned()),
+                                                    epoch: 0,
+                                                    outcome: TurnOutcome::ResumeFailed,
+                                                }
+                                            } else {
+                                                synth_error_terminal(format!("{CODEX_TURN_REJECTED_PREFIX}{msg}"))
+                                            };
+                                            emit_ev(turn_gen.load(Ordering::SeqCst), event);
                                         }
                                     } else {
                                         emit(
@@ -2005,12 +2518,22 @@ async fn reader_task(
                                 }
                             }
                             // B5: claim an in-flight `turn/steer` ack and resolve the
-                            // dispatcher's await. A result emits the synthetic
+                            // dispatcher's await. A result emits `PromptAccepted` (when
+                            // steered via `Command::Send`, strictly before any subsequent
+                            // `turn/completed` stdout line) + the synthetic
                             // MessageLifecycle{Completed} receipt (see PendingSteer docs);
                             // an error hands the raw message to dispatch for the
                             // message-text classification (§6甲.1).
                             if let Some(steer) = pending_steers.lock().await.remove(&rid) {
                                 if frame.get("result").is_some() {
+                                    if let Some(pa_cmid) = steer.emit_prompt_accepted_cmid {
+                                        emit(
+                                            &event_tx,
+                                            &session_id,
+                                            turn_gen.load(Ordering::SeqCst),
+                                            SessionEvent::PromptAccepted { client_msg_id: pa_cmid },
+                                        );
+                                    }
                                     if let Some(client_msg_id) = steer.client_msg_id {
                                         emit(
                                             &event_tx,
@@ -2118,7 +2641,17 @@ async fn reader_task(
                             // On SUCCESS this does nothing: codex converges via the
                             // separate thread/settings/updated notification (→ ConfigChanged),
                             // so the claim only matters when the response carries an error.
-                            if let Some(label) = pending_set.lock().await.remove(&rid)
+                            let setting = pending_set.lock().await.remove(&rid);
+                            if let Some(PendingSetting::Required(reply)) = setting {
+                                let result = if let Some(error) = frame.get("error") {
+                                    Err(error["message"].as_str().unwrap_or("settings rejected").to_owned())
+                                } else if frame.get("result").is_some() {
+                                    Ok(())
+                                } else {
+                                    Err("missing settings response".into())
+                                };
+                                let _ = reply.send(result);
+                            } else if let Some(PendingSetting::Interactive(label)) = setting
                                 && let Some(err) = frame.get("error")
                             {
                                 let message = err
@@ -2157,7 +2690,14 @@ async fn reader_task(
 
     // F-4: the reader loop ended (process exited / stdout EOF) → the turn (if any)
     // is terminal. Clear the turn-active flag so the idle timer is unblocked.
+    reader_eof.store(true, Ordering::SeqCst);
     turn_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+    turn_bind_pending.store(false, Ordering::SeqCst);
+    cancel_on_bind.store(false, Ordering::SeqCst);
+    pending_sends.lock().await.clear();
+    // No outstanding settings RPC on this transport can still be acknowledged.
+    pending_set.lock().await.clear();
+    turn_bind_notify.notify_waiters();
 
     // Deferred-systemError flush: the stream ended (EOF) before the rich follow-up
     // arrived. Emit the opaque error terminal so the turn still ends as an error —
@@ -2165,9 +2705,7 @@ async fn reader_task(
     if system_error_pending && !terminated {
         terminated = true;
         *active_turn_id.lock().await = None;
-        emit(
-            &event_tx,
-            &session_id,
+        emit_ev(
             turn_gen.load(Ordering::SeqCst),
             synth_error_terminal("codex reported a system error".into()),
         );
@@ -2179,12 +2717,7 @@ async fn reader_task(
     // turn that reached idle isn't left hanging Running.
     if idle_pending && !terminated {
         *active_turn_id.lock().await = None;
-        emit(
-            &event_tx,
-            &session_id,
-            turn_gen.load(Ordering::SeqCst),
-            synth_clean_terminal(),
-        );
+        emit_ev(turn_gen.load(Ordering::SeqCst), synth_clean_terminal());
     }
 
     // Addendum 9: the backend session is gone (process exited / stdout EOF). Lower
@@ -2194,9 +2727,7 @@ async fn reader_task(
     // Resume re-attaches via thread/resume). This only signals "not live now".
     let was_bound = thread_binding.lock().await.is_some();
     if was_bound {
-        emit(
-            &event_tx,
-            &session_id,
+        emit_ev(
             turn_gen.load(Ordering::SeqCst),
             SessionEvent::BackendBound {
                 backend_session_id: None,
@@ -2208,12 +2739,36 @@ async fn reader_task(
     // G2: redact the stderr tail at the backend boundary so a crash carries a
     // user-facing reason (allowlisted, ≤240 chars) without leaking raw stderr.
     let redacted_summary = crate::adapter::redact_exit_stderr(io.as_ref()).await;
-    emit(
-        &event_tx,
-        &session_id,
+    emit_ev(
         turn_gen.load(Ordering::SeqCst),
         SessionEvent::Detached { exit, redacted_summary },
     );
+    reader_done.store(true, Ordering::SeqCst);
+    reader_done_notify.notify_waiters();
+}
+
+fn emit_with_sticky(
+    tx: &broadcast::Sender<SessionEnvelope>,
+    session_id: &str,
+    turn_gen: u64,
+    event: SessionEvent,
+    terminal_seq: &AtomicU64,
+    last_terminal: &std::sync::Mutex<Option<StickyTerminal>>,
+) {
+    let is_terminal = matches!(event, SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. });
+    let env = SessionEnvelope {
+        session_id: session_id.to_string(),
+        turn_gen,
+        event,
+    };
+    if is_terminal {
+        let seq = terminal_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *last_terminal.lock().unwrap_or_else(|e| e.into_inner()) = Some(StickyTerminal {
+            seq,
+            envelope: env.clone(),
+        });
+    }
+    let _ = tx.send(env);
 }
 
 fn emit(tx: &broadcast::Sender<SessionEnvelope>, session_id: &str, turn_gen: u64, event: SessionEvent) {
@@ -2756,6 +3311,17 @@ async fn handle_reverse_rpc(
     }
 }
 
+async fn write_stdin_frame(stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>, frame: &Value) {
+    let mut guard = stdin.lock().await;
+    let Some(w) = guard.as_mut() else { return };
+    use tokio::io::AsyncWriteExt;
+    if let Ok(mut line) = serde_json::to_vec(frame) {
+        line.push(b'\n');
+        let _ = w.write_all(&line).await;
+        let _ = w.flush().await;
+    }
+}
+
 /// Write a JSON-RPC ERROR response (`{jsonrpc, id, error{code,message}}`) to the
 /// shared stdin. Used by the reader to auto-reject blocking infra reverse-RPCs
 /// (A2/A3) so the JSON-RPC channel never deadlocks. Best-effort: a closed stdin
@@ -2770,14 +3336,7 @@ async fn write_reverse_error(
         return; // a notification, not a request — nothing to answer
     }
     let frame = json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } });
-    let mut guard = stdin.lock().await;
-    let Some(w) = guard.as_mut() else { return };
-    use tokio::io::AsyncWriteExt;
-    if let Ok(mut line) = serde_json::to_vec(&frame) {
-        line.push(b'\n');
-        let _ = w.write_all(&line).await;
-        let _ = w.flush().await;
-    }
+    write_stdin_frame(stdin, &frame).await;
 }
 
 /// Map a codex server notification → canonical SessionEvent(s). The A1 fix lives
@@ -2818,6 +3377,9 @@ fn map_notification(method: &str, params: &Value) -> Vec<SessionEvent> {
             vec![SessionEvent::TurnDiffUpdated { diff }]
         }
         "thread/tokenUsage/updated" => map_usage(params),
+        // Legacy compaction notification — handled with connection-level dedup
+        // in `reader_task` against `item/completed(contextCompaction)`.
+        "thread/compacted" => vec![],
         // LC-8a: codex to-do plan snapshot. `TurnPlanUpdatedNotification{plan:[{step,
         // status}], explanation?}` (schema-verified, codex 0.137.0) → SessionEvent::Plan.
         // step→content; camelCase `inProgress`→InProgress; codex has no per-step priority.
@@ -3377,6 +3939,9 @@ fn map_item(params: &Value, completed: bool) -> Vec<SessionEvent> {
         // The server's echo of the user's own input — NOT a model output. Drop so
         // the conversation doesn't duplicate the prompt it already rendered.
         "userMessage" => {}
+        // Context compaction items are handled with connection-level dedup in
+        // `reader_task` (`item/started` ignored, `item/completed` emits once).
+        "contextCompaction" => {}
         // ⭐ A1: ANY unknown item type (incl. a future codex variant) → opaque,
         // NEVER a panic. This is the freeze-blocker fix made structural.
         other => out.push(SessionEvent::AdapterSpecific {
@@ -3430,25 +3995,17 @@ fn map_usage(params: &Value) -> Vec<SessionEvent> {
         output_tokens: g("outputTokens"),
         total_tokens: g("totalTokens"),
         cost_usd: None,
-        // DELIBERATELY NOT REPORTED, despite `tokenUsage.modelContextWindow` being
-        // the only context-window field in the whole codex protocol.
-        //
-        // Live-probed on 0.145.0 through a custom `model_provider`: `gpt-5.6-sol`,
-        // `gpt-5.5` and `gpt-5.6-luna` ALL report 258_400, and an explicit
-        // `model_context_window` (in `config.toml` AND via `-c`) is ignored. A
-        // figure that never varies by model and cannot be configured says nothing
-        // about the model in use, and a wrong denominator is worse than none: the
-        // renderer has a designed "context window size unknown" state that shows a
-        // plain token count instead of inventing a percentage.
-        //
-        // The likely explanation is that codex falls back to a stand-in for models
-        // it does not recognise, i.e. any custom provider — an official/Bedrock
-        // setup may well report a real window. That is UNVERIFIED: this machine has
-        // no official codex auth (no `~/.codex/auth.json`) to test against. Suppress
-        // unconditionally rather than encode a guess; revisit with a capture from a
-        // first-party provider, and gate on that evidence rather than on a
-        // hardcoded constant.
-        context_window: None,
+        // Live-verified on official `codex-cli 0.172.0` (`modelProvider: "openai"`):
+        // `model/list` carries no context window field; `thread/tokenUsage/updated`
+        // `tokenUsage.modelContextWindow` is the sole runtime denominator and
+        // genuinely varies by model (`gpt-6.2-sol = 475000`, `gpt-6.1-terra = 475000`,
+        // `gpt-6.2-astra = 258400`), with `last.inputTokens + last.outputTokens ==
+        // last.totalTokens` (cached input and reasoning output included). Null or 0
+        // still degrades honestly to `None` (hollow indicator).
+        context_window: usage
+            .get("modelContextWindow")
+            .and_then(Value::as_u64)
+            .filter(|&w| w > 0),
         // Per-turn detail line. codex reports every field natively on `last`
         // (verified: TokenUsageBreakdown in the generated schema), including the
         // reasoning tokens claude only exposes per-call.
@@ -3464,14 +4021,13 @@ fn map_usage(params: &Value) -> Vec<SessionEvent> {
 mod usage_window_tests {
     use super::*;
 
-    /// Verbatim `tokenUsage` from a live two-turn probe (codex-cli 0.145.0,
-    /// `gpt-5.6-sol`): turn 2, window 258400. `used` must stay on `last`
-    /// (11030 = the request carrying the whole history + its reply), NOT on the
-    /// cumulative `total` (22043) which would blow past any window on a long
-    /// session. The reported `modelContextWindow` is NOT forwarded — see
-    /// `map_usage` for why codex's only window figure is unusable.
+    /// Verbatim `tokenUsage` shapes from live probes (`codex-cli 0.145.0` and
+    /// official `codex-cli 0.172.0` `modelProvider: "openai"`): `used` must stay
+    /// on `last` (current context occupancy), NOT on cumulative `total`, while
+    /// positive `modelContextWindow` values (`258400` / `475000`) pass through as
+    /// `context_window`.
     #[test]
-    fn live_token_usage_maps_last_as_occupancy_and_drops_the_window() {
+    fn live_token_usage_maps_last_as_occupancy_and_forwards_model_context_window() {
         let params: Value = serde_json::from_str(
             r#"{"threadId":"th1","turnId":"t1","tokenUsage":{
                  "modelContextWindow":258400,
@@ -3489,15 +4045,31 @@ mod usage_window_tests {
                     input_tokens: 11024,
                     output_tokens: 6,
                     total_tokens: 11030,
-                    // The frame carried `modelContextWindow: 258400`; it is
-                    // deliberately not forwarded — see `map_usage`.
-                    context_window: None,
+                    context_window: Some(258_400),
                     cost_usd: None,
                     ..
                 }]
             ),
-            "expected last-based occupancy and no window, got {events:?}"
+            "expected last-based occupancy and forwarded window, got {events:?}"
         );
+
+        let official_sol: Value = serde_json::from_str(
+            r#"{"threadId":"th2","turnId":"t1","tokenUsage":{
+                 "modelContextWindow":475000,
+                 "last":{"totalTokens":34550,"inputTokens":34519,"cachedInputTokens":7552,
+                         "cacheWriteInputTokens":0,"outputTokens":31,"reasoningOutputTokens":24},
+                 "total":{"totalTokens":34550,"inputTokens":34519,"cachedInputTokens":7552,
+                          "cacheWriteInputTokens":0,"outputTokens":31,"reasoningOutputTokens":24}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            map_usage(&official_sol).as_slice(),
+            [SessionEvent::UsageDelta {
+                total_tokens: 34_550,
+                context_window: Some(475_000),
+                ..
+            }]
+        ));
     }
 
     /// codex reports the whole detail line natively on `last`, including the
@@ -3520,12 +4092,13 @@ mod usage_window_tests {
         assert_eq!(b.thought_tokens, 242, "reasoningOutputTokens is the thinking count");
     }
 
-    /// `modelContextWindow` is `int|null` in the schema — a null (or absent) field
-    /// must degrade to `None`, never to 0, which would render a 0-sized bar.
+    /// `modelContextWindow` is `int|null` in the schema — a null, zero, or absent
+    /// field must degrade to `None`, never to 0, which would render a 0-sized bar.
     #[test]
     fn null_or_absent_context_window_is_none() {
         for raw in [
             r#"{"tokenUsage":{"modelContextWindow":null,"last":{"totalTokens":5,"inputTokens":4,"outputTokens":1}}}"#,
+            r#"{"tokenUsage":{"modelContextWindow":0,"last":{"totalTokens":5,"inputTokens":4,"outputTokens":1}}}"#,
             r#"{"tokenUsage":{"last":{"totalTokens":5,"inputTokens":4,"outputTokens":1}}}"#,
         ] {
             let params: Value = serde_json::from_str(raw).unwrap();
@@ -3706,6 +4279,13 @@ fn synth_clean_terminal() -> SessionEvent {
 /// only exists so a hypothetical unfollowed systemError cannot hang the FSM.
 const SYSTEM_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn is_codex_missing_resume_anchor(message: &str) -> bool {
+    crate::is_unrecoverable_resume_error(&crate::ErrorReason::Backend {
+        api_error_status: None,
+        message: message.to_owned(),
+    })
+}
+
 fn synth_error_terminal(message: String) -> SessionEvent {
     SessionEvent::TurnResult {
         is_error: true,
@@ -3879,12 +4459,44 @@ fn extract_http_status_from_message(message: &str) -> Option<u64> {
 
 #[async_trait::async_trait]
 impl SessionBackend for CodexSessionBackend {
+    async fn dispatch_required_config(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+        self.apply_required_setting(command, super::handshake_budget()).await
+    }
+
     /// Force-kill path (`UserCancelTimeout`): delegate to the suspend
     /// controller's unconditional teardown (abort reader → group-kill the codex
     /// CLI process tree), so the process dies even while an orchestrator still
     /// holds an `Arc` to this backend.
     async fn terminate(&self) {
         self.suspend.terminate().await;
+        self.turn_in_flight.store(false, Ordering::SeqCst);
+        self.turn_bind_pending.store(false, Ordering::SeqCst);
+        self.cancel_on_bind.store(false, Ordering::SeqCst);
+        self.turn_bind_notify.notify_waiters();
+    }
+
+    async fn terminate_checked(&self) -> Result<(), BackendError> {
+        let res = self.suspend.terminate_checked().await;
+        self.turn_in_flight.store(false, Ordering::SeqCst);
+        self.turn_bind_pending.store(false, Ordering::SeqCst);
+        self.cancel_on_bind.store(false, Ordering::SeqCst);
+        self.turn_bind_notify.notify_waiters();
+        res
+    }
+
+    async fn has_active_turn(&self) -> bool {
+        if self.suspend.is_terminated() {
+            return false;
+        }
+        self.active_turn_id.lock().await.is_some() || self.turn_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn can_fold_send_into_active_turn(&self) -> bool {
+        true
+    }
+
+    fn has_positive_resume_failure_proof(&self) -> bool {
+        self.resume_error_flag.load(Ordering::SeqCst)
     }
 
     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
@@ -3964,32 +4576,91 @@ impl SessionBackend for CodexSessionBackend {
                         turn_gen: self.turn_gen.load(Ordering::SeqCst),
                     });
                 }
-                // 009 R1c: a flight-period Send (a turn is already active) must NOT
-                // open a second turn_gen. codex's app-server merges an overlapping
-                // input into the live turn under a SINGLE turnId (verified:
-                // concurrent_turn_start_merge.jsonl) — issuing a second `turn/start`
-                // + fetch_add would phantom-split one wire turn across two turn_gen
-                // buckets downstream (GROUP BY turn_gen). Mirror the Cancel arm's
-                // active_turn_id probe: accept as NoTurn, no frame, no fetch_add.
-                // (Slash commands during a live turn fold in as plain text — same
-                // merge semantics as any other flight-period input.)
-                if self.active_turn_id.lock().await.is_some() {
-                    return Ok(CommandReceipt {
-                        accepted: true,
-                        admission: Admission::NoTurn,
-                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                    });
+                // 009 R1c + Ticket 24: a flight-period Send (a turn is already active on
+                // the backend, e.g. an unclaimed background continuation) must NOT open a
+                // second `turn/start` + `turn_gen` while that wire turn is genuinely live,
+                // AND it must NEVER drop the user's prompt without writing a wire frame.
+                // Route through `turn/steer` against the bound root thread:
+                //  - Accepted (or EOF/timeout degradation after frame write) → keep
+                //    `Admission::NoTurn` + unchanged `turn_gen`, emit `PromptAccepted`, and
+                //    let the live turn's `turn/completed` terminate the caller's relay.
+                //  - Rejected with `"no active turn to steer"` (the backend turn just ended)
+                //    → clear the stale `active_turn_id` and fall through to `turn/start` so
+                //    the caller opens a real new turn instead of hanging forever.
+                loop {
+                    let already_busy = self.active_turn_id.lock().await.is_some()
+                        || self.has_pending_open_turn().await
+                        || self
+                            .turn_in_flight
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err();
+                    if !already_busy {
+                        if self.active_turn_id.lock().await.is_some() {
+                            self.turn_in_flight.store(false, Ordering::SeqCst);
+                        } else {
+                            break;
+                        }
+                    }
+                    self.suspend
+                        .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                        .await?;
+                    if self.reader_eof.load(Ordering::SeqCst) && self.active_turn_id.lock().await.is_none() {
+                        self.clear_eof_unbound_turn_state().await;
+                        continue;
+                    }
+                    let tid = self.bound_thread().await?;
+                    let wait_budget = self.turn_bind_wait_budget();
+                    if let Some(turn_id) = self.wait_active_turn_id(wait_budget).await {
+                        match self
+                            .steer_into_active_turn(
+                                &tid,
+                                turn_id,
+                                &content,
+                                metadata.client_msg_id.clone(),
+                                metadata.client_msg_id.clone(),
+                            )
+                            .await?
+                        {
+                            SteerAttemptOutcome::Steered => {
+                                return Ok(CommandReceipt {
+                                    accepted: true,
+                                    admission: Admission::NoTurn,
+                                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                                });
+                            }
+                            SteerAttemptOutcome::TurnAlreadyEnded => {
+                                // Codex confirmed the prior turn ended on the wire:
+                                // claim `turn_in_flight` and open a fresh `turn/start`.
+                                self.turn_in_flight.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    } else if self.turn_in_flight.load(Ordering::SeqCst) || self.has_pending_open_turn().await {
+                        return Err(BackendError::Transport(
+                            "active turn still binding; cannot start concurrent turn".into(),
+                        ));
+                    }
                 }
                 // F-4: ensure the app-server is awake before the wire write. When
                 // idle_ttl=None (default) the slot is always Active → one
                 // uncontended lock, no re-spawn (pre-F-4 parity). When suspended,
                 // this re-spawns + replays the resume handshake first.
-                self.suspend
+                if let Err(e) = self
+                    .suspend
                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
-                    .await?;
+                    .await
+                {
+                    self.turn_in_flight.store(false, Ordering::SeqCst);
+                    self.turn_bind_pending.store(false, Ordering::SeqCst);
+                    self.cancel_on_bind.store(false, Ordering::SeqCst);
+                    self.turn_bind_notify.notify_waiters();
+                    return Err(e);
+                }
                 // F-4: mark the turn in flight so the idle timer won't suspend the
                 // app-server mid-turn (the reader clears it at the terminal).
+                self.cancel_on_bind.store(false, Ordering::SeqCst);
                 self.turn_in_flight.store(true, Ordering::SeqCst);
+                self.turn_bind_pending.store(true, Ordering::SeqCst);
                 // REAL codex 0.137.0 turn-driver: `turn/start{threadId, input}`
                 // (verified against the aion-probe transcripts). Needs the bound
                 // threadId (waits briefly for the async thread/started; fails FAST
@@ -4000,6 +4671,9 @@ impl SessionBackend for CodexSessionBackend {
                         // The turn never reached the wire — undo the in-flight mark
                         // so a failed dispatch doesn't pin the idle timer awake.
                         self.turn_in_flight.store(false, Ordering::SeqCst);
+                        self.turn_bind_pending.store(false, Ordering::SeqCst);
+                        self.cancel_on_bind.store(false, Ordering::SeqCst);
+                        self.turn_bind_notify.notify_waiters();
                         return Err(e);
                     }
                 };
@@ -4045,8 +4719,18 @@ impl SessionBackend for CodexSessionBackend {
                     "method": method,
                     "params": params
                 });
-                self.write_frame(frame).await?;
+                if let Err(e) = self.write_frame(frame).await {
+                    self.pending_sends.lock().await.remove(&id);
+                    self.turn_in_flight.store(false, Ordering::SeqCst);
+                    self.turn_bind_pending.store(false, Ordering::SeqCst);
+                    self.cancel_on_bind.store(false, Ordering::SeqCst);
+                    self.turn_bind_notify.notify_waiters();
+                    return Err(e);
+                }
                 let cur_gen = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.reader_eof.load(Ordering::SeqCst) && self.active_turn_id.lock().await.is_none() {
+                    self.clear_eof_unbound_turn_state().await;
+                }
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::Started,
@@ -4062,39 +4746,65 @@ impl SessionBackend for CodexSessionBackend {
                 // (establishes the handshake completed + lets the reader bind the
                 // active turn from turn/started).
                 let tid = self.bound_thread().await?;
-                // cancel-before-fold race (token-burn half): a cancel can arrive in the
-                // window between dispatch(Send) (which set turn_in_flight + wrote
-                // turn/start) and the reader binding `active_turn_id` from the async
-                // turn/started notification. If we no-op'd here, codex would keep
-                // running the turn (burning tokens) even though the user cancelled. So
-                // when a turn IS in flight but the id is not bound yet, briefly poll for
-                // the reader to bind it, then interrupt. A genuinely idle session
-                // (no turn_in_flight) still no-ops without writing a frame codex would
-                // reject. The orchestrator's lowered Cancel already folded the FSM to
-                // Idle (§004 S14); this only stops the backend's wasted work.
-                let mut active = self.active_turn_id.lock().await.clone();
-                if active.is_none() && self.turn_in_flight.load(Ordering::SeqCst) {
-                    for _ in 0..50 {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        active = self.active_turn_id.lock().await.clone();
-                        if active.is_some() || !self.turn_in_flight.load(Ordering::SeqCst) {
-                            break;
+                let has_pending_open_turn = self.has_pending_open_turn().await;
+                let immediate_turn_id = {
+                    let guard = self.active_turn_id.lock().await;
+                    if let Some(turn_id) = guard.clone() {
+                        Some(turn_id)
+                    } else if has_pending_open_turn {
+                        // Arm `cancel_on_bind` BEFORE waiting so if `turn/started`
+                        // arrives either during the bounded wait or AFTER the wait
+                        // window expires, `turn/interrupt` is guaranteed to fire once.
+                        self.cancel_on_bind.store(true, Ordering::SeqCst);
+                        None
+                    } else {
+                        // Genuinely idle or orphaned stale `turn_in_flight` with no
+                        // wire `turn/start` pending bind: converge immediately without
+                        // sleeping so `has_active_turn()` reports `false`.
+                        self.turn_in_flight.store(false, Ordering::SeqCst);
+                        self.cancel_on_bind.store(false, Ordering::SeqCst);
+                        self.turn_bind_notify.notify_waiters();
+                        return Ok(CommandReceipt {
+                            accepted: true,
+                            admission: Admission::NoTurn,
+                            turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                        });
+                    }
+                };
+                let turn_id = match immediate_turn_id {
+                    Some(turn_id) => Some(turn_id),
+                    None => {
+                        let wait_budget = self.turn_bind_wait_budget();
+                        match self.wait_active_turn_id(wait_budget).await {
+                            Some(turn_id) => {
+                                if self.cancel_on_bind.swap(false, Ordering::SeqCst) {
+                                    Some(turn_id)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => {
+                                // Still unbound after `wait_budget`: keep `turn_in_flight = true`
+                                // and `cancel_on_bind = true` while the turn request remains in
+                                // flight so `has_active_turn()` stays `true` (keeping the turn
+                                // lock + 15s watchdog armed) and `reader_task` interrupts as soon
+                                // as `turn/started` binds!
+                                if !self.turn_in_flight.load(Ordering::SeqCst) && !self.has_pending_open_turn().await {
+                                    self.cancel_on_bind.store(false, Ordering::SeqCst);
+                                }
+                                None
+                            }
                         }
                     }
-                }
-                let Some(turn_id) = active else {
-                    return Ok(CommandReceipt {
-                        accepted: true,
-                        admission: Admission::NoTurn,
-                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                    });
                 };
-                let id = self.next_rpc_id();
-                let frame = json!({
-                    "jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
-                    "params": { "threadId": tid, "turnId": turn_id }
-                });
-                self.write_frame(frame).await?;
+                if let Some(turn_id) = turn_id {
+                    let id = self.next_rpc_id();
+                    let frame = json!({
+                        "jsonrpc": "2.0", "id": id, "method": "turn/interrupt",
+                        "params": { "threadId": tid, "turnId": turn_id }
+                    });
+                    self.write_frame(frame).await?;
+                }
                 Ok(CommandReceipt {
                     accepted: true,
                     admission: Admission::NoTurn,
@@ -4115,106 +4825,30 @@ impl SessionBackend for CodexSessionBackend {
                 // The RPC response is AWAITED (codex acks ~0ms, §6.2) so the
                 // caller learns a rejection synchronously and can fall back.
                 let tid = self.bound_thread().await?;
-                let Some(turn_id) = self.active_turn_id.lock().await.clone() else {
+                let wait_budget = self.turn_bind_wait_budget();
+                let Some(turn_id) = self.wait_active_turn_id(wait_budget).await else {
+                    if self.turn_in_flight.load(Ordering::SeqCst) || self.has_pending_open_turn().await {
+                        return Err(BackendError::Transport(
+                            "active turn still binding; cannot steer yet".into(),
+                        ));
+                    }
                     // No active turn to steer into. Same message as codex's own
                     // wire rejection so the caller classifies both uniformly.
                     return Err(BackendError::Transport("no active turn to steer".into()));
                 };
-                let mut expected_turn_id = turn_id;
-                let ack_timeout = std::time::Duration::from_millis(self.steer_ack_timeout_ms.load(Ordering::SeqCst));
-                for attempt in 0..2u8 {
-                    let id = self.next_rpc_id();
-                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                    self.pending_steers.lock().await.insert(
-                        id,
-                        PendingSteer {
-                            client_msg_id: client_msg_id.clone(),
-                            ack: ack_tx,
-                        },
-                    );
-                    let mut params = json!({
-                        "threadId": tid,
-                        "expectedTurnId": expected_turn_id,
-                        "input": build_input(&content),
-                    });
-                    if let Some(cmid) = client_msg_id.as_deref() {
-                        params["clientUserMessageId"] = json!(cmid);
-                    }
-                    let frame = json!({ "jsonrpc": "2.0", "id": id, "method": "turn/steer", "params": params });
-                    if let Err(e) = self.write_frame(frame).await {
-                        self.pending_steers.lock().await.remove(&id);
-                        return Err(e);
-                    }
-                    match tokio::time::timeout(ack_timeout, ack_rx).await {
-                        Ok(Ok(None)) => {
-                            return Ok(CommandReceipt {
-                                accepted: true,
-                                admission: Admission::NoTurn,
-                                turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                            });
-                        }
-                        Ok(Ok(Some(msg))) => {
-                            // codex returns a bare -32600 for both rejections; the
-                            // message text is the ONLY discriminator (verified
-                            // 0.144.6, design spec §6甲.1). Locked by test so a
-                            // codex wording change fails here instead of silently
-                            // degrading.
-                            if msg.contains("no active turn to steer") {
-                                // The turn ended between our read and the write →
-                                // the caller opens a new turn (normal send path).
-                                tracing::warn!(
-                                    conversation_id = %self.session_id,
-                                    classification = "turn_ended",
-                                    fallback = "caller opens a new turn",
-                                    "codex rejected turn/steer"
-                                );
-                                return Err(BackendError::Transport("no active turn to steer".into()));
-                            }
-                            if msg.contains("expected active turn id")
-                                && attempt == 0
-                                && let Some(found) = parse_found_turn_id(&msg)
-                            {
-                                // A DIFFERENT turn is active → retry steer against
-                                // the id in the message (it names the live turn).
-                                tracing::warn!(
-                                    conversation_id = %self.session_id,
-                                    classification = "different_turn_active",
-                                    fallback = "retry steer with the reported active turn id",
-                                    "codex rejected turn/steer"
-                                );
-                                expected_turn_id = found;
-                                continue;
-                            }
-                            tracing::warn!(
-                                conversation_id = %self.session_id,
-                                classification = "unrecognized",
-                                fallback = "surface the rejection to the caller",
-                                "codex rejected turn/steer"
-                            );
-                            return Err(BackendError::Transport(format!("turn/steer rejected: {msg}")));
-                        }
-                        // Ack lost (reader gone) or timed out: degrade to the old
-                        // fire-and-forget contract — the frame is already written,
-                        // and blocking the send path on a wedged pipe is worse.
-                        Ok(Err(_)) | Err(_) => {
-                            self.pending_steers.lock().await.remove(&id);
-                            tracing::warn!(
-                                conversation_id = %self.session_id,
-                                timeout_ms = ack_timeout.as_millis() as u64,
-                                "turn/steer ack not received; assuming delivered (fire-and-forget degradation)"
-                            );
-                            return Ok(CommandReceipt {
-                                accepted: true,
-                                admission: Admission::NoTurn,
-                                turn_gen: self.turn_gen.load(Ordering::SeqCst),
-                            });
-                        }
+                match self
+                    .steer_into_active_turn(&tid, turn_id, &content, client_msg_id, None)
+                    .await?
+                {
+                    SteerAttemptOutcome::Steered => Ok(CommandReceipt {
+                        accepted: true,
+                        admission: Admission::NoTurn,
+                        turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                    }),
+                    SteerAttemptOutcome::TurnAlreadyEnded => {
+                        Err(BackendError::Transport("no active turn to steer".into()))
                     }
                 }
-                // Second rejection after the retry — surface it.
-                Err(BackendError::Transport(
-                    "turn/steer rejected twice (active turn changed repeatedly)".into(),
-                ))
             }
             Command::SetMode { mode } => {
                 // F-4: SetMode is a between-turn config write that can arrive while
@@ -4249,7 +4883,7 @@ impl SessionBackend for CodexSessionBackend {
                 self.pending_set
                     .lock()
                     .await
-                    .insert(id, format!("mode\u{2192}{profile_id}"));
+                    .insert(id, PendingSetting::Interactive(format!("mode\u{2192}{profile_id}")));
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
                     "params": {
@@ -4285,7 +4919,7 @@ impl SessionBackend for CodexSessionBackend {
                 self.pending_set
                     .lock()
                     .await
-                    .insert(id, format!("model\u{2192}{model}"));
+                    .insert(id, PendingSetting::Interactive(format!("model\u{2192}{model}")));
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
                     "params": { "threadId": tid, "model": model }
@@ -4503,7 +5137,7 @@ impl SessionBackend for CodexSessionBackend {
                 self.pending_set
                     .lock()
                     .await
-                    .insert(id, format!("effort\u{2192}{value}"));
+                    .insert(id, PendingSetting::Interactive(format!("effort\u{2192}{value}")));
                 let frame = json!({
                     "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
                     "params": { "threadId": tid, "effort": value }
@@ -4553,13 +5187,153 @@ impl SessionBackend for CodexSessionBackend {
             })
             .into_iter()
             .collect();
-        let live = futures_util::stream::unfold(rx, |mut rx| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(env) => return Some((env, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+        let baseline_seq = self.terminal_seq.load(Ordering::SeqCst);
+        let terminal_seq = Arc::clone(&self.terminal_seq);
+        let last_terminal = Arc::clone(&self.last_terminal);
+        let turn_in_flight = Arc::clone(&self.turn_in_flight);
+        let live = futures_util::stream::unfold(
+            (rx, terminal_seq, last_terminal, turn_in_flight, baseline_seq, false),
+            |(mut rx, terminal_seq, last_terminal, turn_in_flight, mut seen_terminal_seq, mut lagged_pending)| async move {
+                loop {
+                    if lagged_pending {
+                        match rx.try_recv() {
+                            Ok(env) => {
+                                if matches!(
+                                    env.event,
+                                    SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. }
+                                ) {
+                                    seen_terminal_seq = seen_terminal_seq.max(terminal_seq.load(Ordering::SeqCst));
+                                }
+                                return Some((
+                                    env,
+                                    (rx, terminal_seq, last_terminal, turn_in_flight, seen_terminal_seq, true),
+                                ));
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                                tracing::warn!(lagged = n, "codex event subscriber lagged again while draining");
+                                continue;
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                let recovered = last_terminal
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    .filter(|sticky| sticky.seq > seen_terminal_seq)
+                                    .cloned();
+                                if let Some(sticky) = recovered {
+                                    seen_terminal_seq = sticky.seq;
+                                    return Some((
+                                        sticky.envelope,
+                                        (
+                                            rx,
+                                            terminal_seq,
+                                            last_terminal,
+                                            turn_in_flight,
+                                            seen_terminal_seq,
+                                            false,
+                                        ),
+                                    ));
+                                }
+                                return None;
+                            }
+                            Err(broadcast::error::TryRecvError::Empty) => {
+                                let recovered = last_terminal
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    .filter(|sticky| {
+                                        sticky.seq > seen_terminal_seq
+                                            && (!turn_in_flight.load(Ordering::SeqCst)
+                                                || matches!(sticky.envelope.event, SessionEvent::Detached { .. }))
+                                    })
+                                    .cloned();
+                                if let Some(sticky) = recovered {
+                                    tracing::warn!(
+                                        recovered_seq = sticky.seq,
+                                        "codex event subscriber recovered terminal dropped during broadcast lag"
+                                    );
+                                    seen_terminal_seq = sticky.seq;
+                                    return Some((
+                                        sticky.envelope,
+                                        (
+                                            rx,
+                                            terminal_seq,
+                                            last_terminal,
+                                            turn_in_flight,
+                                            seen_terminal_seq,
+                                            false,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    match rx.recv().await {
+                        Ok(env) => {
+                            if matches!(
+                                env.event,
+                                SessionEvent::TurnResult { .. } | SessionEvent::Detached { .. }
+                            ) {
+                                seen_terminal_seq = seen_terminal_seq.max(terminal_seq.load(Ordering::SeqCst));
+                            }
+                            return Some((
+                                env,
+                                (
+                                    rx,
+                                    terminal_seq,
+                                    last_terminal,
+                                    turn_in_flight,
+                                    seen_terminal_seq,
+                                    false,
+                                ),
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(
+                                lagged = n,
+                                "codex event subscriber lagged; draining and checking sticky terminal"
+                            );
+                            lagged_pending = true;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
+            },
+        );
+        let pending_resume = self.pending_resume.clone();
+        let reader_eof = self.reader_eof.clone();
+        let turn_bind_notify = self.turn_bind_notify.clone();
+        let live = live.then(move |env| {
+            let pending_resume = pending_resume.clone();
+            let reader_eof = reader_eof.clone();
+            let turn_bind_notify = turn_bind_notify.clone();
+            async move {
+                if matches!(
+                    &env.event,
+                    SessionEvent::TurnResult {
+                        outcome: TurnOutcome::Failed,
+                        result_text,
+                        ..
+                    } if result_text.strip_prefix(CODEX_TURN_REJECTED_PREFIX)
+                        .is_some_and(is_codex_missing_resume_anchor)
+                ) {
+                    // The reader has already emitted the terminal. Let a
+                    // correlated resume reply publish its proof before the
+                    // recovery consumer samples it.
+                    let _ = tokio::time::timeout(super::handshake_budget(), async {
+                        loop {
+                            let changed = turn_bind_notify.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            if reader_eof.load(Ordering::SeqCst) || pending_resume.lock().await.is_none() {
+                                break;
+                            }
+                            changed.await;
+                        }
+                    })
+                    .await;
+                }
+                env
             }
         });
         futures_util::stream::iter(preface).chain(live).boxed()
@@ -4744,9 +5518,179 @@ fn build_input(content: &[ContentBlock]) -> Vec<Value> {
         .collect()
 }
 
+enum SteerAttemptOutcome {
+    Steered,
+    TurnAlreadyEnded,
+}
+
 impl CodexSessionBackend {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn turn_bind_wait_budget(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.turn_bind_wait_ms.load(Ordering::SeqCst))
+    }
+
+    async fn has_pending_open_turn(&self) -> bool {
+        self.turn_bind_pending.load(Ordering::SeqCst) || self.pending_sends.lock().await.values().any(|s| s.opens_turn)
+    }
+
+    async fn clear_eof_unbound_turn_state(&self) {
+        self.pending_sends.lock().await.retain(|_, s| !s.opens_turn);
+        self.turn_in_flight.store(false, Ordering::SeqCst);
+        self.turn_bind_pending.store(false, Ordering::SeqCst);
+        self.cancel_on_bind.store(false, Ordering::SeqCst);
+        self.turn_bind_notify.notify_waiters();
+    }
+
+    /// Wait up to `budget` for an in-flight turn's `active_turn_id` to bind (via
+    /// `turn/started` or `turn/start` response), returning immediately if already
+    /// bound or as soon as `turn_in_flight` / `has_pending_open_turn` clears.
+    async fn wait_active_turn_id(&self, budget: std::time::Duration) -> Option<String> {
+        if let Some(turn_id) = self.active_turn_id.lock().await.clone() {
+            return Some(turn_id);
+        }
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let notified = self.turn_bind_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(turn_id) = self.active_turn_id.lock().await.clone() {
+                return Some(turn_id);
+            }
+            if self.reader_eof.load(Ordering::SeqCst) {
+                self.clear_eof_unbound_turn_state().await;
+                return self.active_turn_id.lock().await.clone();
+            }
+            if self.suspend.is_terminated()
+                || (!self.turn_in_flight.load(Ordering::SeqCst) && !self.has_pending_open_turn().await)
+            {
+                return self.active_turn_id.lock().await.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return self.active_turn_id.lock().await.clone();
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.active_turn_id.lock().await.clone();
+            }
+        }
+    }
+
+    /// Shared `turn/steer` wire protocol used by both `Command::Steer` and
+    /// `Command::Send` when `active_turn_id` is set. Handles the §6甲.1
+    /// different-turn retry once, wakes immediately if the hermetic fixture
+    /// reader hit EOF, and clears stale `active_turn_id` on `"no active turn to steer"`.
+    async fn steer_into_active_turn(
+        &self,
+        tid: &str,
+        initial_turn_id: String,
+        content: &[ContentBlock],
+        client_msg_id: Option<String>,
+        emit_prompt_accepted_cmid: Option<String>,
+    ) -> Result<SteerAttemptOutcome, BackendError> {
+        let mut expected_turn_id = initial_turn_id;
+        let ack_timeout = std::time::Duration::from_millis(self.steer_ack_timeout_ms.load(Ordering::SeqCst));
+        for attempt in 0..2u8 {
+            let id = self.next_rpc_id();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            self.pending_steers.lock().await.insert(
+                id,
+                PendingSteer {
+                    client_msg_id: client_msg_id.clone(),
+                    emit_prompt_accepted_cmid: emit_prompt_accepted_cmid.clone(),
+                    ack: ack_tx,
+                },
+            );
+            let mut params = json!({
+                "threadId": tid,
+                "expectedTurnId": expected_turn_id,
+                "input": build_input(content),
+            });
+            if let Some(cmid) = client_msg_id.as_deref() {
+                params["clientUserMessageId"] = json!(cmid);
+            }
+            let frame = json!({ "jsonrpc": "2.0", "id": id, "method": "turn/steer", "params": params });
+            if let Err(e) = self.write_frame(frame).await {
+                self.pending_steers.lock().await.remove(&id);
+                return Err(e);
+            }
+            let reader_eof = async {
+                loop {
+                    let notified = self.reader_done_notify.notified();
+                    if self.reader_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            let ack_outcome = tokio::select! {
+                biased;
+                res = tokio::time::timeout(ack_timeout, ack_rx) => Some(res),
+                _ = reader_eof => None,
+            };
+            match ack_outcome {
+                Some(Ok(Ok(None))) => return Ok(SteerAttemptOutcome::Steered),
+                Some(Ok(Ok(Some(msg)))) => {
+                    if msg.contains("no active turn to steer") {
+                        let mut guard = self.active_turn_id.lock().await;
+                        if guard.as_deref() == Some(expected_turn_id.as_str()) {
+                            *guard = None;
+                        }
+                        drop(guard);
+                        tracing::warn!(
+                            conversation_id = %self.session_id,
+                            classification = "turn_ended",
+                            fallback = "caller opens a new turn",
+                            "codex rejected turn/steer"
+                        );
+                        return Ok(SteerAttemptOutcome::TurnAlreadyEnded);
+                    }
+                    if msg.contains("expected active turn id")
+                        && attempt == 0
+                        && let Some(found) = parse_found_turn_id(&msg)
+                    {
+                        tracing::warn!(
+                            conversation_id = %self.session_id,
+                            classification = "different_turn_active",
+                            fallback = "retry steer with the reported active turn id",
+                            "codex rejected turn/steer"
+                        );
+                        *self.active_turn_id.lock().await = Some(found.clone());
+                        expected_turn_id = found;
+                        continue;
+                    }
+                    tracing::warn!(
+                        conversation_id = %self.session_id,
+                        classification = "unrecognized",
+                        fallback = "surface the rejection to the caller",
+                        "codex rejected turn/steer"
+                    );
+                    return Err(BackendError::Transport(format!("turn/steer rejected: {msg}")));
+                }
+                Some(Ok(Err(_))) | Some(Err(_)) | None => {
+                    let removed = self.pending_steers.lock().await.remove(&id);
+                    if let Some(pa_cmid) = removed.and_then(|s| s.emit_prompt_accepted_cmid) {
+                        emit(
+                            &self.event_tx,
+                            &self.session_id,
+                            self.turn_gen.load(Ordering::SeqCst),
+                            SessionEvent::PromptAccepted { client_msg_id: pa_cmid },
+                        );
+                    }
+                    tracing::warn!(
+                        conversation_id = %self.session_id,
+                        timeout_ms = ack_timeout.as_millis() as u64,
+                        "turn/steer ack not received; assuming delivered (fire-and-forget degradation)"
+                    );
+                    return Ok(SteerAttemptOutcome::Steered);
+                }
+            }
+        }
+        Err(BackendError::Transport(
+            "turn/steer rejected twice (active turn changed repeatedly)".into(),
+        ))
     }
 }
 
@@ -7372,6 +8316,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_settings_wait_for_matching_rpc_before_prompt() {
+        for reject in [Some(1), Some(2), None] {
+            let reply = |id: u64| {
+                let body = if reject == Some(id) {
+                    json!({"id":id,"error":{"message":"selection denied"}})
+                } else {
+                    json!({"id":id,"result":{}})
+                };
+                format!("{body}\n").into_bytes()
+            };
+            let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![
+                reply(77),
+                reply(1),
+                reply(2),
+                b"\n".to_vec(),
+            ]);
+            let release = fake.segment_releaser();
+            let captured = fake.captured_stdin();
+            let backend = CodexSessionBackend::build_with_io("scheduled", Box::new(fake)).await;
+            backend.seed_thread_binding_for_test("th-5").await;
+            let mut turn = Box::pin(async {
+                backend
+                    .dispatch_required_config(Command::SetModel {
+                        model: "gpt-6.3-astra".into(),
+                    })
+                    .await?;
+                backend
+                    .dispatch_required_config(Command::SetConfigOption {
+                        option_id: "reasoning_effort".into(),
+                        value: "high".into(),
+                    })
+                    .await?;
+                backend
+                    .dispatch(Command::Send {
+                        content: vec![ContentBlock::Text("business".into())],
+                        metadata: super::super::types::CommandMeta::default(),
+                    })
+                    .await
+            });
+            for id in [77, 1, 2] {
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(20), &mut turn)
+                        .await
+                        .is_err()
+                );
+                let written = captured_str(&captured).await;
+                assert!(!written.contains("turn/start"), "{written}");
+                let frame: Value = serde_json::from_str(written.lines().last().unwrap()).unwrap();
+                let (key, value) = if id == 2 {
+                    ("effort", "high")
+                } else {
+                    ("model", "gpt-6.3-astra")
+                };
+                assert_eq!(frame["method"], "thread/settings/update");
+                assert_eq!(frame["params"][key], value);
+                release();
+                if reject == Some(id) {
+                    break;
+                }
+            }
+            let result = turn.await;
+            let written = captured_str(&captured).await;
+            if reject.is_some() {
+                assert!(result.unwrap_err().to_string().contains("selection denied"));
+                assert!(!written.contains("turn/start"));
+            } else {
+                result.unwrap();
+                assert!(
+                    written.contains("turn/start") && written.contains("business"),
+                    "{written}"
+                );
+            }
+            assert!(backend.pending_set.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn required_settings_timeout_discards_late_ack_and_disconnect_releases_waiter() {
+        let fake = FakeAgentIo::new(Vec::new(), None).with_gated_segments(vec![
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_vec(),
+            b"\n".to_vec(),
+        ]);
+        let release = fake.segment_releaser();
+        let backend = CodexSessionBackend::build_with_io("scheduled", Box::new(fake)).await;
+        backend.seed_thread_binding_for_test("th-5").await;
+        let command = || Command::SetModel { model: "strict".into() };
+        let error = backend
+            .apply_required_setting(command(), std::time::Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no confirmation"));
+        assert!(backend.pending_set.lock().await.is_empty());
+        let mut second = Box::pin(backend.dispatch_required_config(command()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second)
+                .await
+                .is_err()
+        );
+        release();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut second)
+                .await
+                .is_err()
+        );
+        release();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("settings response lost"), "{error}");
+        assert!(backend.pending_set.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn dispatch_set_model_writes_thread_settings_update() {
         // R6 SetModel → `thread/settings/update{threadId, model}` (verified frame).
         let fake = fake_with_binding("th-5", None);
@@ -9048,6 +10106,123 @@ mod tests {
     /// The happy-path counterpart: a `thread/resume` SUCCESS response leaves the
     /// pre-seeded binding intact and sets no poison.
     #[tokio::test]
+    async fn codex_resume_rejection_orders_and_handshake_reset() {
+        use std::time::Duration;
+
+        const RESUME_ERROR: &str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"no rollout found for thread id th-dead\"}}\n";
+        const TURN_ERROR: &str =
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32600,\"message\":\"thread not found: th-dead\"}}\n";
+
+        for resume_first in [true, false] {
+            let replies = if resume_first {
+                [RESUME_ERROR, TURN_ERROR]
+            } else {
+                [TURN_ERROR, RESUME_ERROR]
+            };
+            let mut segments = replies.map(|reply| reply.as_bytes().to_vec()).to_vec();
+            segments.push(Vec::new());
+            let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(segments);
+            let release = fake.segment_releaser();
+            let backend = CodexSessionBackend::build_with_io("codex-resume-order", Box::new(fake)).await;
+            let mut raw_events = backend.event_tx.subscribe();
+            backend.seed_thread_binding_for_test("th-dead").await;
+            backend.register_pending_resume_for_test(7).await;
+            backend.pending_sends.lock().await.insert(
+                8,
+                PendingSend {
+                    client_msg_id: None,
+                    opens_turn: true,
+                },
+            );
+
+            release();
+            if resume_first {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !backend.has_positive_resume_failure_proof() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("resume rejection must publish proof");
+                assert!(backend.resume_poison.lock().await.is_some());
+                assert!(matches!(
+                    raw_events.try_recv(),
+                    Err(broadcast::error::TryRecvError::Empty)
+                ));
+                release();
+            }
+
+            let terminal = tokio::time::timeout(Duration::from_secs(2), raw_events.recv())
+                .await
+                .expect("turn rejection must emit a terminal")
+                .unwrap();
+            let SessionEvent::TurnResult { outcome, .. } = terminal.event else {
+                panic!("expected TurnResult");
+            };
+            assert_eq!(
+                outcome,
+                if resume_first {
+                    TurnOutcome::ResumeFailed
+                } else {
+                    TurnOutcome::Failed
+                }
+            );
+
+            if !resume_first {
+                assert!(!backend.has_positive_resume_failure_proof());
+                release();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !backend.has_positive_resume_failure_proof() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("late resume rejection must publish proof");
+            }
+            backend.run_handshake(HandshakeMode::Fresh).await.unwrap();
+            assert!(!backend.has_positive_resume_failure_proof());
+            assert!(backend.resume_poison.lock().await.is_none());
+            backend.terminate().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_warmup_resume_rejection_only_publishes_dead_anchor_proof() {
+        use std::time::Duration;
+
+        for (message, expect_proof) in [
+            ("no rollout found for thread id th-dead", true),
+            ("database is locked; retry", false),
+        ] {
+            let reply = json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": message}});
+            let fake = FakeAgentIo::never_exits(Vec::new())
+                .with_gated_segments(vec![format!("{reply}\n").into_bytes(), Vec::new()]);
+            let release = fake.segment_releaser();
+            let backend = CodexSessionBackend::build_with_io("codex-warmup-resume", Box::new(fake)).await;
+            let mut raw_events = backend.event_tx.subscribe();
+            backend.seed_thread_binding_for_test("th-dead").await;
+            backend.register_pending_resume_for_test(7).await;
+
+            release();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while backend.pending_resume.lock().await.is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reader must claim the resume response");
+
+            assert_eq!(backend.has_positive_resume_failure_proof(), expect_proof);
+            assert!(backend.resume_poison.lock().await.is_some());
+            assert!(matches!(
+                raw_events.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            backend.terminate().await;
+        }
+    }
+
+    #[tokio::test]
     async fn thread_resume_success_leaves_binding_intact() {
         let ok_resp = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
         let fake = FakeAgentIo::new(Vec::new(), None).with_gated_tail(format!("{ok_resp}\n").into_bytes());
@@ -9220,20 +10395,34 @@ mod tests {
     /// would catch a regression that made turn_gen assignment non-atomic).
     #[tokio::test]
     async fn r1_concurrent_sends_get_distinct_monotonic_turn_gen() {
+        use futures_util::StreamExt as _;
         use std::sync::Arc;
-        // Bind the thread (NO active turn) so both sends reach the real fetch_add
-        // arm. NOTE (009 R1c): we deliberately do NOT pre-bind an active turn here.
-        // With an active turn the correct behavior is now NoTurn (a flight-period
-        // Send merges, opening no second turn_gen — see
-        // dispatch_send_during_active_turn_is_noturn_…). This test isolates the
-        // OTHER invariant — that turn_gen assignment is atomic under a real
-        // concurrent race when both sends legitimately open turns (no active turn
-        // to merge into) — so the two arms get DISTINCT monotonic epochs.
-        let lines = [r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-r1"}}}"#];
-        let fake = FakeAgentIo::never_exits(format!("{}\n", lines.join("\n")).into_bytes());
+        // NOTE (009 R1c + Ticket 24 Spec #1): Codex enforces a single active root turn
+        // at a time. When two `dispatch(Send)` calls race concurrently while unbound,
+        // `compare_exchange` guarantees at most ONE opens a new `turn/start`
+        // (`Admission::Started`, `turn_gen = 1`), and the concurrent peer waits for
+        // `turn/started` (rejecting with `"active turn still binding..."` if unbound)
+        // rather than opening a second concurrent `turn/start`. Once Turn 1 settles,
+        // the next `Send` opens Turn 2 with distinct monotonic `turn_gen = 2`.
+        let prefix = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-r1"}}}"#
+        )
+        .into_bytes();
+        let seg_settle_t1 = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-r1","turn":{"id":"t-r1-1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-r1","turn":{"id":"t-r1-1","status":"completed"}}}"#,
+        )
+        .into_bytes();
+        let fake = FakeAgentIo::never_exits(prefix).with_gated_segments(vec![seg_settle_t1, b"keep-open\n".to_vec()]);
+        let release = fake.segment_releaser();
+        let captured = fake.captured_stdin();
         let backend = Arc::new(CodexSessionBackend::build_with_io("codex-r1", Box::new(fake)).await);
-        // Let the reader bind the thread before dispatching.
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        backend.bound_thread().await.expect("thread bound");
+        backend.set_turn_bind_wait_for_test(40);
+        let mut events = backend.events();
+
         let send = |b: Arc<CodexSessionBackend>, n: usize| async move {
             b.dispatch(Command::Send {
                 content: vec![ContentBlock::Text(format!("msg-{n}"))],
@@ -9245,17 +10434,46 @@ mod tests {
             .await
         };
         let (r1, r2) = tokio::join!(send(backend.clone(), 1), send(backend.clone(), 2));
-        let g1 = r1.expect("send 1 accepted").turn_gen;
-        let g2 = r2.expect("send 2 accepted").turn_gen;
-        assert_ne!(
-            g1, g2,
-            "R1: two concurrent sends MUST get distinct turn_gens (no epoch collision); got {g1} and {g2}"
+        let (winner, rejected) = match (r1, r2) {
+            (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+            other => panic!("exactly one concurrent Send may open turn/start while unbound; got {other:?}"),
+        };
+        assert_eq!(winner.admission, Admission::Started);
+        let g1 = winner.turn_gen;
+        assert!(
+            rejected.to_string().contains("active turn still binding"),
+            "losing concurrent Send must not open a second turn/start: {rejected}"
         );
-        let (lo, hi) = (g1.min(g2), g1.max(g2));
         assert_eq!(
-            (lo, hi),
+            captured_str(&captured)
+                .await
+                .matches(r#""method":"turn/start""#)
+                .count(),
+            1,
+            "concurrent race must write only one turn/start"
+        );
+
+        // Settle Turn 1, then open Turn 2 -> distinct monotonic epoch 2.
+        release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Some(env) = events.next().await {
+                if matches!(env.event, SessionEvent::TurnResult { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Turn 1 settled");
+
+        let next = send(backend.clone(), 3)
+            .await
+            .expect("Turn 2 accepted after Turn 1 settled");
+        assert_eq!(next.admission, Admission::Started);
+        let g2 = next.turn_gen;
+        assert_eq!(
+            (g1, g2),
             (1, 2),
-            "R1: concurrent sends get monotonic epochs 1 and 2 (no skip/dup), got {g1} and {g2}"
+            "R1: sequential opened turns get distinct monotonic epochs 1 and 2 (no skip/dup)"
         );
     }
 
@@ -9724,6 +10942,7 @@ mod tests {
             .bound_thread_within(std::time::Duration::from_millis(200))
             .await
             .expect_err("poisoned wait fails fast");
+        assert!(!backend.has_positive_resume_failure_proof());
         assert!(
             matches!(&err, BackendError::SessionNotFound(m) if m.contains("thread/fork failed") && m.contains("no rollout")),
             "fork rejection surfaces as SessionNotFound with the codex cause, got {err:?}"
@@ -9797,6 +11016,888 @@ mod tests {
             ),
             "a late subscriber's first event is the replayed binding, got {:?}",
             first.event
+        );
+    }
+
+    /// Ticket 24 guard 1: Codex 0.172.0 runs `collabAgentToolCall` child threads
+    /// on the SAME `app-server` connection, multiplexing `thread/started`,
+    /// `turn/started`, `item/*`, `thread/status/changed`, `turn/completed`, and
+    /// `error` carrying the child `threadId`. None of those non-root frames may:
+    ///  - overwrite `thread_binding` or emit `BackendBound` for the child thread,
+    ///  - overwrite/clear `active_turn_id` or emit `BackendTurnBound` for the child turn,
+    ///  - leak child `MessageDelta` / `ThoughtDelta` / `ToolCall` into the main stream, or
+    ///  - prematurely trigger `reconcile_terminal` / `terminated = true` / fatal error
+    ///    while the root turn is still running.
+    #[tokio::test]
+    async fn subagent_thread_frames_do_not_clobber_root_binding_or_truncate_root_turn() {
+        use futures_util::StreamExt as _;
+
+        for child_had_fatal_error in [false, true] {
+            let prefix_lines = [
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-root"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-root","turn":{"id":"turn-root"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-root","turnId":"turn-root","itemId":"m-root","delta":"root-1 "}}"#,
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-sub-1"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-sub-1","turn":{"id":"turn-sub-1"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-sub-1","turnId":"turn-sub-1","itemId":"m-sub","delta":"SUBAGENT_INTERNAL"}}"#,
+                r#"{"jsonrpc":"2.0","method":"thread/status/changed","params":{"threadId":"th-sub-1","status":{"type":"idle"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-sub-1","turn":{"id":"turn-sub-1","status":"completed"}}}"#,
+            ];
+            let mut seg1 = format!("{}\n", prefix_lines.join("\n"));
+            if child_had_fatal_error {
+                seg1.push_str(
+                    r#"{"jsonrpc":"2.0","method":"error","params":{"threadId":"th-sub-1","turnId":"turn-sub-1","willRetry":false,"error":{"message":"child failed"}}}"#,
+                );
+                seg1.push('\n');
+            }
+            // RPC id 1 is our mid-flight Steer check; seg2 answers it, then finishes root turn.
+            let seg2_lines = [
+                r#"{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-root"}}"#,
+                r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"th-root","turnId":"turn-root","itemId":"m-root","delta":"root-2"}}"#,
+                r#"{"jsonrpc":"2.0","method":"thread/status/changed","params":{"threadId":"th-root","status":{"type":"idle"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-root","turn":{"id":"turn-root","status":"completed"}}}"#,
+            ];
+            let seg2 = format!("{}\n", seg2_lines.join("\n"));
+
+            let fake = FakeAgentIo::new(
+                Vec::new(),
+                Some(crate::event::ExitStatusLite {
+                    code: Some(0),
+                    signal: None,
+                }),
+            )
+            .with_gated_segments(vec![seg1.into_bytes(), seg2.into_bytes()]);
+            fake.release_exit();
+            let release = fake.segment_releaser();
+            let captured = fake.captured_stdin();
+            let backend = Arc::new(CodexSessionBackend::build_with_io("codex-sub-iso", Box::new(fake)).await);
+            let mut events = backend.events();
+
+            // Phase 1: release root start + full child lifecycle.
+            release();
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+            // Late subscriber preface must STILL replay `th-root`, never `th-sub-1`.
+            let mut late_sub = backend.events();
+            let preface = tokio::time::timeout(std::time::Duration::from_millis(200), late_sub.next())
+                .await
+                .expect("preface immediate")
+                .expect("stream open");
+            assert!(
+                matches!(
+                    preface.event,
+                    SessionEvent::BackendBound { backend_session_id: Some(ref tid) } if tid == "th-root"
+                ),
+                "child thread/started must NOT overwrite thread_binding (child_had_fatal_error={child_had_fatal_error}), got {:?}",
+                preface.event
+            );
+
+            // Root turn is STILL active after child turn completed: Steer must target th-root + turn-root!
+            let steer_task = {
+                let backend = Arc::clone(&backend);
+                tokio::spawn(async move {
+                    backend
+                        .dispatch(Command::Steer {
+                            content: vec![ContentBlock::Text("keep going".into())],
+                            client_msg_id: Some("cm-sub-check".into()),
+                        })
+                        .await
+                })
+            };
+            for _ in 0..40 {
+                if !captured.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Release seg2 (steer ack + root-2 + root turn/completed).
+            release();
+            steer_task
+                .await
+                .unwrap()
+                .expect("root turn must remain steerable after child completed");
+            let written = captured_str(&captured).await;
+            assert!(
+                written.contains(r#""threadId":"th-root""#) && written.contains(r#""expectedTurnId":"turn-root""#),
+                "Steer must target root thread and root turn, got: {written}"
+            );
+
+            // Drain remaining events until Detached.
+            let mut bound_ids = Vec::new();
+            let mut turn_bound_ids = Vec::new();
+            let mut text = String::new();
+            let mut turn_results = Vec::new();
+            while let Ok(Some(env)) = tokio::time::timeout(std::time::Duration::from_secs(2), events.next()).await {
+                match env.event {
+                    SessionEvent::BackendBound {
+                        backend_session_id: Some(tid),
+                    } => bound_ids.push(tid),
+                    SessionEvent::BackendTurnBound { backend_turn_id } => turn_bound_ids.push(backend_turn_id),
+                    SessionEvent::MessageDelta { text: delta, .. } => text.push_str(&delta),
+                    ev @ SessionEvent::TurnResult { .. } => turn_results.push(ev),
+                    SessionEvent::Detached { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(bound_ids, vec!["th-root".to_string()], "only root thread bound");
+            assert_eq!(turn_bound_ids, vec!["turn-root".to_string()], "only root turn bound");
+            assert_eq!(text, "root-1 root-2", "subagent deltas must not mix into root text");
+            assert_eq!(
+                turn_results.len(),
+                1,
+                "exactly one TurnResult for the root turn, got {turn_results:?}"
+            );
+            assert!(
+                matches!(turn_results[0], SessionEvent::TurnResult { is_error: false, .. }),
+                "root turn completed cleanly despite child fatal={child_had_fatal_error}: {:?}",
+                turn_results[0]
+            );
+        }
+    }
+
+    /// Ticket 24 guard 2: When an unclaimed background turn is active in Codex
+    /// (`active_turn_id.is_some()`), `Command::Send` must NEVER silently drop the
+    /// user's message with zero wire frames:
+    ///  - If the backend turn is still live, it steers the prompt onto the wire
+    ///    (`turn/steer`) and keeps `Admission::NoTurn` (009 R1c epoch invariant);
+    ///  - If the backend turn ended right before the steer landed (`"no active turn to steer"`),
+    ///    it clears the stale `active_turn_id` and falls back to `turn/start` (`Admission::Started`).
+    #[tokio::test]
+    async fn send_during_active_turn_writes_turn_steer_or_falls_back_to_turn_start_when_ended() {
+        use futures_util::StreamExt as _;
+
+        // Case A: active turn accepts turn/steer.
+        {
+            let prefix = [
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-live"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-live","turn":{"id":"turn-live"}}}"#,
+            ];
+            let ack = format!("{}\n", r#"{"jsonrpc":"2.0","id":1,"result":{"turnId":"turn-live"}}"#);
+            let fake = FakeAgentIo::new(format!("{}\n", prefix.join("\n")).into_bytes(), None)
+                .with_gated_tail(ack.into_bytes());
+            let release = fake.stdout_releaser();
+            let captured = fake.captured_stdin();
+            let backend = Arc::new(CodexSessionBackend::build_with_io("codex-bg-steer", Box::new(fake)).await);
+            let mut events = backend.events();
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+            let gen_before = backend.turn_gen.load(Ordering::SeqCst);
+            let send_task = {
+                let backend = Arc::clone(&backend);
+                tokio::spawn(async move {
+                    backend
+                        .dispatch(Command::Send {
+                            content: vec![ContentBlock::Text("background follow-up".into())],
+                            metadata: super::super::types::CommandMeta {
+                                client_msg_id: Some("msg-bg-1".into()),
+                                ..Default::default()
+                            },
+                        })
+                        .await
+                })
+            };
+            for _ in 0..40 {
+                if !captured.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            release();
+            let receipt = send_task.await.unwrap().expect("send accepted via turn/steer");
+            assert_eq!(receipt.admission, Admission::NoTurn);
+            assert_eq!(receipt.turn_gen, gen_before);
+            let written = captured_str(&captured).await;
+            assert!(
+                written.contains(r#""method":"turn/steer""#)
+                    && written.contains(r#""expectedTurnId":"turn-live""#)
+                    && written.contains("background follow-up"),
+                "Send during active turn must write turn/steer with prompt text, got: {written}"
+            );
+            assert!(
+                !written.contains(r#""method":"turn/start""#),
+                "must not open a second turn/start while turn-live is active, got: {written}"
+            );
+            let saw_accepted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while let Some(env) = events.next().await {
+                    if matches!(env.event, SessionEvent::PromptAccepted { ref client_msg_id } if client_msg_id == "msg-bg-1") {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(
+                saw_accepted,
+                "steered Send must still emit PromptAccepted for client_msg_id"
+            );
+        }
+
+        // Case B: active_turn_id was stale ("no active turn to steer") → falls back to turn/start.
+        {
+            let prefix = [
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-stale"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-stale","turn":{"id":"turn-stale"}}}"#,
+            ];
+            let seg1 = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no active turn to steer"}}"#
+            );
+            let seg2 = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"turn":{"id":"turn-fresh","status":"inProgress"}}}"#
+            );
+            let fake = FakeAgentIo::new(format!("{}\n", prefix.join("\n")).into_bytes(), None)
+                .with_gated_segments(vec![seg1.into_bytes(), seg2.into_bytes()]);
+            let release = fake.segment_releaser();
+            let captured = fake.captured_stdin();
+            let backend = Arc::new(CodexSessionBackend::build_with_io("codex-bg-fallback", Box::new(fake)).await);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+            let send_task = {
+                let backend = Arc::clone(&backend);
+                tokio::spawn(async move {
+                    backend
+                        .dispatch(Command::Send {
+                            content: vec![ContentBlock::Text("after turn ended".into())],
+                            metadata: super::super::types::CommandMeta {
+                                client_msg_id: Some("msg-bg-2".into()),
+                                ..Default::default()
+                            },
+                        })
+                        .await
+                })
+            };
+            for _ in 0..40 {
+                if !captured.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Reject turn/steer with "no active turn to steer".
+            release();
+            let receipt = send_task.await.unwrap().expect("fallback to turn/start must succeed");
+            release();
+            assert_eq!(receipt.admission, Admission::Started);
+            assert_eq!(receipt.turn_gen, 1);
+            let written = captured_str(&captured).await;
+            assert!(
+                written.contains(r#""method":"turn/steer""#) && written.contains(r#""method":"turn/start""#),
+                "must attempt turn/steer then fall back to turn/start, got: {written}"
+            );
+        }
+    }
+
+    /// Ticket 24 guard 3: When high-frequency output overflows the backend's
+    /// broadcast ring past `TurnResult` while `codex app-server` stays alive and
+    /// idle (`never_exits`), a lagging `events()` subscriber must still recover
+    /// the missed `TurnResult` instead of hanging forever.
+    #[tokio::test]
+    async fn events_stream_recovers_turn_result_after_broadcast_lag() {
+        use futures_util::StreamExt as _;
+
+        let mut lines = Vec::with_capacity(5200);
+        lines.push(r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-flood"}}}"#.to_string());
+        lines.push(
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-flood","turn":{"id":"turn-flood"}}}"#
+                .to_string(),
+        );
+        lines.push(
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-flood","turn":{"id":"turn-flood","status":"completed"}}}"#
+                .to_string(),
+        );
+        // Push > 4096 post-terminal advisory frames so even a 4096-slot ring evicts TurnResult!
+        for i in 0..4500 {
+            lines.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"warning","params":{{"message":"post-{i}"}}}}"#
+            ));
+        }
+        let bytes = format!("{}\n", lines.join("\n")).into_bytes();
+        let fake = FakeAgentIo::new(Vec::new(), None).with_gated_tail(bytes);
+        let release = fake.stdout_releaser();
+        let backend = CodexSessionBackend::build_with_io("codex-lag", Box::new(fake)).await;
+        // Subscribe BEFORE the flood, and do NOT poll until the entire flood has landed.
+        let mut slow_events = backend.events();
+        release();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let saw_terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = slow_events.next().await {
+                if matches!(env.event, SessionEvent::TurnResult { is_error: false, .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_terminal,
+            "slow subscriber that lagged past TurnResult on a persistent codex process must still recover TurnResult"
+        );
+    }
+
+    /// Ticket 05 guard: `CodexSessionBackend::wake_handle` clears `last_terminal` so
+    /// an old process epoch's `SessionEvent::Detached` cannot replay when a post-wake
+    /// turn lags mid-flight (`turn_in_flight == true`).
+    #[tokio::test]
+    async fn codex_wake_handle_clears_stale_detached_sticky_terminal_across_process_epochs() {
+        use futures_util::StreamExt as _;
+
+        let initial_fake = FakeAgentIo::new(
+            Vec::new(),
+            Some(crate::event::ExitStatusLite {
+                code: Some(0),
+                signal: None,
+            }),
+        )
+        .with_gated_tail(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"th-wake-epoch1\"}}}\n"
+                .to_vec(),
+        );
+        let release_initial = initial_fake.stdout_releaser();
+        initial_fake.release_exit();
+
+        let mut mid_burst = Vec::with_capacity(4_502);
+        mid_burst.push(
+            r#"{"jsonrpc":"2.0","id":5,"result":{"turn":{"id":"turn-epoch2","status":"inProgress"}}}"#.to_string(),
+        );
+        mid_burst.push(
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-wake-epoch1","turn":{"id":"turn-epoch2"}}}"#
+                .to_string(),
+        );
+        for idx in 0..4_500 {
+            mid_burst.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"warning","params":{{"message":"mid-{idx}"}}}}"#
+            ));
+        }
+        let seg_mid = format!("{}\n", mid_burst.join("\n")).into_bytes();
+
+        let mut end_burst = Vec::with_capacity(4_501);
+        end_burst.push(
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-wake-epoch1","turn":{"id":"turn-epoch2","status":"completed"}}}"#
+                .to_string(),
+        );
+        for idx in 0..4_500 {
+            end_burst.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"warning","params":{{"message":"end-{idx}"}}}}"#
+            ));
+        }
+        let seg_end = format!("{}\n", end_burst.join("\n")).into_bytes();
+        // Keep an unreleased trailing segment so the replacement stdout pipe stays open (no EOF).
+        let replacement_fake =
+            FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![seg_mid, seg_end, b"\n".to_vec()]);
+        let release_replacement = replacement_fake.segment_releaser();
+        let next_io: std::sync::Mutex<Option<Box<dyn AgentIo>>> =
+            std::sync::Mutex::new(Some(Box::new(replacement_fake)));
+
+        let wake = CodexWakeRecipe {
+            test_wake_io: Some(Arc::new(move || next_io.lock().unwrap().take().expect("one wake"))),
+            spawner: Some(Arc::new(crate::testing::FakeSpawner::new())),
+            config: SessionConfig::default(),
+        };
+        let backend = Arc::new(
+            CodexSessionBackend::spawn_with_wake(
+                "codex-wake-sticky".into(),
+                Box::new(initial_fake),
+                wake,
+                Some(60_000),
+                Arc::new(TitleGen::new(false, Arc::new(NoTitleIo))),
+            )
+            .await,
+        );
+
+        let mut slow_events = backend.events();
+        release_initial();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if backend
+                    .last_terminal
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.envelope.event, SessionEvent::Detached { .. }))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("epoch 1 EOF must record Detached sticky terminal");
+
+        assert!(
+            backend
+                .suspend
+                .suspend_if_idle(aionui_common::now_ms() + 70_000, false)
+                .await,
+            "idle codex session must suspend to Dormant"
+        );
+
+        let mut fast_events = backend.events();
+        let receipt = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("post-wake prompt".into())],
+                metadata: super::super::types::CommandMeta::default(),
+            })
+            .await
+            .expect("wake + Send must succeed");
+        assert_eq!(receipt.admission, Admission::Started);
+        assert!(
+            backend.last_terminal.lock().unwrap().is_none(),
+            "CodexSessionBackend::wake_handle must clear prior epoch StickyTerminal"
+        );
+
+        // Release mid-turn >4096 warning burst while turn-epoch2 is in flight.
+        release_replacement();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = fast_events.next().await {
+                if matches!(&env.event, SessionEvent::Notice { message, .. } if message.contains("mid-4499")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fast subscriber must observe final mid-turn warning");
+
+        let mut saw_stale_detached = false;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = slow_events.next().await {
+                if matches!(env.event, SessionEvent::Detached { .. }) {
+                    saw_stale_detached = true;
+                    break;
+                }
+                if matches!(&env.event, SessionEvent::Notice { message, .. } if message.contains("mid-4499")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("slow subscriber must drain surviving mid-turn warnings");
+        assert!(
+            !saw_stale_detached,
+            "post-wake mid-turn lag on CodexSessionBackend must NOT replay epoch 1 Detached"
+        );
+
+        // Now complete turn-epoch2 and overflow again -> TurnResult recovers cleanly.
+        release_replacement();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(env) = fast_events.next().await {
+                if matches!(&env.event, SessionEvent::Notice { message, .. } if message.contains("end-4499")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("fast subscriber must observe final post-terminal warning");
+
+        let recovered_turn_result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(env) = slow_events.next().await {
+                if matches!(env.event, SessionEvent::TurnResult { is_error: false, .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            recovered_turn_result,
+            "post-wake TurnResult must still recover after broadcast lag"
+        );
+    }
+
+    /// L2 R1 Spec #1 + Spec #3 guard:
+    /// 1) While `turn_in_flight == true` and `turn/started` has NOT yet bound
+    ///    `active_turn_id`, `Command::Steer` must NOT return `"no active turn to steer"`
+    ///    (which upper layers classify as `TurnEnded`, releasing Turn 1's lock), and
+    ///    `Command::Send` must NOT write a second concurrent `turn/start`.
+    /// 2) When `turn/started` binds within the wait window, `Command::Send` steers
+    ///    cleanly (`Admission::NoTurn`) and `reader_task` emits `PromptAccepted`
+    ///    strictly BEFORE a subsequent `TurnResult` even when both frames land in the
+    ///    same stdout burst.
+    #[tokio::test]
+    async fn unbound_inflight_turn_blocks_premature_steer_turn_ended_and_orders_prompt_accepted() {
+        use futures_util::StreamExt as _;
+
+        let prefix = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-spec1"}}}"#
+        )
+        .into_bytes();
+        let seg_bind = format!(
+            "{}\n",
+            r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-spec1","turn":{"id":"turn-1"}}}"#
+        )
+        .into_bytes();
+        // rpc id 2 is the follow-up Send's `turn/steer` (rpc id 1 was the initial `turn/start`).
+        // Deliver the steer ack AND `turn/completed` in one back-to-back burst to prove
+        // `PromptAccepted` is emitted inline on ack before `TurnResult` (Spec #3).
+        let seg_ack_and_complete = format!(
+            "{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"turnId":"turn-1"}}"#,
+            r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-spec1","turn":{"id":"turn-1","status":"completed"}}}"#,
+        )
+        .into_bytes();
+        let fake = FakeAgentIo::never_exits(prefix).with_gated_segments(vec![
+            seg_bind,
+            seg_ack_and_complete,
+            b"keep-open\n".to_vec(),
+        ]);
+        let release = fake.segment_releaser();
+        let captured = fake.captured_stdin();
+        let backend = Arc::new(CodexSessionBackend::build_with_io("codex-spec1", Box::new(fake)).await);
+        backend.bound_thread().await.expect("thread bound");
+        backend.set_turn_bind_wait_for_test(40);
+
+        let r1 = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("first turn".into())],
+                metadata: super::super::types::CommandMeta {
+                    client_msg_id: Some("cm-1".into()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .expect("initial Send writes turn/start");
+        assert_eq!(r1.admission, Admission::Started);
+        assert_eq!(r1.turn_gen, 1);
+
+        // `turn/started` is still gated: Steer must report still-binding, NEVER "no active turn to steer".
+        let steer_err = backend
+            .dispatch(Command::Steer {
+                content: vec![ContentBlock::Text("early steer".into())],
+                client_msg_id: Some("cm-steer".into()),
+            })
+            .await
+            .expect_err("unbound in-flight turn cannot steer after wait timeout");
+        let steer_msg = steer_err.to_string();
+        assert!(
+            steer_msg.contains("active turn still binding") && !steer_msg.contains("no active turn to steer"),
+            "unbound Steer must NOT misclassify live turn as ended, got: {steer_msg}"
+        );
+
+        // A second `Command::Send` while still unbound must also refuse to open a second `turn/start`.
+        let send2_err = backend
+            .dispatch(Command::Send {
+                content: vec![ContentBlock::Text("concurrent send".into())],
+                metadata: super::super::types::CommandMeta {
+                    client_msg_id: Some("cm-2".into()),
+                    ..Default::default()
+                },
+            })
+            .await
+            .expect_err("unbound in-flight turn must block concurrent turn/start");
+        assert!(
+            send2_err.to_string().contains("active turn still binding"),
+            "unexpected error: {send2_err}"
+        );
+        let written_unbound = captured_str(&captured).await;
+        assert_eq!(
+            written_unbound.matches(r#""method":"turn/start""#).count(),
+            1,
+            "must NOT write a second turn/start while Turn 1 is unbound, got: {written_unbound}"
+        );
+
+        // Now widen the bind wait and release `turn/started` mid-wait so `Command::Send` steers cleanly.
+        backend.set_turn_bind_wait_for_test(1_000);
+        let mut events = backend.events();
+        let send3_task = {
+            let backend = Arc::clone(&backend);
+            tokio::spawn(async move {
+                backend
+                    .dispatch(Command::Send {
+                        content: vec![ContentBlock::Text("merged follow-up".into())],
+                        metadata: super::super::types::CommandMeta {
+                            client_msg_id: Some("cm-merged".into()),
+                            ..Default::default()
+                        },
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        release(); // binds `turn-1` -> wakes `wait_active_turn_id` -> writes `turn/steer` (id=2)
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if captured_str(&captured).await.contains(r#""method":"turn/steer""#) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("follow-up Send must write turn/steer once turn/started binds");
+
+        release(); // delivers steer ack + turn/completed in one burst
+        let r3 = send3_task
+            .await
+            .unwrap()
+            .expect("Send must steer into newly bound turn");
+        assert_eq!(r3.admission, Admission::NoTurn);
+        assert_eq!(r3.turn_gen, 1);
+
+        let written_after = captured_str(&captured).await;
+        assert_eq!(
+            written_after.matches(r#""method":"turn/start""#).count(),
+            1,
+            "still only one turn/start on the wire, got: {written_after}"
+        );
+
+        let mut pa_idx = None;
+        let mut tr_idx = None;
+        let mut seq = 0usize;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Some(env) = events.next().await {
+                seq += 1;
+                match env.event {
+                    SessionEvent::PromptAccepted { ref client_msg_id } if client_msg_id == "cm-merged" => {
+                        pa_idx = Some(seq);
+                    }
+                    SessionEvent::TurnResult { .. } => {
+                        tr_idx = Some(seq);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("must observe PromptAccepted followed by TurnResult");
+        assert!(
+            pa_idx.is_some() && tr_idx.is_some() && pa_idx.unwrap() < tr_idx.unwrap(),
+            "PromptAccepted ({pa_idx:?}) must precede TurnResult ({tr_idx:?}) on event_tx"
+        );
+    }
+
+    /// L2 R1 Spec #5 + orphan-cancel guard:
+    /// 1) When `Command::Cancel` times out waiting for `active_turn_id` while a real
+    ///    `turn/start` is still pending, `has_active_turn()` MUST stay `true` and
+    ///    `reader_task` MUST automatically write `turn/interrupt` as soon as
+    ///    `turn/started` lands later on stdout.
+    /// 2) When no `opens_turn` request is pending (genuinely idle or orphaned stale
+    ///    `turn_in_flight` mark), `Command::Cancel` clears `turn_in_flight` immediately
+    ///    without sleeping so `has_active_turn()` converges to `false`.
+    #[tokio::test]
+    async fn cancel_past_unbound_wait_keeps_turn_active_and_interrupts_on_late_bind() {
+        use futures_util::StreamExt as _;
+
+        // Part A: real `turn/start` pending past `Cancel` wait window -> deferred `turn/interrupt` on bind.
+        {
+            let prefix = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-spec5"}}}"#
+            )
+            .into_bytes();
+            let seg_late_started = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"th-spec5","turn":{"id":"turn-late-irq"}}}"#
+            )
+            .into_bytes();
+            let seg_completed = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-spec5","turn":{"id":"turn-late-irq","status":"interrupted"}}}"#
+            )
+            .into_bytes();
+            let fake = FakeAgentIo::never_exits(prefix).with_gated_segments(vec![
+                seg_late_started,
+                seg_completed,
+                b"keep-open\n".to_vec(),
+            ]);
+            let release = fake.segment_releaser();
+            let captured = fake.captured_stdin();
+            let backend = Arc::new(CodexSessionBackend::build_with_io("codex-spec5", Box::new(fake)).await);
+            backend.bound_thread().await.expect("thread bound");
+            backend.set_turn_bind_wait_for_test(40);
+            let mut events = backend.events();
+
+            backend
+                .dispatch(Command::Send {
+                    content: vec![ContentBlock::Text("slow bind turn".into())],
+                    metadata: super::super::types::CommandMeta::default(),
+                })
+                .await
+                .expect("Send writes turn/start");
+            assert!(backend.has_active_turn().await);
+
+            backend
+                .dispatch(Command::Cancel {
+                    target: CancelTarget::Turn,
+                })
+                .await
+                .expect("Cancel succeeds while awaiting late bind");
+            assert!(
+                backend.has_active_turn().await,
+                "Cancel past wait window must NOT clear turn_in_flight while turn/start is still pending"
+            );
+            assert!(
+                !captured_str(&captured).await.contains(r#""method":"turn/interrupt""#),
+                "cannot write turn/interrupt before turnId is known"
+            );
+
+            // Now `turn/started` finally arrives -> reader_task must immediately write `turn/interrupt`!
+            release();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    let w = captured_str(&captured).await;
+                    if w.contains(r#""method":"turn/interrupt""#)
+                        && w.contains(r#""threadId":"th-spec5""#)
+                        && w.contains(r#""turnId":"turn-late-irq""#)
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reader_task must automatically write turn/interrupt when late turn/started binds");
+
+            release();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while let Some(env) = events.next().await {
+                    if matches!(env.event, SessionEvent::TurnResult { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("interrupted turn emits TurnResult");
+            assert!(
+                !backend.has_active_turn().await,
+                "turn settled after interrupted TurnResult"
+            );
+        }
+
+        // Part B: orphaned stale `turn_in_flight` mark with NO `opens_turn` pending converges immediately.
+        {
+            let prefix = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-orphan"}}}"#
+            )
+            .into_bytes();
+            let fake = FakeAgentIo::never_exits(prefix);
+            let captured = fake.captured_stdin();
+            let backend = CodexSessionBackend::build_with_io("codex-orphan", Box::new(fake)).await;
+            backend.bound_thread().await.expect("thread bound");
+            // Huge wait budget proves orphan-cancel skips `wait_active_turn_id` completely.
+            backend.set_turn_bind_wait_for_test(5_000);
+            backend.turn_in_flight.store(true, Ordering::SeqCst);
+
+            let start = std::time::Instant::now();
+            backend
+                .dispatch(Command::Cancel {
+                    target: CancelTarget::Turn,
+                })
+                .await
+                .expect("orphan Cancel accepted");
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(200),
+                "orphan Cancel must converge immediately without polling, took {:?}",
+                start.elapsed()
+            );
+            assert!(
+                !backend.has_active_turn().await,
+                "orphan Cancel with no pending opens_turn must clear stale turn_in_flight"
+            );
+            assert!(
+                !captured_str(&captured).await.contains("turn/interrupt"),
+                "orphan Cancel must write no turn/interrupt frame"
+            );
+        }
+    }
+
+    /// Context compaction counting (verified against codex-cli 0.172.0 schema):
+    /// - `item/started(contextCompaction)` is ignored (0 events, no AdapterSpecific);
+    /// - `item/completed(contextCompaction)` emits 1 `ContextCompacted` and
+    ///   deduplicates repeated `item.id`s;
+    /// - dual emission of `item/completed(contextCompaction)` + legacy
+    ///   `thread/compacted` for the same `(threadId, turnId)` deduplicates to 1;
+    /// - legacy `thread/compacted` alone emits 1 fallback `ContextCompacted`
+    ///   (and deduplicates repeated notifications for the same `(threadId, turnId)`).
+    #[tokio::test]
+    async fn compaction_counting_and_dedup_across_item_and_legacy_notifications() {
+        use futures_util::StreamExt as _;
+
+        async fn collect_compactions(lines: &[&str]) -> Vec<SessionEvent> {
+            let mut payload = lines.join("\n");
+            payload.push('\n');
+            let fake = FakeAgentIo::new(Vec::new(), None).with_gated_tail(payload.into_bytes());
+            let release = fake.stdout_releaser();
+            let backend = CodexSessionBackend::build_with_io("codex-compact-test", Box::new(fake)).await;
+            let mut events = backend.events();
+            release();
+
+            let mut out = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Some(env) = events.next().await {
+                    match &env.event {
+                        SessionEvent::ContextCompacted { .. } | SessionEvent::AdapterSpecific { .. } => {
+                            out.push(env.event.clone());
+                        }
+                        SessionEvent::Detached { .. } => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            out
+        }
+
+        // 1. item/started(contextCompaction) must NOT count and must NOT leak as AdapterSpecific.
+        let started_only = collect_compactions(&[
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"th-1","turnId":"turn-1","item":{"type":"contextCompaction","id":"cmp-1"}}}"#,
+        ])
+        .await;
+        assert!(
+            started_only.is_empty(),
+            "item/started(contextCompaction) must be ignored, got {started_only:?}"
+        );
+
+        // 2. item/completed(contextCompaction) counts +1; duplicate item.id is ignored;
+        //    trailing legacy thread/compacted for the same (threadId, turnId) is ignored.
+        let item_plus_legacy = collect_compactions(&[
+            r#"{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"th-1","turnId":"turn-1","item":{"type":"contextCompaction","id":"cmp-1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th-1","turnId":"turn-1","item":{"type":"contextCompaction","id":"cmp-1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th-1","turnId":"turn-1","item":{"type":"contextCompaction","id":"cmp-1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"turn-1"}}"#,
+        ])
+        .await;
+        assert_eq!(
+            item_plus_legacy,
+            vec![SessionEvent::ContextCompacted {
+                trigger: Some("auto".into()),
+                pre_tokens: None,
+                post_tokens: None,
+            }],
+            "same (threadId, turnId) dual emission + duplicate item.id must emit exactly 1 ContextCompacted"
+        );
+
+        // 3. Legacy thread/compacted alone falls back to 1 emission per (threadId, turnId),
+        //    and a second distinct turn counts +1 as well.
+        let legacy_only = collect_compactions(&[
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"turn-2"}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"turn-2"}}"#,
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"turn-3"}}"#,
+        ])
+        .await;
+        assert_eq!(
+            legacy_only.len(),
+            2,
+            "legacy thread/compacted must emit once per distinct (threadId, turnId), got {legacy_only:?}"
+        );
+
+        // 4. Out-of-order legacy thread/compacted followed by matching item/completed
+        //    for the same turn also deduplicates to 1.
+        let reversed = collect_compactions(&[
+            r#"{"jsonrpc":"2.0","method":"thread/compacted","params":{"threadId":"th-1","turnId":"turn-4"}}"#,
+            r#"{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"th-1","turnId":"turn-4","item":{"type":"contextCompaction","id":"cmp-4"}}}"#,
+        ])
+        .await;
+        assert_eq!(
+            reversed.len(),
+            1,
+            "reversed thread/compacted + item/completed on same turn must emit 1, got {reversed:?}"
         );
     }
 }

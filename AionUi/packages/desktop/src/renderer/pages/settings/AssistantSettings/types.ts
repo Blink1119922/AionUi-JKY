@@ -1,5 +1,6 @@
-import type { Assistant } from '@/common/types/agent/assistantTypes';
+import type { Assistant, SupportedAssistantDriverId } from '@/common/types/agent/assistantTypes';
 import type { IMcpServer } from '@/common/config/storage';
+import type { AssistantRoleId, SkillRoleTemplate } from '@/common/types/skillGovernance';
 
 // Skill info type
 export type SkillSource = 'builtin' | 'custom' | 'cron' | 'extension';
@@ -61,8 +62,22 @@ export type AvailableBackend = {
   modelOptions: AvailableBackendModelOption[];
 };
 
+export type AssistantDriverProfileDraft = {
+  ruleContent: string;
+  defaultModelMode: 'auto' | 'fixed';
+  defaultModelValue: string;
+  hasServerProfile: boolean;
+};
+
 export type AssistantEditorViewModel = {
   isCreating: boolean;
+  isSaving?: boolean;
+  loadState?: {
+    isReady: boolean;
+    isLoading: boolean;
+    error: string | null;
+    hasVerifiedTarget?: boolean;
+  };
   profile: {
     name: string;
     setName: (value: string) => void;
@@ -120,6 +135,14 @@ export type AssistantEditorViewModel = {
     viewMode: 'edit' | 'preview';
     setViewMode: (value: 'edit' | 'preview') => void;
   };
+  driverProfiles?: {
+    defaultDriver: string;
+    profiles: Record<SupportedAssistantDriverId, AssistantDriverProfileDraft>;
+    setRuleContent: (driverId: SupportedAssistantDriverId, value: string) => void;
+    setModelMode: (driverId: SupportedAssistantDriverId, mode: 'auto' | 'fixed') => void;
+    setModelValue: (driverId: SupportedAssistantDriverId, value: string) => void;
+    resetDriver: (driverId: SupportedAssistantDriverId) => void;
+  };
   skills: {
     availableSkills: SkillInfo[];
     selectedSkills: string[];
@@ -130,6 +153,14 @@ export type AssistantEditorViewModel = {
     builtinAutoSkills: BuiltinAutoSkill[];
     disabledBuiltinSkills: string[];
     setDisabledBuiltinSkills: (value: string[]) => void;
+  };
+  skillGovernance?: {
+    available: boolean;
+    role: AssistantRoleId | null;
+    setRole: (role: AssistantRoleId | null) => void;
+    roleTemplate: SkillRoleTemplate | null;
+    roleTemplateEffectiveSkills: string[];
+    alignToRoleTemplate: () => void;
   };
   actions: {
     save: () => void;

@@ -35,13 +35,12 @@ pub fn visible_team_tool_descriptors(is_lead: bool) -> Vec<TeamToolDescriptor> {
 }
 
 pub fn authorize_team_tool(is_lead: bool, tool_name: &str) -> Result<(), String> {
-    let Some(spec) = aionui_api_types::team_tool_descriptor(tool_name) else {
-        return Err(format!("Unknown tool: {tool_name}"));
+    let role = if is_lead {
+        TeamToolRole::Lead
+    } else {
+        TeamToolRole::Teammate
     };
-    if spec.permission == TeamToolPermission::LeadOnly && !is_lead {
-        return Err(format!("Only Lead can use {tool_name}"));
-    }
-    Ok(())
+    aionui_api_types::authorize_team_tool_for_role(role, tool_name)
 }
 
 #[cfg(test)]
@@ -64,7 +63,7 @@ mod tests {
     #[test]
     fn authorization_rejects_non_lead_rename() {
         let err = authorize_team_tool(false, "team_rename_agent").unwrap_err();
-        assert_eq!(err, "Only Lead can use team_rename_agent");
+        assert_eq!(err, "Only Lead or Deputy can use team_rename_agent");
     }
 
     #[test]
@@ -79,15 +78,16 @@ mod tests {
                 ("team_members".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_read_messages".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_send_message".to_owned(), TeamToolPermission::AnyTeamAgent),
-                ("team_interrupt_agent".to_owned(), TeamToolPermission::LeadOnly),
+                ("team_interrupt_agent".to_owned(), TeamToolPermission::LeadOrDeputy),
                 ("team_task_create".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_task_update".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_task_list".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_list_assistants".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_describe_assistant".to_owned(), TeamToolPermission::AnyTeamAgent),
                 ("team_spawn_agent".to_owned(), TeamToolPermission::LeadOnly),
-                ("team_rename_agent".to_owned(), TeamToolPermission::LeadOnly),
-                ("team_clear_agent_context".to_owned(), TeamToolPermission::LeadOnly),
+                ("team_rename_agent".to_owned(), TeamToolPermission::LeadOrDeputy),
+                ("team_clear_agent_context".to_owned(), TeamToolPermission::LeadOrDeputy),
+                ("team_retry_agent_handoff".to_owned(), TeamToolPermission::LeadOrDeputy),
                 ("team_shutdown_agent".to_owned(), TeamToolPermission::LeadOnly),
             ]
         );

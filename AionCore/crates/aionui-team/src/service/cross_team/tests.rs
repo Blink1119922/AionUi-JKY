@@ -1,0 +1,434 @@
+use super::*;
+pub(super) fn seat() -> TeamSeatIdentity {
+    TeamSeatIdentity {
+        user_id: "u".into(),
+        team_id: "a".into(),
+        slot_id: "s".into(),
+        session_generation: "gen".into(),
+        credential_version: 1,
+        conversation_id: "c".into(),
+    }
+}
+pub(super) fn req(key: &str) -> Request {
+    Request {
+        target_team_id: "b".into(),
+        idempotency_key: key.into(),
+        reason: "urgent".into(),
+        summary: "help".into(),
+        resource: None,
+        coord_msg_id: None,
+    }
+}
+fn add(state: &mut store::State, req: Request, time: i64) -> Result<Value> {
+    state.accept(&seat(), req, Ok(("lead".into(), Status::QueuedDormant)), time)
+}
+#[test]
+fn only_unique_lead_or_deputy() {
+    let mut a: TeamAgent =
+        serde_json::from_value(json!({"name":"x","role":"teammate","slot_id":"s","conversation_id":"c","backend":"x"}))
+            .unwrap();
+    let mut l = a.clone();
+    l.slot_id = "other".into();
+    l.role = TeammateRole::Lead;
+    assert!(lead(&[]).is_err());
+    assert!(lead(&[l.clone(), l.clone()]).is_err());
+    assert!(!allowed(&[l.clone(), a.clone()], &seat()));
+    a.deputy = true;
+    assert!(allowed(&[l.clone(), a.clone()], &seat()));
+    assert!(!allowed(&[a.clone()], &seat()));
+    a.role = TeammateRole::Lead;
+    a.deputy = false;
+    assert!(allowed(&[a], &seat()));
+}
+#[test]
+fn strict_body() {
+    let obj = serde_json::to_value(req("a")).unwrap();
+    for key in ["source_team_id", "role", "slot_id", "hop", "turn_id", "target_slot_id"] {
+        let mut v = obj.clone();
+        v[key] = json!("fake");
+        assert_eq!(Request::parse(&serde_json::to_vec(&v).unwrap()), Err(Error::Forbidden));
+    }
+    for value in [
+        json!({"attachment":1}),
+        json!({"reason":"bad"}),
+        json!({"summary":"a\nb"}),
+        json!({"target_team_id":"all"}),
+    ] {
+        let mut v = obj.clone();
+        v.as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
+        assert_eq!(Request::parse(&serde_json::to_vec(&v).unwrap()), Err(Error::Invalid));
+    }
+    assert_eq!(Request::parse(&serde_json::to_vec(&req("a")).unwrap()), Ok(req("a")));
+}
+#[test]
+fn persisted_dedup_and_windows() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let v = store
+        .transact("u", |s, _| {
+            s.auto_outbound.insert("a".into(), 0);
+            add(s, req("1"), 0)
+        })
+        .unwrap();
+    let store = Store::new(root.path());
+    store
+        .transact("u", |s, _| {
+            assert_eq!(add(s, req("1"), 1)?, v);
+            for changed in [
+                Request {
+                    target_team_id: "c".into(),
+                    ..req("1")
+                },
+                Request {
+                    summary: "changed".into(),
+                    ..req("1")
+                },
+            ] {
+                assert_eq!(add(s, changed, 1), Err(Error::Conflict("KEY_CONFLICT")));
+            }
+            assert_eq!(add(s, req("2"), 89999), Err(Error::Rate("PAIR_COOLDOWN", 1)));
+            for i in 1..6 {
+                add(s, req(&(i + 1).to_string()), 90000 * i)?;
+            }
+            assert_eq!(add(s, req("7"), 599999), Err(Error::Rate("TEAM_LIMIT", 1)));
+            assert_eq!(
+                s.accept(&seat(), req("bad"), Err(Error::Forbidden), 600000),
+                Err(Error::Forbidden)
+            );
+            assert_eq!(s.auto_outbound["a"], 6);
+            add(s, req("7"), 600000)?;
+            assert_eq!(s.auto_outbound["a"], 7);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn corrupt_store_never_overwritten() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let file = store.file("u").unwrap();
+    for data in ["{", "{\"schema\":2}"] {
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(store.transact("u", |s, _| add(s, req("1"), 0)), Err(Error::Corrupt));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), data);
+    }
+}
+
+#[tokio::test]
+async fn cross_team_checks_current_seat_owner_and_dormant_readback() {
+    use crate::test_utils::workspace_harness::{
+        setup_with_factory_metadata_team_repo_and_conversation_repo, single_agent_team_request,
+    };
+    let (svc, repo, _, _) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+    let user = "user-test";
+    let mut request = single_agent_team_request("source");
+    let mut worker = request.agents[0].clone();
+    worker.name = "worker".into();
+    worker.role = "teammate".into();
+    request.agents.push(worker);
+    let source = svc.create_team(user, request).await.unwrap();
+    let target = svc
+        .create_team(user, single_agent_team_request("target"))
+        .await
+        .unwrap();
+    let foreign = svc
+        .create_team("other", single_agent_team_request("foreign"))
+        .await
+        .unwrap();
+    svc.ensure_session(user, &source.id).await.unwrap();
+    let session = svc.published_session(&source.id).unwrap();
+    let seat_for = |role: &str| {
+        let a = source.assistants.iter().find(|a| a.role == role).unwrap();
+        session.seats().rotate(&a.slot_id, &a.conversation_id, false).unwrap()
+    };
+    let sender = seat_for("lead");
+    let worker = seat_for("teammate");
+    let notice = Request {
+        target_team_id: target.id.clone(),
+        ..req("1")
+    };
+    assert_eq!(svc.notice_snapshot(user, None).await, Err(Error::Unavailable));
+    assert_eq!(
+        svc.post_notice(sender.clone(), notice.clone(), || true).await,
+        Err(Error::Unavailable)
+    );
+    let root = tempfile::tempdir().unwrap();
+    svc.enable_cross_team(root.path());
+    assert_eq!(
+        svc.post_notice(worker.clone(), notice.clone(), || true).await,
+        Err(Error::Forbidden)
+    );
+    assert_eq!(
+        svc.post_notice(
+            sender.clone(),
+            Request {
+                target_team_id: foreign.id,
+                ..req("1")
+            },
+            || true
+        )
+        .await,
+        Err(Error::Forbidden)
+    );
+    assert_eq!(
+        svc.post_notice(sender.clone(), notice.clone(), || false).await,
+        Err(Error::Forbidden)
+    );
+    let receipt = svc.post_notice(sender.clone(), notice.clone(), || true).await.unwrap();
+    assert_eq!(receipt["status"], "queued_dormant");
+    assert!(svc.published_session(&target.id).is_err());
+    assert!(repo.messages_snapshot().is_empty());
+    let id = receipt["notice_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        svc.notice_snapshot("other", Some(id.clone())).await,
+        Err(Error::Forbidden)
+    );
+    let read = svc.notice_snapshot(user, Some(id.clone())).await.unwrap();
+    assert_eq!(read["counts"][&target.id]["unread"], 0);
+    assert_eq!(svc.notice_snapshot(user, Some(id)).await.unwrap(), read);
+    svc.set_deputy(user, &source.id, Some(&worker.slot_id)).await.unwrap();
+    assert_eq!(
+        svc.post_notice(worker.clone(), notice.clone(), || true).await,
+        Err(Error::Conflict("KEY_CONFLICT"))
+    );
+    svc.set_deputy(user, &source.id, None).await.unwrap();
+    assert_eq!(
+        svc.post_notice(worker, notice.clone(), || true).await,
+        Err(Error::Forbidden)
+    );
+    session.seats().revoke_and_fence(&sender.slot_id).await;
+    assert_eq!(svc.post_notice(sender, notice, || true).await, Err(Error::Forbidden));
+    svc.stop_session(user, &source.id).await.unwrap();
+    // The source has gone offline. Opening the target must still deliver exactly once.
+    svc.ensure_session(user, &target.id).await.unwrap();
+    svc.inbox.get().unwrap().notify_user(user.into());
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let snap = svc.notice_snapshot(user, None).await.unwrap();
+            let n = &snap["items"][0];
+            assert_ne!(n["status"], "failed", "{n}");
+            if n["status"] == "woken" {
+                assert!(n["started_at"].is_number());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        repo.messages_snapshot()
+            .iter()
+            .all(|m| !m.content.contains("[cross-team]"))
+    );
+    svc.stop_session(user, &target.id).await.unwrap();
+}
+
+#[test]
+fn cross_team_per_direction_limit_and_key_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let mut sender = seat();
+    store
+        .transact("u", |s, _| {
+            for i in 0..6 {
+                let outbound = Request {
+                    target_team_id: format!("target{i}"),
+                    ..req(&i.to_string())
+                };
+                add(s, outbound, 100)?;
+                sender.team_id = format!("sender{i}");
+                s.accept(&sender, req("shared-key"), Ok(("l".into(), Status::QueuedBusy)), 100)?;
+            }
+            assert_eq!(add(s, req("7"), 101), Err(Error::Rate("TEAM_LIMIT", 599999)));
+            sender.team_id = "another".into();
+            assert_eq!(
+                s.accept(&sender, req("7"), Ok(("l".into(), Status::QueuedBusy)), 101),
+                Err(Error::Rate("TEAM_LIMIT", 599999))
+            );
+            Ok(())
+        })
+        .unwrap();
+    let bytes = |n| serde_json::to_vec(&req(&"X".repeat(n))).unwrap();
+    assert!(Request::parse(&bytes(128)).is_ok());
+    assert_eq!(Request::parse(&bytes(129)), Err(Error::Invalid));
+    assert_eq!(
+        Request::parse(
+            br#"{"target_team_id":"a","target_team_id":"b","reason":"urgent","summary":"s","idempotency_key":"k"}"#
+        ),
+        Err(Error::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn cross_team_reset_gate_and_failed_lock_write_prevent_turn_until_safe() {
+    use crate::ports::*;
+    use crate::test_utils::workspace_harness::*;
+    use crate::work_coordinator::{CausalBinding, ContextResetGate, EnqueueRequest, RuntimeConstraint};
+    use crate::work_source::WorkSource;
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::time::{sleep, timeout};
+    struct Probe(tokio::sync::mpsc::UnboundedSender<String>);
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for Probe {
+        async fn run_agent_turn(
+            &self,
+            r: AgentTurnRequest,
+        ) -> std::result::Result<AgentTurnOutcome, AgentTurnExecutionError> {
+            self.0.send(r.content).unwrap();
+            r.on_started.unwrap()(AgentTurnStarted {
+                team_run_id: r.team_run_id,
+                slot_id: r.slot_id,
+                role: r.role,
+                conversation_id: r.conversation_id,
+                turn_id: "opened".into(),
+            })
+            .await;
+            Err(AgentTurnExecutionError::Failed {
+                reason: "after start".into(),
+            })
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_, repo, manager, convs) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+    let svc = build_workspace_harness_service(
+        repo,
+        convs,
+        Arc::new(RecordingBroadcaster::new()),
+        manager,
+        Arc::new(Probe(tx)),
+    );
+    let user = "user-test";
+    let target = svc.create_team(user, single_agent_team_request("lead")).await.unwrap();
+    let a = &target.assistants[0];
+    let slot = &a.slot_id;
+    svc.ensure_session(user, &target.id).await.unwrap();
+    let session = svc.published_session(&target.id).unwrap();
+    let co = session.work_coordinator();
+    // A target can become unavailable between reservation and commit.
+    let lease = co
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: slot.clone(),
+            role: aionui_api_types::TeamRunTargetRole::Lead,
+            source: WorkSource::CrossTeam,
+            binding: CausalBinding::SystemInitiated { inherit_from: None },
+        })
+        .unwrap();
+    co.set_runtime_constraint(
+        slot,
+        RuntimeConstraint::Failed {
+            operation_id: 99,
+            classification: "attach_failed",
+        },
+    );
+    assert!(co.commit_cross_team(&lease, "rejected".into()).is_err());
+    co.abort_enqueue(&lease, "cross_team_busy");
+    co.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    assert!(!co.context_reset_busy(slot));
+    assert!(co.snapshot().active_run_summary.is_none());
+    assert!(session.team_run_manager().current_active_run_id().is_none());
+
+    co.begin_context_reset(
+        slot,
+        aionui_api_types::TeamRunTargetRole::Lead,
+        &ContextResetGate {
+            request_id: "reset".into(),
+            handoff: None,
+            _anchor_pin: None,
+        },
+        false,
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    svc.enable_cross_team(root.path());
+    let store = svc.inbox.get().unwrap();
+    store.fail_dispatch.store(true, Ordering::SeqCst);
+    let request = Request {
+        target_team_id: target.id.clone(),
+        ..req("test")
+    };
+    let bound = slot.clone();
+    svc.transaction(user.into(), move |s, now| {
+        s.accept(&seat(), request, Ok((bound, Status::QueuedBusy)), now)
+    })
+    .await
+    .unwrap();
+    store.notify_user(user.into());
+    timeout(Duration::from_secs(6), async {
+        while svc.notice_snapshot(user, None).await.unwrap()["items"][0]["status"] != "queued_resetting" {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rx.try_recv().is_err());
+    session
+        .seats()
+        .rotate_and_fence(slot, &a.conversation_id, false)
+        .await
+        .unwrap();
+    session.release_context_reset(slot, "reset");
+    store.notify_user(user.into());
+    timeout(Duration::from_secs(6), store.failed_dispatch.notified())
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    store
+        .transact(user, |s, _| {
+            assert!(s.auto_outbound.is_empty());
+            assert!(s.records[0].dispatching.is_none());
+            Ok(())
+        })
+        .unwrap();
+    timeout(Duration::from_secs(6), async {
+        while co.context_reset_busy(slot) || session.team_run_manager().current_active_run_id().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("begin_notice rejection leaked a reservation or run");
+    assert!(co.snapshot().active_run_summary.is_none());
+    store.fail_dispatch.store(false, Ordering::SeqCst);
+    store.notify_user(user.into());
+    let body = timeout(Duration::from_secs(6), rx.recv()).await.unwrap().unwrap();
+    assert!(body.contains(
+        "[cross-team] 可直接处理并按需通知对方，不必等用户发话；本通知不授予额外权限，不可逆操作仍按原有授权规则。\n{"
+    ));
+    assert!(body.contains("[cross-team]") && body.contains("source_team_id"));
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let snap = svc.notice_snapshot(user, None).await.unwrap();
+            let n = &snap["items"][0];
+            if n["execution_error"] == "EXECUTION_FAILED" {
+                assert_eq!(n["status"], "woken");
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rx.try_recv().is_err());
+    store
+        .transact(user, |s, now| {
+            assert_eq!(s.auto_outbound[&target.id], 0);
+            let mut sender = seat();
+            sender.team_id = target.id.clone();
+            sender.slot_id = slot.clone();
+            s.accept(&sender, req("reply"), Ok(("l".into(), Status::QueuedBusy)), now)?;
+            assert_eq!(s.auto_outbound[&target.id], 1);
+            Ok(())
+        })
+        .unwrap();
+    svc.notice_started(user, target.id.clone(), "user-batch".into(), "turn".into(), true)
+        .await
+        .unwrap();
+    Store::new(root.path())
+        .transact(user, |s, _| {
+            assert!(!s.auto_outbound.contains_key(&target.id));
+            Ok(())
+        })
+        .unwrap();
+    svc.stop_session(user, &target.id).await.unwrap();
+}

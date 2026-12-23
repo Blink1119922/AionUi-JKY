@@ -1,3 +1,4 @@
+use aionui_db::AcpAnchorControl;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ pub(crate) struct SessionContextBuilder<'a> {
     workspace_root: &'a Path,
     agent_metadata_repo: &'a Arc<dyn IAgentMetadataRepository>,
     acp_session_repo: &'a Arc<dyn IAcpSessionRepository>,
+    standalone_snapshot_model: Option<&'a str>,
 }
 
 impl<'a> SessionContextBuilder<'a> {
@@ -38,7 +40,13 @@ impl<'a> SessionContextBuilder<'a> {
             workspace_root,
             agent_metadata_repo,
             acp_session_repo,
+            standalone_snapshot_model: None,
         }
+    }
+
+    pub(crate) fn with_standalone_snapshot_model(mut self, model: Option<&'a str>) -> Self {
+        self.standalone_snapshot_model = model.map(str::trim).filter(|id| !id.is_empty());
+        self
     }
 
     pub(crate) async fn build_options(
@@ -202,9 +210,8 @@ impl<'a> SessionContextBuilder<'a> {
             AgentType::Aionrs => Ok(AgentSessionKind::Aionrs(Box::new(build_aionrs_context(
                 row, extra, team, seed,
             )))),
-            // Antigravity reuses the ACP build context's SHAPE (a CLI agent with
-            // a workspace, MCP servers, skills and a resume anchor) but never the
-            // ACP factory: agy does not speak ACP.
+            // The Antigravity factory resolves the transport from a shared
+            // build context with workspace, MCP servers, skills and a resume anchor.
             AgentType::Antigravity => {
                 let acp = self.build_acp_context(row, extra, team).await?;
                 Ok(AgentSessionKind::Antigravity(Box::new(
@@ -214,6 +221,7 @@ impl<'a> SessionContextBuilder<'a> {
                         belongs_to_team: acp.belongs_to_team,
                         session_id: acp.session_id,
                         session_snapshot: acp.session_snapshot,
+                        anchor_ticket: acp.anchor_ticket,
                     },
                 )))
             }
@@ -263,9 +271,10 @@ impl<'a> SessionContextBuilder<'a> {
         self.resolve_acp_identity(row, &mut config, &extra, session_row.as_ref())
             .await?;
         let session_id = session_row.as_ref().and_then(|row| row.session_id.clone());
-        let session_snapshot = self
-            .load_acp_session_snapshot(&row.user_id, &row.id, &config, session_id.as_deref())
-            .await?;
+        let standalone_model = (!belongs_to_team).then_some(self.standalone_snapshot_model).flatten();
+        let session_snapshot = Self::load_acp_session_snapshot_with_fallback(session_row.as_ref(), standalone_model)?;
+        let anchor_ticket = anchor_ticket(session_row.as_ref())?;
+        use_fresh_after_reset(&mut config, anchor_ticket.as_ref());
 
         Ok(AcpSessionBuildContext {
             config,
@@ -273,6 +282,7 @@ impl<'a> SessionContextBuilder<'a> {
             belongs_to_team,
             session_id,
             session_snapshot,
+            anchor_ticket,
         })
     }
 
@@ -284,7 +294,20 @@ impl<'a> SessionContextBuilder<'a> {
         session_row: Option<&aionui_db::models::AcpSessionRow>,
     ) -> Result<(), ConversationError> {
         let agent_id = config.agent_id.as_deref().filter(|value| !value.is_empty());
-        if agent_id.is_some() {
+        if let Some(agent_id) = agent_id {
+            // Some older ACP rows carry only the catalog id. The factory
+            // resolves that id before choosing the transport, so the turn
+            // scheduler also needs the Antigravity backend before admission.
+            if config.backend.as_deref() != Some("antigravity")
+                && self
+                    .agent_metadata_repo
+                    .get_for_user(&row.user_id, agent_id)
+                    .await
+                    .map_err(|e| ConversationError::internal(format!("agent_metadata lookup: {e}")))?
+                    .is_some_and(|metadata| metadata.backend.as_deref() == Some("antigravity"))
+            {
+                config.backend = Some("antigravity".into());
+            }
             return Ok(());
         }
 
@@ -345,42 +368,31 @@ impl<'a> SessionContextBuilder<'a> {
         Ok(())
     }
 
-    async fn load_acp_session_snapshot(
-        &self,
-        user_id: &str,
-        conversation_id: &str,
-        config: &AcpBuildExtra,
-        session_id: Option<&str>,
+    fn load_acp_session_snapshot_with_fallback(
+        row: Option<&aionui_db::models::AcpSessionRow>,
+        standalone_snapshot_model: Option<&str>,
     ) -> Result<Option<PersistedSessionState>, ConversationError> {
-        if session_id.is_none() {
-            debug!(
-                conversation_id,
-                "session_context: skipping ACP runtime snapshot before session assignment"
-            );
+        let Some(row) = row else {
+            return Ok(standalone_snapshot_model.map(|model| PersistedSessionState {
+                current_model_id: Some(ModelId::new(model)),
+                ..Default::default()
+            }));
+        };
+        let mut snapshot = decode_persisted_session_state_with_fallback(
+            aionui_db::PersistedSessionState::decode(&row.session_config)?,
+            standalone_snapshot_model,
+        );
+        if row.session_id.is_none() {
+            snapshot.context_usage = None;
+        }
+        if snapshot.current_mode_id.is_none()
+            && snapshot.current_model_id.is_none()
+            && snapshot.config_selections.is_empty()
+            && snapshot.context_usage.is_none()
+        {
             return Ok(None);
         }
-
-        let db_state = self
-            .acp_session_repo
-            .load_runtime_state_for_user(user_id, conversation_id)
-            .await
-            .map_err(|e| ConversationError::internal(format!("Failed to load acp_session runtime state: {e}")))?;
-        let snapshot = db_state.map(decode_persisted_session_state);
-        if snapshot
-            .as_ref()
-            .and_then(|state| state.current_model_id.as_ref())
-            .is_none()
-            && config
-                .current_model_id
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-        {
-            debug!(
-                conversation_id,
-                "session_context: using legacy ACP extra.current_model_id as startup seed"
-            );
-        }
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 
     /// Re-resolve ONLY the resume anchor (`session_id` + its runtime snapshot)
@@ -399,31 +411,58 @@ impl<'a> SessionContextBuilder<'a> {
         options: &mut BuildTaskOptions,
     ) -> Result<(), ConversationError> {
         let user_id = options.context.conversation.user_id.clone();
-        let AgentSessionKind::Acp(ctx) = &mut options.context.kind else {
-            return Ok(());
+        let (current_sid, current_snapshot, current_ticket, config, belongs_to_team) = match &mut options.context.kind {
+            AgentSessionKind::Acp(ctx) => (
+                &mut ctx.session_id,
+                &mut ctx.session_snapshot,
+                &mut ctx.anchor_ticket,
+                &mut ctx.config,
+                ctx.belongs_to_team,
+            ),
+            AgentSessionKind::Antigravity(ctx) => (
+                &mut ctx.session_id,
+                &mut ctx.session_snapshot,
+                &mut ctx.anchor_ticket,
+                &mut ctx.config,
+                ctx.belongs_to_team,
+            ),
+            AgentSessionKind::Aionrs(_) => return Ok(()),
         };
-        let session_row = self
-            .acp_session_repo
-            .get_for_user(&user_id, conversation_id)
-            .await
-            .map_err(|e| ConversationError::internal(format!("Failed to load acp_session row: {e}")))?;
+        let session_row = self.acp_session_repo.get_for_user(&user_id, conversation_id).await?;
         let session_id = session_row.as_ref().and_then(|row| row.session_id.clone());
-        if session_id == ctx.session_id {
-            return Ok(());
+        let standalone_model = (!belongs_to_team).then_some(self.standalone_snapshot_model).flatten();
+        let snapshot = Self::load_acp_session_snapshot_with_fallback(session_row.as_ref(), standalone_model)?;
+        let ticket = anchor_ticket(session_row.as_ref())?;
+        if session_id != *current_sid || ticket != *current_ticket {
+            info!(
+                conversation_id,
+                had_anchor = current_sid.is_some(),
+                has_anchor = session_id.is_some(),
+                "session_context: refreshed resume anchor for replay"
+            );
         }
-        let session_snapshot = self
-            .load_acp_session_snapshot(&user_id, conversation_id, &ctx.config, session_id.as_deref())
-            .await?;
-        info!(
-            conversation_id,
-            had_anchor = ctx.session_id.is_some(),
-            has_anchor = session_id.is_some(),
-            "session_context: refreshed resume anchor for replay (turn-start snapshot was stale)"
-        );
-        ctx.session_id = session_id;
-        ctx.session_snapshot = session_snapshot;
+        *current_sid = session_id;
+        *current_snapshot = snapshot;
+        use_fresh_after_reset(config, ticket.as_ref());
+        *current_ticket = ticket;
         Ok(())
     }
+}
+
+fn use_fresh_after_reset(config: &mut AcpBuildExtra, ticket: Option<&aionui_db::AcpAnchorTicket>) {
+    // The persisted fork lineage is still available in conversation.extra.
+    // An explicit reset must open Fresh even when the original task was a fork.
+    if ticket.is_some_and(|ticket| ticket.request_id.is_some() && ticket.expected_prev_session_id.is_none()) {
+        config.fork = None;
+    }
+}
+
+fn anchor_ticket(
+    row: Option<&aionui_db::models::AcpSessionRow>,
+) -> Result<Option<aionui_db::AcpAnchorTicket>, ConversationError> {
+    row.map(|row| AcpAnchorControl::decode(&row.session_config).map(|control| control.ticket(row.session_id.clone())))
+        .transpose()
+        .map_err(ConversationError::from)
 }
 
 /// Runtime permission gate inputs for an aionrs rebuild, loaded from the
@@ -469,10 +508,12 @@ fn build_aionrs_context(
     if !belongs_to_team && let Some(seed) = permission_seed {
         apply_runtime_permission_seed(seed, row, &mut config);
     }
+    let anchor_ticket = crate::service::context_reset::aionrs_anchor_ticket_from_extra(&extra);
     AionrsSessionBuildContext {
         config,
         team,
         belongs_to_team,
+        anchor_ticket,
     }
 }
 
@@ -501,7 +542,7 @@ fn apply_runtime_permission_seed(
     }
 }
 
-fn apply_team_seed_to_acp_config(team: &Option<TeamSessionBinding>, config: &mut AcpBuildExtra) {
+pub(crate) fn apply_team_seed_to_acp_config(team: &Option<TeamSessionBinding>, config: &mut AcpBuildExtra) {
     let Some(team) = team else {
         return;
     };
@@ -574,10 +615,23 @@ fn normalize_cron_alias(row: &ConversationRow, extra: &serde_json::Value, cron_j
     }
 }
 
-fn decode_persisted_session_state(state: aionui_db::PersistedSessionState) -> PersistedSessionState {
+fn decode_persisted_session_state_with_fallback(
+    state: aionui_db::PersistedSessionState,
+    standalone_snapshot_model: Option<&str>,
+) -> PersistedSessionState {
     let mut decoded = PersistedSessionState {
-        current_mode_id: state.current_mode_id.map(ModeId::new),
-        current_model_id: state.current_model_id.map(ModelId::new),
+        current_mode_id: state
+            .current_mode_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ModeId::new),
+        current_model_id: state
+            .current_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ModelId::new),
         ..Default::default()
     };
     if let Some(raw) = state.config_selections_json
@@ -588,6 +642,18 @@ fn decode_persisted_session_state(state: aionui_db::PersistedSessionState) -> Pe
             .map(|(key, value)| (ConfigKey::new(key), ConfigValue::new(value)))
             .collect();
     }
+    let selection = |key| {
+        decoded
+            .config_selections
+            .get(&ConfigKey::new(key))
+            .map(|value| value.as_str().trim())
+            .filter(|value| !value.is_empty())
+    };
+    decoded.current_model_id = selection("model")
+        .or(standalone_snapshot_model)
+        .map(ModelId::new)
+        .or(decoded.current_model_id);
+    decoded.current_mode_id = selection("mode").map(ModeId::new).or(decoded.current_mode_id);
     if let Some(raw) = state.context_usage_json
         && let Ok(usage) = serde_json::from_str(&raw)
     {
@@ -636,7 +702,7 @@ fn auto_workspace_parent(workspace_root: &Path, user_id: &str) -> PathBuf {
 /// under `users/system_default_user/` after an account adoption. Structural
 /// matching fixes both. Mirrors the delete-side
 /// `is_dated_auto_workspace_relative_path` in `service.rs`.
-fn is_auto_workspace(
+pub(crate) fn is_auto_workspace(
     workspace_root: &Path,
     conversation_id: &str,
     agent_type: &AgentType,
@@ -1003,6 +1069,7 @@ mod tests {
                     current_model_id: Some(Some("persisted-model")),
                     config_selections_json: None,
                     context_usage_json: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1018,7 +1085,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_unassigned_session_runtime_is_startup_seed_not_resume_snapshot() {
+    async fn acp_unassigned_session_loads_confirmed_config_without_stale_usage() {
         let repos = setup().await;
         upsert_builtin(&repos, "builtin-codex-test", "codex").await;
         let row = row(
@@ -1047,10 +1114,11 @@ mod tests {
                 "user-1",
                 "conv-1",
                 &SaveRuntimeStateParams {
-                    current_mode_id: Some(Some("full-access")),
-                    current_model_id: Some(Some("gpt-5.5")),
-                    config_selections_json: None,
-                    context_usage_json: None,
+                    current_mode_id: Some(Some("read-only")),
+                    current_model_id: Some(Some("gpt-5.3-codex")),
+                    config_selections_json: Some(Some(r#"{"effort":"high","verbosity":"low"}"#)),
+                    context_usage_json: Some(Some(r#"{"used":42,"size":2000}"#)),
+                    ..Default::default()
                 },
             )
             .await
@@ -1060,7 +1128,12 @@ mod tests {
         let acp = acp_context(context);
         assert_eq!(acp.config.session_mode.as_deref(), Some("full-access"));
         assert_eq!(acp.config.current_model_id.as_deref(), Some("gpt-5.5"));
-        assert!(acp.session_snapshot.is_none());
+        let session = acp.session_snapshot.unwrap();
+        assert_eq!(session.current_mode_id.unwrap().as_str(), "read-only");
+        assert_eq!(session.current_model_id.unwrap().as_str(), "gpt-5.3-codex");
+        assert_eq!(session.config_selections[&ConfigKey::new("effort")].as_str(), "high");
+        assert_eq!(session.config_selections[&ConfigKey::new("verbosity")].as_str(), "low");
+        assert!(session.context_usage.is_none());
     }
 
     #[tokio::test]
@@ -1264,9 +1337,11 @@ mod tests {
         let user = "user_019f8de8-3537-7c73-8d92-3bfde17eb1ee";
         let new_path = expected_auto_workspace_path(root, user, "conv-1", &AgentType::Acp, None);
         assert!(
-            new_path
-                .to_string_lossy()
-                .contains("/conversations/users/019f8de8-3537-7c73-8d92-3bfde17eb1ee/"),
+            new_path.starts_with(
+                root.join("conversations")
+                    .join("users")
+                    .join("019f8de8-3537-7c73-8d92-3bfde17eb1ee")
+            ),
             "new workspace must be under conversations/users/{{dir}}/: {}",
             new_path.display()
         );
@@ -1500,7 +1575,7 @@ mod tests {
         );
         assert!(
             acp.session_snapshot.is_none(),
-            "no anchor → no resume snapshot (mirrors build_acp_context's skip)"
+            "an empty runtime keeps the existing creation-seed fallback"
         );
         assert_eq!(
             acp.config.backend.as_deref(),
@@ -1510,7 +1585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_resume_anchor_noop_when_anchor_unchanged() {
+    async fn refresh_resume_anchor_reloads_runtime_when_session_id_stays_the_same() {
         let repos = setup().await;
         upsert_builtin(&repos, "builtin-claude-test", "claude").await;
         let row = row("acp", serde_json::json!({ "backend": "claude" }), None);
@@ -1533,6 +1608,18 @@ mod tests {
             .await
             .unwrap();
         let mut options = repos.builder().build_options(&row, None).await.unwrap();
+        repos
+            .acp_session_repo
+            .save_runtime_state_for_user(
+                "user-1",
+                "conv-1",
+                &SaveRuntimeStateParams {
+                    current_model_id: Some(Some("updated-same-anchor")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         repos
             .builder()
@@ -1544,7 +1631,11 @@ mod tests {
         assert_eq!(
             acp.session_id.as_deref(),
             Some("live-anchor"),
-            "an unchanged anchor is left exactly as the turn-start snapshot had it"
+            "the existing anchor stays bound"
+        );
+        assert_eq!(
+            acp.session_snapshot.unwrap().current_model_id.unwrap().as_str(),
+            "updated-same-anchor"
         );
     }
 }

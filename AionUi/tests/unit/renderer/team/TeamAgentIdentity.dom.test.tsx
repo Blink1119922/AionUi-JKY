@@ -107,4 +107,50 @@ describe('TeamAgentIdentity', () => {
     const img = container.querySelector('img');
     expect(img).not.toBeNull();
   });
+
+  it('renders compact deputy badge for non-leader deputy with narrow-viewport min-w-0 overflow-hidden geometry, and never on leader (022)', () => {
+    useSWRMock.mockReturnValue({ data: { id: 'conv-1' } });
+    usePresetAssistantInfoMock.mockReturnValue({ info: null });
+
+    const { container, rerender } = render(
+      <TeamAgentIdentity
+        assistant_name='Very Long Deputy Assistant Name That Must Truncate'
+        assistant_backend='codex'
+        conversation_id='conv-1'
+        isDeputy
+        nameTestId='identity-name'
+      />
+    );
+
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.className).toContain('min-w-0');
+    expect(root.className).toContain('overflow-hidden');
+
+    const nameEl = screen.getByTestId('identity-name');
+    expect(nameEl.className).toContain('min-w-0');
+    expect(nameEl.className).toContain('truncate');
+
+    const badge = screen.getByTestId('team-deputy-badge');
+    expect(badge).toBeInTheDocument();
+    expect(badge.className).toContain('shrink-0');
+    expect(screen.queryByTestId('team-leader-crown')).not.toBeInTheDocument();
+
+    // Leader precedence: crown renders, deputy badge must NOT render even if isDeputy is passed.
+    rerender(
+      <TeamAgentIdentity
+        assistant_name='Main Leader'
+        assistant_backend='antigravity'
+        conversation_id='conv-1'
+        isLeader
+        isDeputy
+      />
+    );
+    expect(screen.getByTestId('team-leader-crown')).toBeInTheDocument();
+    expect(screen.queryByTestId('team-deputy-badge')).not.toBeInTheDocument();
+
+    // Regular teammate renders neither crown nor deputy badge.
+    rerender(<TeamAgentIdentity assistant_name='Regular Worker' assistant_backend='claude' conversation_id='conv-1' />);
+    expect(screen.queryByTestId('team-leader-crown')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('team-deputy-badge')).not.toBeInTheDocument();
+  });
 });

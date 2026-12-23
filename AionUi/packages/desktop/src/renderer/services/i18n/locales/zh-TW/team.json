@@ -1,4 +1,6 @@
 {
+  "notFound": "團隊不存在或無權存取。",
+  "loadError": "團隊載入失敗。",
   "sider": {
     "title": "Teams",
     "createTeam": "New Team",
@@ -18,7 +20,11 @@
     "deleteSuccess": "團隊已刪除",
     "archive": "封存",
     "archiveSuccess": "已封存團隊",
-    "archiveFailed": "封存團隊失敗"
+    "archiveFailed": "封存團隊失敗",
+    "markAllViewed": "全部標為已查看",
+    "unreadCompleted": "已完成，未查看",
+    "unreadFailed": "執行失敗，未查看",
+    "unreadCancelled": "已中斷，未查看"
   },
   "newAgent": "新助手",
   "noMessages": "No messages yet.",
@@ -73,7 +79,12 @@
     "selectedMembersTitleWithCount": "已選成員 {{count}}",
     "leaderLegend": "= Leader",
     "membersHelper": "選擇團隊成員並指定一個 Leader。同一個助手可被多次選擇。",
-    "memberHint": "沒有合適的助手當隊員？建立後可讓 Leader 在對話中建立臨時隊員。"
+    "memberHint": "沒有合適的助手當隊員？建立後可讓 Leader 在對話中建立臨時隊員。",
+    "driverLabel": "執行驅動",
+    "modelLabel": "模型",
+    "modelAuto": "自動（預設）",
+    "driverAssistantDefault": "助手預設（{{driver}}）",
+    "driverAssistantDefaultPlain": "助手預設"
   },
   "removeAgent": {
     "confirmTitle": "移除團隊成員",
@@ -99,7 +110,8 @@
     "noSearchResults": "未找到結果",
     "tellLeaderHint": "沒有合適的？也可以直接讓 Leader 幫你安排。",
     "tellLeaderCta": "告訴 Leader →",
-    "tellLeaderPrefill": "幫我在團隊裡加一個擅長 ___ 的成員"
+    "tellLeaderPrefill": "幫我在團隊裡加一個擅長 ___ 的成員",
+    "confirmAdd": "確認新增"
   },
   "view": {
     "label": "檢視",
@@ -118,7 +130,9 @@
     "unknownError": "啟動失敗",
     "memberFailedHint": "可在上方切換其模型，或從頂部移除後重試。",
     "leaderFailedHint": "可在上方切換其模型後重試。",
-    "retry": "重試"
+    "retry": "重試",
+    "deputyFailedTitle": "副隊長「{{name}}」未能啟動",
+    "deputySuffix": "（副隊長）"
   },
   "reorderMember": "拖動以調整成員順序",
   "interruptAndSend": "中斷並傳送",
@@ -143,15 +157,23 @@
       "confirmContent": "將終止目前代理工作階段，並在後續訊息中建立新的後端工作階段。聊天記錄、任務面板、檔案、模型和成員設定都會保留，但代理將不再擁有先前工作階段中的推理上下文。",
       "confirm": "開始新上下文",
       "success": "已為 {{memberName}} 開始新上下文。",
+      "dormantSuccess": "已靜默清空 {{memberName}} 的舊上下文，將在下次喚醒時開啟新上下文。",
       "partialSuccess": "已為 {{memberName}} 重設上下文，但代理重新啟動失敗。請使用「重試啟動」。",
       "notApplied": "未能開始新上下文，目前上下文已保留。",
-      "failed": "開始新上下文失敗，請再試一次。"
-    }
+      "failed": "開始新上下文失敗，請再試一次。",
+      "leaderConfirmTitle": "為隊長 {{memberName}} 開始新上下文？",
+      "leaderConfirmContent": "將為團隊 Leader 開啟全新的上下文連線。團隊聊天記錄、任務面板、成員設定、所選模型與工作區都會保留，但隊長不再擁有上一輪工作階段的推理記憶。"
+    },
+    "leaderResetTitle": "為隊長開始新上下文",
+    "leaderResetTooltip": "為團隊 Leader 開始新上下文（保留團隊聊天記錄、任務與成員設定）",
+    "leaderUnsupportedTooltip": "目前團隊 Leader 不支援開始新上下文（僅支援 Antigravity、Codex 與 Claude 隊長）。"
   },
   "systemNotice": {
     "sender": "團隊",
     "contextResetSuccess": "已為 {{memberName}} 開始新上下文。",
-    "contextResetRuntimeFailed": "已為 {{memberName}} 重設上下文，但代理重新啟動失敗。"
+    "contextResetDormant": "已靜默清空 {{memberName}} 的舊上下文（目前保持休眠，下次喚醒時自動開啟新上下文）。",
+    "contextResetRuntimeFailed": "已為 {{memberName}} 重設上下文，但代理重新啟動失敗。",
+    "contextResetAutoIdle": "已於 {{time}} 因閒置滿 {{hours}} 小時自動清空 {{memberName}} 的舊上下文（目前保持休眠，下次喚醒時自動開啟新上下文）。"
   },
   "activity": {
     "control": {
@@ -188,6 +210,171 @@
       "message": "訊息",
       "idle_notification": "閒置通知",
       "shutdown_request": "關閉請求"
+    }
+  },
+  "contextGovernance": {
+    "awaitingResetWithSubject": "已完成上一個模組「{{subject}}」，接手新模組前請先開始新上下文",
+    "awaitingResetGeneric": "上一個模組任務已結單，接手新模組前請先開始新上下文",
+    "startNewContext": "開始新上下文",
+    "tabAwaitingResetTooltip": "上一個模組已結單，建議開始新上下文",
+    "compactionYellowBanner": "已累計觸發 {{count}} 次上下文壓縮，請專注完成目前模組收尾並合入，結單後再開始新上下文（不會中斷目前模組協作）",
+    "tabCompactionYellowTooltip": "已累計觸發 {{count}} 次上下文壓縮，請專注目前模組收尾，結單後再開始新上下文",
+    "compactionYellowBannerDeputy": "已累計觸發 {{count}} 次上下文壓縮（副隊長不隨單一模組自動換新），請在目前波次收口保存交接文件後開始新上下文",
+    "tabCompactionYellowTooltipDeputy": "已累計觸發 {{count}} 次上下文壓縮，請在目前波次收口保存交接文件後開始新上下文",
+    "compactionYellowBannerLeader": "已累計觸發 {{count}} 次上下文壓縮，請在階段邊界保存交接文件後開始新上下文",
+    "tabCompactionYellowTooltipLeader": "已累計觸發 {{count}} 次上下文壓縮，請在階段邊界保存交接文件後開始新上下文",
+    "autoResetBlockedMissingPath": "偵測到交接標記但未找到有效的 .md 交接檔案路徑，已保留原上下文。請補充路徑後開始新上下文。",
+    "autoResetBlockedAmbiguousPaths": "偵測到多個不一致的交接檔案路徑，已保留原上下文以避免誤讀。請確認路徑後開始新上下文。",
+    "autoResetBlockedUnreadableFile": "指定的交接檔案不存在或無法讀取，已保留原上下文。請核對路徑後開始新上下文。",
+    "autoResetBlockedAction": "補充交接並開始新上下文",
+    "leaderAutoIdleResetBanner": "已於 {{time}} 因閒置滿 {{hours}} 小時自動開啟新上下文"
+  },
+  "driver": {
+    "customRuleBadge": "專屬規則"
+  },
+  "switchDriver": {
+    "actionTitle": "切換驅動…",
+    "actionDescription": "在原工位切換執行驅動，保留工位身分、任務歸屬與歷史訊息。",
+    "unsupportedTooltip": "僅 Codex、Antigravity、Claude 工位支援原地切換驅動。",
+    "modalTitle": "為 {{memberName}} 切換驅動",
+    "preservedHint": "保留項目：工位身分、任務板歸屬與目前窗格內的全部歷史訊息。",
+    "freshSessionHint": "新建項目：目標驅動將開啟新的底層模型工作階段（不沿用舊驅動上下文）；可於下方選填 handoff 交接檔案路徑。",
+    "targetDriverLabel": "目標驅動",
+    "currentDriverLabel": "目前驅動：{{driver}}",
+    "currentBadge": "目前",
+    "handoffLabel": "交接檔案路徑（選填）",
+    "handoffPlaceholder": "例如 .scratch/handoff.md",
+    "handoffHint": "選填工作區內的 Markdown 交接檔案，切換後新工作階段將於首輪讀取。",
+    "confirm": "確認切換",
+    "interruptAndSwitch": "中斷目前回合並切換",
+    "busyConfirmMessage": "目前工位正在執行回合，是否先中斷目前回合再切換驅動？",
+    "rolledBackMessage": "切換驅動失敗，已自動回滾至原驅動 {{driver}}，對話紀錄與任務狀態均已完好還原。",
+    "unsupportedMessage": "所選目標驅動不支援原地切換。",
+    "failedMessage": "切換驅動失敗，請檢查設定後重試。",
+    "unchangedNotice": "{{memberName}} 目前已執行於 {{driver}} 驅動上，無需切換。",
+    "switchedNotice": "已將 {{memberName}} 從 {{fromDriver}} 原地切換至 {{toDriver}}。",
+    "switchedWithConflictsNotice": "已將 {{memberName}} 從 {{fromDriver}} 切換至 {{toDriver}}。跨廠商審查提示：{{conflicts}}"
+  },
+  "rulesSync": {
+    "applyLatest": "套用最新助手規則",
+    "applyLatestShort": "套用最新規則",
+    "applyDescription": "不中斷目前對話上下文，立即同步此助手最新規則（下次檢覆生效）。",
+    "staleMenuDescription": "偵測到此助手規則有更新，點擊後不中斷上下文、下次檢覆即生效。",
+    "staleTooltip": "助手規則有未同步更新",
+    "pendingDeliveryDescription": "最新助手規則已排程，將於下一回合自動送達。",
+    "syncAll": "全隊同步規則",
+    "syncAllTooltip": "為全隊所有工位一鍵套用最新助手規則（不中斷目前上下文）。",
+    "slotApplied": "已為 {{memberName}} 套用最新助手規則（下次檢覆生效）。",
+    "slotUnchanged": "{{memberName}} 目前已是最新助手規則，無需更新。",
+    "slotSkippedNoAssistant": "已略過 {{memberName}}：此工位未綁定助手。",
+    "slotSkippedAssistantDeleted": "已略過 {{memberName}}：所綁定的助手已被刪除。",
+    "teamSummary": "全隊規則已同步：已套用 {{applied}} 個（下一回合生效）、無變更 {{unchanged}} 個、略過 {{skipped}} 個。",
+    "applyFailed": "套用最新助手規則失敗。"
+  },
+  "deputy": {
+    "badge": "副隊長",
+    "badgeShort": "副",
+    "badgeTooltip": "副隊長",
+    "setAction": "設為副隊長",
+    "setDescription": "負責日常拆單派工與跟進，並按節點向主隊長回報。",
+    "unsetAction": "取消副隊長",
+    "unsetDescription": "恢復為普通團隊成員，日常回報將回到主隊長。",
+    "replaceConfirmTitle": "更換副隊長",
+    "replaceConfirmContent": "目前副隊長為 {{currentName}}。確定將副隊長切換為 {{nextName}} 嗎？{{currentName}} 將恢復為普通成員。",
+    "replaceConfirmOk": "確認切換",
+    "setSuccess": "已將 {{memberName}} 設為副隊長。",
+    "replaceSuccess": "已將副隊長切換為 {{memberName}}（{{previousName}} 已恢復為普通成員）。",
+    "unsetSuccess": "已取消 {{memberName}} 的副隊長身分。",
+    "errorAwaitingReset": "{{memberName}} 正在等待模組結單換新上下文，請先為其開始新上下文後再設為副隊長。",
+    "errorTargetInvalid": "無法將該成員設為副隊長（可能為主隊長、成員不存在或正在移除）。",
+    "errorFailed": "更新副隊長設定失敗，請稍後再試。"
+  },
+  "leaderIdleReset": {
+    "menuTitle": "團隊自動清理設定",
+    "menuDescription": "設定此團隊隊長的閒置自動清理上下文策略。",
+    "modalTitle": "團隊隊長自動清理設定",
+    "modalHint": "僅在團隊全員空閒且無可喚醒未讀訊息時，零 Token 靜默清空主隊長舊上下文並保持休眠；聊天紀錄與任務完整保留。",
+    "unsupportedNotice": "目前團隊隊長驅動（Aion CLI 或不支援的驅動）不支援閒置自動清理上下文（僅支援 Antigravity、Codex 與 Claude 隊長）。",
+    "modeLabel": "清理策略",
+    "modeInherit": "繼承全域設定",
+    "modeInheritDesc": "跟隨系統設定中的全域預設策略。",
+    "globalEnabledSummary": "目前全域：已開啟 · {{hours}} 小時",
+    "globalDisabledSummary": "目前全域：已關閉",
+    "modeDisabled": "本團隊關閉",
+    "modeDisabledDesc": "此團隊不因閒置自動清理隊長上下文。",
+    "modeCustom": "本團隊自訂",
+    "modeCustomDesc": "為此團隊單獨啟用閒置自動清理，並自訂小時數與活躍工單保護。",
+    "idleHours": "閒置時長門檻",
+    "idleHoursHint": "請輸入 1 至 720 之間的整數小時數。",
+    "hoursSuffix": "小時",
+    "requireNoActiveTasks": "僅在無活躍工單時清理",
+    "requireNoActiveTasksDesc": "任務板仍有待處理或進行中的工單時暫不自動清理。",
+    "save": "儲存",
+    "saveSuccess": "已儲存團隊隊長自動清理設定。",
+    "saveFailed": "儲存團隊隊長自動清理設定失敗。",
+    "loadFailed": "載入團隊隊長自動清理設定失敗。"
+  },
+  "notification": {
+    "runCompleted": "團隊已完成任務",
+    "runCompletedNamed": "「{{name}}」已完成任務",
+    "runFailed": "團隊執行失敗",
+    "runFailedNamed": "「{{name}}」執行失敗",
+    "runCancelled": "團隊已中斷",
+    "runCancelledNamed": "「{{name}}」已中斷"
+  },
+  "crossTeam": {
+    "badgeTag": "[cross-team]",
+    "sectionTitle": "跨隊通知",
+    "siderTooltip": "跨隊通知：{{unread}} 未讀 · {{pending}} 待投 · {{failed}} 失敗",
+    "siderTooltipStale": "跨隊通知（已過期）：{{unread}} 未讀 · {{pending}} 待投 · {{failed}} 失敗",
+    "siderStaleTooltip": "跨隊通知擷取失敗，目前顯示上次快取結果，點擊重試。",
+    "countUnread": "{{count}} 未讀",
+    "countPending": "{{count}} 待投",
+    "countFailed": "{{count}} 失敗",
+    "persisted": "已持久",
+    "markRead": "標為已讀",
+    "markReadFailed": "標記跨隊通知為已讀失敗，請稍後重試。",
+    "read": "已讀",
+    "unread": "未讀",
+    "fromTeam": "來自 {{source}}",
+    "resource": "資源：{{resource}}",
+    "coordRef": "台帳 #{{id}}",
+    "acceptedAt": "受理於 {{time}}",
+    "startedAt": "起輪於 {{time}}",
+    "readAt": "已讀於 {{time}}",
+    "staleBanner": "跨隊通知擷取失敗，目前顯示上次快取結果（已過期）。",
+    "staleBannerWithCode": "跨隊通知擷取失敗（{{code}}），目前顯示上次快取結果（已過期）。",
+    "staleTag": "已過期",
+    "retry": "重試",
+    "expand": "展開",
+    "collapse": "收合",
+    "executionError": "起輪後執行異常：{{detail}}",
+    "reason": {
+      "exception": "特批",
+      "urgent": "緊急"
+    },
+    "status": {
+      "queued_busy": "待投遞 · 目標忙碌",
+      "queued_dormant": "待投遞 · 團隊休眠",
+      "queued_resetting": "待投遞 · 重置上下文中",
+      "woken": "已起輪",
+      "failed": "投遞失敗"
+    },
+    "errorCode": {
+      "TARGET_GONE": "目標團隊已刪除或不可用",
+      "REVOKED": "傳送權限已撤銷",
+      "LEAD_CHANGED": "目標團隊隊長已變更",
+      "REVIEW_BLOCKED": "受審查門禁阻擋",
+      "ATTACH_FAILED": "目標隊長掛載失敗",
+      "DISPATCH_UNKNOWN": "派發結果未確認，請人工核查",
+      "STORE_UNAVAILABLE": "跨隊收件匣暫時無法使用",
+      "STORE_CORRUPT": "跨隊收件匣資料已損毀",
+      "NETWORK_ERROR": "無法連線至後端服務",
+      "UNKNOWN": "錯誤碼：{{code}}"
+    },
+    "notification": {
+      "pending": "收到新的跨隊待投遞通知",
+      "failed": "有一則跨隊通知投遞失敗"
     }
   }
 }

@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { parseNavigationRoute } from '@renderer/utils/deepLink';
 import { ipcBridge } from '@/common';
 
 /**
@@ -35,12 +36,6 @@ export const consumePendingDeepLink = (): DeepLinkAddProviderDetail | null => {
   pendingDeepLinkData = null;
   return data;
 };
-
-/**
- * Allowed route patterns for the navigate deep link action.
- * Only routes matching these patterns are permitted.
- */
-const ALLOWED_NAVIGATE_PATTERNS = [/^\/team\/[^/]+$/, /^\/conversation\/[^/]+$/];
 
 /**
  * Hook to listen for aionui:// deep link events from main process.
@@ -75,7 +70,7 @@ export const useDeepLink = () => {
           return;
         }
 
-        const isAllowed = ALLOWED_NAVIGATE_PATTERNS.some((pattern) => pattern.test(route));
+        const isAllowed = typeof route === 'string' && parseNavigationRoute(route);
         if (!isAllowed) {
           console.warn(`[DeepLink] navigate blocked: route "${route}" not in whitelist`);
           return;

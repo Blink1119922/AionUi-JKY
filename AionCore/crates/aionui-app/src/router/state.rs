@@ -43,6 +43,9 @@ use aionui_session_message::targets::MentionableTargets;
 use aionui_shell::ShellRouterState;
 use aionui_sidebar::{ArchiveTeardownPorts, SidebarRouterState, SidebarService};
 use aionui_skill_runtime::{SkillRuntimeRouterState, SkillRuntimeService};
+use aionui_system::quota::{
+    InFlightConversationInfo, QuotaProvider, QuotaRouterState, QuotaService, QuotaSessionReaper,
+};
 use aionui_system::{
     ClientPrefService, ConnectionTestRouterState, ConnectionTestService, FeedbackDiagnosticsService, ModelFetchService,
     ProtocolDetectionService, ProviderService, RuntimePrepareService, SettingsService, SystemRouterState,
@@ -128,7 +131,9 @@ impl std::error::Error for RouterBuildError {
 /// Reduces parameter bloat on router constructors and makes it easy for
 /// tests to override individual modules.
 pub struct ModuleStates {
+    pub(super) governance: Arc<super::skill_governance::SkillGovernanceService>,
     pub system: SystemRouterState,
+    pub quota: QuotaRouterState,
     pub conversation: ConversationRouterState,
     pub remote_agent: RemoteAgentRouterState,
     pub agent: AgentRouterState,
@@ -204,6 +209,17 @@ pub async fn build_module_states(
     services: &AppServices,
 ) -> Result<(ModuleStates, ChannelOrchestratorComponents), RouterBuildError> {
     let boot = Instant::now();
+    services
+        .conversation_service
+        .recover_interrupted_team_driver_switches()
+        .await
+        .map_err(|error| {
+            RouterBuildError::new(
+                "router.team.driver_recovery",
+                "could not list interrupted team driver switches",
+            )
+            .with_source(error)
+        })?;
     tracing::info!("startup: module state build started");
 
     let (ext_state, hub_state, mut skill_state) = build_extension_states(services).await;
@@ -240,10 +256,24 @@ pub async fn build_module_states(
             .await
             .map_err(assistant_bootstrap_build_error)?;
     }
-    let cron = build_cron_state(services);
-    // Cron builds its own ConversationService (not a clone of the shared one),
-    // so wire the assistant rule dispatcher here — otherwise scheduled runs
-    // resolve empty rules. Mirrors the interactive path in build_conversation_state.
+    let team = build_module_state_phase(&boot, "team", || {
+        build_team_state(
+            services,
+            None,
+            services.backend_binary_path(),
+            assistant.service.clone(),
+        )
+    });
+    let cron = build_cron_with_executor(
+        services,
+        services.cron_executor(Some(team.service.clone()), aionui_common::now_ms),
+    );
+    cron.cron_service
+        .connect_delivery_store(aionui_db::ServerPrefStore::new(
+            services.database.pool().clone(),
+            derive_encryption_key(&services.encryption_secret_raw),
+        ));
+    // Install rules before cron.init can dispatch the first scheduled turn.
     cron.conversation_service
         .with_assistant_dispatcher(assistant.service.clone() as Arc<dyn AssistantRuleDispatcher>);
     cron.cron_service.init().await;
@@ -270,13 +300,13 @@ pub async fn build_module_states(
         Some(generated_assistant_materializer),
     )
     .await;
+    crate::cron_weixin::connect(&cron.cron_service, &channel_state);
+    // Capture the durable watermark before routes can restore polling. The
+    // first post-restart inbound must count as new, even for a cold-start run.
+    if let Some(owner) = channel_components.owner_user_id.as_deref() {
+        cron.cron_service.redeliver(owner).await;
+    }
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: channel state built");
-
-    let backend_binary_path = services.backend_binary_path();
-    tracing::info!(
-        elapsed_ms = boot.elapsed().as_millis(),
-        "startup: backend binary path resolved"
-    );
 
     let pool = services.database.pool().clone();
     let provider_repo: Arc<dyn IProviderRepository> = Arc::new(SqliteProviderRepository::new(pool.clone()));
@@ -297,8 +327,11 @@ pub async fn build_module_states(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: module states bundle started"
     );
+    let governance = super::skill_governance::SkillGovernanceService::start(services, assistant.service.clone());
     let states = ModuleStates {
+        governance: governance.clone(),
         system: build_module_state_phase(&boot, "system", || build_system_state(services)),
+        quota: build_module_state_phase(&boot, "quota", || build_quota_state(services))?,
         conversation: build_module_state_phase(&boot, "conversation", || {
             build_conversation_state(
                 services,
@@ -320,16 +353,13 @@ pub async fn build_module_states(
         hub: hub_state,
         skill: skill_state,
         channel: channel_state,
-        team: build_module_state_phase(&boot, "team", || {
-            build_team_state(
-                services,
-                Some(cron.cron_service.clone()),
-                backend_binary_path.clone(),
-                assistant.service.clone(),
-            )
+        session_message: build_module_state_phase(&boot, "session_message", || {
+            build_session_message_state(services, team.service.clone())
         }),
-        session_message: build_module_state_phase(&boot, "session_message", || build_session_message_state(services)),
-        skill_runtime: build_module_state_phase(&boot, "skill_runtime", || build_skill_runtime_state(services)),
+        team,
+        skill_runtime: build_module_state_phase(&boot, "skill_runtime", || {
+            build_skill_runtime_state(services, governance)
+        }),
         cron,
         office: build_module_state_phase(&boot, "office", || build_office_state(services)),
         shell: build_module_state_phase(&boot, "shell", || build_shell_state(services)),
@@ -379,19 +409,48 @@ pub async fn build_module_states(
 /// snapshot allow-list), the skill paths + repo (to resolve and read), and the
 /// runtime token service (to authenticate). Deliberately NOT the skill WRITE
 /// surface's state: this domain can never import, delete, or enable a skill.
-pub fn build_skill_runtime_state(services: &AppServices) -> SkillRuntimeRouterState {
+fn build_skill_runtime_state(
+    services: &AppServices,
+    usage: Arc<dyn aionui_skill_runtime::SkillUsageRecorder>,
+) -> SkillRuntimeRouterState {
     SkillRuntimeRouterState {
-        service: Arc::new(SkillRuntimeService::new(
-            services.conversation_repo.clone(),
-            services.skill_paths.clone(),
-            services.skill_repo.clone(),
-        )),
+        service: Arc::new(
+            SkillRuntimeService::new(
+                services.conversation_repo.clone(),
+                services.skill_paths.clone(),
+                services.skill_repo.clone(),
+            )
+            .with_usage(usage),
+        ),
         runtime_token_service: services.runtime_token_service.clone(),
     }
 }
 
-pub fn build_session_message_state(services: &AppServices) -> SessionMessageRouterState {
+pub fn build_session_message_state(services: &AppServices, team: Arc<TeamSessionService>) -> SessionMessageRouterState {
+    struct LiveTeamStatus(Arc<TeamSessionService>);
+    #[async_trait::async_trait]
+    impl aionui_session_message::read::LiveTeamStatus for LiveTeamStatus {
+        async fn statuses(&self, user: &str, team: &str) -> std::collections::HashMap<String, String> {
+            if self.0.get_session_user_id(team).await.as_deref() == Some(user)
+                && let Some(scheduler) = self.0.get_session_scheduler(team)
+            {
+                return scheduler
+                    .list_agents()
+                    .await
+                    .into_iter()
+                    .filter_map(|agent| agent.status.map(|status| (agent.conversation_id, status.to_string())))
+                    .collect();
+            }
+            Default::default()
+        }
+    }
     let state = SessionMessageRouterState {
+        reader: Arc::new(aionui_session_message::read::SessionReader {
+            runtime: services.worker_task_manager.clone(),
+            live: Some(Arc::new(LiveTeamStatus(team))),
+            conversations: services.conversation_repo.clone(),
+            teams: Arc::new(aionui_db::SqliteTeamRepository::new(services.database.pool().clone())),
+        }),
         service: services.session_message_service.clone(),
         targets: Arc::new(MentionableTargets::new(
             services.conversation_repo.clone(),
@@ -472,6 +531,63 @@ pub fn build_assistant_state(services: &AppServices) -> AssistantRouterState {
     ));
     service.with_event_broadcaster(services.event_bus.clone());
     AssistantRouterState { service }
+}
+
+struct AppQuotaSessionReaper {
+    task_manager: Arc<dyn IWorkerTaskManager>,
+    conversation_repo: Arc<dyn IConversationRepository>,
+    local_mode: bool,
+}
+
+#[async_trait::async_trait]
+impl QuotaSessionReaper for AppQuotaSessionReaper {
+    async fn list_in_flight_conversations(
+        &self,
+        caller_user_id: &str,
+        provider: QuotaProvider,
+    ) -> Vec<InFlightConversationInfo> {
+        let mut result = Vec::new();
+        for id in self.task_manager.list_in_flight_by_provider(provider.as_str()) {
+            let mut row = self.conversation_repo.get(caller_user_id, &id).await.ok().flatten();
+            if row.is_none()
+                && self.local_mode
+                && caller_user_id == "system_default_user"
+                && let Ok(Some(owner)) = self.conversation_repo.owner_user_id(&id).await
+            {
+                row = self.conversation_repo.get(&owner, &id).await.ok().flatten();
+            }
+            let title = row
+                .as_ref()
+                .and_then(|row| (!row.name.trim().is_empty()).then(|| row.name.clone()));
+            let is_team = row.as_ref().and_then(|row| {
+                let extra: serde_json::Value = serde_json::from_str(&row.extra).ok()?;
+                ["teamId", "team_id"]
+                    .into_iter()
+                    .any(|key| extra[key].as_str().is_some_and(|id| !id.trim().is_empty()))
+                    .then_some(true)
+            });
+            result.push(InFlightConversationInfo { id, title, is_team });
+        }
+        result
+    }
+
+    async fn reap_sessions_for_provider(&self, provider: QuotaProvider) -> (usize, usize) {
+        self.task_manager.reap_by_provider(provider.as_str()).await
+    }
+}
+
+fn build_quota_state(services: &AppServices) -> Result<QuotaRouterState, RouterBuildError> {
+    let reaper = Arc::new(AppQuotaSessionReaper {
+        task_manager: services.worker_task_manager.clone(),
+        conversation_repo: services.conversation_repo.clone(),
+        local_mode: services.identity_mode.is_local(),
+    });
+    let service = QuotaService::production(services.data_dir.clone(), reaper).map_err(|error| {
+        RouterBuildError::new("router.quota", "quota service initialization failed").with_source(error)
+    })?;
+    Ok(QuotaRouterState {
+        service: Arc::new(service),
+    })
 }
 
 /// Build the default `SystemRouterState` from application services.
@@ -773,13 +889,19 @@ pub async fn build_channel_state(
     let (message_tx, message_rx) = tokio::sync::mpsc::channel(256);
     let (confirm_tx, confirm_rx) = tokio::sync::mpsc::channel(256);
 
-    let manager = Arc::new(aionui_channel::manager::ChannelManager::new(
-        repo.clone(),
-        services.event_bus.clone(),
-        encryption_key,
-        message_tx,
-        confirm_tx,
-    ));
+    let manager = Arc::new(
+        aionui_channel::manager::ChannelManager::new(
+            repo.clone(),
+            services.event_bus.clone(),
+            encryption_key,
+            message_tx,
+            confirm_tx,
+        )
+        .with_weixin_contexts(aionui_db::ServerPrefStore::new(
+            services.database.pool().clone(),
+            encryption_key,
+        )),
+    );
 
     let pairing_service = Arc::new(aionui_channel::pairing::PairingService::new(
         repo.clone(),
@@ -923,6 +1045,36 @@ pub fn build_team_state(
 
     #[async_trait::async_trait]
     impl TeamAssistantCatalogPort for AssistantServiceTeamCatalog {
+        async fn assistant_default_model(
+            &self,
+            user: &str,
+            id: &str,
+        ) -> Result<Option<String>, aionui_team::TeamError> {
+            let assistant = self
+                .assistant_service
+                .get_detail_for_user(user, id, None)
+                .await
+                .map_err(|e| aionui_team::TeamError::InvalidRequest(e.to_string()))?;
+            Ok(if assistant.defaults.model.mode == "fixed" {
+                assistant.defaults.model.value
+            } else {
+                assistant.preferences.last_model_id
+            })
+        }
+        async fn driver_profiles(
+            &self,
+            user_id: &str,
+            assistant_id: &str,
+        ) -> Result<Option<aionui_api_types::AssistantDriverProfiles>, aionui_team::TeamError> {
+            self.assistant_service
+                .list_driver_profiles_for_user(user_id, assistant_id)
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    aionui_team::TeamError::InvalidRequest(format!("assistant driver profiles unavailable: {error}"))
+                })
+        }
+
         async fn list_team_selectable_assistants(
             &self,
             user_id: &str,
@@ -958,7 +1110,8 @@ pub fn build_team_state(
     let pool = services.database.pool().clone();
     let team_repo: Arc<dyn aionui_db::ITeamRepository> = Arc::new(aionui_db::SqliteTeamRepository::new(pool.clone()));
     let conv_service = services.conversation_service.clone();
-    let conv_repo: Arc<dyn IConversationRepository> = Arc::new(SqliteConversationRepository::new(pool));
+    let conv_repo: Arc<dyn IConversationRepository> =
+        Arc::new(SqliteConversationRepository::new(pool).with_write_gate(services.database.write_gate()));
     let adapters = Arc::new(TeamConversationAdapters::new(
         conv_service,
         conv_repo,
@@ -970,9 +1123,11 @@ pub fn build_team_state(
     let turn_port: Arc<dyn AgentTurnExecutionPort> = adapters.clone();
     let slash_command_port: Arc<dyn NativeSlashCommandPort> = adapters.clone();
     let cancellation_port: Arc<dyn AgentTurnCancellationPort> = adapters;
-    let capability_port: Arc<dyn aionui_team::TeamToolCapabilityPort> = Arc::new(TeamCapabilityResolver::new(
-        Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
-    ));
+    let capability_port: Arc<dyn aionui_team::TeamToolCapabilityPort> =
+        Arc::new(TeamCapabilityResolver::new_with_spawner(
+            Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
+            services.session_spawner.clone(),
+        ));
     let service = TeamSessionService::new_with_prompt_dump(
         team_repo,
         Arc::new(SqliteAgentMetadataRepository::new(services.database.pool().clone())),
@@ -992,40 +1147,98 @@ pub fn build_team_state(
         capability_port,
         backend_binary_path,
         aionui_team::TeamPromptDumpConfig::from_data_dir(&services.data_dir, services.dump_prompts),
+        services.runtime_token_service.team_seats(),
     );
+    if services.instance_guard_held {
+        service.enable_cross_team(&services.data_dir);
+    }
+    service.start_leader_idle_sweeper(aionui_db::SqliteLeaderIdleStore::new(services.database.pool().clone()));
     spawn_assistant_mcp_binding_watcher(services.event_bus.subscribe(), Arc::clone(&service));
     service.with_project_service(Arc::new(services.project_service.clone()));
     // Path-2 cascade: removing a team drops its `user_order` row (sidebar §4.3).
     service.with_user_order_store(services.user_order_store.clone());
+
+    struct TeamConversationCompactionHook {
+        service: Arc<TeamSessionService>,
+    }
+
+    #[async_trait::async_trait]
+    impl aionui_common::OnConversationCompactionObserved for TeamConversationCompactionHook {
+        async fn on_compaction_observed(&self, user_id: &str, conversation_id: &str, compaction_delta: u64) {
+            self.service
+                .handle_external_conversation_compaction(user_id, conversation_id, compaction_delta)
+                .await;
+        }
+    }
+
+    services
+        .conversation_service
+        .with_compaction_observed_hook(Arc::new(TeamConversationCompactionHook {
+            service: Arc::clone(&service),
+        }));
+
     TeamRouterState {
         service,
         active_leases: services.active_lease_registry.clone(),
+        local_context_routes: services.identity_mode.is_local(),
     }
 }
 
 /// Build the default `CronRouterState` from application services.
+#[cfg(test)]
 pub fn build_cron_state(services: &AppServices) -> CronRouterState {
+    build_cron_with_executor(services, services.cron_executor(None, aionui_common::now_ms))
+}
+
+impl AppServices {
+    /// Use the app's ConversationService so cron and interactive messages share
+    /// the turn claim and a single background stream watcher per conversation.
+    pub fn cron_executor(
+        &self,
+        team: Option<Arc<TeamSessionService>>,
+        clock: fn() -> i64,
+    ) -> aionui_cron::executor::JobExecutor {
+        use aionui_conversation::ConversationError;
+        use aionui_cron::executor::{ExistingTurnContext, JobExecutor};
+        let executor = JobExecutor::new(
+            self.worker_task_manager.clone(),
+            self.conversation_service.conversation_repo().clone(),
+            Arc::new(self.conversation_service.clone()),
+            self.work_dir.clone(),
+            self.data_dir.clone(),
+            self.event_bus.clone(),
+            self.agent_registry.clone(),
+        );
+        let Some(team) = team else { return executor };
+        executor.with_before_existing(Some(Arc::new(move |user, conversation| {
+            let service = team.clone();
+            Box::pin(async move {
+                let prepared = service
+                    .before_existing_cron(&user, &conversation, clock())
+                    .await
+                    .map_err(|error| match error {
+                        aionui_team::TeamError::MemberBusy { .. } => ConversationError::Busy {
+                            reason: error.to_string(),
+                        },
+                        _ => ConversationError::Internal {
+                            reason: error.to_string(),
+                        },
+                    })?;
+                Ok(prepared.map(|turn| ExistingTurnContext {
+                    role_prompt: turn.role_prompt.clone(),
+                    delivered: Box::pin(turn.delivered()),
+                }))
+            })
+        })))
+    }
+}
+
+fn build_cron_with_executor(services: &AppServices, executor: aionui_cron::executor::JobExecutor) -> CronRouterState {
     let pool = services.database.pool().clone();
     let cron_repo: Arc<dyn aionui_db::ICronRepository> = Arc::new(aionui_db::SqliteCronRepository::new(pool.clone()));
     let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(pool));
-
-    // Reuse the app-level ConversationService (AppServices is the sole service
-    // construction center). A separate instance carries its own
-    // background-watcher registry — `ensure_background_watcher` is idempotent
-    // only within one instance — so a cron-triggered conversation would get a
-    // second BackgroundStreamWatcher on the same agent broadcast channel and
-    // every CLI-initiated (orphan) turn would be persisted twice.
     let conv_service = services.conversation_service.clone();
-
-    let executor = Arc::new(aionui_cron::executor::JobExecutor::new(
-        services.worker_task_manager.clone(),
-        conv_service.conversation_repo().clone(),
-        Arc::new(conv_service.clone()),
-        services.work_dir.clone(),
-        services.data_dir.clone(),
-        services.event_bus.clone(),
-        services.agent_registry.clone(),
-    ));
+    let executor = Arc::new(executor);
 
     let tick_service_ref: Arc<CronServiceTickRef> = Arc::new(CronServiceTickRef::default());
     let tick_ref = tick_service_ref.clone();
@@ -1063,6 +1276,121 @@ pub fn build_cron_state(services: &AppServices) -> CronRouterState {
         cron_service,
         conversation_service: conv_service,
     }
+}
+
+struct BackgroundCron(CronRouterState);
+
+use aionui_system::background_tasks::{
+    host::{CronHost, SystemHost},
+    registry::Registry as BackgroundRegistry,
+    service::{TaskCenter, already_running},
+    types::{Action, CronSelector, HealthLevel, Result as TaskResult, TaskError},
+};
+use serde_json::{Value as BackgroundValue, json as bg_json};
+
+impl BackgroundCron {
+    async fn resolve(&self, user: &str, selector: &CronSelector) -> TaskResult<aionui_cron::types::CronJob> {
+        let service = &self.0.cron_service;
+        let missing = || TaskError::new(404, "BACKGROUND_TASK_CRON_MISSING", "Cron job not found");
+        if let Some(id) = &selector.job_id {
+            match service.get_job(user, id).await {
+                Ok(job) => return Ok(job),
+                Err(aionui_cron::error::CronError::JobNotFound(_)) => {}
+                Err(error) => return Err(background_cron_error(error)),
+            }
+        }
+        let name = selector.name_contains.as_ref().ok_or_else(missing)?;
+        let jobs = service
+            .list_jobs(user, &Default::default())
+            .await
+            .map_err(background_cron_error)?;
+        let mut matches = jobs.into_iter().filter(|job| job.name.contains(name));
+        let job = matches.next().ok_or_else(missing)?;
+        if matches.next().is_some() {
+            return Err(TaskError::new(
+                409,
+                "BACKGROUND_TASK_CRON_AMBIGUOUS",
+                "More than one cron job matches the selector",
+            ));
+        }
+        Ok(job)
+    }
+}
+fn background_cron_error(e: impl std::fmt::Display) -> TaskError {
+    TaskError::new(502, "BACKGROUND_TASK_CRON_FAILED", e.to_string())
+}
+
+#[async_trait::async_trait]
+impl CronHost for BackgroundCron {
+    async fn status(&self, user: &str, s: &CronSelector) -> TaskResult<BackgroundValue> {
+        let job = self.resolve(user, s).await?;
+        let running = self
+            .0
+            .conversation_service
+            .runtime_state()
+            .is_claimed(&job.conversation_id);
+        let last = job.last_status.as_ref().map(|status| status.as_str());
+        let level = if last == Some("error") {
+            HealthLevel::Red
+        } else if !job.enabled || job.last_run_at.is_none() {
+            HealthLevel::Yellow
+        } else {
+            HealthLevel::Green
+        };
+        let iso = |ms: Option<i64>| {
+            ms.and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|t| t.to_rfc3339())
+        };
+        Ok(
+            bg_json!({"level":level,"status":if running{"running"}else if !job.enabled{"disabled"}else{last.unwrap_or("scheduled")},
+            "summary":job.name,"lastRunAt":iso(job.last_run_at),"nextRunAt":iso(job.next_run_at),
+            "running":running,"alerts":job.last_error.iter().collect::<Vec<_>>(),"details":{"jobId":job.id,"enabled":job.enabled,"runCount":job.run_count}}),
+        )
+    }
+    async fn action(&self, user: &str, s: &CronSelector, action: Action) -> TaskResult<BackgroundValue> {
+        let job = self.resolve(user, s).await?;
+        if action == Action::RunNow {
+            let (r, started) = self
+                .0
+                .cron_service
+                .run_now_with_outcome(user, &job.id)
+                .await
+                .map_err(background_cron_error)?;
+            if !started {
+                return Err(already_running());
+            }
+            return Ok(bg_json!({"conversationId":r.conversation_id}));
+        }
+        let req = aionui_api_types::UpdateCronJobRequest {
+            delivery: Default::default(),
+            enabled: Some(action == Action::Resume),
+            name: None,
+            description: None,
+            schedule: None,
+            message: None,
+            execution_mode: None,
+            agent_config: None,
+            conversation_title: None,
+            max_retries: None,
+            queue_enabled: None,
+        };
+        let changed = self
+            .0
+            .cron_service
+            .update_job(user, &job.id, req)
+            .await
+            .map_err(background_cron_error)?;
+        Ok(bg_json!({"jobId":changed.id,"enabled":changed.enabled}))
+    }
+}
+pub(super) fn build_background_tasks(services: &AppServices, cron: CronRouterState) -> Arc<TaskCenter> {
+    let registry = BackgroundRegistry::new(&services.data_dir);
+    Arc::new(TaskCenter::new(
+        registry,
+        Arc::new(SystemHost),
+        Arc::new(BackgroundCron(cron)),
+        aionui_system::quota::vault::isolated_runtime(),
+    ))
 }
 
 /// Build the default `OfficeRouterState` from application services.
@@ -1439,7 +1767,7 @@ mod tests {
             .await
             .unwrap();
 
-        let conversation_repo = SqliteConversationRepository::new(pool);
+        let conversation_repo = SqliteConversationRepository::new(pool).with_write_gate(services.database.write_gate());
         let user_id = conversation_repo
             .owner_user_id(&first.conversation_id)
             .await

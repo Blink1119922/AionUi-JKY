@@ -383,6 +383,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which 7.0.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -390,6 +391,7 @@ name = "aionui-api-types"
 version = "0.2.2"
 dependencies = [
  "aionui-common",
+ "fs2",
  "serde",
  "serde_json",
 ]
@@ -436,6 +438,7 @@ dependencies = [
  "futures-util",
  "git2",
  "http-body-util",
+ "junction",
  "libc",
  "reqwest",
  "rmcp",
@@ -491,6 +494,7 @@ dependencies = [
  "include_dir",
  "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -584,6 +588,7 @@ dependencies = [
  "aionui-db",
  "aionui-extension",
  "aionui-mcp",
+ "aionui-process",
  "aionui-project",
  "aionui-realtime",
  "aionui-runtime",
@@ -596,6 +601,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",
@@ -862,6 +868,7 @@ dependencies = [
 name = "aionui-session"
 version = "0.2.2"
 dependencies = [
+ "aionui-api-types",
  "aionui-common",
  "aionui-process",
  "aionui-session",
@@ -996,20 +1003,29 @@ dependencies = [
  "aws-config",
  "aws-sdk-bedrock",
  "axum",
+ "base64",
+ "chrono",
  "dirs",
+ "fs2",
+ "hex",
  "http-body-util",
  "reqwest",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml 0.8.23",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows-sys 0.61.2",
  "wiremock",
+ "zstd",
 ]
 
 [[package]]
@@ -1033,6 +1049,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",

@@ -4,18 +4,30 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * Decide whether this process is allowed to register the backend startup flow
- * (whenReady -> handleAppReady -> startBackendOrExit).
- *
- * Only the instance that owns the single-instance lock may spawn aioncore. A
- * lock-losing instance must never register backend startup; otherwise it races
- * the first instance's aioncore over the same data directory, which produced
- * the "local data repair failed" false alarm in Sentry 135525166.
- *
- * Extracted as a pure function so the gating decision is unit-testable without
- * importing index.ts (whose module top-level runs heavy Electron side effects).
- */
-export function shouldRegisterBackendStartup(gotTheLock: boolean): boolean {
-  return gotTheLock === true;
+import type { DesktopProbeResult } from './windowsDesktopProbe';
+
+type StartupInstance = 'blocked' | 'primary' | 'secondary';
+
+/** Decide whether startup may continue before Electron can forward a protocol URL or own the lock. */
+export function acquireStartupInstance({
+  detectDesktop,
+  reportDesktop,
+  skipSingleInstanceLock,
+  requestSingleInstanceLock,
+}: {
+  detectDesktop: () => DesktopProbeResult;
+  reportDesktop: (result: DesktopProbeResult, elapsedMs: number) => void;
+  skipSingleInstanceLock: boolean;
+  requestSingleInstanceLock: () => boolean;
+}): StartupInstance {
+  const started = performance.now();
+  const desktop = detectDesktop();
+  reportDesktop(desktop, Math.round(performance.now() - started));
+  if (desktop.status === 'blocked') return 'blocked';
+  return skipSingleInstanceLock || requestSingleInstanceLock() ? 'primary' : 'secondary';
+}
+
+/** Only the lock owner (or an authorized multi-instance run) may start a local Core. */
+export function registerBackendStartup(startupInstance: StartupInstance, register: () => void): void {
+  if (startupInstance === 'primary') register();
 }

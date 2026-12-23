@@ -11,15 +11,21 @@ import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conve
 import { resetConversationTurnClockForTests } from '@/renderer/pages/conversation/utils/conversationTurnClock';
 import type { IResponseMessage } from '@/common/adapter/ipcBridge';
 
-const { addOrUpdateMessageMock, conversationUpdateInvokeMock, responseStreamOnMock, responseStreamHandlerRef } =
-  vi.hoisted(() => ({
-    addOrUpdateMessageMock: vi.fn(),
-    conversationUpdateInvokeMock: vi.fn(),
-    responseStreamOnMock: vi.fn(),
-    responseStreamHandlerRef: {
-      current: undefined as ((message: IResponseMessage) => void) | undefined,
-    },
-  }));
+const {
+  addOrUpdateMessageMock,
+  conversationUpdateInvokeMock,
+  getUsageInvokeMock,
+  responseStreamOnMock,
+  responseStreamHandlerRef,
+} = vi.hoisted(() => ({
+  addOrUpdateMessageMock: vi.fn(),
+  conversationUpdateInvokeMock: vi.fn(),
+  getUsageInvokeMock: vi.fn(),
+  responseStreamOnMock: vi.fn(),
+  responseStreamHandlerRef: {
+    current: undefined as ((message: IResponseMessage) => void) | undefined,
+  },
+}));
 
 vi.mock('@/renderer/pages/conversation/Messages/hooks', () => ({
   useAddOrUpdateMessage: () => addOrUpdateMessageMock,
@@ -42,6 +48,9 @@ vi.mock('@/common', () => ({
       update: {
         invoke: conversationUpdateInvokeMock,
       },
+      getUsage: {
+        invoke: getUsageInvokeMock,
+      },
     },
   },
 }));
@@ -51,6 +60,7 @@ describe('useAionrsMessage turn clock', () => {
     vi.clearAllMocks();
     resetConversationTurnClockForTests();
     conversationUpdateInvokeMock.mockResolvedValue(undefined);
+    getUsageInvokeMock.mockResolvedValue(null);
     responseStreamHandlerRef.current = undefined;
   });
 
@@ -197,5 +207,150 @@ describe('useAionrsMessage turn clock', () => {
     });
     expect(result.current.turnStartedAtMs).toBe(300_000);
     nowSpy.mockRestore();
+  });
+
+  it('hydrates AionRS usage from getUsage, updates on acp_context_usage, resets to zero, and ignores legacy finish.data', async () => {
+    vi.mocked(getConversationOrNull).mockResolvedValue(null);
+    getUsageInvokeMock.mockResolvedValue({
+      used: 38_400,
+      size: 256_000,
+      _meta: { source: 'local_projected', estimated: true, compact_count: 1 },
+    });
+
+    const { result } = renderHook(() => useAionrsMessage('conv-aionrs-1'));
+
+    await waitFor(() => {
+      expect(result.current.tokenUsage).toEqual({
+        total_tokens: 38_400,
+        source: 'local_projected',
+        estimated: true,
+      });
+    });
+    expect(result.current.context_limit).toBe(256_000);
+
+    // Live exact update replaces prior snapshot.
+    act(() => {
+      responseStreamHandlerRef.current?.({
+        type: 'acp_context_usage',
+        data: {
+          used: 42_100,
+          size: 256_000,
+          _meta: { source: 'provider_exact', estimated: false, compact_count: 1 },
+        },
+        conversation_id: 'conv-aionrs-1',
+      } as unknown as IResponseMessage);
+    });
+    expect(result.current.tokenUsage).toEqual({
+      total_tokens: 42_100,
+      source: 'provider_exact',
+      estimated: false,
+    });
+
+    // Legacy finish.data must not overwrite occupancy or persist last_token_usage.
+    act(() => {
+      responseStreamHandlerRef.current?.({
+        type: 'finish',
+        data: { input_tokens: 999_000, output_tokens: 1_000 },
+        conversation_id: 'conv-aionrs-1',
+      } as unknown as IResponseMessage);
+    });
+    expect(result.current.tokenUsage?.total_tokens).toBe(42_100);
+    expect(conversationUpdateInvokeMock).not.toHaveBeenCalled();
+
+    // Reset event immediately clears usage and denominator.
+    act(() => {
+      responseStreamHandlerRef.current?.({
+        type: 'acp_context_usage',
+        data: { used: 0, size: null, reset: true },
+        conversation_id: 'conv-aionrs-1',
+      } as unknown as IResponseMessage);
+    });
+    expect(result.current.tokenUsage).toBeNull();
+    expect(result.current.context_limit).toBe(0);
+  });
+
+  it('rejects all cross-reset backfills when a pre-reset getUsage resolves after reset', async () => {
+    vi.mocked(getConversationOrNull).mockResolvedValue(null);
+    let resolveUsage!: (value: { used?: number; size?: number | null } | null) => void;
+    getUsageInvokeMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveUsage = resolve;
+      })
+    );
+
+    const { result } = renderHook(() => useAionrsMessage('conv-aionrs-2'));
+
+    await waitFor(() => {
+      expect(getUsageInvokeMock).toHaveBeenCalledWith({ conversation_id: 'conv-aionrs-2' });
+    });
+
+    act(() => {
+      responseStreamHandlerRef.current?.({
+        type: 'acp_context_usage',
+        data: { used: 0, size: null, reset: true },
+        conversation_id: 'conv-aionrs-2',
+      } as unknown as IResponseMessage);
+      responseStreamHandlerRef.current?.({
+        type: 'acp_context_usage',
+        data: { used: 1_500 },
+        conversation_id: 'conv-aionrs-2',
+      } as unknown as IResponseMessage);
+    });
+
+    await act(async () => {
+      resolveUsage({ used: 88_000, size: 256_000 });
+      await Promise.resolve();
+    });
+
+    expect(result.current.tokenUsage).toEqual({ total_tokens: 1_500 });
+    expect(result.current.context_limit).toBe(0);
+  });
+
+  it('forwards empty-delta content close frames without reviving running after finish (029)', async () => {
+    vi.mocked(getConversationOrNull).mockResolvedValue(null);
+    const { result } = renderHook(() => useAionrsMessage('conv-aionrs-timing'));
+    await waitFor(() => {
+      expect(result.current.hasHydratedRunningState).toBe(true);
+    });
+
+    act(() => {
+      responseStreamHandlerRef.current?.({
+        type: 'start',
+        data: null,
+        msg_id: 'turn-1',
+        conversation_id: 'conv-aionrs-timing',
+        created_at: 10_000,
+      });
+      responseStreamHandlerRef.current?.({
+        type: 'finish',
+        data: null,
+        msg_id: 'turn-1',
+        conversation_id: 'conv-aionrs-timing',
+        created_at: 12_000,
+      });
+      responseStreamHandlerRef.current?.({
+        type: 'content',
+        data: { content: '', started_at: 10_000, completed_at: 12_000 },
+        msg_id: 'seg-1',
+        status: 'finish',
+        conversation_id: 'conv-aionrs-timing',
+        created_at: 10_000,
+      });
+    });
+
+    expect(result.current.running).toBe(false);
+    expect(addOrUpdateMessageMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'text',
+        msg_id: 'seg-1',
+        status: 'finish',
+        created_at: 10_000,
+        content: {
+          content: '',
+          started_at: 10_000,
+          completed_at: 12_000,
+        },
+      })
+    );
   });
 });

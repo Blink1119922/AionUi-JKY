@@ -251,7 +251,9 @@ impl ChannelMessageService {
             | AgentStreamEvent::AcpDialectSignal(_)
             // Internal-only correlation frame for mid-turn interjection; never
             // user-facing (consumed by the conversation layer's watcher).
-            | AgentStreamEvent::MessageLifecycle(_) => None,
+            | AgentStreamEvent::MessageLifecycle(_)
+            // Internal-only compaction counter frame; never user-facing.
+            | AgentStreamEvent::ContextCompacted(_) => None,
         }
     }
 
@@ -528,7 +530,7 @@ mod tests {
 
     #[test]
     fn finish_event_produces_finish() {
-        let event = AgentStreamEvent::Finish(FinishEventData { session_id: None });
+        let event = AgentStreamEvent::Finish(FinishEventData::default());
         let action = ChannelMessageService::process_stream_event(&event);
         assert!(matches!(action, Some(StreamAction::Finish)));
     }
@@ -561,6 +563,8 @@ mod tests {
     #[test]
     fn tool_call_event_produces_tool_call() {
         let event = AgentStreamEvent::ToolCall(ToolCallEventData {
+            started_at: None,
+            completed_at: None,
             call_id: "c1".into(),
             name: "read_file".into(),
             args: serde_json::Value::Null,
@@ -582,7 +586,7 @@ mod tests {
 
     #[test]
     fn start_event_produces_none() {
-        let event = AgentStreamEvent::Start(StartEventData { session_id: None });
+        let event = AgentStreamEvent::Start(StartEventData::default());
         assert!(ChannelMessageService::process_stream_event(&event).is_none());
     }
 

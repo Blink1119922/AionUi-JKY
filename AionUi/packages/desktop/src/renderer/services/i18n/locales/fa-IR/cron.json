@@ -163,5 +163,33 @@
     "conversationNotFound": "مکالمه یافت نشد",
     "scheduledTimePassed": "زمان‌بندی گذشته است",
     "conversationBusy": "مکالمه پس از {{count}} تلاش مشغول است"
+  },
+  "delivery": {
+    "title": "ارسال به WeChat",
+    "notSentYet": "هنوز ارسال نشده است",
+    "redelivered": "تلاش برای ارسال مجدد",
+    "httpStatus": "HTTP {{status}}",
+    "errorCode": "کد {{code}}",
+    "partialWithParts": "ارسال جزئی ({{count}} بخش پذیرفته شد)",
+    "partsCount": "{{count}} بخش",
+    "waitingRetryUntil": "در انتظار ارسال مجدد (با پیام بعدی WeChat)، تا {{time}}",
+    "status": {
+      "sending": "در حال ارسال",
+      "accepted": "توسط WeChat پذیرفته شد (دریافت را در تلفن بررسی کنید)",
+      "failed": "ارسال ناموفق بود",
+      "unknown": "نتیجه نامشخص است"
+    },
+    "reason": {
+      "rejected": "توسط WeChat رد شد",
+      "http_error": "خطای HTTP",
+      "not_running": "کانال WeChat در حال اجرا نیست",
+      "unreachable": "اتصال به سرویس WeChat امکان‌پذیر نیست",
+      "no_context": "زمینه گفت‌وگوی WeChat در دسترس نیست",
+      "unauthorized": "گیرنده مجاز نیست یا مجوز او لغو شده است",
+      "bot_changed": "حساب ربات WeChat تغییر کرده است",
+      "no_text": "متن پیامی برای ارسال وجود ندارد",
+      "unconfirmed": "پاسخ WeChat تأیید نشد",
+      "interrupted": "ارسال قطع شد"
+    }
   }
 }

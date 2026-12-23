@@ -12,7 +12,7 @@ use crate::provisioning::PersistSpawnedAgentRequest;
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
 
 pub(crate) fn parse_agent_type(backend: &str) -> Result<AgentType, TeamError> {
-    let quoted = format!("\"{backend}\"");
+    let quoted = format!("\"{}\"", backend.trim().to_ascii_lowercase());
     if let Ok(agent_type) = serde_json::from_str::<AgentType>(&quoted) {
         if agent_type.is_deprecated_runtime() {
             return Err(TeamError::InvalidRequest(DEPRECATED_AGENT_TYPE_MESSAGE.into()));
@@ -32,9 +32,12 @@ pub(crate) fn parse_agent_type(backend: &str) -> Result<AgentType, TeamError> {
 /// `yolo_id` would silently strand a teammate on a permission prompt no one
 /// is there to answer.
 fn find_cli_backend_metadata(rows: &[AgentMetadataRow], backend: &str) -> Option<AgentMetadataRow> {
+    let backend = backend.trim();
     rows.iter()
         .find(|row| {
-            row.backend.as_deref() == Some(backend)
+            row.backend
+                .as_deref()
+                .is_some_and(|row_backend| row_backend.trim().eq_ignore_ascii_case(backend))
                 && (row.agent_type == AgentType::Acp.serde_name()
                     || row.agent_type == AgentType::Antigravity.serde_name())
         })
@@ -75,7 +78,8 @@ pub(crate) fn session_mode_for_backend(
     {
         return yolo_id.to_owned();
     }
-    agent_type.full_auto_mode_id(Some(backend)).to_owned()
+    let backend = backend.trim().to_ascii_lowercase();
+    agent_type.full_auto_mode_id(Some(backend.as_str())).to_owned()
 }
 
 pub(crate) async fn resolve_runtime_backend(
@@ -113,26 +117,21 @@ impl TeamSessionService {
     ) -> Result<(String, String), TeamError> {
         if let Some(assistant_id) = assistant_id.map(str::trim).filter(|value| !value.is_empty()) {
             let selectable = self.resolve_team_selectable_assistant(user_id, assistant_id).await?;
-            let definition = self
-                .assistant_definition_repo
-                .get_by_assistant_id_for_user(user_id, assistant_id)
-                .await?
-                .ok_or_else(|| TeamError::InvalidRequest(format!("Preset assistant not found: {assistant_id}")))?;
             let backend = selectable.backend;
-            let requested_model = requested_model
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            let fixed_model = (definition.default_model_mode == "fixed")
-                .then(|| definition.default_model_value.clone())
-                .flatten()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
-            let backend_default_model = self.default_model_for_backend(user_id, &backend).await;
-            let model = requested_model
-                .or(fixed_model)
-                .or(backend_default_model)
-                .unwrap_or_else(|| fallback_model.to_owned());
+            let model = self
+                .resolve_slot_model(
+                    user_id,
+                    Some(assistant_id),
+                    Some(&backend),
+                    requested_model.unwrap_or_default(),
+                )
+                .await?
+                .into_runtime_model();
+            let model = if model.is_empty() && backend == fallback_backend {
+                fallback_model.to_owned()
+            } else {
+                model
+            };
             return Ok((backend, model));
         }
 
@@ -218,10 +217,23 @@ impl TeamSessionService {
         entry.session.spawn_agent(caller_slot_id, req).await
     }
 
-    pub fn dispose_all(&self) {
+    pub(crate) async fn spawn_agent_from_seat(
+        &self,
+        caller: &crate::tool_executor::TeamToolContext,
+        req: crate::session::SpawnAgentRequest,
+    ) -> Result<TeamAgent, TeamError> {
+        self.published_session(&caller.seat.team_id)?
+            .spawn_agent_from_caller(&caller.seat.slot_id, req, Some(caller))
+            .await
+    }
+
+    pub async fn dispose_all(&self) {
         let keys: Vec<String> = self.sessions.iter().map(|entry| entry.key().clone()).collect();
-        for key in keys {
-            self.stop_session_unchecked(&key);
+        let stops: Vec<_> = keys.iter().filter_map(|key| self.begin_session_stop(key)).collect();
+        for result in futures_util::future::join_all(stops).await {
+            if let Err(error) = result {
+                warn!(%error, "could not finish disposing team session");
+            }
         }
         info!("All team sessions disposed");
     }
@@ -235,7 +247,16 @@ impl TeamSessionService {
     /// The lock is *not* held across the process warmup step — callers
     /// (`TeamSession::spawn_agent`) wire that up separately so a slow
     /// `warmup` never stalls other spawns against the same team.
+    #[cfg(test)]
     pub(crate) async fn persist_spawned_agent(&self, req: PersistSpawnedAgentRequest) -> Result<TeamAgent, TeamError> {
+        self.persist_spawned_agent_from_caller(req, None).await
+    }
+
+    pub(crate) async fn persist_spawned_agent_from_caller(
+        &self,
+        req: PersistSpawnedAgentRequest,
+        caller: Option<&crate::tool_executor::TeamToolContext>,
+    ) -> Result<TeamAgent, TeamError> {
         let lock = self
             .add_agent_locks
             .entry(req.team_id.clone())
@@ -243,6 +264,7 @@ impl TeamSessionService {
             .clone();
         let _guard = lock.lock().await;
 
+        self.verify_tool_caller(caller, "team_spawn_agent").await?;
         self.provisioner().persist_spawned_agent(req).await
     }
 }
@@ -907,6 +929,7 @@ mod tests {
     fn parse_agent_type_accepts_top_level_supported_runtimes() {
         assert_eq!(parse_agent_type("acp").unwrap(), AgentType::Acp);
         assert_eq!(parse_agent_type("aionrs").unwrap(), AgentType::Aionrs);
+        assert_eq!(parse_agent_type(" Antigravity ").unwrap(), AgentType::Antigravity);
     }
 
     #[test]
@@ -941,7 +964,7 @@ mod tests {
     #[test]
     fn session_mode_for_backend_falls_back_to_codex_agent_full_access() {
         assert_eq!(
-            session_mode_for_backend("codex", AgentType::Acp, None),
+            session_mode_for_backend(" CoDeX ", AgentType::Acp, None),
             "agent-full-access"
         );
     }
@@ -950,10 +973,10 @@ mod tests {
     fn the_antigravity_row_is_found_even_though_it_is_not_filed_under_acp() {
         // agy's builtin row carries agent_type `antigravity`. Missing it sent
         // every caller down the no-metadata path.
-        let mut row = agent_metadata_row("antigravity", Some("yolo"));
+        let mut row = agent_metadata_row(" antigravity ", Some("yolo"));
         row.agent_type = AgentType::Antigravity.serde_name().to_owned();
 
-        let found = find_cli_backend_metadata(&[row], "antigravity").expect("agy's row must be found");
+        let found = find_cli_backend_metadata(&[row], " Antigravity ").expect("agy's row must be found");
         assert_eq!(found.agent_type, AgentType::Antigravity.serde_name());
     }
 

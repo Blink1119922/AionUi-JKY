@@ -113,6 +113,7 @@ mod tests {
 
     fn sample_response() -> CronJobResponse {
         CronJobResponse {
+            delivery: None,
             id: "cron_123".into(),
             name: "Test Job".into(),
             description: Some("Test description".into()),

@@ -1,4 +1,5 @@
 const { Arch } = require('builder-util');
+const { execFileSync } = require('node:child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -35,6 +36,17 @@ function verifyBundledResources(resourcesDir, electronPlatformName, targetArch) 
   }
 
   console.log(`   ✓ Bundled resources verified for ${result.runtimeKey} (${result.checked.length} checks)`);
+}
+
+function buildWindowsDesktopProbe(resourcesDir) {
+  // The Windows .NET Framework compiler builds one AnyCPU probe for both x64 and arm64 bundles.
+  const compiler = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET/Framework/v4.0.30319/csc.exe');
+  const source = path.join(__dirname, '../packages/desktop/src/process/startup/windowsDesktopProbe/probe.cs');
+  const output = path.join(resourcesDir, 'windows-desktop-probe.exe');
+  execFileSync(compiler, ['/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', `/out:${output}`, source], {
+    stdio: 'inherit',
+    windowsHide: true,
+  });
 }
 
 module.exports = async function afterPack(context) {
@@ -76,6 +88,8 @@ module.exports = async function afterPack(context) {
   } else {
     throw new Error(`resources directory not found: ${resourcesDir}`);
   }
+
+  if (electronPlatformName === 'win32') buildWindowsDesktopProbe(resourcesDir);
 
   if (!isCrossCompile && !needsSameArchRebuild && !forceRebuild) {
     console.log(`   ✓ Same architecture, rebuild skipped (set FORCE_NATIVE_REBUILD=true to override)\n`);

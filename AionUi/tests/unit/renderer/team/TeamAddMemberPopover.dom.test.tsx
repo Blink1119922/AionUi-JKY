@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const addAssistantMock = vi.fn();
 const switchTabMock = vi.fn();
 const resolveDefaultTeamAgentModelMock = vi.fn();
+const getDriverOptionsMock = vi.fn();
 const messageErrorMock = vi.fn();
 
 vi.mock('react-i18next', () => ({
@@ -44,6 +45,20 @@ vi.mock('@arco-design/web-react', async () => {
   };
 });
 
+vi.mock('@/common', () => ({
+  ipcBridge: {
+    team: {
+      getDriverOptions: { invoke: (...args: unknown[]) => getDriverOptionsMock(...args) },
+    },
+    acpConversation: {
+      getManagedAgents: { invoke: vi.fn(async () => []) },
+    },
+    mode: {
+      listProviders: { invoke: vi.fn(async () => []) },
+    },
+  },
+}));
+
 vi.mock('@/renderer/pages/team/hooks/useTeamAssistantOptions', () => ({
   useTeamAssistantOptions: () => ({
     assistants: [
@@ -57,6 +72,7 @@ vi.mock('@/renderer/pages/team/hooks/useTeamAssistantOptions', () => ({
         team_block_reason: 'blocked',
       },
       { id: 'unchecked', name: 'Unchecked', backend: 'aionrs', team_selectable: true },
+      { id: 'qwen-helper', name: 'Qwen Helper', backend: 'qwen', team_selectable: true },
     ],
     loading: false,
     error: undefined,
@@ -94,6 +110,44 @@ describe('TeamAddMemberPopover', () => {
     messageErrorMock.mockReset();
     resolveDefaultTeamAgentModelMock.mockReset();
     resolveDefaultTeamAgentModelMock.mockResolvedValue('claude-sonnet-4');
+    getDriverOptionsMock.mockReset();
+    getDriverOptionsMock.mockResolvedValue({
+      drivers: [
+        {
+          driverId: 'claude',
+          backend: 'claude',
+          label: 'Claude',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: true,
+          hasCustomRule: false,
+          defaultModelMode: 'auto',
+          defaultModelValue: null,
+        },
+        {
+          driverId: 'codex',
+          backend: 'codex',
+          label: 'Codex',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: false,
+          hasCustomRule: true,
+          defaultModelMode: 'fixed',
+          defaultModelValue: 'gpt-6.2-astra',
+        },
+        {
+          driverId: 'aionrs',
+          backend: 'aionrs',
+          label: 'AionRS',
+          teamSupported: true,
+          inPlaceSwitchSupported: false,
+          isAssistantDefault: false,
+          hasCustomRule: false,
+          defaultModelMode: 'auto',
+          defaultModelValue: null,
+        },
+      ],
+    });
     addAssistantMock.mockResolvedValue({ slot_id: 'slot-new' });
   });
 
@@ -166,7 +220,7 @@ describe('TeamAddMemberPopover', () => {
     expect(screen.queryByText('blocked')).not.toBeInTheDocument();
   });
 
-  it('adds a teammate and switches to the returned slot', async () => {
+  it('adds a teammate after confirming driver/model selection (omitting unchanged backend and auto model) and switches to the returned slot', async () => {
     render(
       <TeamAddMemberPopover>
         <button type='button'>add</button>
@@ -174,23 +228,26 @@ describe('TeamAddMemberPopover', () => {
     );
 
     fireEvent.click(screen.getAllByTestId('team-add-member-option-writer')[0]);
+    const confirmBtn = await screen.findByTestId('team-add-member-confirm-btn');
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => expect(addAssistantMock).toHaveBeenCalledTimes(1));
+    expect(resolveDefaultTeamAgentModelMock).not.toHaveBeenCalled();
     expect(addAssistantMock).toHaveBeenCalledWith({
       role: 'teammate',
       assistant_name: 'Writer',
       assistant_id: 'writer',
-      model: 'claude-sonnet-4',
     });
     expect(switchTabMock).toHaveBeenCalledWith('slot-new');
   });
 
   it('swaps the row plus icon for an inline spinner while pending, without Arco button-injected loading', async () => {
-    // Hold model resolution so the pending state stays observable mid-flight.
-    let releaseModel: (value: string) => void = () => {};
-    resolveDefaultTeamAgentModelMock.mockReturnValueOnce(
-      new Promise<string>((resolve) => {
-        releaseModel = resolve;
+    // Hold addAssistant so the pending state stays observable mid-flight.
+    let releaseAdd: (value: { slot_id: string }) => void = () => {};
+    addAssistantMock.mockReturnValueOnce(
+      new Promise<{ slot_id: string }>((resolve) => {
+        releaseAdd = resolve;
       })
     );
 
@@ -202,6 +259,9 @@ describe('TeamAddMemberPopover', () => {
 
     const option = screen.getAllByTestId('team-add-member-option-writer')[0];
     fireEvent.click(option);
+    const confirmBtn = await screen.findByTestId('team-add-member-confirm-btn');
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
 
     // The spinner lives inside the fixed-size right icon box (replacing the plus),
     // so the row layout does not shift.
@@ -212,8 +272,8 @@ describe('TeamAddMemberPopover', () => {
     expect(option.className).not.toContain('arco-btn-loading');
 
     // Flush the in-flight add so the test tears down cleanly.
-    releaseModel('claude-sonnet-4');
-    await waitFor(() => expect(addAssistantMock).toHaveBeenCalledTimes(1));
+    releaseAdd({ slot_id: 'slot-new' });
+    await waitFor(() => expect(switchTabMock).toHaveBeenCalledWith('slot-new'));
   });
 
   it('keeps the popover content available and does not switch tabs on add failure', async () => {
@@ -225,26 +285,149 @@ describe('TeamAddMemberPopover', () => {
     );
 
     fireEvent.click(screen.getAllByTestId('team-add-member-option-writer')[0]);
+    const confirmBtn = await screen.findByTestId('team-add-member-confirm-btn');
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
 
-    await waitFor(() => expect(messageErrorMock).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId('team-add-member-error')).toBeInTheDocument());
     expect(screen.getAllByTestId('team-add-member-option-writer')).toHaveLength(2);
     expect(switchTabMock).not.toHaveBeenCalled();
   });
 
-  it('keeps the popover open and does not add when model resolution fails', async () => {
-    resolveDefaultTeamAgentModelMock.mockRejectedValueOnce(new Error('no model'));
+  it('[R1-3] keeps non-4-driver assistant (qwen) on Assistant default and only sends backend when explicitly overridden', async () => {
+    getDriverOptionsMock.mockResolvedValueOnce({
+      drivers: [
+        {
+          driverId: 'codex',
+          backend: 'codex',
+          label: 'Codex',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: false,
+          hasCustomRule: false,
+          defaultModelMode: 'fixed',
+          defaultModelValue: 'gpt-6.2-astra',
+        },
+        {
+          driverId: 'antigravity',
+          backend: 'antigravity',
+          label: 'Antigravity',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: false,
+          hasCustomRule: false,
+          defaultModelMode: 'auto',
+          defaultModelValue: null,
+        },
+        {
+          driverId: 'claude',
+          backend: 'claude',
+          label: 'Claude',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: false,
+          hasCustomRule: false,
+          defaultModelMode: 'auto',
+          defaultModelValue: null,
+        },
+        {
+          driverId: 'aionrs',
+          backend: 'aionrs',
+          label: 'AionRS',
+          teamSupported: true,
+          inPlaceSwitchSupported: false,
+          isAssistantDefault: false,
+          hasCustomRule: false,
+          defaultModelMode: 'auto',
+          defaultModelValue: null,
+        },
+      ],
+    });
+
     render(
       <TeamAddMemberPopover>
         <button type='button'>add</button>
       </TeamAddMemberPopover>
     );
 
-    fireEvent.click(screen.getByTestId('team-add-member-option-unchecked'));
+    fireEvent.click(screen.getByTestId('team-add-member-option-qwen-helper'));
+    const confirmBtn = await screen.findByTestId('team-add-member-confirm-btn');
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
 
-    await waitFor(() => expect(messageErrorMock).toHaveBeenCalled());
-    expect(addAssistantMock).not.toHaveBeenCalled();
-    expect(screen.getByTestId('team-add-member-option-unchecked')).toBeInTheDocument();
-    expect(switchTabMock).not.toHaveBeenCalled();
+    const driverSelect = screen.getByTestId('team-add-member-driver-select');
+    expect(driverSelect).toHaveTextContent('Assistant default (qwen)');
+    expect(driverSelect).not.toHaveTextContent('Codex');
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(addAssistantMock).toHaveBeenCalledTimes(1));
+    expect(addAssistantMock).toHaveBeenCalledWith({
+      role: 'teammate',
+      assistant_name: 'Qwen Helper',
+      assistant_id: 'qwen-helper',
+    });
+    expect(addAssistantMock.mock.calls[0][0]).not.toHaveProperty('backend');
+    expect(addAssistantMock.mock.calls[0][0]).not.toHaveProperty('model');
+  });
+
+  it('[R1-5] disables driver and model selectors while getDriverOptions is in-flight so late responses cannot clobber user input', async () => {
+    let resolveDrivers!: (value: unknown) => void;
+    getDriverOptionsMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDrivers = resolve;
+      })
+    );
+
+    render(
+      <TeamAddMemberPopover>
+        <button type='button'>add</button>
+      </TeamAddMemberPopover>
+    );
+
+    fireEvent.click(screen.getAllByTestId('team-add-member-option-writer')[0]);
+    const driverSelect = await screen.findByTestId('team-add-member-driver-select');
+    const modelSelect = screen.getByTestId('team-add-member-model-select');
+    const confirmBtn = screen.getByTestId('team-add-member-confirm-btn');
+
+    // Both selectors and confirm button are disabled while getDriverOptions is pending
+    expect(driverSelect).toHaveClass('arco-select-disabled');
+    expect(modelSelect).toHaveClass('arco-select-disabled');
+    expect(confirmBtn).toBeDisabled();
+
+    // Resolve delayed getDriverOptions with a fixed profile default model -> selectors unlock and show profile default
+    resolveDrivers({
+      drivers: [
+        {
+          driverId: 'claude',
+          backend: 'claude',
+          label: 'Claude',
+          teamSupported: true,
+          inPlaceSwitchSupported: true,
+          isAssistantDefault: true,
+          hasCustomRule: true,
+          defaultModelMode: 'fixed',
+          defaultModelValue: 'profile-default',
+        },
+      ],
+    });
+
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    expect(driverSelect).not.toHaveClass('arco-select-disabled');
+    expect(modelSelect).not.toHaveClass('arco-select-disabled');
+    expect(modelSelect).toHaveTextContent('profile-default');
+
+    // Explicitly create/pick a manual model via allowCreate option and verify it is submitted intact
+    fireEvent.click(modelSelect);
+    const searchInput = modelSelect.querySelector('input') as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: 'manual-model' } });
+    fireEvent.click(await screen.findByRole('option', { name: 'manual-model' }));
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(addAssistantMock).toHaveBeenCalledTimes(1));
+    expect(addAssistantMock).toHaveBeenCalledWith({
+      role: 'teammate',
+      assistant_name: 'Writer',
+      assistant_id: 'writer',
+      model: 'manual-model',
+    });
   });
 
   it('shows a "tell the Leader" guidance and switches to the leader on click', () => {

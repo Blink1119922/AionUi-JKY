@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook } from '@testing-library/react';
 
 const streamHandlers: Array<(e: unknown) => void> = [];
+let isTeamConv = false;
 
 vi.mock('@/common', () => ({
   ipcBridge: {
@@ -22,6 +23,13 @@ vi.mock('@/common', () => ({
 }));
 vi.mock('@/renderer/utils/platform', () => ({ isElectronDesktop: () => false }));
 vi.mock('@/common/config/configService', () => ({ configService: { get: () => true } }));
+vi.mock('@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync', () => ({
+  getSnapshotConversationName: () => undefined,
+  isSnapshotTeamConversation: () => isTeamConv,
+}));
+vi.mock('@/renderer/pages/team/hooks/useTeamCompletionStore', () => ({
+  resolveTeamAssistantConversation: () => false,
+}));
 const navigate = vi.fn();
 vi.mock('react-router-dom', () => ({ useNavigate: () => navigate }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string) => k }) }));
@@ -46,6 +54,7 @@ class FakeNotification {
 beforeEach(() => {
   streamHandlers.length = 0;
   FakeNotification.instances.length = 0;
+  isTeamConv = false;
   navigate.mockClear();
   (globalThis as unknown as { Notification: unknown }).Notification = FakeNotification;
   // jsdom does not implement window.focus(); stub it so the click path is quiet.
@@ -79,5 +88,15 @@ describe('useBrowserNotification', () => {
     emitStream({ type: 'thinking', conversation_id: 's1', turn_id: 't1' });
     emitStream({ type: 'text', conversation_id: 's1', turn_id: 't1' });
     expect(FakeNotification.instances).toHaveLength(0);
+  });
+
+  it('suppresses finish notifications for team member conversations while keeping confirmation notifications', () => {
+    isTeamConv = true;
+    renderHook(() => useBrowserNotification());
+    emitStream({ type: 'finish', conversation_id: 'team-member-1', turn_id: 't1' });
+    expect(FakeNotification.instances).toHaveLength(0);
+
+    emitStream({ type: 'acp_permission', conversation_id: 'team-member-1', msg_id: 'm1' });
+    expect(FakeNotification.instances).toHaveLength(1);
   });
 });
