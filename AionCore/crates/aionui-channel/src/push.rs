@@ -1,5 +1,6 @@
 //! One step of article delivery. No retry policy, article storage or platform
 //! credentials cross the application boundary.
+pub use crate::contexts::PushRecord;
 use crate::{error::ChannelError, manager::ChannelManager};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,10 @@ struct Recipient {
 }
 
 impl ChannelManager {
+    pub async fn settle_weixin_pushes(&self, owner: &str) -> Result<(), ChannelError> {
+        self.contexts.settle(owner).await
+    }
+
     async fn recipient(
         &self,
         owner: &str,
@@ -130,6 +135,7 @@ impl ChannelManager {
         owner: &str,
         user_row_id: &str,
         expected_bot: Option<&str>,
+        article: &aionui_conversation::stream_relay::FinalArticleRef,
         remaining_text: &str,
     ) -> WeixinSegment {
         use WeixinReason::*;
@@ -165,6 +171,7 @@ impl ChannelManager {
         }
         #[cfg(not(feature = "weixin"))]
         {
+            let _ = article;
             failed(NotRunning, None, None)
         }
         #[cfg(feature = "weixin")]
@@ -173,10 +180,31 @@ impl ChannelManager {
                 return failed(NoContext, None, None);
             };
             match api.send_segment(&wx, remaining_text, &credential.token).await {
-                Ok(consumed_bytes) => WeixinSegment::Accepted {
-                    consumed_bytes,
-                    bot_account_id: bot.expect("running bot"),
-                },
+                Ok(sent) => {
+                    let consumed_bytes = sent.consumed_bytes;
+                    let complete = (consumed_bytes == remaining_text.len()).then(aionui_common::now_ms);
+                    let bot_account_id = bot.expect("running bot");
+                    let part = crate::contexts::PushPart {
+                        ids: sent.ids,
+                        head: crate::quote::normalize(&remaining_text[..consumed_bytes])
+                            .chars()
+                            .take(32)
+                            .collect(),
+                    };
+                    let port = crate::contexts::ChatContextPort {
+                        owner: owner.into(),
+                        bot: bot_account_id.clone(),
+                        repo: self.repo.clone(),
+                        contexts: self.contexts.clone(),
+                    };
+                    if port.log_push(&wx, user_row_id, article, part, complete).await.is_err() {
+                        tracing::warn!("could not save accepted WeChat segment for reply routing");
+                    }
+                    WeixinSegment::Accepted {
+                        consumed_bytes,
+                        bot_account_id,
+                    }
+                }
                 Err(ChannelError::Rejected { status, code }) => failed(Rejected, Some(status), Some(code)),
                 Err(ChannelError::HttpError { status }) => failed(HttpError, Some(status), None),
                 Err(ChannelError::Unreachable) => failed(Unreachable, None, None),

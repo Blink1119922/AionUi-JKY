@@ -15,6 +15,7 @@ redact_debug!(
     QrCodeData,
     QrCodeStatusData,
     WeixinRawMessage,
+    WeixinRawItem,
     MediaItemData,
     MediaEncryptInfo,
     SendMessageMsg,
@@ -109,15 +110,32 @@ pub(crate) struct WeixinRawMessage {
     pub from_user_id: Option<String>,
     #[serde(default)]
     pub context_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_id")]
     pub msg_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_id")]
+    pub message_id: Option<String>,
+    #[serde(default, deserialize_with = "reference")]
+    pub ref_msg: Option<serde_json::Value>,
     #[serde(default)]
     pub item_list: Option<Vec<WeixinRawItem>>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+// RawValue skips the entire subtree without recursing. Reparse it separately
+// so even a depth-limit error cannot poison the poll cursor.
+fn reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    Ok(serde_json::from_str(raw.get()).ok())
+}
+
+fn optional_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(reference(d)?.as_ref().and_then(crate::quote::id))
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[allow(dead_code)]
 pub(crate) struct WeixinRawItem {
+    #[serde(default, deserialize_with = "reference")]
+    pub ref_msg: Option<serde_json::Value>,
     #[serde(default, rename = "type")]
     pub item_type: Option<i32>,
     #[serde(default)]
@@ -263,6 +281,21 @@ mod tests {
         let json = r#"{"status": "scaned"}"#;
         let data: QrCodeStatusData = serde_json::from_str(json).unwrap();
         assert_eq!(data.status.as_deref(), Some("scaned"));
+    }
+
+    #[test]
+    fn odd_references_never_drop_neighboring_updates_or_round_message_ids() {
+        let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+        for value in ["42", "[]", "{}", &deep] {
+            let json = format!(
+                r#"{{"msgs":[{{"msg_id":18446744073709551615,"ref_msg":{value},"item_list":[{{"ref_msg":{value}}}]}},{{"msg_id":1.5}},{{"msg_id":"001"}}]}}"#
+            );
+            let msgs = serde_json::from_str::<GetUpdatesResponse>(&json).unwrap().msgs.unwrap();
+            assert_eq!(msgs[0].msg_id.as_deref(), Some("18446744073709551615"));
+            assert_eq!(msgs[1].msg_id, None);
+            assert_eq!(msgs[2].msg_id.as_deref(), Some("001"));
+            assert_eq!(format!("{:?}", msgs[0].item_list.as_ref().unwrap()[0]), "<redacted>");
+        }
     }
 
     #[test]

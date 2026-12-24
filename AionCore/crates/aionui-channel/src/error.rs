@@ -1,6 +1,14 @@
 /// Channel crate-level errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
+    #[error("这个窗口还在处理上一条，请稍后再试。")]
+    WindowBusy,
+    #[error("请先在 AionUi 桌面端确认或回答，再重试。")]
+    WindowPending,
+    #[error("不能通过微信操作团队或其他用户的窗口。")]
+    WindowForbidden,
+    #[error("原窗口已删除，请发送 /new 新开窗口。")]
+    WindowDeleted,
     #[error("Plugin not found: {0}")]
     PluginNotFound(String),
 

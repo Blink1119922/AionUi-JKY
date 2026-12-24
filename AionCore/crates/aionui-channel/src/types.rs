@@ -292,6 +292,7 @@ pub struct UnifiedIncomingMessage {
     pub chat_id: String,
     pub user: UnifiedUser,
     pub content: UnifiedMessageContent,
+    /// WeChat uses local receipt time in milliseconds, before context persistence.
     pub timestamp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to_message_id: Option<String>,

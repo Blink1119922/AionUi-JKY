@@ -99,8 +99,19 @@ impl DeliveryPort for WeixinPort {
         })
     }
 
-    async fn send_next_weixin_segment(&self, owner: &str, user: &str, bot: Option<&str>, text: &str) -> Outcome {
-        match self.manager.send_next_weixin_segment(owner, user, bot, text).await {
+    async fn send_next_weixin_segment(
+        &self,
+        owner: &str,
+        user: &str,
+        bot: Option<&str>,
+        article: &aionui_conversation::stream_relay::FinalArticleRef,
+        text: &str,
+    ) -> Outcome {
+        match self
+            .manager
+            .send_next_weixin_segment(owner, user, bot, article, text)
+            .await
+        {
             WeixinSegment::Accepted {
                 consumed_bytes,
                 bot_account_id,

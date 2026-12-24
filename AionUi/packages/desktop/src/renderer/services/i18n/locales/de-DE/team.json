@@ -351,6 +351,7 @@
     "executionError": "Ausführungsfehler nach dem Aufwecken: {{detail}}",
     "reason": {
       "exception": "Ausnahme",
+      "handoff": "Übergabe",
       "urgent": "Dringend"
     },
     "status": {

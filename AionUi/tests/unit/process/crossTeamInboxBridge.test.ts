@@ -32,7 +32,12 @@ vi.mock('@/process/bridge/notificationBridge', () => ({
   showNotification: vi.fn(async () => undefined),
 }));
 
-import { createCrossTeamInboxBridgeController } from '@/process/bridge/crossTeamInboxBridge';
+import {
+  createCrossTeamInboxBridgeController,
+  initCrossTeamInboxBridge,
+  resetCrossTeamInboxBridgeForTest,
+} from '@/process/bridge/crossTeamInboxBridge';
+import { ipcBridge } from '@/common';
 
 const makeNotice = (over: Partial<CrossTeamNoticeItem> = {}): CrossTeamNoticeItem => ({
   notice_id: 'n-secret-1',
@@ -74,6 +79,7 @@ describe('crossTeamInboxBridge (main-process single desktop poller)', () => {
   });
 
   afterEach(() => {
+    resetCrossTeamInboxBridgeForTest();
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -225,5 +231,57 @@ describe('crossTeamInboxBridge (main-process single desktop poller)', () => {
     expect(controller2.getState().snapshot?.counts['team-b']).toEqual({ unread: 2, pending: 2, failed: 0 });
     expect(notifyBoot2).not.toHaveBeenCalled();
     controller2.stop();
+  });
+
+  it('forwards minRevision through desktopRefresh provider, performs trailing follow-up on in-flight race, and emits desktopStateChanged', async () => {
+    let resolveFirst: ((snapshot: CrossTeamInboxSnapshot) => void) | null = null;
+    let resolveSecond: ((snapshot: CrossTeamInboxSnapshot) => void) | null = null;
+    const getSnapshotMock = vi.mocked(ipcBridge.crossTeamInbox.getSnapshot.invoke);
+    const desktopRefreshProvider = vi.mocked(ipcBridge.crossTeamInbox.desktopRefresh.provider);
+    const emitStateChanged = vi.mocked(ipcBridge.crossTeamInbox.desktopStateChanged.emit);
+    getSnapshotMock.mockReset();
+    desktopRefreshProvider.mockReset();
+    emitStateChanged.mockReset();
+
+    getSnapshotMock
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+
+    initCrossTeamInboxBridge();
+    expect(desktopRefreshProvider).toHaveBeenCalledTimes(1);
+    const refreshHandler = desktopRefreshProvider.mock.calls[0][0] as (options?: {
+      minRevision?: number;
+    }) => Promise<ReturnType<ReturnType<typeof createCrossTeamInboxBridgeController>['getState']>>;
+
+    // Start in-flight GET #1 with no options, then invoke desktopRefresh({ minRevision: 4 }) while #1 is in flight
+    const firstReq = refreshHandler();
+    const realtimeReq = refreshHandler({ minRevision: 4 });
+    expect(getSnapshotMock).toHaveBeenCalledTimes(1);
+
+    resolveFirst!(snap(3, [makeNotice({ revision: 3, read_at: null })]));
+    await firstReq;
+    expect(getSnapshotMock).toHaveBeenCalledTimes(2);
+
+    resolveSecond!(snap(4, [makeNotice({ revision: 4, read_at: 1798089999000 })]));
+    const finalState = await realtimeReq;
+    expect(finalState.snapshot?.revision).toBe(4);
+    expect(finalState.snapshot?.counts['team-b']).toEqual({ unread: 0, pending: 1, failed: 0 });
+    expect(emitStateChanged).toHaveBeenCalledTimes(2);
+    expect(emitStateChanged.mock.calls[1][0].snapshot?.revision).toBe(4);
+
+    // Repeating desktopRefresh({ minRevision: 4 }) when fresh rev=4 is already cached skips GET
+    const cachedState = await refreshHandler({ minRevision: 4 });
+    expect(cachedState.snapshot?.revision).toBe(4);
+    expect(getSnapshotMock).toHaveBeenCalledTimes(2);
   });
 });

@@ -41,6 +41,25 @@ fn only_unique_lead_or_deputy() {
     assert!(allowed(&[a], &seat()));
 }
 #[test]
+fn handoff_deduplicates_and_obeys_cooldown() {
+    let root = tempfile::tempdir().unwrap();
+    Store::new(root.path())
+        .transact("u", |state, _| {
+            let request = |key| {
+                let r = Request {
+                    reason: "handoff".into(),
+                    ..req(key)
+                };
+                Request::parse(&serde_json::to_vec(&r).unwrap()).unwrap()
+            };
+            let first = add(state, request("1"), 0).unwrap();
+            assert_eq!(add(state, request("1"), 1).unwrap(), first);
+            assert_eq!(add(state, request("2"), 89999), Err(Error::Rate("PAIR_COOLDOWN", 1)));
+            Ok(())
+        })
+        .unwrap();
+}
+#[test]
 fn strict_body() {
     let obj = serde_json::to_value(req("a")).unwrap();
     for key in ["source_team_id", "role", "slot_id", "hop", "turn_id", "target_slot_id"] {
@@ -64,12 +83,13 @@ fn strict_body() {
 fn persisted_dedup_and_windows() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path());
-    let v = store
+    let (v, committed) = store
         .transact("u", |s, _| {
             s.auto_outbound.insert("a".into(), 0);
             add(s, req("1"), 0)
         })
         .unwrap();
+    assert_eq!(committed, Some(1));
     let store = Store::new(root.path());
     store
         .transact("u", |s, _| {
@@ -118,9 +138,10 @@ fn corrupt_store_never_overwritten() {
 #[tokio::test]
 async fn cross_team_checks_current_seat_owner_and_dormant_readback() {
     use crate::test_utils::workspace_harness::{
-        setup_with_factory_metadata_team_repo_and_conversation_repo, single_agent_team_request,
+        setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster, single_agent_team_request,
     };
-    let (svc, repo, _, _) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+    let (svc, repo, _, _, bus) = setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+    let events = || bus.events_by_name("team.crossTeamInboxChanged");
     let user = "user-test";
     let mut request = single_agent_team_request("source");
     let mut worker = request.agents[0].clone();
@@ -187,6 +208,15 @@ async fn cross_team_checks_current_seat_owner_and_dormant_readback() {
     let read = svc.notice_snapshot(user, Some(id.clone())).await.unwrap();
     assert_eq!(read["counts"][&target.id]["unread"], 0);
     assert_eq!(svc.notice_snapshot(user, Some(id)).await.unwrap(), read);
+    assert_eq!(svc.notice_snapshot(user, None).await.unwrap(), read);
+    let data: Vec<_> = events().into_iter().map(|e| e.data).collect();
+    assert_eq!(
+        data,
+        vec![
+            json!({"user_id":user,"revision":1}),
+            json!({"user_id":user,"revision":2})
+        ]
+    );
     svc.set_deputy(user, &source.id, Some(&worker.slot_id)).await.unwrap();
     assert_eq!(
         svc.post_notice(worker.clone(), notice.clone(), || true).await,
@@ -223,6 +253,112 @@ async fn cross_team_checks_current_seat_owner_and_dormant_readback() {
             .all(|m| !m.content.contains("[cross-team]"))
     );
     svc.stop_session(user, &target.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn runtime_read_is_target_only_idempotent_and_preserves_delivery_status() {
+    use crate::test_utils::workspace_harness::{
+        setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster, single_agent_team_request,
+    };
+    let (svc, _, _, _, bus) = setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+    let user = "user-test";
+    let root = tempfile::tempdir().unwrap();
+    // Keep dispatch paused so both delivery states stay fixed throughout the test.
+    assert!(svc.inbox.set(Store::new(root.path())).is_ok());
+    let source = svc
+        .create_team(user, single_agent_team_request("source"))
+        .await
+        .unwrap();
+    let mut request = single_agent_team_request("target");
+    let mut worker = request.agents[0].clone();
+    worker.name = "worker".into();
+    worker.role = "teammate".into();
+    request.agents.push(worker);
+    let target = svc.create_team(user, request).await.unwrap();
+    let foreign = svc
+        .create_team("other", single_agent_team_request("foreign"))
+        .await
+        .unwrap();
+    for (owner, team) in [(user, &source), (user, &target), ("other", &foreign)] {
+        svc.ensure_session(owner, &team.id).await.unwrap();
+    }
+    let current = |team: &aionui_api_types::TeamResponse, role: &str| {
+        let agent = team.assistants.iter().find(|a| a.role == role).unwrap();
+        svc.published_session(&team.id)
+            .unwrap()
+            .seats()
+            .rotate(&agent.slot_id, &agent.conversation_id, false)
+            .unwrap()
+    };
+    let sender = current(&source, "lead");
+    let lead = current(&target, "lead");
+    let worker = current(&target, "teammate");
+    let outsider = current(&foreign, "lead");
+    let seed = |sender: &TeamSeatIdentity, status, key| {
+        let request = Request {
+            target_team_id: target.id.clone(),
+            ..req(key)
+        };
+        let (receipt, _) = svc
+            .inbox
+            .get()
+            .unwrap()
+            .transact(user, |state, now| {
+                state.accept(sender, request, Ok((lead.slot_id.clone(), status)), now)
+            })
+            .unwrap();
+        receipt["notice_id"].as_str().unwrap().to_owned()
+    };
+    let queued = seed(&sender, Status::QueuedBusy, "queued");
+    let read = |seat, id: &str, valid| svc.mark_notice_read_runtime(seat, id.to_owned(), move || valid);
+    for caller in [sender.clone(), worker.clone(), outsider] {
+        assert_eq!(read(caller, &queued, true).await, Err(Error::Forbidden));
+    }
+    assert_eq!(read(lead.clone(), "missing", true).await, Err(Error::Forbidden));
+    assert_eq!(read(lead.clone(), &queued, false).await, Err(Error::Forbidden));
+    let events = || bus.events_by_name("team.crossTeamInboxChanged");
+    assert!(events().is_empty());
+    let first = read(lead.clone(), &queued, true).await.unwrap();
+    assert!(first["read_at"].as_i64().unwrap() > 0);
+    assert_eq!(
+        first,
+        json!({"status":"read","persisted":true,"notice_id":queued,"target_team_id":target.id,
+        "revision":2,"read_at":first["read_at"],"already_read":false})
+    );
+    let snapshot = svc.notice_snapshot(user, None).await.unwrap();
+    assert_eq!(snapshot["items"][0]["status"], "queued_busy");
+    assert_eq!(snapshot["items"][0]["updated_at"], first["read_at"]);
+    let mut duplicate = first;
+    duplicate["already_read"] = json!(true);
+    assert_eq!(read(lead.clone(), &queued, true).await.unwrap(), duplicate);
+    assert_eq!(svc.notice_snapshot(user, None).await.unwrap(), snapshot);
+    assert_eq!(events().len(), 1);
+    assert_eq!(events()[0].data, json!({"user_id":user,"revision":2}));
+
+    svc.set_deputy(user, &target.id, Some(&worker.slot_id)).await.unwrap();
+    svc.published_session(&target.id)
+        .unwrap()
+        .seats()
+        .revoke_and_fence(&lead.slot_id)
+        .await;
+    assert_eq!(read(lead.clone(), &queued, true).await, Err(Error::Forbidden));
+    assert_eq!(read(worker.clone(), &queued, true).await.unwrap(), duplicate);
+    let failed = seed(&seat(), Status::Failed, "failed");
+    let result = read(worker.clone(), &failed, true).await.unwrap();
+    assert_eq!(result["already_read"], false);
+    assert_eq!(result["revision"], 4);
+    let snap = svc.notice_snapshot(user, None).await.unwrap();
+    let counts = &snap["counts"][&target.id];
+    assert_eq!(counts, &json!({"unread":0,"pending":1,"failed":1}));
+    assert_eq!(snap["items"][1]["status"], "failed");
+    assert_eq!(snap["items"][1]["read_at"], result["read_at"]);
+    svc.set_deputy(user, &target.id, None).await.unwrap();
+    assert_eq!(read(worker, &queued, true).await, Err(Error::Forbidden));
+    assert_eq!(events().len(), 2);
+    assert_eq!(events()[1].data, json!({"user_id":user,"revision":4}));
+    for (owner, team) in [(user, &source), (user, &target), ("other", &foreign)] {
+        svc.stop_session(owner, &team.id).await.unwrap();
+    }
 }
 
 #[test]
@@ -292,13 +428,8 @@ async fn cross_team_reset_gate_and_failed_lock_write_prevent_turn_until_safe() {
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (_, repo, manager, convs) = setup_with_factory_metadata_team_repo_and_conversation_repo();
-    let svc = build_workspace_harness_service(
-        repo,
-        convs,
-        Arc::new(RecordingBroadcaster::new()),
-        manager,
-        Arc::new(Probe(tx)),
-    );
+    let bus = Arc::new(RecordingBroadcaster::new());
+    let svc = build_workspace_harness_service(repo, convs, bus.clone(), manager, Arc::new(Probe(tx)));
     let user = "user-test";
     let target = svc.create_team(user, single_agent_team_request("lead")).await.unwrap();
     let a = &target.assistants[0];
@@ -389,6 +520,20 @@ async fn cross_team_reset_gate_and_failed_lock_write_prevent_turn_until_safe() {
     .await
     .expect("begin_notice rejection leaked a reservation or run");
     assert!(co.snapshot().active_run_summary.is_none());
+    // Accept, transition to resetting, then transition to busy. Failed
+    // dispatch commits must not leak a fourth revision.
+    let revisions = || {
+        bus.events_by_name("team.crossTeamInboxChanged")
+            .into_iter()
+            .map(|e| e.data)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        revisions(),
+        (1..=3)
+            .map(|r| json!({"user_id":user,"revision":r}))
+            .collect::<Vec<_>>()
+    );
     store.fail_dispatch.store(false, Ordering::SeqCst);
     store.notify_user(user.into());
     let body = timeout(Duration::from_secs(6), rx.recv()).await.unwrap().unwrap();

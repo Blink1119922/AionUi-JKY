@@ -62,6 +62,9 @@ fn db_error_to_api_error(err: DbError) -> ApiError {
 impl From<ChannelError> for ApiError {
     fn from(err: ChannelError) -> Self {
         match err {
+            err @ (ChannelError::WindowPending | ChannelError::WindowBusy) => ApiError::Conflict(err.to_string()),
+            err @ ChannelError::WindowForbidden => ApiError::Forbidden(err.to_string()),
+            err @ ChannelError::WindowDeleted => ApiError::NotFound(err.to_string()),
             ChannelError::PluginNotFound(msg) => ApiError::NotFound(msg),
             ChannelError::InvalidPluginType(msg) => ApiError::BadRequest(msg),
             ChannelError::PluginAlreadyRunning(msg) => ApiError::Conflict(msg),
@@ -616,6 +619,7 @@ async fn set_channel_assistant_setting(
         .settings_service
         .set_assistant_setting(&user.id, platform, &req)
         .await?;
+    state.manager.settle_weixin_pushes(&user.id).await?;
     state.session_manager.clear_all_sessions(&user.id).await?;
 
     Ok(Json(ApiResponse::ok(BridgeResponse {
@@ -640,6 +644,7 @@ async fn set_channel_default_model_setting(
         .settings_service
         .set_model_setting(&user.id, platform, &req)
         .await?;
+    state.manager.settle_weixin_pushes(&user.id).await?;
     state.session_manager.clear_all_sessions(&user.id).await?;
 
     Ok(Json(ApiResponse::ok(BridgeResponse {
@@ -668,6 +673,7 @@ async fn sync_channel_settings(
     let _platform = PluginType::from_str_opt(&req.platform)
         .ok_or_else(|| ApiError::BadRequest(format!("Invalid platform: {}", req.platform)))?;
 
+    state.manager.settle_weixin_pushes(&user.id).await?;
     state.session_manager.clear_all_sessions(&user.id).await?;
 
     Ok(Json(ApiResponse::ok(BridgeResponse {

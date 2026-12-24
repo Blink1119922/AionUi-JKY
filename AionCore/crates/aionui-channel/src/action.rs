@@ -18,6 +18,11 @@ use crate::types::{
 pub enum MessageResult {
     /// An action response to send/edit on the platform.
     Action(ActionResponse),
+    /// Authorized WeChat input. Window selection belongs to the ordered chat worker.
+    WeixinWindow {
+        owner_user_id: String,
+        internal_user_id: String,
+    },
     /// Message was dispatched to the AI Agent. The caller should send
     /// a "thinking" placeholder and then relay stream events.
     Dispatched {
@@ -99,6 +104,13 @@ impl ActionExecutor {
         if let Some(action) = &msg.action {
             let response = self.route_action(owner_user_id, action, &internal_user_id).await?;
             return Ok(MessageResult::Action(response));
+        }
+
+        if msg.platform == crate::types::PluginType::Weixin {
+            return Ok(MessageResult::WeixinWindow {
+                owner_user_id: owner_user_id.to_owned(),
+                internal_user_id,
+            });
         }
 
         // 3. Text message → session resolution → AI dispatch
@@ -677,6 +689,16 @@ mod tests {
         ) -> Result<(), DbError> {
             Ok(())
         }
+        async fn replace_binding(
+            &self,
+            _owner: &str,
+            _user: &str,
+            _chat: &str,
+            _conversation: &str,
+        ) -> Result<AssistantSessionRow, DbError> {
+            unreachable!("use SQLite for binding tests")
+        }
+
         async fn update_session_conversation(
             &self,
             _owner_user_id: &str,
@@ -861,6 +883,45 @@ mod tests {
     }
 
     // ── Authorization tests ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn weixin_checks_pairing_before_any_window_resolution() {
+        let (executor, repo) = setup();
+        let msg = make_text_message("alice", "chat", "/new", PluginType::Weixin);
+        assert!(matches!(
+            executor.handle_incoming_message(&msg).await.unwrap(),
+            MessageResult::Action(_)
+        ));
+        repo.add_authorized_user("alice", "weixin");
+        for text in ["/status", "/help", "/new", "/dev-loop"] {
+            let msg = make_text_message("alice", "chat", text, PluginType::Weixin);
+            assert!(matches!(
+                executor.handle_incoming_message(&msg).await.unwrap(),
+                MessageResult::WeixinWindow { .. }
+            ));
+            assert!(repo.get_all_sessions(OWNER_ID).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn weixin_window_commands_remain_agent_input_on_other_platforms() {
+        for platform in [
+            PluginType::Telegram,
+            PluginType::Lark,
+            PluginType::Dingtalk,
+            PluginType::Slack,
+            PluginType::Discord,
+        ] {
+            let (executor, repo) = setup();
+            repo.add_authorized_user("alice", &platform.to_string());
+            let mut msg = make_text_message("alice", "chat", "/new", platform);
+            msg.content.content_type = MessageContentType::Command;
+            assert!(matches!(
+                executor.handle_incoming_message(&msg).await.unwrap(),
+                MessageResult::Dispatched { .. }
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn unauthorized_user_gets_pairing_response() {

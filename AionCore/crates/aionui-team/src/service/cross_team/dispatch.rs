@@ -460,7 +460,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
         let sender = super::super::tests::seat();
-        let id = store
+        let (id, _) = store
             .transact("u", |s, now| {
                 let receipt = s.accept(
                     &sender,

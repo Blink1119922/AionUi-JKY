@@ -193,6 +193,7 @@ impl WeixinApi {
             Uuid::new_v4().to_string(),
         ))
         .await
+        .map(|_| ())
     }
 
     pub(super) fn request(
@@ -217,14 +218,23 @@ impl WeixinApi {
         }
     }
 
-    pub(crate) async fn send_segment(&self, to: &str, remaining: &str, token: &str) -> Result<usize, ChannelError> {
-        let (body, consumed) = super::segment::next_request(to, remaining, token)
+    pub(crate) async fn send_segment(
+        &self,
+        to: &str,
+        remaining: &str,
+        token: &str,
+    ) -> Result<SentSegment, ChannelError> {
+        let (body, consumed_bytes) = super::segment::next_request(to, remaining, token)
             .ok_or_else(|| ChannelError::InvalidConfig("no WeChat segment fits".into()))?;
-        self.send_request(&body).await?;
-        Ok(consumed)
+        let response = self.send_request(&body).await?;
+        let mut ids = vec![body.msg.client_id];
+        for value in [&response, &response["data"], &response["msg"], &response["data"]["msg"]] {
+            crate::quote::collect_ids(value, &mut ids);
+        }
+        Ok(SentSegment { consumed_bytes, ids })
     }
 
-    async fn send_request(&self, body: &SendMessageRequest) -> Result<(), ChannelError> {
+    async fn send_request(&self, body: &SendMessageRequest) -> Result<serde_json::Value, ChannelError> {
         let response = self
             .post("ilink/bot/sendmessage", body, WEIXIN_API_TIMEOUT)
             .send()
@@ -260,7 +270,7 @@ impl WeixinApi {
                 }
             }
             if status.is_success() && valid {
-                return Ok(());
+                return Ok(parsed.expect("validated response object"));
             }
         }
         if status.is_server_error() {
@@ -269,6 +279,11 @@ impl WeixinApi {
             Err(ChannelError::Unconfirmed)
         }
     }
+}
+
+pub(crate) struct SentSegment {
+    pub consumed_bytes: usize,
+    pub ids: Vec<String>,
 }
 
 #[cfg(test)]

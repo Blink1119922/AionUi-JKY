@@ -64,19 +64,6 @@ const httpBridgeMocks = vi.hoisted(() => {
 
 vi.mock('@/common/adapter/httpBridge', () => httpBridgeMocks);
 
-vi.mock('@/common/platform/bridge', () => ({
-  bridge: {
-    buildProvider: vi.fn(() => ({
-      provider: vi.fn(),
-      invoke: vi.fn(),
-    })),
-    buildEmitter: vi.fn(() => ({
-      on: vi.fn(() => vi.fn()),
-      emit: vi.fn(),
-    })),
-  },
-}));
-
 describe('ipcBridge team adapter', () => {
   beforeEach(() => {
     httpBridgeMocks.calls.length = 0;
@@ -434,6 +421,77 @@ describe('ipcBridge team adapter', () => {
         },
       };
       expect(autoIdlePayload.last_auto_idle_reset?.reason).toBe('idle_timeout');
+    });
+  });
+
+  describe('cross-team inbox realtime WS channel and refresh options (042)', () => {
+    it('registers team.crossTeamInboxChanged WS emitter and loops desktopRefresh provider payloads end-to-end', async () => {
+      const { bridge } = await import('@/common/platform/bridge');
+      const { crossTeamInbox } = await import('@/common/adapter/ipcBridge');
+
+      expect(crossTeamInbox.changed).toBeDefined();
+      expect(httpBridgeMocks.wsEmitter).toHaveBeenCalledWith('team.crossTeamInboxChanged');
+
+      const wireFrames: Array<{ name: string; data: unknown }> = [];
+      let loopbackEmitter: import('@/common/platform/bridge').BridgeEventEmitter | null = null;
+      bridge.adapter({
+        emit(name, data, ...args) {
+          // Simulate JSON wire transport (Electron IPC / WS strips undefined keys)
+          const wireData = data === undefined ? undefined : JSON.parse(JSON.stringify(data));
+          wireFrames.push({ name, data: wireData });
+          loopbackEmitter?.emit(name, wireData, ...args);
+        },
+        on(emitter) {
+          loopbackEmitter = emitter;
+          return () => {
+            loopbackEmitter = null;
+          };
+        },
+      });
+
+      const receivedPayloads: Array<import('@/common/types/team/crossTeamInbox').CrossTeamRefreshOptions | void> = [];
+      const providerHandler = vi.fn(
+        (
+          options: import('@/common/types/team/crossTeamInbox').CrossTeamRefreshOptions | void
+        ): import('@/common/types/team/crossTeamInbox').CrossTeamInboxState => {
+          receivedPayloads.push(options);
+          return {
+            userKey: 'local',
+            stateSeq: receivedPayloads.length,
+            snapshot: null,
+            stale: false,
+            errorCode: null,
+            lastSuccessAt: null,
+            lastErrorAt: null,
+            hasLoadedOnce: false,
+          };
+        }
+      );
+      const disposeProvider = crossTeamInbox.desktopRefresh.provider(providerHandler);
+
+      try {
+        const bareResult = await crossTeamInbox.desktopRefresh.invoke();
+        const minRevResult = await crossTeamInbox.desktopRefresh.invoke({ minRevision: 7 });
+
+        expect(providerHandler).toHaveBeenCalledTimes(2);
+        expect(receivedPayloads).toEqual([undefined, { minRevision: 7 }]);
+        expect(bareResult.stateSeq).toBe(1);
+        expect(minRevResult.stateSeq).toBe(2);
+
+        const requestFrames = wireFrames.filter((frame) => frame.name === 'subscribe-cross-team-inbox:refresh');
+        expect(requestFrames).toHaveLength(2);
+        expect(requestFrames[0]?.data).toEqual({ id: expect.any(String) });
+        expect(requestFrames[1]?.data).toEqual({ id: expect.any(String), data: { minRevision: 7 } });
+      } finally {
+        disposeProvider();
+        bridge.adapter({ emit: () => undefined, on: () => undefined });
+      }
+
+      const changedPayload: import('@/common/types/team/crossTeamInbox').CrossTeamInboxChangedEvent = {
+        user_id: 'user-1',
+        revision: 7,
+      };
+      expect(changedPayload.revision).toBe(7);
     });
   });
 });

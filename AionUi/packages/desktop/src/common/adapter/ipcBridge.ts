@@ -112,7 +112,12 @@ import type {
   TeamSwitchDriverParams,
   TeamSwitchDriverResponse,
 } from '../types/team/teamTypes';
-import type { CrossTeamInboxSnapshot, CrossTeamInboxState } from '../types/team/crossTeamInbox';
+import type {
+  CrossTeamInboxChangedEvent,
+  CrossTeamInboxSnapshot,
+  CrossTeamInboxState,
+  CrossTeamRefreshOptions,
+} from '../types/team/crossTeamInbox';
 import type {
   AutoUpdateReadyResult,
   AutoUpdateStatus,
@@ -1824,9 +1829,11 @@ export const crossTeamInbox = {
       return csrf ? { 'x-csrf-token': csrf } : undefined;
     }
   ),
+  /** Lightweight user-scoped realtime event emitted by AionCore after a persisted inbox revision increment. */
+  changed: wsEmitter<CrossTeamInboxChangedEvent>('team.crossTeamInboxChanged'),
   /** Electron desktop single-poller IPC bridge (main process owns the sole 15s timer & OS notifications). */
   desktopGetState: bridge.buildProvider<CrossTeamInboxState, void>('cross-team-inbox:get-state'),
-  desktopRefresh: bridge.buildProvider<CrossTeamInboxState, void>('cross-team-inbox:refresh'),
+  desktopRefresh: bridge.buildProvider<CrossTeamInboxState, CrossTeamRefreshOptions | void>('cross-team-inbox:refresh'),
   desktopMarkRead: bridge.buildProvider<CrossTeamInboxState, { notice_id: string }>('cross-team-inbox:mark-read'),
   desktopStateChanged: bridge.buildEmitter<CrossTeamInboxState>('cross-team-inbox:state-changed'),
 };

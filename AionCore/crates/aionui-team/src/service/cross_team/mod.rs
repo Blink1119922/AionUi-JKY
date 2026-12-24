@@ -4,7 +4,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 use super::{Arc, TeamAgent, TeamSessionService, TeammateRole, generate_id, now_ms};
+use crate::events::TEAM_CROSS_TEAM_INBOX_CHANGED_EVENT;
 use aionui_ai_agent::team_seat::TeamSeatIdentity;
+use aionui_api_types::WebSocketMessage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -83,7 +85,9 @@ impl Request {
                 return Err(Error::Invalid);
             }
         }
-        if v.target_team_id.eq_ignore_ascii_case("all") || !matches!(v.reason.as_str(), "exception" | "urgent") {
+        if v.target_team_id.eq_ignore_ascii_case("all")
+            || !matches!(v.reason.as_str(), "exception" | "urgent" | "handoff")
+        {
             return Err(Error::Invalid);
         }
         for (field, max) in [
@@ -183,6 +187,12 @@ fn allowed(agents: &[TeamAgent], seat: &TeamSeatIdentity) -> bool {
             && (a.slot_id == l.slot_id || (a.deputy && agents.iter().filter(|x| x.deputy).count() == 1))
     })
 }
+struct RuntimeCommit {
+    session: Arc<crate::session::TeamSession>,
+    _membership: tokio::sync::OwnedMutexGuard<()>,
+    _commit: tokio::sync::OwnedMutexGuard<()>,
+}
+
 impl TeamSessionService {
     pub fn enable_cross_team(self: &Arc<Self>, root: &std::path::Path) {
         if self.inbox.set(Store::new(root)).is_ok() {
@@ -195,10 +205,19 @@ impl TeamSessionService {
         op: impl FnOnce(&mut store::State, i64) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let service = self.clone();
-        let result =
-            tokio::task::spawn_blocking(move || service.inbox.get().ok_or(Error::Unavailable)?.transact(&user, op))
-                .await
-                .map_err(|_| Error::Unknown)?;
+        let result = tokio::task::spawn_blocking(move || {
+            let (out, committed) = service.inbox.get().ok_or(Error::Unavailable)?.transact(&user, op)?;
+            // The writer lock is released. Notify even if the caller stopped waiting.
+            if let Some(revision) = committed {
+                service.broadcaster.broadcast(WebSocketMessage::new(
+                    TEAM_CROSS_TEAM_INBOX_CHANGED_EVENT,
+                    json!({"user_id": user, "revision": revision}),
+                ));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|_| Error::Unknown)?;
         if matches!(result, Err(Error::Corrupt | Error::Unavailable)) {
             tracing::warn!("cross-team inbox unavailable: {:?}", result.as_ref().err());
         }
@@ -216,7 +235,7 @@ impl TeamSessionService {
         }
         serde_json::from_str(&row.agents).map_err(|_| Error::Conflict("LEAD_NOT_UNIQUE"))
     }
-    async fn verify_sender(&self, seat: &TeamSeatIdentity) -> Result<()> {
+    async fn verify_team_authority(&self, seat: &TeamSeatIdentity) -> Result<()> {
         self.resolve_team_tool_context(&seat.user_id, &seat.conversation_id, Some(seat.clone()))
             .await
             .map_err(|_| Error::Forbidden)?
@@ -240,6 +259,40 @@ impl TeamSessionService {
         }
         Ok(())
     }
+    async fn begin_runtime_commit(&self, seat: &TeamSeatIdentity) -> Result<RuntimeCommit> {
+        self.verify_team_authority(seat).await?;
+        let lock = self.add_agent_locks.entry(seat.team_id.clone()).or_default().clone();
+        let session = self.published_session(&seat.team_id).map_err(|_| Error::Forbidden)?;
+        let commit = session.seats().begin_commit(seat).await.ok_or(Error::Forbidden)?;
+        let revoked = session.seats().cancellation_token(seat);
+        let membership = tokio::select! {
+            _ = revoked.cancelled() => return Err(Error::Forbidden),
+            guard = lock.lock_owned() => guard,
+        };
+        Ok(RuntimeCommit {
+            session,
+            _membership: membership,
+            _commit: commit,
+        })
+    }
+    async fn commit_runtime(
+        self: &Arc<Self>,
+        guard: RuntimeCommit,
+        seat: TeamSeatIdentity,
+        validate: impl FnOnce() -> bool + Send + 'static,
+        op: impl FnOnce(&mut store::State, &TeamSeatIdentity, i64) -> Result<Value> + Send + 'static,
+    ) -> Result<Value> {
+        self.verify_team_authority(&seat).await?;
+        self.transaction(seat.user_id.clone(), move |state, now| {
+            if !validate() || !guard.session.seats().is_current(&seat) {
+                return Err(Error::Forbidden);
+            }
+            // Carry both guards through atomic persistence, even on caller cancellation.
+            Ok((op(state, &seat, now)?, guard))
+        })
+        .await
+        .map(|(value, _)| value)
+    }
     pub async fn post_notice(
         self: &Arc<Self>,
         seat: TeamSeatIdentity,
@@ -252,15 +305,7 @@ impl TeamSessionService {
         if seat.team_id == req.target_team_id {
             return Err(Error::Forbidden);
         }
-        self.verify_sender(&seat).await?;
-        let lock = self.add_agent_locks.entry(seat.team_id.clone()).or_default().clone();
-        let session = self.published_session(&seat.team_id).map_err(|_| Error::Forbidden)?;
-        let commit = session.seats().begin_commit(&seat).await.ok_or(Error::Forbidden)?;
-        let revoked = session.seats().cancellation_token(&seat);
-        let membership = tokio::select! {
-            _ = revoked.cancelled() => return Err(Error::Forbidden),
-            guard = lock.lock_owned() => guard,
-        };
+        let guard = self.begin_runtime_commit(&seat).await?;
         let target = &req.target_team_id;
         let destination = async {
             let slot = lead(&self.roster(&seat.user_id, target).await?)?.slot_id.clone();
@@ -268,21 +313,36 @@ impl TeamSessionService {
             Ok((slot, status))
         }
         .await;
-        self.verify_sender(&seat).await?;
         let user = seat.user_id.clone();
         let result = self
-            .transaction(seat.user_id.clone(), move |state, now| {
-                if !validate() || !session.seats().is_current(&seat) {
-                    return Err(Error::Forbidden);
-                }
-                Ok((state.accept(&seat, req, destination, now)?, membership, commit))
+            .commit_runtime(guard, seat, validate, move |state, seat, now| {
+                state.accept(seat, req, destination, now)
             })
-            .await
-            .map(|(v, _, _)| v)?;
+            .await?;
         if let Some(store) = self.inbox.get() {
             store.notify_user(user);
         }
         Ok(result)
+    }
+    pub async fn mark_notice_read_runtime(
+        self: &Arc<Self>,
+        seat: TeamSeatIdentity,
+        notice_id: String,
+        validate: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<Value> {
+        if self.inbox.get().is_none() {
+            return Err(Error::Unavailable);
+        }
+        let guard = self.begin_runtime_commit(&seat).await?;
+        self.commit_runtime(guard, seat, validate, move |state, seat, now| {
+            let (read_at, already_read) = state.mark_read(&notice_id, now, |target| target == seat.team_id)?;
+            Ok(json!({
+                "status": "read", "persisted": true, "notice_id": notice_id,
+                "target_team_id": seat.team_id, "read_at": read_at,
+                "revision": state.revision, "already_read": already_read,
+            }))
+        })
+        .await
     }
     pub async fn notice_snapshot(self: &Arc<Self>, user: &str, mark: Option<String>) -> Result<Value> {
         if self.inbox.get().is_none() {
@@ -299,16 +359,7 @@ impl TeamSessionService {
             .collect();
         self.transaction(user.into(), move |state, now| {
             if let Some(id) = mark {
-                let n = state
-                    .records
-                    .iter_mut()
-                    .find(|n| n.notice_id == id && visible.contains(&n.request.target_team_id))
-                    .ok_or(Error::Forbidden)?;
-                if n.read_at.is_none() {
-                    n.read_at = Some(now);
-                    n.updated_at = now;
-                    state.changed();
-                }
+                state.mark_read(&id, now, |target| visible.contains(target))?;
             }
             #[derive(Default, Serialize)]
             struct Counts {

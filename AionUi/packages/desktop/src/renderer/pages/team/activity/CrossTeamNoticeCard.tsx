@@ -8,7 +8,11 @@ import React, { useRef, useState } from 'react';
 import { Button, Tag, Tooltip } from '@arco-design/web-react';
 import { Down, Up } from '@icon-park/react';
 import { useTranslation } from 'react-i18next';
-import type { CrossTeamNoticeItem, CrossTeamNoticeStatus } from '@/common/types/team/crossTeamInbox';
+import type {
+  CrossTeamNoticeItem,
+  CrossTeamNoticeReason,
+  CrossTeamNoticeStatus,
+} from '@/common/types/team/crossTeamInbox';
 import { formatActivityTime } from './activityTime';
 import { clampStyle, useIsClamped } from './useIsClamped';
 
@@ -26,6 +30,15 @@ const STATUS_TAG_COLORS: Record<CrossTeamNoticeStatus, string> = {
   woken: 'green',
   failed: 'red',
 };
+
+const REASON_TAG_COLORS: Record<CrossTeamNoticeReason, string> = {
+  urgent: 'orangered',
+  exception: 'purple',
+  handoff: 'cyan',
+};
+
+const isKnownReason = (reason: string): reason is CrossTeamNoticeReason =>
+  reason === 'urgent' || reason === 'exception' || reason === 'handoff';
 
 const KNOWN_ERROR_CODES = new Set([
   'TARGET_GONE',
@@ -58,12 +71,16 @@ const CrossTeamNoticeCard: React.FC<Props> = ({ notice, sourceTeamName, markingR
   const startedTime = notice.started_at !== null ? formatActivityTime(notice.started_at) : null;
   const readTime = notice.read_at !== null ? formatActivityTime(notice.read_at) : null;
 
+  const knownReason = isKnownReason(notice.reason) ? notice.reason : null;
   const reasonLabel =
-    notice.reason === 'urgent'
+    knownReason === 'urgent'
       ? t('team.crossTeam.reason.urgent', { defaultValue: 'Urgent' })
-      : notice.reason === 'exception'
+      : knownReason === 'exception'
         ? t('team.crossTeam.reason.exception', { defaultValue: 'Exception' })
-        : notice.reason;
+        : knownReason === 'handoff'
+          ? t('team.crossTeam.reason.handoff', { defaultValue: 'Handoff' })
+          : notice.reason;
+  const reasonTagColor = knownReason ? REASON_TAG_COLORS[knownReason] : 'purple';
 
   const statusLabel = t(`team.crossTeam.status.${notice.status}` as const, {
     defaultValue: notice.status,
@@ -94,7 +111,7 @@ const CrossTeamNoticeCard: React.FC<Props> = ({ notice, sourceTeamName, markingR
         <Tag size='small' color='arcoblue' data-testid='cross-team-origin-tag'>
           {t('team.crossTeam.badgeTag', { defaultValue: '[cross-team]' })}
         </Tag>
-        <Tag size='small' color={notice.reason === 'urgent' ? 'orangered' : 'purple'}>
+        <Tag size='small' color={reasonTagColor} data-testid='cross-team-reason-tag' data-reason={notice.reason}>
           {reasonLabel}
         </Tag>
         <Tag

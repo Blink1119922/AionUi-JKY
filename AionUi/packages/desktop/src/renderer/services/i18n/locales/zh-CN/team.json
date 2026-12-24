@@ -351,6 +351,7 @@
     "executionError": "起轮后执行异常：{{detail}}",
     "reason": {
       "exception": "特批",
+      "handoff": "协作交棒",
       "urgent": "紧急"
     },
     "status": {

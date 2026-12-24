@@ -24,7 +24,7 @@ const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer suppor
 /// - Throttling editMessage calls for streaming responses
 /// - Handling tool confirmation with timeout
 pub struct ChannelMessageService {
-    conversation_svc: Arc<ConversationService>,
+    pub(crate) conversation_svc: Arc<ConversationService>,
     task_manager: Arc<dyn IWorkerTaskManager>,
     settings: Arc<ChannelSettingsService>,
 }
@@ -62,11 +62,14 @@ impl ChannelMessageService {
         let conversation_id = match &session.conversation_id {
             Some(cid) => cid.clone(),
             None => {
-                self.create_conversation_for_session(owner_user_id, session, platform)
+                self.open_window(owner_user_id, session.chat_id.as_deref(), platform)
                     .await?
             }
         };
 
+        if platform == PluginType::Weixin {
+            self.check_window(owner_user_id, &conversation_id).await?;
+        }
         // Send message through ConversationService. `msg_id` is now
         // server-generated inside the service; channel plugins that need to
         // correlate the user message back to the conversation should use
@@ -100,10 +103,22 @@ impl ChannelMessageService {
                 ))
             })?;
 
-        self.conversation_svc
-            .send_message(user_id, &conversation_id, req, &self.task_manager)
-            .await
-            .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
+        if platform == PluginType::Weixin {
+            self.check_window(user_id, &conversation_id).await?;
+            self.conversation_svc
+                .send_new_turn(user_id, &conversation_id, req, &self.task_manager)
+                .await
+        } else {
+            self.conversation_svc
+                .send_message(user_id, &conversation_id, req, &self.task_manager)
+                .await
+        }
+        .map_err(|e| match e {
+            aionui_conversation::ConversationError::Busy { .. } if platform == PluginType::Weixin => {
+                ChannelError::WindowBusy
+            }
+            other => ChannelError::MessageSendFailed(other.to_string()),
+        })?;
 
         info!(
             conversation_id = %conversation_id,
@@ -118,14 +133,50 @@ impl ChannelMessageService {
         })
     }
 
+    pub(crate) async fn check_window(&self, owner: &str, id: &str) -> Result<String, ChannelError> {
+        let repo = self.conversation_svc.conversation_repo();
+        let Some(row) = repo.get(owner, id).await? else {
+            return Err(if repo.owner_user_id(id).await?.is_some() {
+                ChannelError::WindowForbidden
+            } else {
+                ChannelError::WindowDeleted
+            });
+        };
+        if row.user_id != owner
+            || aionui_api_types::TeamSessionBinding::team_id_marker_from_extra_str(&row.extra).is_some()
+        {
+            return Err(ChannelError::WindowForbidden);
+        }
+        let runtime = self.conversation_svc.runtime_summary_for(id).await;
+        if runtime.pending_confirmations > 0 {
+            return Err(ChannelError::WindowPending);
+        }
+        if runtime.is_processing {
+            return Err(ChannelError::WindowBusy);
+        }
+        Ok(row.name)
+    }
+
+    pub(crate) async fn assistant_name(&self, owner: &str, id: &str) -> Result<Option<String>, ChannelError> {
+        let Some(snapshot) = self
+            .conversation_svc
+            .conversation_repo()
+            .get_assistant_snapshot(owner, id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.settings.assistant_name(owner, &snapshot.assistant_id).await
+    }
+
     /// Creates a new conversation for a channel session.
     ///
     /// Sets `source` to the appropriate platform and `channel_chat_id`
     /// for per-chat isolation.
-    async fn create_conversation_for_session(
+    pub(crate) async fn open_window(
         &self,
         owner_user_id: &str,
-        session: &AssistantSessionRow,
+        chat_id: Option<&str>,
         platform: PluginType,
     ) -> Result<String, ChannelError> {
         let source = platform_to_source(platform);
@@ -158,7 +209,7 @@ impl ChannelMessageService {
                 platform,
                 &agent_config.agent_type,
                 agent_config.backend.as_deref(),
-                session.chat_id.as_deref(),
+                chat_id,
             )
         });
 
@@ -180,7 +231,7 @@ impl ChannelMessageService {
                 conversation_overrides: None,
             }),
             source: Some(source),
-            channel_chat_id: session.chat_id.clone(),
+            channel_chat_id: chat_id.map(str::to_owned),
             extra,
         };
 
@@ -192,7 +243,6 @@ impl ChannelMessageService {
 
         debug!(
             conversation_id = %response.id,
-            session_id = %session.id,
             "conversation created for channel session"
         );
 

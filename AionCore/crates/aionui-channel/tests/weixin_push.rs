@@ -20,6 +20,7 @@ const WX: &str = "private-wx";
 const TOKEN: &str = "private-token";
 
 struct Fixture {
+    pool: sqlx::SqlitePool,
     repo: Arc<dyn IChannelRepository>,
     store: ServerPrefStore,
     url: String,
@@ -63,6 +64,7 @@ impl Fixture {
                             _ if text.starts_with("reject") => {
                                 (StatusCode::OK, r#"{"ret":-2,"errmsg":"private-token"}"#)
                             }
+                            "tail" => (StatusCode::OK, r#"{"data":{"message_id":18446744073709551615}}"#),
                             _ => (StatusCode::OK, "{}"),
                         };
                         tx.send(body).await.unwrap();
@@ -74,6 +76,7 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
+            pool: db.pool().clone(),
             repo,
             store,
             url,
@@ -120,11 +123,22 @@ impl Fixture {
             .await
             .unwrap();
     }
+    async fn history(&self) -> Value {
+        let saved = self.store.get(OWNER, WEIXIN_CONTEXT_KEY).await.unwrap().unwrap();
+        serde_json::from_str::<Value>(&saved.value).unwrap()["pushes"][WX].clone()
+    }
     async fn inbound(&self, wx: &str) {
         self.updates
             .send(json!({"msgs":[{"from_user_id":wx,"context_token":TOKEN,"item_list":[{"type":2}]}]}))
             .await
             .unwrap();
+    }
+}
+fn source() -> aionui_conversation::stream_relay::FinalArticleRef {
+    aionui_conversation::stream_relay::FinalArticleRef {
+        conversation_id: "window".into(),
+        message_id: "article".into(),
+        content_sha256: "hash".into(),
     }
 }
 fn factory() -> PluginFactory {
@@ -201,7 +215,7 @@ async fn image_updates_restore_and_step_through_exact_text() {
     assert_eq!(f.sent.recv().await.unwrap()["msg"]["context_token"], TOKEN);
     assert!(events.try_recv().is_err());
     let article = format!("λ < 1 > 0 **原文**\n\nreject{}", "🌏".repeat(5000));
-    let first = m.send_next_weixin_segment(OWNER, "r", None, &article).await;
+    let first = m.send_next_weixin_segment(OWNER, "r", None, &source(), &article).await;
     let WeixinSegment::Accepted {
         consumed_bytes,
         bot_account_id,
@@ -218,7 +232,7 @@ async fn image_updates_restore_and_step_through_exact_text() {
         "λ < 1 > 0 **原文**\n\n"
     );
     let next = m
-        .send_next_weixin_segment(OWNER, "r", Some("bot"), &article[consumed_bytes..])
+        .send_next_weixin_segment(OWNER, "r", Some("bot"), &source(), &article[consumed_bytes..])
         .await;
     assert!(matches!(
         next,
@@ -233,6 +247,33 @@ async fn image_updates_restore_and_step_through_exact_text() {
     let second = f.sent.recv().await.unwrap();
     assert_ne!(wire["msg"]["client_id"], second["msg"]["client_id"]);
     assert!(!format!("{next:?}").contains(TOKEN));
+    let records = f.history().await;
+    assert_eq!(records[0]["parts"][0]["ids"][0], wire["msg"]["client_id"]);
+    assert_eq!(records[0]["parts"][0]["head"], "λ<1>0**原文**");
+    assert!(records[0]["complete_shown_at"].is_null());
+    assert_eq!(records[0]["parts"].as_array().unwrap().len(), 1);
+    assert!(matches!(
+        m.send_next_weixin_segment(OWNER, "r", Some("bot"), &source(), "tail")
+            .await,
+        WeixinSegment::Accepted { .. }
+    ));
+    let _ = f.sent.recv().await.unwrap();
+    let records = f.history().await;
+    assert_eq!(records[0]["parts"][1]["ids"][1], "18446744073709551615");
+    assert!(records[0]["complete_shown_at"].is_i64());
+    m.settle_weixin_pushes(OWNER).await.unwrap();
+    let settled = f.history().await;
+    assert!(settled[0]["complete_shown_at"].is_null());
+    assert_eq!(settled[0]["parts"], records[0]["parts"]);
+    let saved = f.store.get(OWNER, WEIXIN_CONTEXT_KEY).await.unwrap().unwrap();
+    let mut orphan: Value = serde_json::from_str(&saved.value).unwrap();
+    orphan["users"] = json!({});
+    f.store
+        .put(OWNER, WEIXIN_CONTEXT_KEY, &orphan.to_string())
+        .await
+        .unwrap();
+    m.revoke_user(OWNER, "r").await.unwrap();
+    assert!(f.history().await.is_null());
     assert!(f.sent.try_recv().is_err());
     m.shutdown().await;
 }
@@ -243,7 +284,7 @@ async fn bot_replacement_revocation_and_disable_invalidate_credentials() {
     f.authorize("r", WX).await;
     let (m, mut events) = f.manager();
     assert!(matches!(
-        m.send_next_weixin_segment(OWNER, "r", None, "a").await,
+        m.send_next_weixin_segment(OWNER, "r", None, &source(), "a").await,
         WeixinSegment::Failed {
             reason: WeixinReason::NotRunning,
             retryable: true,
@@ -256,12 +297,20 @@ async fn bot_replacement_revocation_and_disable_invalidate_credentials() {
     ready(&mut events).await;
     f.inbound(WX).await;
     ready(&mut events).await;
+    assert!(matches!(
+        m.send_next_weixin_segment(OWNER, "r", None, &source(), "push").await,
+        WeixinSegment::Accepted { .. }
+    ));
+    f.sent.recv().await.unwrap();
+    assert!(f.history().await.is_array());
     m.enable_plugin(OWNER, "weixin", &f.config("new"), &factory())
         .await
         .unwrap();
     ready(&mut events).await;
+    assert!(f.history().await.is_null());
     assert!(matches!(
-        m.send_next_weixin_segment(OWNER, "r", Some("bot"), "a").await,
+        m.send_next_weixin_segment(OWNER, "r", Some("bot"), &source(), "a")
+            .await,
         WeixinSegment::Failed {
             reason: WeixinReason::BotChanged,
             retryable: false,
@@ -269,7 +318,7 @@ async fn bot_replacement_revocation_and_disable_invalidate_credentials() {
         }
     ));
     assert!(matches!(
-        m.send_next_weixin_segment(OWNER, "r", None, "a").await,
+        m.send_next_weixin_segment(OWNER, "r", None, &source(), "a").await,
         WeixinSegment::Failed {
             reason: WeixinReason::NoContext,
             retryable: true,
@@ -284,7 +333,7 @@ async fn bot_replacement_revocation_and_disable_invalidate_credentials() {
     m.revoke_user(OWNER, "r").await.unwrap();
     ready(&mut events).await;
     assert!(matches!(
-        m.send_next_weixin_segment(OWNER, "r", None, "a").await,
+        m.send_next_weixin_segment(OWNER, "r", None, &source(), "a").await,
         WeixinSegment::Failed {
             reason: WeixinReason::Unauthorized,
             retryable: false,
@@ -306,6 +355,41 @@ async fn bot_replacement_revocation_and_disable_invalidate_credentials() {
 }
 
 #[tokio::test]
+async fn failed_history_write_does_not_change_an_accepted_delivery_or_trigger_replay() {
+    let mut f = Fixture::new().await;
+    f.authorize("r", WX).await;
+    let (m, mut events) = f.manager();
+    m.enable_plugin(OWNER, "weixin", &f.config("bot"), &factory())
+        .await
+        .unwrap();
+    ready(&mut events).await;
+    f.inbound(WX).await;
+    ready(&mut events).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_ledger BEFORE INSERT ON client_preferences BEGIN SELECT RAISE(ABORT,'secret'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let result = m.send_next_weixin_segment(OWNER, "r", None, &source(), "tail").await;
+    assert_eq!(
+        result,
+        WeixinSegment::Accepted {
+            consumed_bytes: 4,
+            bot_account_id: "bot".into()
+        }
+    );
+    assert_eq!(
+        f.sent.recv().await.unwrap()["msg"]["item_list"][0]["text_item"]["text"],
+        "tail"
+    );
+    assert!(f.history().await.is_null());
+    assert!(events.try_recv().is_err());
+    assert!(f.sent.try_recv().is_err());
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn wire_outcome_controls_retry_and_never_replays_on_its_own() {
     let mut f = Fixture::new().await;
     f.authorize("r", WX).await;
@@ -321,7 +405,9 @@ async fn wire_outcome_controls_retry_and_never_replays_on_its_own() {
         ("business", WeixinReason::Rejected, 502, Some(-6), true),
         ("client", WeixinReason::Rejected, 403, Some(403), true),
     ] {
-        let result = m.send_next_weixin_segment(OWNER, "r", Some("bot"), text).await;
+        let result = m
+            .send_next_weixin_segment(OWNER, "r", Some("bot"), &source(), text)
+            .await;
         assert_eq!(
             result,
             WeixinSegment::Failed {
@@ -338,7 +424,7 @@ async fn wire_outcome_controls_retry_and_never_replays_on_its_own() {
         );
     }
     assert_eq!(
-        m.send_next_weixin_segment(OWNER, "r", None, "unknown").await,
+        m.send_next_weixin_segment(OWNER, "r", None, &source(), "unknown").await,
         WeixinSegment::Unknown {
             reason: WeixinReason::Unconfirmed,
             bot_account_id: Some("bot".into())

@@ -440,6 +440,16 @@ mod tests {
         ) -> Result<(), DbError> {
             Ok(())
         }
+        async fn replace_binding(
+            &self,
+            _owner: &str,
+            _user: &str,
+            _chat: &str,
+            _conversation: &str,
+        ) -> Result<AssistantSessionRow, DbError> {
+            unreachable!("use SQLite for binding tests")
+        }
+
         async fn update_session_conversation(
             &self,
             _owner_user_id: &str,

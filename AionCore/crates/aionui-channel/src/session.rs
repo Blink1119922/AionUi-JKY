@@ -15,11 +15,15 @@ use crate::error::ChannelError;
 /// the existing session.
 pub struct SessionManager {
     repo: Arc<dyn IChannelRepository>,
+    generations: dashmap::DashMap<String, Arc<()>>,
 }
 
 impl SessionManager {
     pub fn new(repo: Arc<dyn IChannelRepository>) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            generations: Default::default(),
+        }
     }
 
     /// Finds an existing session for the user+chat pair, or creates one.
@@ -62,6 +66,35 @@ impl SessionManager {
         );
 
         Ok(session)
+    }
+
+    pub(crate) async fn current(
+        &self,
+        owner: &str,
+        user: &str,
+        chat: &str,
+    ) -> Result<Option<AssistantSessionRow>, ChannelError> {
+        Ok(self.repo.chat_session(owner, user, chat).await?)
+    }
+
+    pub(crate) async fn touch(&self, owner: &str, id: &str, received_at: i64) -> Result<(), ChannelError> {
+        Ok(self.repo.update_session_activity(owner, id, received_at).await?)
+    }
+
+    pub(crate) async fn replace_binding(
+        &self,
+        owner: &str,
+        user: &str,
+        chat: &str,
+        conversation: &str,
+    ) -> Result<AssistantSessionRow, ChannelError> {
+        let session = self.repo.replace_binding(owner, user, chat, conversation).await?;
+        self.generations.remove(&session.id);
+        Ok(session)
+    }
+
+    pub(crate) fn generation(&self, id: &str) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.generations.entry(id.to_owned()).or_default())
     }
 
     /// Returns all active sessions.
@@ -315,6 +348,16 @@ mod tests {
             } else {
                 Err(DbError::NotFound(id.into()))
             }
+        }
+
+        async fn replace_binding(
+            &self,
+            _owner: &str,
+            _user: &str,
+            _chat: &str,
+            _conversation: &str,
+        ) -> Result<AssistantSessionRow, DbError> {
+            unreachable!("use SQLite for binding tests")
         }
 
         async fn update_session_conversation(

@@ -282,3 +282,38 @@ async fn relay_handles_channel_closed() {
     assert!(!edits.is_empty());
     assert!(edits.last().unwrap().text.as_deref().unwrap().contains("partial"));
 }
+
+#[tokio::test]
+async fn weixin_redacts_error_event() {
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let config = RelayConfig {
+        owner_user_id: "system_default_user".to_owned(),
+        platform: PluginType::Weixin,
+        plugin_id: "weixin".into(),
+        chat_id: "chat_1".into(),
+        throttle_ms: 10,
+    };
+    let relay = ChannelStreamRelay::new(config, recorder.clone());
+    let rx = event_tx.subscribe();
+
+    event_tx
+        .send(AgentStreamEvent::Permission(serde_json::json!("secret")))
+        .unwrap();
+    event_tx
+        .send(AgentStreamEvent::Ask(serde_json::json!("secret")))
+        .unwrap();
+    event_tx
+        .send(AgentStreamEvent::Error(ErrorEventData::legacy("timeout", None)))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let edits = recorder.take_sends();
+    assert_eq!(edits.len(), 2);
+    assert!(edits[0].text.as_deref().unwrap().contains("桌面端"));
+    assert!(!edits[0].text.as_deref().unwrap().contains("secret"));
+    let last = edits.last().unwrap();
+    assert!(!last.text.as_deref().unwrap().contains("timeout"));
+}

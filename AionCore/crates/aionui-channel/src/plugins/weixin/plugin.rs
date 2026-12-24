@@ -356,6 +356,8 @@ async fn handle_message(
     context_tokens: &DashMap<String, String>,
     contexts: Option<&ChatContextPort>,
 ) {
+    // record() can trigger a catch-up push. Its delivery must postdate this input.
+    let received_at = aionui_common::now_ms();
     let from_user_id = match &msg.from_user_id {
         Some(id) if !id.is_empty() => id.clone(),
         _ => return,
@@ -388,7 +390,12 @@ async fn handle_message(
 
     let unified = UnifiedIncomingMessage {
         owner_user_id: None,
-        id: msg.msg_id.clone().unwrap_or_default(),
+        id: msg
+            .msg_id
+            .as_ref()
+            .or(msg.message_id.as_ref())
+            .cloned()
+            .unwrap_or_default(),
         platform: PluginType::Weixin,
         chat_id: from_user_id.clone(),
         user: UnifiedUser {
@@ -402,10 +409,14 @@ async fn handle_message(
             text,
             attachments: None,
         },
-        timestamp: chrono_now(),
+        timestamp: received_at,
         reply_to_message_id: None,
         action: None,
-        raw: None,
+        raw: crate::quote::extract(
+            msg.ref_msg
+                .iter()
+                .chain(items.iter().filter_map(|item| item.ref_msg.as_ref())),
+        ),
     };
 
     let _ = message_tx.send(unified).await;
@@ -426,7 +437,7 @@ fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool
                 {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() {
-                        text_parts.push(trimmed);
+                        text_parts.push(t);
                     }
                 }
             }
@@ -449,20 +460,14 @@ fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool
 
     let text = text_parts.join("\n\n");
 
-    let content_type = if text.starts_with('/') {
-        MessageContentType::Command
-    } else {
-        MessageContentType::Text
-    };
+    let content_type =
+        if items.iter().all(|i| i.item_type == Some(ITEM_TYPE_TEXT)) && text.trim_start().starts_with(['/', '／']) {
+            MessageContentType::Command
+        } else {
+            MessageContentType::Text
+        };
 
     (content_type, text, has_media)
-}
-
-fn chrono_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +541,59 @@ mod tests {
         let (ct, text, _) = extract_content(&items);
         assert_eq!(ct, MessageContentType::Command);
         assert_eq!(text, "/start");
+    }
+
+    #[tokio::test]
+    async fn weixin_receipt_is_in_milliseconds() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let message = WeixinRawMessage {
+            from_user_id: Some("wxid-test".into()),
+            item_list: Some(vec![make_text_item("／status")]),
+            ..Default::default()
+        };
+        let before = aionui_common::now_ms();
+        handle_message(&message, &tx, &DashMap::new(), None).await;
+        let msg = rx.recv().await.unwrap();
+        assert!((before..=aionui_common::now_ms()).contains(&msg.timestamp));
+        assert_eq!(msg.content.content_type, MessageContentType::Command);
+    }
+
+    #[tokio::test]
+    async fn quote_is_separate_from_command_and_drops_nested_reference_and_media_secrets() {
+        let message: WeixinRawMessage = serde_json::from_value(serde_json::json!({
+            "from_user_id":"wx","message_id":"00001","ref_msg":{"title":"标题"},
+            "item_list":[{"type":1,"text_item":{"text":"/dev-loop 完成"},
+             "ref_msg":{"message_id":18446744073709551615u64,"client_id":"001","msg_id":1.5,
+               "message_item":{"text_item":{"text":"/new 不能执行"},"ref_msg":{"msg_id":"private"},
+                 "image_item":{"aeskey":"private"}}}}]}))
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        handle_message(&message, &tx, &DashMap::new(), None).await;
+        let msg = rx.recv().await.unwrap();
+        assert_eq!(msg.id, "00001");
+        assert_eq!(msg.content.text, "/dev-loop 完成");
+        let quote = msg.raw.unwrap();
+        assert_eq!(quote["ids"], serde_json::json!(["18446744073709551615", "001"]));
+        assert_eq!(quote["title"], "标题");
+        assert_eq!(quote["text"], "/new 不能执行");
+        assert!(!quote.to_string().contains("private"));
+    }
+
+    #[test]
+    fn voice_cannot_issue_commands() {
+        let voice = WeixinRawItem {
+            item_type: Some(ITEM_TYPE_VOICE),
+            voice_item: Some(super::super::types::VoiceItem {
+                text: Some("/new".into()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_content(&[voice]).0, MessageContentType::Text);
+        assert_eq!(
+            extract_content(&[make_text_item("／NEW")]).0,
+            MessageContentType::Command
+        );
+        assert_eq!(extract_content(&[make_text_item(" /compact  ")]).1, " /compact  ");
     }
 
     #[test]

@@ -351,6 +351,7 @@
     "executionError": "起動後の実行エラー：{{detail}}",
     "reason": {
       "exception": "特例承認",
+      "handoff": "引き継ぎ",
       "urgent": "緊急"
     },
     "status": {

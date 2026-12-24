@@ -254,6 +254,9 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
                     }
                     channel_manager.shutdown_for_user(&user_id).await;
                     office_watch_manager.stop_all_for_user(&user_id);
+                    if channel_manager.settle_weixin_pushes(&user_id).await.is_err() {
+                        tracing::warn!("failed to settle WeChat pushes after session revocation");
+                    }
                     if let Err(err) = channel_session_manager.clear_all_sessions(&user_id).await {
                         tracing::warn!(
                             user_id = %user_id,

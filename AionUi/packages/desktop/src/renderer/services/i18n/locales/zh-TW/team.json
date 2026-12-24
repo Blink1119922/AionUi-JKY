@@ -351,6 +351,7 @@
     "executionError": "起輪後執行異常：{{detail}}",
     "reason": {
       "exception": "特批",
+      "handoff": "協作交棒",
       "urgent": "緊急"
     },
     "status": {

@@ -351,6 +351,7 @@
     "executionError": "Uyandırma sonrası yürütme hatası: {{detail}}",
     "reason": {
       "exception": "İstisna",
+      "handoff": "Devir",
       "urgent": "Acil"
     },
     "status": {

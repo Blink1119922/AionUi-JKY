@@ -351,6 +351,7 @@
     "executionError": "خطای اجرا پس از بیدار شدن: {{detail}}",
     "reason": {
       "exception": "استثنا",
+      "handoff": "تحویل کار",
       "urgent": "فوری"
     },
     "status": {

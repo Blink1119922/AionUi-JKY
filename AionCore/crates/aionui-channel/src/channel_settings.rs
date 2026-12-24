@@ -237,6 +237,16 @@ impl ChannelSettingsService {
         })
     }
 
+    pub(crate) async fn assistant_name(&self, owner: &str, id: &str) -> Result<Option<String>, ChannelError> {
+        let Some(repo) = &self.assistant_definition_repo else {
+            return Ok(None);
+        };
+        Ok(repo
+            .get_by_assistant_id_for_user(owner, id)
+            .await?
+            .map(|definition| definition.name))
+    }
+
     pub async fn get_assistant_setting(
         &self,
         user_id: &str,

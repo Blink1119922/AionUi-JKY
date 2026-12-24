@@ -746,6 +746,38 @@ impl ChannelManager {
 
 #[async_trait::async_trait]
 impl crate::stream_relay::ChannelSender for ChannelManager {
+    async fn weixin_pushes(&self, owner: &str, chat: &str) -> Result<Vec<crate::push::PushRecord>, ChannelError> {
+        self.contexts.pushes(owner, chat).await
+    }
+
+    #[cfg(feature = "weixin")]
+    fn weixin_instance(&self, owner: &str) -> Option<crate::stream_relay::BotInstance> {
+        let (_, api) = self.weixin_api(owner)?;
+        Some(Arc::downgrade(&api) as crate::stream_relay::BotInstance)
+    }
+
+    #[cfg(feature = "weixin")]
+    async fn send_weixin_frame(
+        &self,
+        owner: &str,
+        plugin_id: &str,
+        chat: &str,
+        message: crate::types::UnifiedOutgoingMessage,
+        instance: Option<&crate::stream_relay::BotInstance>,
+    ) -> Result<String, ChannelError> {
+        // Pin the map entry across instance verification and delivery.
+        let missing = || ChannelError::PluginNotFound("weixin".into());
+        let plugin = self
+            .plugins
+            .get(&Self::runtime_key(owner, plugin_id))
+            .ok_or_else(missing)?;
+        let api = plugin.weixin().and_then(|wx| wx.api()).ok_or_else(missing)?;
+        let live = Arc::downgrade(&api) as crate::stream_relay::BotInstance;
+        if plugin.status() != PluginStatus::Running || !instance.is_some_and(|expected| expected.ptr_eq(&live)) {
+            return Err(missing());
+        }
+        plugin.send_message(chat, message).await
+    }
     async fn send_message(
         &self,
         owner_user_id: &str,
@@ -932,6 +964,16 @@ mod tests {
         ) -> Result<(), DbError> {
             Ok(())
         }
+        async fn replace_binding(
+            &self,
+            _owner: &str,
+            _user: &str,
+            _chat: &str,
+            _conversation: &str,
+        ) -> Result<AssistantSessionRow, DbError> {
+            unreachable!("use SQLite for binding tests")
+        }
+
         async fn update_session_conversation(
             &self,
             _owner_user_id: &str,

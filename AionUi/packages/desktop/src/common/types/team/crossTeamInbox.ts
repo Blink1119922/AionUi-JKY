@@ -10,7 +10,7 @@
  */
 export type CrossTeamNoticeStatus = 'queued_busy' | 'queued_dormant' | 'queued_resetting' | 'woken' | 'failed';
 
-export type CrossTeamNoticeReason = 'exception' | 'urgent';
+export type CrossTeamNoticeReason = 'exception' | 'handoff' | 'urgent';
 
 /** Per-target-team aggregate counters computed over the full backend inbox set. */
 export type CrossTeamTeamCounts = {
@@ -29,7 +29,7 @@ export type CrossTeamNoticeItem = {
   source_slot_id: string;
   target_team_id: string;
   target_slot_id: string;
-  reason: CrossTeamNoticeReason | string;
+  reason: CrossTeamNoticeReason | (string & {});
   summary: string;
   resource: string | null;
   coord_msg_id: string | null;
@@ -80,4 +80,22 @@ export type CrossTeamNotificationEvent = {
   dedupeKey: string;
   status: CrossTeamNoticeStatus;
   errorCode: string | null;
+};
+
+/**
+ * Lightweight user-scoped realtime event pushed by AionCore (`team.crossTeamInboxChanged`)
+ * after a persisted write increments the cross-team inbox revision.
+ */
+export type CrossTeamInboxChangedEvent = {
+  revision: number;
+  user_id?: string;
+};
+
+export type CrossTeamRefreshOptions = {
+  /**
+   * Minimum snapshot revision the caller wants reflected. When an older GET is
+   * already in flight, the poller performs one trailing follow-up refresh if the
+   * in-flight response lags behind `minRevision`.
+   */
+  minRevision?: number;
 };

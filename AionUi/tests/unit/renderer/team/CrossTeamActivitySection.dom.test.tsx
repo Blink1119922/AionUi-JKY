@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   desktopRefresh: vi.fn(),
   desktopMarkRead: vi.fn(),
   messageError: vi.fn(),
+  translate: vi.fn<(key: string, opts?: Record<string, unknown>) => string | undefined>(),
 }));
 
 vi.mock('@/renderer/utils/platform', () => ({
@@ -25,6 +26,8 @@ vi.mock('@/renderer/utils/platform', () => ({
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
+      const overridden = mocks.translate(key, opts);
+      if (typeof overridden === 'string') return overridden;
       if (typeof opts?.defaultValue === 'string') return opts.defaultValue;
       return key;
     },
@@ -91,6 +94,7 @@ describe('CrossTeamActivitySection & CrossTeamNoticeCard', () => {
     mocks.desktopRefresh.mockReset();
     mocks.desktopMarkRead.mockReset();
     mocks.messageError.mockReset();
+    mocks.translate.mockReset();
     syncCrossTeamNames([
       {
         id: 'team-a',
@@ -266,5 +270,66 @@ describe('CrossTeamActivitySection & CrossTeamNoticeCard', () => {
       expect(mocks.desktopRefresh).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId('cross-team-activity-section')).toHaveAttribute('data-stale', 'false');
     });
+  });
+
+  it('renders localized reason labels, semantic tag colors, and falls back for unknown reasons', () => {
+    mocks.translate.mockImplementation((key: string) => {
+      if (key === 'team.crossTeam.reason.handoff') return '协作交棒';
+      return undefined;
+    });
+
+    const items: CrossTeamNoticeItem[] = [
+      makeItem({ notice_id: 'n-urgent', reason: 'urgent' }),
+      makeItem({ notice_id: 'n-exception', reason: 'exception' }),
+      makeItem({ notice_id: 'n-handoff', reason: 'handoff' }),
+      makeItem({ notice_id: 'n-unknown', reason: 'custom_signal' }),
+      makeItem({ notice_id: 'n-proto', reason: 'toString' }),
+    ];
+
+    setCrossTeamInboxStateForTest({
+      userKey: 'local',
+      stateSeq: 1,
+      snapshot: {
+        revision: 1,
+        counts: { 'team-b': { unread: 5, pending: 5, failed: 0 } },
+        items,
+      },
+      stale: false,
+      errorCode: null,
+      lastSuccessAt: 1797942830000,
+      lastErrorAt: null,
+      hasLoadedOnce: true,
+    });
+
+    render(<CrossTeamActivitySection teamId='team-b' />);
+
+    const cards = screen.getAllByTestId('cross-team-notice-card');
+    expect(cards).toHaveLength(5);
+
+    const urgentTag = within(cards[0]).getByTestId('cross-team-reason-tag');
+    expect(urgentTag).toHaveAttribute('data-reason', 'urgent');
+    expect(urgentTag).toHaveTextContent('Urgent');
+    expect(urgentTag).toHaveClass('arco-tag-orangered');
+
+    const exceptionTag = within(cards[1]).getByTestId('cross-team-reason-tag');
+    expect(exceptionTag).toHaveAttribute('data-reason', 'exception');
+    expect(exceptionTag).toHaveTextContent('Exception');
+    expect(exceptionTag).toHaveClass('arco-tag-purple');
+
+    const handoffTag = within(cards[2]).getByTestId('cross-team-reason-tag');
+    expect(handoffTag).toHaveAttribute('data-reason', 'handoff');
+    expect(handoffTag).toHaveTextContent('协作交棒');
+    expect(handoffTag).toHaveClass('arco-tag-cyan');
+    expect(mocks.translate).toHaveBeenCalledWith('team.crossTeam.reason.handoff', { defaultValue: 'Handoff' });
+
+    const unknownTag = within(cards[3]).getByTestId('cross-team-reason-tag');
+    expect(unknownTag).toHaveAttribute('data-reason', 'custom_signal');
+    expect(unknownTag).toHaveTextContent('custom_signal');
+    expect(unknownTag).toHaveClass('arco-tag-purple');
+
+    const protoTag = within(cards[4]).getByTestId('cross-team-reason-tag');
+    expect(protoTag).toHaveAttribute('data-reason', 'toString');
+    expect(protoTag).toHaveTextContent('toString');
+    expect(protoTag).toHaveClass('arco-tag-purple');
   });
 });

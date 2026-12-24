@@ -8,7 +8,7 @@ use aionui_api_types::{
 use aionui_team::TeamSessionService;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::Value;
 
@@ -25,6 +25,10 @@ pub struct RuntimeTeamToolsState {
 pub fn runtime_team_tools_routes(state: RuntimeTeamToolsState) -> Router {
     Router::new()
         .route("/api/runtime/cross-team-notices", post(super::cross_team::post_notice))
+        .route(
+            "/api/runtime/cross-team-notices/{notice_id}/read",
+            put(super::cross_team::mark_read_runtime),
+        )
         .route("/api/runtime/team-tools/context", get(context))
         .route("/api/runtime/team-tools/call", post(call))
         .with_state(state)

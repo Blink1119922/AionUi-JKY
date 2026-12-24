@@ -3755,6 +3755,7 @@ mod delivery_tests {
             owner: &str,
             id: &str,
             bot: Option<&str>,
+            _: &aionui_conversation::stream_relay::FinalArticleRef,
             text: &str,
         ) -> WeixinSegmentOutcome {
             assert_eq!((owner, id, bot), ("u1", "row", Some("bot")));

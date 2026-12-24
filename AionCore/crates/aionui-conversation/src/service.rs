@@ -4131,6 +4131,30 @@ impl ConversationService {
         req: SendMessageRequest,
         task_manager: &Arc<dyn IWorkerTaskManager>,
     ) -> Result<SendMessageResponse, ConversationError> {
+        self.send_with_turn_policy(user_id, conversation_id, req, task_manager, true)
+            .await
+    }
+
+    /// Atomically claim a fresh turn even when the backend supports steering.
+    pub async fn send_new_turn(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        req: SendMessageRequest,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+    ) -> Result<SendMessageResponse, ConversationError> {
+        self.send_with_turn_policy(user_id, conversation_id, req, task_manager, false)
+            .await
+    }
+
+    async fn send_with_turn_policy(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        req: SendMessageRequest,
+        task_manager: &Arc<dyn IWorkerTaskManager>,
+        allow_midturn: bool,
+    ) -> Result<SendMessageResponse, ConversationError> {
         if req.content.trim().is_empty() {
             return Err(ConversationError::BadRequest {
                 reason: "Message content must not be empty".into(),
@@ -4204,7 +4228,8 @@ impl ConversationService {
         // with the active turn's id. Every other case (including the 409 for
         // non-supporting backends) is unchanged and handled by the claim below.
         let mut fallback_user_msg: Option<String> = None;
-        if let Some(active_turn_id) = self.runtime_state.active_turn_id_for(conversation_id)
+        if allow_midturn
+            && let Some(active_turn_id) = self.runtime_state.active_turn_id_for(conversation_id)
             && let Some(agent) = task_manager.get_task(conversation_id)
             && agent.supports_midturn_delivery()
         {

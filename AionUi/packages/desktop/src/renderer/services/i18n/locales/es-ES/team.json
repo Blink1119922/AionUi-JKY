@@ -351,6 +351,7 @@
     "executionError": "Error de ejecución tras activar: {{detail}}",
     "reason": {
       "exception": "Excepción",
+      "handoff": "Relevo",
       "urgent": "Urgente"
     },
     "status": {

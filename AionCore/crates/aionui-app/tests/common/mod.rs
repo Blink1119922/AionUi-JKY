@@ -131,6 +131,15 @@ pub async fn build_app_with_mock_version(
 /// send_message) where spawning a real CLI process is not feasible.
 pub async fn build_app_with_mock_agents() -> (axum::Router, AppServices) {
     let db = aionui_db::init_database_memory().await.unwrap();
+    let services = AppServices::from_config(db, &AppConfig::default())
+        .await
+        .unwrap()
+        .with_worker_task_manager(mock_worker_task_manager());
+    let router = create_router(&services).await.expect("build router");
+    (router, services)
+}
+
+pub fn mock_worker_task_manager() -> std::sync::Arc<dyn aionui_ai_agent::IWorkerTaskManager> {
     let factory: std::sync::Arc<
         dyn Fn(
                 aionui_ai_agent::types::BuildTaskOptions,
@@ -146,14 +155,7 @@ pub async fn build_app_with_mock_agents() -> (axum::Router, AppServices) {
             })))
         })
     });
-    let wtm: std::sync::Arc<dyn aionui_ai_agent::IWorkerTaskManager> =
-        std::sync::Arc::new(WorkerTaskManagerImpl::new(factory));
-    let services = AppServices::from_config(db, &AppConfig::default())
-        .await
-        .unwrap()
-        .with_worker_task_manager(wtm);
-    let router = create_router(&services).await.expect("build router");
-    (router, services)
+    std::sync::Arc::new(WorkerTaskManagerImpl::new(factory))
 }
 
 struct NoopMockAgent {

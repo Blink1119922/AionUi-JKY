@@ -353,6 +353,7 @@
     "executionError": "Ошибка выполнения после запуска: {{detail}}",
     "reason": {
       "exception": "Исключение",
+      "handoff": "Передача",
       "urgent": "Срочно"
     },
     "status": {

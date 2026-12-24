@@ -69,6 +69,20 @@ pub trait IChannelRepository: Send + Sync {
     /// Returns a single session by id.
     async fn get_session(&self, owner_user_id: &str, id: &str) -> Result<Option<AssistantSessionRow>, DbError>;
 
+    /// Read a single binding without creating or refreshing it.
+    async fn chat_session(
+        &self,
+        owner_user_id: &str,
+        channel_user_id: &str,
+        chat_id: &str,
+    ) -> Result<Option<AssistantSessionRow>, DbError> {
+        Ok(self
+            .get_all_sessions(owner_user_id)
+            .await?
+            .into_iter()
+            .find(|s| s.user_id == channel_user_id && s.chat_id.as_deref() == Some(chat_id)))
+    }
+
     /// Finds an existing session by user + chat, or creates a new one.
     /// If found, updates `last_activity` and returns the existing row.
     /// If not found, inserts `new_row` and returns it.
@@ -87,6 +101,15 @@ pub trait IChannelRepository: Send + Sync {
         id: &str,
         last_activity: TimestampMs,
     ) -> Result<(), DbError>;
+
+    /// Atomically create or replace a chat binding from an owned conversation.
+    async fn replace_binding(
+        &self,
+        owner: &str,
+        user: &str,
+        chat: &str,
+        conversation: &str,
+    ) -> Result<AssistantSessionRow, DbError>;
 
     /// Updates the `conversation_id` of a session.
     async fn update_session_conversation(

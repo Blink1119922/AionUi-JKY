@@ -19,6 +19,12 @@ pub fn owner_routes(service: Arc<TeamSessionService>) -> Router {
     Router::new()
         .route("/api/cross-team-inbox", get(snapshot))
         .route("/api/cross-team-inbox/{notice_id}/read", put(mark))
+        // Local auth injects the desktop owner without setting RuntimeHelperCaller.
+        // Reject runtime headers here too, without changing owner network access.
+        .route_layer(axum::middleware::from_fn_with_state(
+            false,
+            aionui_auth::require_context_owner,
+        ))
         .with_state(service)
 }
 fn reply(out: Result<Value>) -> Reply {
@@ -104,6 +110,36 @@ pub async fn post_notice(State(s): State<RuntimeTeamToolsState>, h: HeaderMap, b
     reply(
         tokio::spawn(async move {
             svc.post_notice(seat.clone(), req, move || identity(&s, &h) == Ok(seat))
+                .await
+        })
+        .await
+        .unwrap_or(Err(Error::Unknown)),
+    )
+}
+
+pub async fn mark_read_runtime(
+    State(s): State<RuntimeTeamToolsState>,
+    h: HeaderMap,
+    path: std::result::Result<Path<String>, axum::extract::rejection::PathRejection>,
+    body: axum::body::Body,
+) -> Reply {
+    let seat = match identity(&s, &h) {
+        Ok(v) => v,
+        Err(e) => return reply(Err(e)),
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, 4096).await else {
+        return reply(Err(Error::Large));
+    };
+    let Ok(Path(id)) = path else {
+        return reply(Err(Error::Invalid));
+    };
+    if !matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(obj)) if obj.is_empty()) {
+        return reply(Err(Error::Invalid));
+    }
+    let svc = s.team_service.clone();
+    reply(
+        tokio::spawn(async move {
+            svc.mark_notice_read_runtime(seat.clone(), id, move || identity(&s, &h) == Ok(seat))
                 .await
         })
         .await

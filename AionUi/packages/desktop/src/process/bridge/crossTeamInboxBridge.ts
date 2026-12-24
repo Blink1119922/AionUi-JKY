@@ -23,6 +23,7 @@ import type {
   CrossTeamInboxState,
   CrossTeamNotificationEvent,
   CrossTeamNotificationTrigger,
+  CrossTeamRefreshOptions,
 } from '@/common/types/team/crossTeamInbox';
 import {
   CROSS_TEAM_POLL_INTERVAL_MS,
@@ -94,7 +95,7 @@ export const createCrossTeamInboxBridgeController = (deps: CrossTeamInboxBridgeD
     stop: () => poller.stop(),
     isRunning: () => poller.isRunning(),
     getState: () => poller.getState(),
-    refresh: () => poller.refresh(),
+    refresh: (options?: CrossTeamRefreshOptions) => poller.refresh(options),
     markRead: (noticeId: string) => poller.markRead(noticeId),
   };
 };
@@ -111,7 +112,9 @@ const getController = () => {
 export function initCrossTeamInboxBridge(): void {
   const controller = getController();
   ipcBridge.crossTeamInbox.desktopGetState.provider(async () => controller.getState());
-  ipcBridge.crossTeamInbox.desktopRefresh.provider(async () => controller.refresh());
+  ipcBridge.crossTeamInbox.desktopRefresh.provider(async (options) =>
+    controller.refresh(typeof options === 'object' && options !== null ? options : undefined)
+  );
   ipcBridge.crossTeamInbox.desktopMarkRead.provider(async ({ notice_id }) => controller.markRead(notice_id));
 }
 

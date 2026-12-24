@@ -351,6 +351,7 @@
     "executionError": "Execution error after wake: {{detail}}",
     "reason": {
       "exception": "Exception",
+      "handoff": "Handoff",
       "urgent": "Urgent"
     },
     "status": {

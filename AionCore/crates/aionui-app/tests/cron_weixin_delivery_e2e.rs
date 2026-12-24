@@ -804,6 +804,9 @@ async fn server_preferences_and_diagnostics_never_disclose_context() {
             .finish(),
     );
     let f = Fixture::ready().await;
+    // Parallel fixtures may have registered shared callsites on threads with
+    // no subscriber. Re-evaluate them here before exercising the failure path.
+    tracing::callsite::rebuild_interest_cache();
     let id = f.job().await;
     f.respond(503, &f.context);
     assert_eq!(f.run(&id).await["reason"], "http_error");

@@ -351,6 +351,7 @@
     "executionError": "Erreur d’exécution après réveil : {{detail}}",
     "reason": {
       "exception": "Dérogation",
+      "handoff": "Passation",
       "urgent": "Urgent"
     },
     "status": {

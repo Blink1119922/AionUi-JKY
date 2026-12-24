@@ -15,6 +15,60 @@ pub(crate) struct Envelope {
     pub bot_account_id: String,
     seq: u64,
     pub users: HashMap<String, Credential>,
+    #[serde(default)]
+    pushes: HashMap<String, Vec<PushRecord>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PushRecord {
+    pub(crate) conversation_id: String,
+    pub(crate) message_id: String,
+    pub(crate) parts: Vec<PushPart>,
+    pub(crate) complete_shown_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PushPart {
+    pub ids: Vec<String>,
+    pub head: String,
+}
+
+#[cfg(feature = "weixin")]
+impl Envelope {
+    fn append(
+        &mut self,
+        wx: &str,
+        article: &aionui_conversation::stream_relay::FinalArticleRef,
+        part: PushPart,
+        complete: Option<i64>,
+    ) {
+        let records = self.pushes.entry(wx.into()).or_default();
+        // Keep consecutive runs together. Interleaved articles must still evict in wire order.
+        if let Some(last) = records.last_mut()
+            && last.conversation_id == article.conversation_id
+            && last.message_id == article.message_id
+            && last.complete_shown_at.is_none()
+        {
+            last.parts.push(part);
+            last.complete_shown_at = complete;
+        } else {
+            records.push(PushRecord {
+                conversation_id: article.conversation_id.clone(),
+                message_id: article.message_id.clone(),
+                parts: vec![part],
+                complete_shown_at: complete,
+            });
+        }
+        let mut excess = records.iter().map(|r| r.parts.len()).sum::<usize>().saturating_sub(200);
+        while excess > 0 {
+            let count = excess.min(records[0].parts.len());
+            records[0].parts.drain(..count);
+            if records[0].parts.is_empty() {
+                records.remove(0);
+            }
+            excess -= count;
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +125,23 @@ impl Contexts {
         Ok(())
     }
 
+    pub async fn pushes(&self, owner: &str, wx: &str) -> Result<Vec<PushRecord>, ChannelError> {
+        Ok(self.load(owner).await?.pushes.remove(wx).unwrap_or_default())
+    }
+
+    pub async fn settle(&self, owner: &str) -> Result<(), ChannelError> {
+        let _guard = self.writes.lock().await;
+        let mut envelope = self.load(owner).await?;
+        let mut changed = false;
+        for record in envelope.pushes.values_mut().flatten() {
+            changed |= record.complete_shown_at.take().is_some();
+        }
+        if changed {
+            self.save(owner, &envelope).await?;
+        }
+        Ok(())
+    }
+
     pub async fn clear(&self, owner: &str) -> Result<(), ChannelError> {
         let _guard = self.writes.lock().await;
         if let Some(store) = &self.store {
@@ -82,7 +153,8 @@ impl Contexts {
     pub async fn forget(&self, owner: &str, wx: &str) -> Result<(), ChannelError> {
         let _guard = self.writes.lock().await;
         let mut envelope = self.load(owner).await?;
-        if envelope.users.remove(wx).is_some() {
+        let removed = envelope.users.remove(wx).is_some();
+        if envelope.pushes.remove(wx).is_some() || removed {
             self.save(owner, &envelope).await?;
         }
         Ok(())
@@ -95,6 +167,7 @@ impl Contexts {
         if envelope.bot_account_id != bot {
             envelope.bot_account_id = bot.to_owned();
             envelope.users.clear();
+            envelope.pushes.clear();
             self.save(owner, &envelope).await?;
         }
         Ok(envelope)
@@ -111,6 +184,31 @@ pub(crate) struct ChatContextPort {
 
 #[cfg(feature = "weixin")]
 impl ChatContextPort {
+    pub async fn log_push(
+        &self,
+        wx: &str,
+        row_id: &str,
+        article: &aionui_conversation::stream_relay::FinalArticleRef,
+        part: PushPart,
+        complete: Option<i64>,
+    ) -> Result<(), ChannelError> {
+        let _guard = self.contexts.writes.lock().await;
+        if self
+            .repo
+            .get_user_by_platform(&self.owner, wx, "weixin")
+            .await?
+            .is_none_or(|row| row.id != row_id)
+        {
+            return Ok(());
+        }
+        let mut envelope = self.contexts.load(&self.owner).await?;
+        if envelope.bot_account_id == self.bot && envelope.users.contains_key(wx) {
+            envelope.append(wx, article, part, complete);
+            self.contexts.save(&self.owner, &envelope).await?;
+        }
+        Ok(())
+    }
+
     pub async fn record(&self, wx: &str, token: &str) -> Result<(), ChannelError> {
         let guard = self.contexts.writes.lock().await;
         if self
@@ -141,5 +239,37 @@ impl ChatContextPort {
         drop(guard);
         self.contexts.notify(&self.owner);
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "weixin"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_envelope_and_per_user_fifo_across_interleaved_articles() {
+        let mut envelope: Envelope = serde_json::from_str(r#"{"bot_account_id":"bot","seq":9,"users":{}}"#).unwrap();
+        assert!(envelope.pushes.is_empty());
+        let mut article = aionui_conversation::stream_relay::FinalArticleRef {
+            conversation_id: "a".into(),
+            message_id: "m".into(),
+            content_sha256: String::new(),
+        };
+        let part = |n: usize| PushPart {
+            ids: vec![n.to_string()],
+            head: "line".into(),
+        };
+        envelope.append("other", &article, part(0), Some(1));
+        for i in 0..203 {
+            article.conversation_id = if i == 2 { "b" } else { "a" }.into();
+            envelope.append("wx", &article, part(i), (i == 202).then_some(999));
+        }
+        assert_eq!(envelope.pushes["other"][0].parts[0].ids, ["0"]);
+        let records = &envelope.pushes["wx"];
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].parts.len(), 200);
+        assert_eq!(records[0].parts[0].ids, ["3"]);
+        assert_eq!(records[0].complete_shown_at, Some(999));
+        assert_eq!(envelope.seq, 9);
     }
 }

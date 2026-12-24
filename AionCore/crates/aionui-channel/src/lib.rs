@@ -14,10 +14,12 @@ pub mod pairing;
 pub mod plugin;
 pub mod plugins;
 pub mod push;
+mod quote;
 pub mod routes;
 pub mod session;
 pub mod stream_relay;
 pub mod types;
+mod windows;
 
 #[cfg(feature = "weixin")]
 pub use routes::weixin_login_route;

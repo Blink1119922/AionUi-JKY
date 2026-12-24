@@ -3344,6 +3344,7 @@ export type I18nKey =
   | 'team.crossTeam.read'
   | 'team.crossTeam.readAt'
   | 'team.crossTeam.reason.exception'
+  | 'team.crossTeam.reason.handoff'
   | 'team.crossTeam.reason.urgent'
   | 'team.crossTeam.resource'
   | 'team.crossTeam.retry'

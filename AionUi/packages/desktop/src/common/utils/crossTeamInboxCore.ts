@@ -22,6 +22,7 @@ import type {
   CrossTeamNoticeStatus,
   CrossTeamNotificationEvent,
   CrossTeamNotificationTrigger,
+  CrossTeamRefreshOptions,
   CrossTeamTeamCounts,
 } from '@/common/types/team/crossTeamInbox';
 
@@ -106,6 +107,18 @@ const toNonNegativeInt = (value: unknown): number =>
 
 const isNonNegativeFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+/** Returns true iff `value` is a finite non-negative integer inbox revision. */
+export const isValidCrossTeamRevision = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+const normalizeMinRevision = (options?: CrossTeamRefreshOptions): number | null => {
+  const value = options?.minRevision;
+  if (!isValidCrossTeamRevision(value)) {
+    return null;
+  }
+  return value === 0 ? 0 : value;
+};
 
 const createInvalidSnapshotError = (): Error =>
   Object.assign(new Error('INVALID_CROSS_TEAM_SNAPSHOT'), { code: 'INVALID_CROSS_TEAM_SNAPSHOT' });
@@ -418,7 +431,7 @@ export type CrossTeamInboxPoller = {
   isRunning: () => boolean;
   getState: () => CrossTeamInboxState;
   setUserKey: (nextUserKey: string) => CrossTeamInboxState;
-  refresh: () => Promise<CrossTeamInboxState>;
+  refresh: (options?: CrossTeamRefreshOptions) => Promise<CrossTeamInboxState>;
   markRead: (noticeId: string) => Promise<CrossTeamInboxState>;
 };
 
@@ -466,6 +479,8 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
   let mutationVersion = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlightRefresh: Promise<CrossTeamInboxState> | null = null;
+  let inFlightTargetRevision: number | null = null;
+  let pendingMinRevision: number | null = null;
 
   const publish = (nextInternal: CrossTeamInternalState, notifications: CrossTeamNotificationEvent[] = []): void => {
     internalState = nextInternal;
@@ -495,16 +510,17 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
     }
   };
 
-  const refresh = (): Promise<CrossTeamInboxState> => {
-    if (!activeUserKey) {
-      return Promise.resolve(publicState);
-    }
-    if (inFlightRefresh) {
-      return inFlightRefresh;
-    }
+  const isRevisionSatisfied = (minRevision: number): boolean =>
+    !internalState.stale && internalState.snapshot !== null && internalState.snapshot.revision >= minRevision;
+
+  const startRefresh = (targetRevision: number | null): Promise<CrossTeamInboxState> => {
     const requestEpoch = epoch;
     const requestMutationVersion = mutationVersion;
-    const request = (async () => {
+    inFlightTargetRevision = targetRevision;
+    let finished = false;
+    let request: Promise<CrossTeamInboxState> | null = null;
+    request = (async () => {
+      let followUpTarget: number | null = null;
       try {
         const snapshot = await options.fetchSnapshot();
         if (requestEpoch !== epoch) {
@@ -523,11 +539,22 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
             publish(applied.state, applied.notifications);
           }
         }
+        if (requestEpoch !== epoch) {
+          return publicState;
+        }
+        if (pendingMinRevision !== null) {
+          const target = pendingMinRevision;
+          pendingMinRevision = null;
+          if (!isRevisionSatisfied(target)) {
+            followUpTarget = target;
+          }
+        }
         return publicState;
       } catch (error) {
         if (requestEpoch !== epoch) {
           return publicState;
         }
+        pendingMinRevision = null;
         // Do not let a stale GET failure mark fresher state (e.g. from markRead) as stale.
         if (requestMutationVersion !== mutationVersion) {
           return publicState;
@@ -536,13 +563,61 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
         publish(failed);
         return publicState;
       } finally {
+        finished = true;
         if (inFlightRefresh === request) {
           inFlightRefresh = null;
+          inFlightTargetRevision = null;
+          if (followUpTarget !== null && requestEpoch === epoch && activeUserKey) {
+            // Start the single trailing follow-up synchronously before `request`
+            // settles so coalesced callers whose minRevision is still unmet
+            // attach directly to this follow-up in their `.then()` continuation.
+            void startRefresh(followUpTarget);
+          }
         }
       }
     })();
-    inFlightRefresh = request;
+    if (!finished) {
+      inFlightRefresh = request;
+    } else {
+      inFlightTargetRevision = null;
+    }
     return request;
+  };
+
+  const refresh = (refreshOptions?: CrossTeamRefreshOptions): Promise<CrossTeamInboxState> => {
+    if (!activeUserKey) {
+      return Promise.resolve(publicState);
+    }
+    const minRevision = normalizeMinRevision(refreshOptions);
+    if (!inFlightRefresh) {
+      if (minRevision !== null && isRevisionSatisfied(minRevision)) {
+        return Promise.resolve(publicState);
+      }
+      return startRefresh(minRevision);
+    }
+
+    const currentInFlight = inFlightRefresh;
+    if (minRevision === null) {
+      return currentInFlight;
+    }
+
+    if (inFlightTargetRevision === null || minRevision > inFlightTargetRevision) {
+      pendingMinRevision = pendingMinRevision === null ? minRevision : Math.max(pendingMinRevision, minRevision);
+    }
+    const callerEpoch = epoch;
+    // Per-caller convergence: if the in-flight response already satisfies this
+    // caller's minRevision (e.g. rev=4 for minRevision=4 while a concurrent
+    // minRevision=5 triggers a trailing GET), return immediately; only callers
+    // still below their own minRevision wait on the follow-up `inFlightRefresh`.
+    return currentInFlight.then(() => {
+      if (callerEpoch !== epoch) {
+        return publicState;
+      }
+      if (isRevisionSatisfied(minRevision)) {
+        return publicState;
+      }
+      return inFlightRefresh ?? publicState;
+    });
   };
 
   const markRead = async (noticeId: string): Promise<CrossTeamInboxState> => {
@@ -578,6 +653,8 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
     epoch += 1;
     mutationVersion += 1;
     inFlightRefresh = null;
+    inFlightTargetRevision = null;
+    pendingMinRevision = null;
     publish(getOrCreateUserState(nextUserKey));
     return publicState;
   };
@@ -601,6 +678,8 @@ export const createCrossTeamInboxPoller = (options: CrossTeamInboxPollerOptions)
     epoch += 1;
     mutationVersion += 1;
     inFlightRefresh = null;
+    inFlightTargetRevision = null;
+    pendingMinRevision = null;
   };
 
   return {

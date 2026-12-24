@@ -8,14 +8,17 @@ import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BackendHttpError } from '@/common/adapter/httpBridge';
 import type {
+  CrossTeamInboxChangedEvent,
   CrossTeamInboxSnapshot,
   CrossTeamInboxState,
   CrossTeamNoticeItem,
+  CrossTeamRefreshOptions,
 } from '@/common/types/team/crossTeamInbox';
 import { CROSS_TEAM_POLL_INTERVAL_MS } from '@/common/utils/crossTeamInboxCore';
 
 const mocks = vi.hoisted(() => {
   const desktopStateHandlers: Array<(state: CrossTeamInboxState) => void> = [];
+  const changedHandlers: Array<(event: CrossTeamInboxChangedEvent) => void> = [];
   const reconnectedHandlers: Array<() => void> = [];
   return {
     isElectron: false,
@@ -29,10 +32,11 @@ const mocks = vi.hoisted(() => {
     getSnapshot: vi.fn<() => Promise<CrossTeamInboxSnapshot>>(),
     markRead: vi.fn<(p: { notice_id: string }) => Promise<CrossTeamInboxSnapshot>>(),
     desktopGetState: vi.fn<() => Promise<CrossTeamInboxState>>(),
-    desktopRefresh: vi.fn<() => Promise<CrossTeamInboxState>>(),
+    desktopRefresh: vi.fn<(options?: CrossTeamRefreshOptions) => Promise<CrossTeamInboxState>>(),
     desktopMarkRead: vi.fn<(p: { notice_id: string }) => Promise<CrossTeamInboxState>>(),
     ensureSession: vi.fn(),
     desktopStateHandlers,
+    changedHandlers,
     reconnectedHandlers,
   };
 });
@@ -67,8 +71,20 @@ vi.mock('@/common', () => ({
     crossTeamInbox: {
       getSnapshot: { invoke: () => mocks.getSnapshot() },
       markRead: { invoke: (p: { notice_id: string }) => mocks.markRead(p) },
+      changed: {
+        on: (cb: (event: CrossTeamInboxChangedEvent) => void) => {
+          mocks.changedHandlers.push(cb);
+          return () => {
+            const idx = mocks.changedHandlers.indexOf(cb);
+            if (idx >= 0) mocks.changedHandlers.splice(idx, 1);
+          };
+        },
+      },
       desktopGetState: { invoke: () => mocks.desktopGetState() },
-      desktopRefresh: { invoke: () => mocks.desktopRefresh() },
+      desktopRefresh: {
+        invoke: (options?: CrossTeamRefreshOptions) =>
+          options !== undefined ? mocks.desktopRefresh(options) : mocks.desktopRefresh(),
+      },
       desktopMarkRead: { invoke: (p: { notice_id: string }) => mocks.desktopMarkRead(p) },
       desktopStateChanged: {
         on: (cb: (state: CrossTeamInboxState) => void) => {
@@ -157,6 +173,7 @@ describe('useCrossTeamInboxSync', () => {
     mocks.desktopMarkRead.mockReset();
     mocks.ensureSession.mockReset();
     mocks.desktopStateHandlers.length = 0;
+    mocks.changedHandlers.length = 0;
     mocks.reconnectedHandlers.length = 0;
   });
 
@@ -921,5 +938,169 @@ describe('useCrossTeamInboxSync', () => {
     expect(notifications[2].options?.tag).toBe('cross-team:user-1:n-focus:failed');
 
     unmount();
+  });
+
+  it('in Electron desktop mode subscribes to team.crossTeamInboxChanged and invokes desktopRefresh with minRevision only when needed', async () => {
+    mocks.isElectron = true;
+    const stateRev2: CrossTeamInboxState = {
+      userKey: 'local',
+      stateSeq: 1,
+      snapshot: makeSnap(2, [makeItem({ revision: 2, read_at: null })]),
+      stale: false,
+      errorCode: null,
+      lastSuccessAt: 1000,
+      lastErrorAt: null,
+      hasLoadedOnce: true,
+    };
+    const stateRev4: CrossTeamInboxState = {
+      userKey: 'local',
+      stateSeq: 2,
+      snapshot: makeSnap(4, [makeItem({ revision: 4, read_at: 1798089999000 })]),
+      stale: false,
+      errorCode: null,
+      lastSuccessAt: 2000,
+      lastErrorAt: null,
+      hasLoadedOnce: true,
+    };
+    const stateRev4Stale: CrossTeamInboxState = {
+      ...stateRev4,
+      stateSeq: 3,
+      stale: true,
+      errorCode: 'STORE_UNAVAILABLE',
+      lastErrorAt: 2500,
+    };
+    const stateRev4Recovered: CrossTeamInboxState = {
+      ...stateRev4,
+      stateSeq: 4,
+      stale: false,
+      errorCode: null,
+      lastSuccessAt: 3000,
+    };
+
+    mocks.desktopGetState.mockResolvedValue(stateRev2);
+    mocks.desktopRefresh
+      .mockResolvedValueOnce(stateRev2) // initial mount refresh
+      .mockResolvedValueOnce(stateRev4) // realtime rev 4
+      .mockResolvedValueOnce(stateRev4Recovered); // stale recovery rev 4
+
+    const { result, unmount } = renderHook(() => {
+      useCrossTeamInboxSync();
+      return useCrossTeamInbox();
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.snapshot?.revision).toBe(2);
+    expect(mocks.desktopRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.changedHandlers).toHaveLength(1);
+
+    // Higher revision event triggers immediate desktopRefresh({ minRevision: 4 }) even when user_id is real backend UUID
+    await act(async () => {
+      mocks.changedHandlers.forEach((cb) => cb({ user_id: 'backend-local-uuid', revision: 4 }));
+      await Promise.resolve();
+    });
+    expect(mocks.desktopRefresh).toHaveBeenCalledTimes(2);
+    expect(mocks.desktopRefresh).toHaveBeenLastCalledWith({ minRevision: 4 });
+    expect(result.current.snapshot?.revision).toBe(4);
+    expect(result.current.snapshot?.counts['team-b']).toEqual({ unread: 0, pending: 1, failed: 0 });
+
+    // Equal, lower, or invalid revisions while fresh MUST NOT trigger redundant desktopRefresh
+    await act(async () => {
+      mocks.changedHandlers.forEach((cb) => {
+        cb({ user_id: 'backend-local-uuid', revision: 4 });
+        cb({ user_id: 'backend-local-uuid', revision: 3 });
+        cb({ user_id: 'backend-local-uuid', revision: -1 });
+        cb({ user_id: 'backend-local-uuid', revision: 4.5 });
+        cb({ user_id: 'backend-local-uuid', revision: Number.NaN });
+        cb(null as unknown as CrossTeamInboxChangedEvent);
+      });
+      await Promise.resolve();
+    });
+    expect(mocks.desktopRefresh).toHaveBeenCalledTimes(2);
+
+    // When cached desktop state is stale at rev=4, receiving rev=4 still refreshes to recover
+    await act(async () => {
+      mocks.desktopStateHandlers.forEach((cb) => cb(stateRev4Stale));
+      mocks.changedHandlers.forEach((cb) => cb({ user_id: 'backend-local-uuid', revision: 4 }));
+      await Promise.resolve();
+    });
+    expect(mocks.desktopRefresh).toHaveBeenCalledTimes(3);
+    expect(mocks.desktopRefresh).toHaveBeenLastCalledWith({ minRevision: 4 });
+    expect(result.current.stale).toBe(false);
+
+    unmount();
+    expect(mocks.changedHandlers).toHaveLength(0);
+  });
+
+  it('in WebUI mode subscribes to team.crossTeamInboxChanged for immediate refresh, skips lower/equal/other-user revisions, and catches up after in-flight GET race', async () => {
+    mocks.isElectron = false;
+
+    let resolveInFlightOldGet: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    mocks.getSnapshot
+      .mockResolvedValueOnce(makeSnap(1, [makeItem({ revision: 1, read_at: null })])) // initial baseline
+      .mockResolvedValueOnce(makeSnap(2, [makeItem({ revision: 2, read_at: null })])) // realtime rev 2
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveInFlightOldGet = resolve;
+          })
+      ) // 15s poll in flight (will return rev 2)
+      .mockResolvedValueOnce(makeSnap(3, [makeItem({ revision: 3, read_at: 1798089999000 })])); // trailing catch-up rev 3
+
+    const { result, unmount } = renderHook(() => {
+      useCrossTeamInboxSync();
+      return useCrossTeamInbox();
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(1);
+    expect(result.current.snapshot?.revision).toBe(1);
+    expect(mocks.changedHandlers).toHaveLength(1);
+
+    // Realtime event with higher revision refreshes immediately (no 15s wait)
+    await act(async () => {
+      mocks.changedHandlers.forEach((cb) => cb({ user_id: 'user-1', revision: 2 }));
+      await Promise.resolve();
+    });
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(2);
+    expect(result.current.snapshot?.revision).toBe(2);
+
+    // Equal, lower, invalid, or mismatched user_id events do NOT trigger extra GET
+    await act(async () => {
+      mocks.changedHandlers.forEach((cb) => {
+        cb({ user_id: 'user-1', revision: 2 });
+        cb({ user_id: 'user-1', revision: 1 });
+        cb({ user_id: 'user-2', revision: 99 });
+        cb({ user_id: 'user-1', revision: -2 });
+        cb({ user_id: 'user-1', revision: 2.2 });
+      });
+      await Promise.resolve();
+    });
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(2);
+
+    // Start 15s poll (in-flight GET #3); while in flight, realtime rev=3 arrives
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CROSS_TEAM_POLL_INTERVAL_MS);
+    });
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      mocks.changedHandlers.forEach((cb) => cb({ user_id: 'user-1', revision: 3 }));
+      // Old in-flight GET #3 returns stale rev 2 -> poller immediately issues trailing GET #4 returning rev 3
+      resolveInFlightOldGet!(makeSnap(2, [makeItem({ revision: 2, read_at: null })]));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.getSnapshot).toHaveBeenCalledTimes(4);
+    expect(result.current.snapshot?.revision).toBe(3);
+    expect(result.current.snapshot?.counts['team-b']).toEqual({ unread: 0, pending: 1, failed: 0 });
+    expect(mocks.ensureSession).not.toHaveBeenCalled();
+
+    unmount();
+    expect(mocks.changedHandlers).toHaveLength(0);
   });
 });

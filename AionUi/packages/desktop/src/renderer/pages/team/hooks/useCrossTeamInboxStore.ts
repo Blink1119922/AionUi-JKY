@@ -7,9 +7,11 @@
 import { ipcBridge } from '@/common';
 import { configService } from '@/common/config/configService';
 import type {
+  CrossTeamInboxChangedEvent,
   CrossTeamInboxState,
   CrossTeamNoticeItem,
   CrossTeamNotificationEvent,
+  CrossTeamRefreshOptions,
   CrossTeamTeamCounts,
 } from '@/common/types/team/crossTeamInbox';
 import type { ITeamCreatedEvent, ITeamRemovedEvent, ITeamRenamedEvent, TTeam } from '@/common/types/team/teamTypes';
@@ -20,6 +22,7 @@ import {
   createInitialCrossTeamState,
   getCrossTeamCountsForTeam,
   getCrossTeamItemsForTeam,
+  isValidCrossTeamRevision,
   toPublicCrossTeamState,
   type CrossTeamInboxPoller,
 } from '@/common/utils/crossTeamInboxCore';
@@ -270,13 +273,13 @@ const removeCrossTeamName = (teamId: string) => {
  * - WebUI / browser: refreshes the single module-level WebUI poller.
  * Never marks any cross-team notice as read and never calls `team.ensureSession`.
  */
-export const refreshCrossTeamInboxAction = async (): Promise<CrossTeamInboxState> => {
+export const refreshCrossTeamInboxAction = async (options?: CrossTeamRefreshOptions): Promise<CrossTeamInboxState> => {
   if (isElectronDesktop()) {
     const refreshFn = ipcBridge.crossTeamInbox?.desktopRefresh?.invoke;
     if (!refreshFn) return currentState;
     const reqEpoch = lastDesktopApplyEpoch;
     try {
-      const next = await refreshFn();
+      const next = options ? await refreshFn(options) : await refreshFn();
       applyIncomingDesktopState(next, reqEpoch);
     } catch (error) {
       console.error('[useCrossTeamInboxStore] desktopRefresh failed:', error);
@@ -285,7 +288,7 @@ export const refreshCrossTeamInboxAction = async (): Promise<CrossTeamInboxState
   }
 
   if (activeWebUiPoller) {
-    return activeWebUiPoller.refresh();
+    return activeWebUiPoller.refresh(options);
   }
   return currentState;
 };
@@ -583,11 +586,33 @@ export const useCrossTeamInboxSync = (): void => {
     };
   }, [activeUserKey, desktopMode, dispatchWebUiNotifications]);
 
-  // Immediate refresh on WS reconnect and window focus/visibility.
+  // Immediate refresh on realtime inbox change event, WS reconnect, and window focus/visibility.
   useEffect(() => {
     if (!desktopMode && !activeUserKey) return;
 
     const cleanups: Array<() => void> = [];
+    if (ipcBridge.crossTeamInbox?.changed?.on) {
+      cleanups.push(
+        ipcBridge.crossTeamInbox.changed.on((event: CrossTeamInboxChangedEvent) => {
+          const rawRevision = event?.revision;
+          if (!isValidCrossTeamRevision(rawRevision)) {
+            return;
+          }
+          const revision = rawRevision === 0 ? 0 : rawRevision;
+          if (!desktopMode && typeof event.user_id === 'string' && event.user_id && event.user_id !== activeUserKey) {
+            return;
+          }
+          if (
+            currentState.userKey !== activeUserKey ||
+            currentState.snapshot === null ||
+            currentState.stale ||
+            revision > currentState.snapshot.revision
+          ) {
+            void refreshCrossTeamInboxAction({ minRevision: revision });
+          }
+        })
+      );
+    }
     if (ipcBridge.realtime?.reconnected?.on) {
       cleanups.push(
         ipcBridge.realtime.reconnected.on(() => {
@@ -651,7 +676,7 @@ export const useCrossTeamInbox = () => {
   const effectiveMarkingNoticeIds = userMatches ? markingNoticeIds : EMPTY_MARKING_IDS;
   const effectiveTeamNames = userMatches ? teamNames : EMPTY_TEAM_NAMES;
 
-  const refresh = useCallback(() => refreshCrossTeamInboxAction(), []);
+  const refresh = useCallback((options?: CrossTeamRefreshOptions) => refreshCrossTeamInboxAction(options), []);
   const markRead = useCallback((noticeId: string) => markCrossTeamNoticeReadAction(noticeId), []);
 
   return {
@@ -678,7 +703,7 @@ export const useTeamCrossTeamInbox = (
   revision: number | null;
   markingNoticeIds: ReadonlySet<string>;
   teamNames: ReadonlyMap<string, string>;
-  refresh: () => Promise<CrossTeamInboxState>;
+  refresh: (options?: CrossTeamRefreshOptions) => Promise<CrossTeamInboxState>;
   markRead: (noticeId: string) => Promise<CrossTeamInboxState>;
 } => {
   const { snapshot, stale, errorCode, markingNoticeIds, teamNames, refresh, markRead } = useCrossTeamInbox();

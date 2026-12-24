@@ -4,6 +4,8 @@
 //! helper cannot carry a JWT, so it authenticates through the runtime-token
 //! channel with a conversation-helper-scoped token minted by the backend.
 
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::Value;
@@ -1626,6 +1628,19 @@ async fn cross_team_local_requires_bound_team_call_and_instance_guard() {
     let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
     let app = aionui_app::create_router(&services).await.unwrap();
     let tokens = &services.runtime_token_service;
+    let unauthenticated = app
+        .clone()
+        .oneshot(
+            Request::put("/api/runtime/cross-team-notices/n1/read")
+                .header("x-aionui-user-id", "u")
+                .header("x-aionui-conversation-id", CONVERSATION_ID)
+                .body(Body::from("not JSON"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(unauthenticated).await["error_code"], "AUTH_REQUIRED");
     let seats = TeamSeatGeneration::new(tokens.team_seats(), "team-a".into(), "u".into(), "gen".into());
     seats.rotate("lead", CONVERSATION_ID, false).unwrap();
     let issue = tokens.issue_for_runtime("u", CONVERSATION_ID, Some("team-a")).unwrap();
@@ -1656,6 +1671,221 @@ async fn cross_team_local_requires_bound_team_call_and_instance_guard() {
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(body_json(response).await["error_code"], code);
     }
+    services.database.close().await;
+}
+
+#[tokio::test]
+async fn cross_team_runtime_read_requires_current_target_authority_and_scopes_events() {
+    use aionui_realtime::types::WsOutbound;
+    use serde_json::json;
+    use tokio::time::{Duration, timeout};
+    let root = tempfile::tempdir().unwrap();
+    let config = aionui_app::AppConfig {
+        data_dir: root.path().to_owned(),
+        work_dir: root.path().to_owned(),
+        identity_mode: aionui_app::IdentityMode::Local,
+        ..Default::default()
+    };
+    let db = aionui_db::init_database_memory().await.unwrap();
+    let mut services = aionui_app::AppServices::from_config(db, &config)
+        .await
+        .unwrap()
+        .with_worker_task_manager(common::mock_worker_task_manager());
+    services.instance_guard_held = true;
+    let (app, runtime) = aionui_app::create_router_with_runtime(&services).await.unwrap();
+    let svc = runtime.team_service;
+    let user = "system_default_user";
+    let tokens = &services.runtime_token_service;
+    let jwt = services.jwt_service.sign(user, "admin").unwrap();
+    let command = std::env::current_exe().unwrap();
+    sqlx::query("UPDATE agent_metadata SET agent_source='custom',agent_source_info=?,command=?,args='[]',env='[]' WHERE agent_id='2d23ff1c'")
+        .bind(json!({"binary_name":command}).to_string()).bind(command.to_str().unwrap())
+        .execute(services.database.pool()).await.unwrap();
+    services.agent_registry.reload_one("2d23ff1c").await.unwrap();
+    let (status, body) = owner_team_request(
+        &app,
+        &jwt,
+        "POST",
+        "/api/assistants",
+        json!({"id":"read-test","name":"Read test","agent_id":"2d23ff1c"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let create = async |name: &str| {
+        svc.create_team(
+            user,
+            serde_json::from_value(json!({
+                "name":name, "workspace":root.path(), "agents":[
+                    {"name":"Leader","role":"lead","model":"claude","assistant_id":"read-test"},
+                    {"name":"Worker","role":"teammate","model":"claude","assistant_id":"read-test"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    let source = create("Source").await;
+    let target = create("Target").await;
+    svc.ensure_session(user, &source.id).await.unwrap();
+    let sender = &source.assistants[0].conversation_id;
+    let from = tokens.issue_for_runtime(user, sender, Some(&source.id)).unwrap();
+    let subscribe = |uid: &str| {
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        services.ws_manager.add_client_for_user(uid.into(), "test".into(), tx);
+        rx
+    };
+    let mut own = subscribe(user);
+    let mut other = subscribe("other");
+    let sent = app
+        .clone()
+        .oneshot(
+            Request::post("/api/runtime/cross-team-notices")
+                .header("x-aionui-user-id", user)
+                .header("x-aionui-conversation-id", sender)
+                .header("x-aionui-runtime-token", &from.token)
+                .body(Body::from(
+                    json!({"target_team_id":target.id,"reason":"urgent","summary":"private","idempotency_key":"1"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
+    let notice = body_json(sent).await;
+    let id = notice["notice_id"].as_str().unwrap();
+    let path = format!("/api/runtime/cross-team-notices/{id}/read");
+    let owner_path = format!("/api/cross-team-inbox/{id}/read");
+    let changed = "team.crossTeamInboxChanged";
+    timeout(Duration::from_secs(5), async {
+        while let Some(WsOutbound::Text(text)) = own.recv().await {
+            let event: Value = serde_json::from_str(&text).unwrap();
+            if event["name"] == changed {
+                assert_eq!(
+                    event,
+                    json!({"name":changed,"data":{"user_id":user,"revision":notice["revision"]}})
+                );
+                return;
+            }
+        }
+        panic!("websocket closed");
+    })
+    .await
+    .unwrap();
+    while let Ok(WsOutbound::Text(text)) = other.try_recv() {
+        assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["name"], changed);
+    }
+    svc.ensure_session(user, &target.id).await.unwrap();
+    let lead = target.assistants[0].conversation_id.as_str();
+    let worker = &target.assistants[1];
+    svc.attach_agent_runtime(user, &target.id, &worker.slot_id)
+        .await
+        .unwrap();
+    let issue = |conv: &str| tokens.issue_for_runtime(user, conv, Some(&target.id));
+    let member = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(token) = issue(&worker.conversation_id) {
+                break token;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let leader = issue(lead).unwrap();
+    let helper = tokens.issue_for_runtime(user, CONVERSATION_ID, None).unwrap();
+    let put = async |url: &str, uid: &str, conv: &str, token: &str, body: &str| {
+        app.clone()
+            .oneshot(
+                Request::put(url)
+                    .header("x-aionui-user-id", uid)
+                    .header("x-aionui-conversation-id", conv)
+                    .header("x-aionui-runtime-token", token)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    for (uid, conv, token, body, status, code) in [
+        (user, lead, "unknown", "{}", 401, "AUTH_REQUIRED"),
+        (user, CONVERSATION_ID, &helper.token, "{}", 403, "FORBIDDEN"),
+        (user, sender, &from.token, "{}", 403, "FORBIDDEN"),
+        (user, &worker.conversation_id, &member.token, "{}", 403, "FORBIDDEN"),
+        ("other", lead, &leader.token, "{}", 403, "FORBIDDEN"),
+        (user, lead, &leader.token, "[]", 400, "INVALID_REQUEST"),
+        (user, lead, &leader.token, r#"{"role":"lead"}"#, 400, "INVALID_REQUEST"),
+        (user, lead, &leader.token, "{", 400, "INVALID_REQUEST"),
+        (user, lead, &leader.token, &" ".repeat(4097), 413, "TOO_LARGE"),
+    ] {
+        let response = put(&path, uid, conv, token, body).await;
+        assert_eq!(response.status().as_u16(), status, "{conv} {code}");
+        assert_eq!(
+            body_json(response).await,
+            json!({"status":"failed","persisted":false,"error_code":code})
+        );
+    }
+    for response in [
+        put(&owner_path, user, CONVERSATION_ID, &helper.token, "{}").await,
+        app.clone()
+            .oneshot(helper_get(
+                "/api/cross-team-inbox",
+                user,
+                CONVERSATION_ID,
+                Some(&helper.token),
+            ))
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(response).await["code"], "helper_forbidden_on_owner_route");
+    }
+    let (status, inbox) = owner_team_request(&app, &jwt, "GET", "/api/cross-team-inbox", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inbox["counts"][&target.id]["unread"], 1);
+    assert_eq!(
+        put(
+            "/api/runtime/cross-team-notices/missing/read",
+            user,
+            lead,
+            &leader.token,
+            "{}"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let read = async |conv: &str, token: &str, already: bool| {
+        let response = put(&path, user, conv, token, "{}").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt = body_json(response).await;
+        assert!(receipt["read_at"].as_i64().unwrap() > 0);
+        assert!(receipt["revision"].as_u64().unwrap() > notice["revision"].as_u64().unwrap());
+        assert_eq!(
+            receipt,
+            json!({"status":"read","persisted":true,"notice_id":id,"target_team_id":target.id,
+            "read_at":receipt["read_at"],"revision":receipt["revision"],"already_read":already})
+        );
+        receipt
+    };
+    svc.set_deputy(user, &target.id, Some(&worker.slot_id)).await.unwrap();
+    let first = read(&worker.conversation_id, &member.token, false).await;
+    assert_eq!(read(lead, &leader.token, true).await["read_at"], first["read_at"]);
+    svc.set_deputy(user, &target.id, None).await.unwrap();
+    assert_eq!(
+        put(&path, user, &worker.conversation_id, &member.token, "{}")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    svc.stop_session(user, &target.id).await.unwrap();
+    assert_eq!(
+        put(&path, user, lead, &leader.token, "{}").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    svc.stop_session(user, &source.id).await.unwrap();
     services.database.close().await;
 }
 

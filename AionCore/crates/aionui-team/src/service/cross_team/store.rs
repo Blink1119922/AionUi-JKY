@@ -42,6 +42,20 @@ impl State {
     pub fn changed(&mut self) {
         self.revision += 1;
     }
+    pub fn mark_read(&mut self, id: &str, now: i64, visible: impl Fn(&str) -> bool) -> Result<(i64, bool)> {
+        let notice = self
+            .records
+            .iter_mut()
+            .find(|n| n.notice_id == id && visible(&n.request.target_team_id))
+            .ok_or(Error::Forbidden)?;
+        if let Some(read_at) = notice.read_at {
+            return Ok((read_at, true));
+        }
+        notice.read_at = Some(now);
+        notice.updated_at = now;
+        self.changed();
+        Ok((now, false))
+    }
     pub fn accept(
         &mut self,
         seat: &TeamSeatIdentity,
@@ -167,7 +181,11 @@ impl Store {
         safe(&path)?;
         Ok(path)
     }
-    pub(super) fn transact<T>(&self, user: &str, op: impl FnOnce(&mut State, i64) -> Result<T>) -> Result<T> {
+    pub(super) fn transact<T>(
+        &self,
+        user: &str,
+        op: impl FnOnce(&mut State, i64) -> Result<T>,
+    ) -> Result<(T, Option<u64>)> {
         let _guard = self.writer.lock().map_err(|_| Error::Unavailable)?;
         let path = self.file(user)?;
         let mut state: State = match fs::read(&path) {
@@ -199,8 +217,9 @@ impl Store {
                 return Err(Error::Unavailable);
             }
             tmp.persist(&path).map_err(|_| Error::Unavailable)?;
+            return Ok((out, Some(state.revision)));
         }
-        Ok(out)
+        Ok((out, None))
     }
 }
 impl From<std::io::Error> for Error {

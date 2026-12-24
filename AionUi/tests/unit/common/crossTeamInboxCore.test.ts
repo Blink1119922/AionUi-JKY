@@ -550,4 +550,333 @@ describe('crossTeamInboxCore', () => {
       expect.objectContaining({ noticeId: 'n-after-relogin', trigger: 'pending' }),
     ]);
   });
+
+  it('triggers exactly one trailing follow-up GET when an in-flight GET lags behind minRevision and converges callers to final state', async () => {
+    let resolveFirst: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    let resolveSecond: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    const fetchSnapshot = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+    const onStateChange = vi.fn();
+
+    const poller = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot,
+      markReadRequest: vi.fn(),
+      onStateChange,
+    });
+
+    // Old GET #1 starts in flight; during GET #1, realtime events arrive for rev 4 and rev 5
+    const p1 = poller.refresh();
+    const p2 = poller.refresh({ minRevision: 4 });
+    const p3 = poller.refresh({ minRevision: 5 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    // GET #1 resolves with stale revision 3 (notice still unread)
+    resolveFirst!(makeSnapshot(3, [makeItem({ notice_id: 'n1', status: 'woken', read_at: null, revision: 3 })]));
+    const firstState = await p1;
+    expect(firstState.snapshot?.revision).toBe(3);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+
+    // Trailing GET #2 resolves with revision 5 (notice marked read)
+    resolveSecond!(
+      makeSnapshot(5, [makeItem({ notice_id: 'n1', status: 'woken', read_at: 1798089999000, revision: 5 })])
+    );
+    const [state2, state3] = await Promise.all([p2, p3]);
+    expect(state2.snapshot?.revision).toBe(5);
+    expect(state3.snapshot?.revision).toBe(5);
+    expect(poller.getState().snapshot?.revision).toBe(5);
+    expect(poller.getState().snapshot?.counts['team-b']).toEqual({ unread: 0, pending: 0, failed: 0 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    expect(onStateChange).toHaveBeenCalledTimes(2);
+
+    // If an in-flight GET already catches up to minRevision, no trailing GET is fired
+    let resolveThird: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    fetchSnapshot.mockImplementationOnce(
+      () =>
+        new Promise<CrossTeamInboxSnapshot>((resolve) => {
+          resolveThird = resolve;
+        })
+    );
+    const p4 = poller.refresh();
+    const p5 = poller.refresh({ minRevision: 6 });
+    resolveThird!(
+      makeSnapshot(6, [makeItem({ notice_id: 'n1', status: 'woken', read_at: 1798089999000, revision: 6 })])
+    );
+    const [state4, state5] = await Promise.all([p4, p5]);
+    expect(state4.snapshot?.revision).toBe(6);
+    expect(state5.snapshot?.revision).toBe(6);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+
+    // Even if server stays stuck at an older revision on trailing GET, poller stops after 1 trailing retry (no loop)
+    let resolveStuck1: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    let resolveStuck2: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    fetchSnapshot
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveStuck1 = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveStuck2 = resolve;
+          })
+      );
+    const pStuck1 = poller.refresh();
+    const pStuck2 = poller.refresh({ minRevision: 10 });
+    resolveStuck1!(makeSnapshot(6, []));
+    await pStuck1;
+    expect(fetchSnapshot).toHaveBeenCalledTimes(5);
+    resolveStuck2!(makeSnapshot(6, []));
+    const stuckFinal = await pStuck2;
+    expect(stuckFinal.snapshot?.revision).toBe(6);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(5);
+  });
+
+  it('converges minRevision=4 immediately when first response returns rev=4 while triggering trailing follow-up for concurrent minRevision=5', async () => {
+    let resolveFirst: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    let resolveSecond: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    const fetchSnapshot = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+    const onStateChange = vi.fn();
+
+    const poller = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot,
+      markReadRequest: vi.fn(),
+      onStateChange,
+    });
+
+    // In-flight GET #1 with concurrent minRevision=4 and minRevision=5 coalesced
+    const p1 = poller.refresh();
+    const p4 = poller.refresh({ minRevision: 4 });
+    const p5 = poller.refresh({ minRevision: 5 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    let p5Settled = false;
+    void p5.then(() => {
+      p5Settled = true;
+    });
+
+    // First response returns revision=4: p1 and minRevision=4 converge immediately to 4,
+    // while trailing GET #2 is launched for minRevision=5 and p5 waits on it
+    resolveFirst!(makeSnapshot(4, [makeItem({ notice_id: 'n1', status: 'queued_busy', read_at: null, revision: 4 })]));
+    const [state1, state4] = await Promise.all([p1, p4]);
+    await Promise.resolve();
+
+    expect(state1.snapshot?.revision).toBe(4);
+    expect(state4.snapshot?.revision).toBe(4);
+    expect(poller.getState().snapshot?.revision).toBe(4);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    expect(p5Settled).toBe(false);
+
+    // Trailing GET #2 resolves with revision=5: p5 and poller state converge to 5
+    resolveSecond!(
+      makeSnapshot(5, [makeItem({ notice_id: 'n1', status: 'woken', read_at: 1798089999000, revision: 5 })])
+    );
+    const state5 = await p5;
+    expect(p5Settled).toBe(true);
+    expect(state5.snapshot?.revision).toBe(5);
+    expect(poller.getState().snapshot?.revision).toBe(5);
+    expect(poller.getState().snapshot?.counts['team-b']).toEqual({ unread: 0, pending: 0, failed: 0 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    expect(onStateChange).toHaveBeenCalledTimes(2);
+
+    // Reverse arrival order (higher minRevision=7 before lower minRevision=6) keeps same per-caller convergence
+    let resolveThird: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    let resolveFourth: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    fetchSnapshot
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveThird = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveFourth = resolve;
+          })
+      );
+
+    const pBase = poller.refresh();
+    const p7 = poller.refresh({ minRevision: 7 });
+    const p6 = poller.refresh({ minRevision: 6 });
+    let p7Settled = false;
+    void p7.then(() => {
+      p7Settled = true;
+    });
+
+    resolveThird!(makeSnapshot(6, [makeItem({ notice_id: 'n1', status: 'woken', read_at: null, revision: 6 })]));
+    const [stateBase, state6] = await Promise.all([pBase, p6]);
+    await Promise.resolve();
+    expect(stateBase.snapshot?.revision).toBe(6);
+    expect(state6.snapshot?.revision).toBe(6);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(4);
+    expect(p7Settled).toBe(false);
+
+    resolveFourth!(
+      makeSnapshot(7, [makeItem({ notice_id: 'n1', status: 'woken', read_at: 1798090000000, revision: 7 })])
+    );
+    const state7 = await p7;
+    expect(p7Settled).toBe(true);
+    expect(state7.snapshot?.revision).toBe(7);
+    expect(poller.getState().snapshot?.revision).toBe(7);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(4);
+  });
+
+  it('skips redundant fetch when fresh cached snapshot already satisfies minRevision, but fetches when stale or higher/invalid minRevision', async () => {
+    const fetchSnapshot = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockResolvedValueOnce(makeSnapshot(4, [makeItem({ revision: 4 })]))
+      .mockResolvedValueOnce(makeSnapshot(5, [makeItem({ revision: 5 })]))
+      .mockResolvedValueOnce(makeSnapshot(5, [makeItem({ revision: 5 })]))
+      .mockRejectedValueOnce(new Error('transient offline'))
+      .mockResolvedValueOnce(makeSnapshot(5, [makeItem({ revision: 5 })]));
+
+    const poller = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot,
+      markReadRequest: vi.fn(),
+    });
+
+    // No snapshot yet -> must fetch even with minRevision: 0
+    await poller.refresh({ minRevision: 0 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+    expect(poller.getState().snapshot?.revision).toBe(4);
+
+    // Equal or lower minRevision with fresh snapshot -> skips network call
+    const sameRev = await poller.refresh({ minRevision: 4 });
+    const lowerRev = await poller.refresh({ minRevision: 2 });
+    const zeroRev = await poller.refresh({ minRevision: 0 });
+    expect(sameRev.snapshot?.revision).toBe(4);
+    expect(lowerRev.snapshot?.revision).toBe(4);
+    expect(zeroRev.snapshot?.revision).toBe(4);
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1);
+
+    // Higher minRevision -> performs fetch
+    await poller.refresh({ minRevision: 5 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2);
+    expect(poller.getState().snapshot?.revision).toBe(5);
+
+    // Non-finite / negative / fractional minRevision is ignored (treated as unconditional refresh)
+    await poller.refresh({ minRevision: 1.5 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(3);
+
+    // Failure marks stale; subsequent refresh with minRevision === current revision still fetches to recover
+    await poller.refresh({ minRevision: -1 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(4);
+    expect(poller.getState().stale).toBe(true);
+
+    await poller.refresh({ minRevision: 5 });
+    expect(fetchSnapshot).toHaveBeenCalledTimes(5);
+    expect(poller.getState().stale).toBe(false);
+  });
+
+  it('clears pendingMinRevision on request failure, stop(), and setUserKey() without ghost trailing fetches', async () => {
+    // 1. Request failure clears pendingMinRevision
+    let rejectFirst: ((err: unknown) => void) | null = null;
+    const fetch1 = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((_resolve, reject) => {
+            rejectFirst = reject;
+          })
+      )
+      .mockResolvedValueOnce(makeSnapshot(3, []));
+    const pollerFail = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot: fetch1,
+      markReadRequest: vi.fn(),
+    });
+    const f1 = pollerFail.refresh();
+    const f2 = pollerFail.refresh({ minRevision: 8 });
+    rejectFirst!(new Error('503 store unavailable'));
+    await Promise.all([f1, f2]);
+    expect(pollerFail.getState().stale).toBe(true);
+    expect(fetch1).toHaveBeenCalledTimes(1);
+    // Later normal refresh returning rev 3 must NOT trigger a ghost follow-up for cleared minRevision 8
+    await pollerFail.refresh();
+    expect(fetch1).toHaveBeenCalledTimes(2);
+    expect(pollerFail.getState().snapshot?.revision).toBe(3);
+
+    // 2. stop() clears pendingMinRevision and ignores late resolution
+    let resolveBeforeStop: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    const fetch2 = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveBeforeStop = resolve;
+          })
+      )
+      .mockResolvedValueOnce(makeSnapshot(3, []));
+    const pollerStop = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot: fetch2,
+      markReadRequest: vi.fn(),
+    });
+    const s1 = pollerStop.refresh();
+    const s2 = pollerStop.refresh({ minRevision: 9 });
+    pollerStop.stop();
+    resolveBeforeStop!(makeSnapshot(3, []));
+    await Promise.all([s1, s2]);
+    expect(fetch2).toHaveBeenCalledTimes(1);
+    await pollerStop.refresh();
+    expect(fetch2).toHaveBeenCalledTimes(2);
+
+    // 3. setUserKey() clears pendingMinRevision so user-1 target never leaks into user-2
+    let resolveBeforeSwitch: ((snap: CrossTeamInboxSnapshot) => void) | null = null;
+    const fetch3 = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CrossTeamInboxSnapshot>((resolve) => {
+            resolveBeforeSwitch = resolve;
+          })
+      )
+      .mockResolvedValueOnce(makeSnapshot(1, []));
+    const pollerSwitch = createCrossTeamInboxPoller({
+      initialUserKey: 'user-1',
+      fetchSnapshot: fetch3,
+      markReadRequest: vi.fn(),
+    });
+    const u1 = pollerSwitch.refresh();
+    const u2 = pollerSwitch.refresh({ minRevision: 12 });
+    pollerSwitch.setUserKey('user-2');
+    resolveBeforeSwitch!(makeSnapshot(3, []));
+    await Promise.all([u1, u2]);
+    expect(fetch3).toHaveBeenCalledTimes(1);
+    // user-2 refresh returning rev 1 must NOT trigger trailing fetch for user-1's minRevision 12
+    await pollerSwitch.refresh();
+    expect(fetch3).toHaveBeenCalledTimes(2);
+    expect(pollerSwitch.getState().userKey).toBe('user-2');
+    expect(pollerSwitch.getState().snapshot?.revision).toBe(1);
+  });
 });

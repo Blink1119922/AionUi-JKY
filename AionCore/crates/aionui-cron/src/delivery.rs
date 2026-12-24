@@ -81,6 +81,7 @@ pub trait DeliveryPort: Send + Sync {
         owner_user_id: &str,
         user_row_id: &str,
         expected_bot: Option<&str>,
+        article: &FinalArticleRef,
         remaining_text: &str,
     ) -> WeixinSegmentOutcome;
 }
@@ -559,7 +560,10 @@ impl CronService {
             if current.run.as_ref() != Some(&claim) {
                 return Ok(false);
             }
-            let Some(remaining) = text.as_ref().and_then(|t| t.get(offset..)).filter(|s| !s.is_empty()) else {
+            let (Some(source), Some(remaining)) = (
+                &article,
+                text.as_ref().and_then(|t| t.get(offset..)).filter(|s| !s.is_empty()),
+            ) else {
                 last.status = Status::Failed;
                 last.reason = Some(Reason::NoText);
                 break revision;
@@ -595,7 +599,7 @@ impl CronService {
                     return Ok(false);
                 }
                 let outcome = port
-                    .send_next_weixin_segment(owner, &r.user_id, bot.as_deref(), remaining)
+                    .send_next_weixin_segment(owner, &r.user_id, bot.as_deref(), source, remaining)
                     .await;
                 (outcome, Some(ctx.seq))
             } else {
@@ -739,8 +743,11 @@ mod tests {
             _: &str,
             _: &str,
             _: Option<&str>,
+            article: &FinalArticleRef,
             text: &str,
         ) -> WeixinSegmentOutcome {
+            assert_eq!(article.conversation_id, "conv_1");
+            assert_eq!(article.message_id, "msg");
             assert!(matches!(text, "abc" | "bc"));
             self.0.lock().unwrap().pop().expect("unexpected send")
         }

@@ -353,6 +353,7 @@
     "executionError": "Помилка виконання після запуску: {{detail}}",
     "reason": {
       "exception": "Виняток",
+      "handoff": "Передача",
       "urgent": "Терміново"
     },
     "status": {

@@ -351,6 +351,7 @@
     "executionError": "Erro de execução após acionamento: {{detail}}",
     "reason": {
       "exception": "Exceção",
+      "handoff": "Repasse",
       "urgent": "Urgente"
     },
     "status": {

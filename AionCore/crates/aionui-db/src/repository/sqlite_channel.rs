@@ -249,13 +249,12 @@ impl IChannelRepository for SqliteChannelRepository {
         Ok(row)
     }
 
-    async fn get_or_create_session(
+    async fn chat_session(
         &self,
         owner_user_id: &str,
         channel_user_id: &str,
         chat_id: &str,
-        new_row: &AssistantSessionRow,
-    ) -> Result<AssistantSessionRow, DbError> {
+    ) -> Result<Option<AssistantSessionRow>, DbError> {
         // Try to find an existing session first.
         let existing = sqlx::query_as::<_, AssistantSessionRow>(
             "SELECT s.* FROM assistant_sessions s \
@@ -268,6 +267,17 @@ impl IChannelRepository for SqliteChannelRepository {
         .fetch_optional(&self.pool)
         .await?;
 
+        Ok(existing)
+    }
+
+    async fn get_or_create_session(
+        &self,
+        owner_user_id: &str,
+        channel_user_id: &str,
+        chat_id: &str,
+        new_row: &AssistantSessionRow,
+    ) -> Result<AssistantSessionRow, DbError> {
+        let existing = self.chat_session(owner_user_id, channel_user_id, chat_id).await?;
         if let Some(row) = existing {
             // Touch last_activity.
             let now = aionui_common::now_ms();
@@ -346,6 +356,39 @@ impl IChannelRepository for SqliteChannelRepository {
             return Err(DbError::NotFound(format!("Session '{id}' not found")));
         }
         Ok(())
+    }
+
+    async fn replace_binding(
+        &self,
+        owner: &str,
+        user: &str,
+        chat: &str,
+        conversation: &str,
+    ) -> Result<AssistantSessionRow, DbError> {
+        // Legacy databases index (user_id, chat_id) without a UNIQUE constraint.
+        // Resolve the existing primary key inside the same SQLite write statement.
+        sqlx::query_as::<_, AssistantSessionRow>(
+            "INSERT INTO assistant_sessions
+                (id,user_id,chat_id,conversation_id,agent_type,workspace,created_at,last_activity)
+             SELECT COALESCE(s.id,?1),u.id,?2,c.id,c.type,json_extract(c.extra,'$.workspace'),?3,?3
+             FROM assistant_users u JOIN conversations c ON c.user_id=u.owner_user_id
+             LEFT JOIN assistant_sessions s ON s.user_id=u.id AND s.chat_id=?2
+             WHERE u.owner_user_id=?4 AND u.id=?5 AND c.id=?6
+             ON CONFLICT(id) DO UPDATE SET
+                conversation_id=excluded.conversation_id, agent_type=excluded.agent_type,
+                workspace=excluded.workspace, last_activity=excluded.last_activity
+             WHERE assistant_sessions.user_id=excluded.user_id AND assistant_sessions.chat_id=excluded.chat_id
+             RETURNING *",
+        )
+        .bind(aionui_common::generate_id())
+        .bind(chat)
+        .bind(aionui_common::now_ms())
+        .bind(owner)
+        .bind(user)
+        .bind(conversation)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| DbError::NotFound("Chat or conversation unavailable".into()))
     }
 
     async fn update_session_conversation(
@@ -1158,6 +1201,36 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replace_binding_is_atomic_and_owner_scoped() {
+        let (repo, db) = setup().await;
+        create_owner(db.pool(), OWNER_B).await;
+        repo.create_user(OWNER_A, &sample_user()).await.unwrap();
+        create_stub_conversation(db.pool(), OWNER_A, "first").await;
+        create_stub_conversation(db.pool(), OWNER_A, "second").await;
+        create_stub_conversation(db.pool(), OWNER_B, "foreign").await;
+        sqlx::query(r#"UPDATE conversations SET type='acp', extra='{"workspace":"C:/ExampleWorkspace/test"}' WHERE id='second'"#)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let first = repo.replace_binding(OWNER_A, "usr-1", "chat", "first").await.unwrap();
+        let second = repo.replace_binding(OWNER_A, "usr-1", "chat", "second").await.unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.agent_type, "acp");
+        assert_eq!(second.workspace.as_deref(), Some("C:/ExampleWorkspace/test"));
+        for owner in [OWNER_A, OWNER_B] {
+            assert!(matches!(
+                repo.replace_binding(owner, "usr-1", "chat", "foreign").await,
+                Err(DbError::NotFound(_))
+            ));
+        }
+        let kept = repo.get_session(OWNER_A, &first.id).await.unwrap().unwrap();
+        assert_eq!(kept.conversation_id.as_deref(), Some("second"));
+        assert_eq!(kept.workspace, second.workspace);
+        assert_eq!(kept.last_activity, second.last_activity);
+        assert_eq!(repo.get_all_sessions(OWNER_A).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

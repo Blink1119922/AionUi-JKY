@@ -351,6 +351,7 @@
     "executionError": "호출 후 실행 오류: {{detail}}",
     "reason": {
       "exception": "예외 승인",
+      "handoff": "인수인계",
       "urgent": "긴급"
     },
     "status": {
