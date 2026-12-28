@@ -277,5 +277,12 @@
   },
   "selectedCount": "已選 {{count}}",
   "selectedSkills": "已選技能",
-  "aiAssistant": "AI 助手"
+  "aiAssistant": "AI 助手",
+  "rendererCrash": {
+    "title": "頁面異常中止",
+    "message": "AionUi 介面連續多次異常中止，自動重新載入未能恢復。",
+    "detail": "建議優先選擇「重新載入頁面（保留背景任務）」，在不中斷執行中代理與背景任務的前提下恢復介面；如仍異常再選擇重新啟動應用程式。",
+    "reloadButton": "重新載入頁面（保留背景任務）",
+    "restartButton": "重新啟動應用程式（會中斷執行中任務）"
+  }
 }

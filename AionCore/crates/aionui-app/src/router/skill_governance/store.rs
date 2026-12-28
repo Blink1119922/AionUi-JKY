@@ -58,10 +58,10 @@ fn same_desktop_path(left: &Path, right: &Path) -> bool {
 #[cfg(windows)]
 #[test]
 fn desktop_path_accepts_verbatim_prefix_and_trailing_slashes() {
-    let desktop = Path::new(r"J:\sandbox\AionUi");
-    assert!(same_desktop_path(desktop, Path::new(r"\\?\J:\sandbox\aionui\")));
-    assert!(same_desktop_path(desktop, Path::new("J:/sandbox/AionUi/")));
-    assert!(!same_desktop_path(desktop, Path::new(r"J:\sandbox\AionUi-test")));
+    let desktop = Path::new(r"C:\ExampleWorkspace\AionUi");
+    assert!(same_desktop_path(desktop, Path::new(r"\\?\C:\ExampleWorkspace\aionui\")));
+    assert!(same_desktop_path(desktop, Path::new("C:/ExampleWorkspace/AionUi/")));
+    assert!(!same_desktop_path(desktop, Path::new(r"C:\ExampleWorkspace\AionUi-test")));
 }
 
 impl Config {
@@ -91,22 +91,25 @@ impl Config {
 pub(super) struct Install {
     pub install_id: String,
     pub ledger_started_at: i64,
+    #[serde(default)]
+    pub relay_started_at: Option<i64>,
 }
 
 impl SkillGovernanceService {
     pub(super) fn install(&self) -> Result<Install> {
         let path = self.root.join("install.json");
-        if let Some(i) = load(&path)? {
+        if let Some(i) = load::<Install>(&path)?
+            && i.relay_started_at.is_some()
+        {
             return Ok(i);
         }
         let _guard = lock(&self.root.join(".install.lock"))?;
-        if let Some(i) = load(&path)? {
-            return Ok(i);
-        }
-        let i = Install {
+        let mut i = load::<Install>(&path)?.unwrap_or_else(|| Install {
             install_id: uuid(),
             ledger_started_at: now_ms(),
-        };
+            relay_started_at: None,
+        });
+        i.relay_started_at.get_or_insert_with(now_ms);
         save(&path, &i)?;
         Ok(i)
     }

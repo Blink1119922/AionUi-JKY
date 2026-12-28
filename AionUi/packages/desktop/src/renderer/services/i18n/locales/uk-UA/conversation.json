@@ -448,7 +448,8 @@
     "count_one": "{{count}} хід",
     "count_other": "{{count}} ходів",
     "count_few": "{{count}} ходи",
-    "count_many": "{{count}} ходів"
+    "count_many": "{{count}} ходів",
+    "unsupportedBackend": "Поточна версія бекенда не підтримує пошук за ходами діалогу. Оновіть AionCore."
   },
   "chat": {
     "noModelSelected": "Модель для поточної сесії не вибрана, неможливо надіслати повідомлення",

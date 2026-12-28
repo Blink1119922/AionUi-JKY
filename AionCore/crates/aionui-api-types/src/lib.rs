@@ -106,10 +106,11 @@ pub use conversation::{
     ConversationArtifactListResponse, ConversationArtifactResponse, ConversationArtifactStatus,
     ConversationAssistantIdentityResponse, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
     ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeStateKind, ConversationRuntimeSummary,
-    CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest,
-    ListConversationsQuery, ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse,
-    MessageSearchItem, MessageSearchResponse, MessageStatusChangedPayload, PromptCapabilityView, SearchMessagesQuery,
-    SendMessageRequest, SendMessageResponse, SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
+    ConversationTurnItem, ConversationTurnsResponse, CreateConversationRequest, EnsureConversationRuntimeResponse,
+    ForkCapabilityView, ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, ListTurnsQuery,
+    McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchItem, MessageSearchResponse,
+    MessageStatusChangedPayload, PromptCapabilityView, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
+    SessionRef, UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 pub use conversation_tools::{
     CONVERSATION_TOOLS_SCHEMA_VERSION, ConversationCliEnvelope, ConversationCliMeta, ConversationCreateAssistant,
@@ -223,12 +224,12 @@ pub use team::{
     TeamContextWarningLevel, TeamDeputyChangedEvent, TeamDriverOption, TeamDriverOptions, TeamDriverSelection,
     TeamInterruptAgentResponse, TeamInterruptOutcome, TeamLeaderIdleResetPolicy, TeamListResponse, TeamMailboxChange,
     TeamMailboxChangedPayload, TeamMailboxMessageResponse, TeamMcpRuntimeConfig, TeamMcpSelection,
-    TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamResponse, TeamRuleRead, TeamRulesStatus, TeamRunAckResponse,
-    TeamRunPayload, TeamRunSource, TeamRunStateResponse, TeamRunStatus, TeamRunTargetRole, TeamRuntimeSeed,
-    TeamSendMessageQueuedResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus, TeamSessionStatusPayload,
-    TeamSlotBlockedReason, TeamSlotRulesStatus, TeamSlotWorkChangedPayload, TeamSlotWorkPayload, TeamSlotWorkState,
-    TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, TeammateMessagePayload,
-    assistant_mcp_binding_fingerprint,
+    TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamResetDeferred, TeamResponse, TeamRuleRead, TeamRulesStatus,
+    TeamRunAckResponse, TeamRunPayload, TeamRunSource, TeamRunStateResponse, TeamRunStatus, TeamRunTargetRole,
+    TeamRuntimeSeed, TeamSendMessageQueuedResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
+    TeamSessionStatusPayload, TeamSlotBlockedReason, TeamSlotRulesStatus, TeamSlotWorkChangedPayload,
+    TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, TeamTurnActivity,
+    TeamTurnEnd, TeamTurnEndCause, TeamTurnPhase, TeammateMessagePayload, assistant_mcp_binding_fingerprint,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{

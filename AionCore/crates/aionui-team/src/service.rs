@@ -6276,6 +6276,7 @@ mod tests {
                             &worker.slot_id,
                             TeamRunTargetRole::Teammate,
                             &ContextResetGate {
+                                resume_paused: false,
                                 request_id: "idle-test-handoff".into(),
                                 handoff: Some(file),
                                 _anchor_pin: None,

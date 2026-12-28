@@ -107,7 +107,7 @@ impl ConversationRuntimeStateService {
         }
         state.check_context_resetting(id)?;
         if state.active_turns.contains_key(id)
-            || state.cancelling_conversations.contains(id)
+            || state.cancelling_conversations.contains_key(id)
             || state.restarting_conversations.contains(id)
             || state.context_exclusions.contains_key(id)
         {
@@ -166,7 +166,9 @@ impl ConversationRuntimeStateService {
     ) -> Result<Option<ContextExclusion<'a>>, ConversationError> {
         let mut state = self.state.lock().map_err(|_| lock_error())?;
         state.check_context_send(id)?;
-        if state.active_turns.get(id).map(String::as_str) != Some(turn_id) {
+        if state.active_turns.get(id).map(String::as_str) != Some(turn_id)
+            || state.cancelling_conversations.get(id) == Some(&true)
+        {
             return Ok(None);
         }
         Ok(Some(self.exclude_context_reset(&mut state, id)))

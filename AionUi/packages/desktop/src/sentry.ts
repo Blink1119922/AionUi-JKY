@@ -18,6 +18,7 @@ import {
 import { readAutoUpdateDiagnostics } from './process/services/autoUpdateDiagnostics';
 import { collectBackendInstallDiagnostics } from './process/startup/backendInstallDiagnostics';
 import { classifyBackendStartupFailure } from './process/startup/backendStartupFailure';
+import { resolveEffectiveSentryDsn, type ResolveEffectiveSentryDsnOptions } from './process/utils/sentryDsn';
 
 // 抑制 Chromium GPU 崩溃噪声（参见 ELECTRON-9A / ELECTRON-9D）：
 // 自愈逻辑在 gpuRecovery 中处理，事件流量已无价值。
@@ -118,9 +119,9 @@ function isBackendStartupSecondaryEvent(event: { tags?: Record<string, unknown> 
   );
 }
 
-export function initSentry(): void {
+export function initSentry(options?: ResolveEffectiveSentryDsnOptions): void {
   Sentry.init({
-    dsn: process.env.SENTRY_DSN,
+    dsn: resolveEffectiveSentryDsn(options),
     environment: app.isPackaged ? 'production' : 'development',
     beforeSend(event) {
       const haystacks = collectEventSearchText(event);
@@ -497,7 +498,7 @@ async function runStartupLogReport(): Promise<void> {
 
   // DSN gate goes first so we don't read the disk for nothing.
   // Don't write state — the next launch with a DSN should still fire.
-  if (!process.env.SENTRY_DSN) {
+  if (!resolveEffectiveSentryDsn()) {
     console.info('[sentry] startup log report skipped (SENTRY_DSN not set)');
     throw new UnretryableError('no DSN');
   }

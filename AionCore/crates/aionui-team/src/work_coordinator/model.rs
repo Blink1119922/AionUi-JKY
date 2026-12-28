@@ -245,6 +245,8 @@ pub(crate) struct EnqueueCommit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotWorkSnapshot {
+    pub(crate) active_turn_activity: Option<aionui_api_types::TeamTurnActivity>,
+    pub(crate) last_turn_end: Option<aionui_api_types::TeamTurnEnd>,
     pub(crate) slot_id: String,
     pub(crate) role: TeamRunTargetRole,
     pub(crate) state: SlotPhase,
@@ -321,9 +323,9 @@ pub(crate) struct BatchInterruptMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InterruptBatchResult {
-    pub(crate) commit_result: CommitResult,
-    pub(crate) terminal_message_ids: Vec<String>,
+pub(crate) enum StopIntent {
+    Cancel,
+    Interrupt(BatchInterruptMetadata),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

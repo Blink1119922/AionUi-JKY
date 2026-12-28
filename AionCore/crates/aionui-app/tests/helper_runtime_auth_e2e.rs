@@ -254,6 +254,111 @@ async fn helper_token_channel_reads_owned_conversation() {
 }
 
 #[tokio::test]
+async fn conversation_turns_are_owner_scoped_and_span_batches() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, services, user) = build_aionpro_app(&root).await;
+    let pool = services.database.pool();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_stale_runtime')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    for (id, owner) in [
+        (CONVERSATION_ID, user.as_str()),
+        ("target", &user),
+        ("private", "system_default_user"),
+    ] {
+        sqlx::query(
+            "INSERT INTO conversations(id,user_id,name,type,extra,status,created_at,updated_at)
+            VALUES(?,?,'Example','acp','{}','running',1,1)",
+        )
+        .bind(id)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // The 1000th visible text row is a question. Its reply has the same
+    // timestamp and is read on the next page. Insert the tie out of order.
+    sqlx::query(
+        r#"WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 999)
+        INSERT INTO messages(id,conversation_id,type,content,position,created_at)
+        SELECT printf('m%04d',n),'target','text','{"content":"earlier"}','right',1 FROM seq"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO messages(id,conversation_id,msg_id,type,content,position,hidden,created_at) VALUES
+        ('z','target',NULL,'text','{"content":"  aNSwer  here "}','left',0,2),
+        ('a','target','source','text','{"content":"Question"}','right',0,2),
+        ('b','target',NULL,'text','{"content":"secret"}','right',1,2),
+        ('c','target',NULL,'tool_call','{"content":"tool"}','left',0,2),
+        ('d','target',NULL,'text','{"content":"status"}','center',0,2),
+        ('e','target',NULL,'text','{','left',0,2)"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let jwt = services.jwt_service.sign(&user, "Helper Pro User").unwrap();
+    let get = |path: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let path = "/api/conversations/target/turns";
+    let response = get(&format!("{path}?q=%20Answer%20")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["data"],
+        serde_json::json!({
+            "total":1000,"items":[{"index":1000,"message_id":"a","msg_id":"source","created_at":2,
+            "question":"Question","answer":"aNSwer here"}]
+        })
+    );
+    let all = body_json(get(path).await.unwrap()).await;
+    assert_eq!(all["data"]["items"].as_array().unwrap().len(), 1000);
+    assert!(all["data"]["items"][0].get("msg_id").is_none());
+    assert_eq!(
+        all["data"],
+        body_json(get(&format!("{path}?q=%20")).await.unwrap()).await["data"]
+    );
+    for id in ["missing", "private"] {
+        assert_eq!(
+            get(&format!("/api/conversations/{id}/turns")).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let unauthenticated = Request::builder().uri(path).body(Body::empty()).unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauthenticated).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let issue = services.runtime_token_service.issue(
+        &user,
+        CONVERSATION_ID,
+        TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
+        [RuntimeTokenScope::ConversationHelper],
+    );
+    let denied = app
+        .oneshot(helper_get(path, &user, CONVERSATION_ID, Some(&issue.token)))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(denied).await["code"], "helper_forbidden_cross_conversation");
+    services.database.close().await;
+}
+
+#[tokio::test]
 async fn helper_without_token_is_rejected_in_aionpro_mode() {
     let root = tempfile::tempdir().unwrap();
     let (app, services, user_id) = build_aionpro_app(&root).await;

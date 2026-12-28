@@ -517,3 +517,33 @@ fn recovery_drain_multiple_messages_reuse_single_system_run() {
     );
     assert_eq!(manager.current_active_run_id().as_deref(), Some(run_id.as_str()));
 }
+
+#[test]
+fn cancelling_run_waits_for_the_last_turn_and_cannot_revert_to_running() {
+    let (coordinator, manager) = coordinator_and_manager();
+    let lease = acquire(&coordinator, CausalBinding::UserVisible);
+    let run = lease.team_run_id.clone().unwrap();
+    coordinator.commit_enqueue(&lease, Some("active".into())).unwrap();
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("expected active work")
+    };
+    coordinator.mark_started(&batch, "turn");
+    manager.begin_cancel(&run, None).unwrap();
+    coordinator.cancel_run(&run);
+    assert_eq!(
+        manager.current_payload(&coordinator.snapshot()).unwrap().status,
+        TeamRunStatus::Cancelling
+    );
+    coordinator
+        .settle_turn(
+            &batch,
+            "turn",
+            aionui_common::TurnEndCause::Completed,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        manager.current_payload(&coordinator.snapshot()).unwrap().status,
+        TeamRunStatus::Cancelled
+    );
+}

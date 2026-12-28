@@ -40,7 +40,8 @@ impl Default for ConversationRuntimeStateService {
 struct ConversationRuntimeState {
     active_turns: HashMap<String, String>,
     deleting_conversations: HashSet<String>,
-    cancelling_conversations: HashSet<String>,
+    // Presence marks cancellation of the active turn. The value latches teardown until release.
+    cancelling_conversations: HashMap<String, bool>,
     restarting_conversations: HashSet<String>,
     context_resetting: HashMap<String, ActiveContextOperation>,
     context_exclusions: HashMap<String, usize>,
@@ -165,7 +166,7 @@ impl ConversationRuntimeStateService {
             state.shutting_down
                 || state.active_turns.get(conversation_id).map(String::as_str) != Some(turn_id)
                 || state.deleting_conversations.contains(conversation_id)
-                || state.cancelling_conversations.contains(conversation_id)
+                || state.cancelling_conversations.contains_key(conversation_id)
                 || state.restarting_conversations.contains(conversation_id)
                 || state.turn_was_cancelled(conversation_id, turn_id)
         })
@@ -366,21 +367,63 @@ impl ConversationRuntimeStateService {
             .unwrap_or(false)
     }
 
+    // Hold the turn claim through the synchronous task-manager compare-and-remove.
+    // The returned teardown future is always awaited outside this lock.
+    pub(crate) fn for_matching_turn<T>(
+        &self,
+        id: &str,
+        turn: &str,
+        cancelling: bool,
+        claim: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        if state.active_turns.get(id).map(String::as_str) != Some(turn)
+            || state.cancelling_conversations.contains_key(id) != cancelling
+        {
+            return None;
+        }
+        claim()
+    }
+
     pub fn mark_cancelling(&self, conversation_id: &str) {
+        self.mark_matching_cancelling(conversation_id, None, false);
+    }
+
+    pub(crate) fn requires_cancel_teardown(&self, conversation_id: &str, turn_id: &str) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.active_turns.get(conversation_id).map(String::as_str) == Some(turn_id)
+                && state.cancelling_conversations.get(conversation_id) == Some(&true)
+        })
+    }
+
+    pub(crate) fn mark_matching_cancelling(
+        &self,
+        conversation_id: &str,
+        expected: Option<&str>,
+        require_teardown: bool,
+    ) -> bool {
         match self.state.lock() {
             Ok(mut state) => {
-                state.cancelling_conversations.insert(conversation_id.to_owned());
+                if expected.is_some() && state.active_turns.get(conversation_id).map(String::as_str) != expected {
+                    return false;
+                }
+                *state
+                    .cancelling_conversations
+                    .entry(conversation_id.to_owned())
+                    .or_default() |= require_teardown;
                 if let Some(turn_id) = state.active_turns.get(conversation_id).cloned() {
                     state.retry_cancelled_turns.insert(conversation_id.to_owned(), turn_id);
                 }
                 self.release_notify.notify_waiters();
                 info!(conversation_id, "conversation marked cancelling");
+                true
             }
             Err(_) => {
                 warn!(
                     conversation_id,
                     "conversation runtime state lock poisoned while marking cancel"
                 );
+                false
             }
         }
     }
@@ -441,7 +484,7 @@ impl ConversationRuntimeStateService {
     pub fn is_cancelling(&self, conversation_id: &str) -> bool {
         self.state
             .lock()
-            .map(|state| state.cancelling_conversations.contains(conversation_id))
+            .map(|state| state.cancelling_conversations.contains_key(conversation_id))
             .unwrap_or(false)
     }
 
@@ -537,7 +580,7 @@ impl ConversationRuntimeStateService {
         match self.state.lock() {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
-                let had_cancelling = state.cancelling_conversations.remove(conversation_id);
+                let had_cancelling = state.cancelling_conversations.remove(conversation_id).is_some();
                 state.deferred_cancels.remove(conversation_id);
                 if had_active_turn || had_cancelling {
                     info!(
@@ -559,7 +602,7 @@ impl ConversationRuntimeStateService {
             Ok(mut state) => {
                 let had_active_turn = state.active_turns.remove(conversation_id).is_some();
                 let had_deleting = state.deleting_conversations.remove(conversation_id);
-                let had_cancelling = state.cancelling_conversations.remove(conversation_id);
+                let had_cancelling = state.cancelling_conversations.remove(conversation_id).is_some();
                 let had_restarting = state.restarting_conversations.remove(conversation_id);
                 state.pending_handoff_first_turn.remove(conversation_id);
                 if let Some(reset) = state.context_resetting.get_mut(conversation_id) {
@@ -623,7 +666,7 @@ impl ConversationRuntimeStateService {
                     RuntimeLifecycleState::ShuttingDown
                 } else if state.deleting_conversations.contains(conversation_id) {
                     RuntimeLifecycleState::Deleting
-                } else if state.cancelling_conversations.contains(conversation_id) {
+                } else if state.cancelling_conversations.contains_key(conversation_id) {
                     RuntimeLifecycleState::Cancelling
                 } else {
                     RuntimeLifecycleState::Active
@@ -653,7 +696,7 @@ impl ConversationRuntimeStateService {
             .map(|state| {
                 (
                     state.active_turns.get(conversation_id).cloned(),
-                    state.cancelling_conversations.contains(conversation_id),
+                    state.cancelling_conversations.contains_key(conversation_id),
                     state.restarting_conversations.contains(conversation_id)
                         || state.context_resetting.contains_key(conversation_id),
                     state.pending_handoff_first_turn.contains(conversation_id),
@@ -695,7 +738,7 @@ impl ConversationRuntimeStateService {
     ///
     /// Turn-id checked:
     /// - Releases ONLY when `active_turns[conversation_id] == Some(ended_turn_id)`
-    ///   and the conversation is not deleting, so the fallback path can claim a
+    ///   and neither deletion nor tool teardown owns the claim, so fallback can claim a
     ///   fresh turn without a self-inflicted `409 CONFLICT` while a retiring
     ///   `StreamRelay`'s delayed `TurnClaim` drop becomes a mismatch no-op.
     /// - Leaves state untouched when no claim exists, when another turn has
@@ -703,7 +746,9 @@ impl ConversationRuntimeStateService {
     pub(crate) fn release_ended_turn(&self, conversation_id: &str, ended_turn_id: &str) -> bool {
         match self.state.lock() {
             Ok(mut state) => {
-                if state.deleting_conversations.contains(conversation_id) {
+                if state.deleting_conversations.contains(conversation_id)
+                    || state.cancelling_conversations.get(conversation_id) == Some(&true)
+                {
                     return false;
                 }
                 if state.active_turns.get(conversation_id).map(String::as_str) != Some(ended_turn_id) {
@@ -831,6 +876,26 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn cancel_teardown_is_sticky_only_for_the_matching_active_turn() {
+        let state = Arc::new(ConversationRuntimeStateService::default());
+        let mut first = state.try_claim_turn("c", "one").unwrap();
+        assert!(state.mark_matching_cancelling("c", Some("one"), true));
+        state.mark_cancelling("c");
+        assert!(state.begin_midturn_delivery("c", "one").unwrap().is_none());
+        assert!(!state.release_ended_turn("c", "one"));
+        assert!(state.requires_cancel_teardown("c", "one"));
+        assert!(!state.requires_cancel_teardown("c", "two"));
+        first.finish_turn("one").unwrap();
+        let _second = state.try_claim_turn("c", "two").unwrap();
+        assert!(!state.mark_matching_cancelling("c", Some("one"), true));
+        state.mark_cancelling("c");
+        assert!(!state.requires_cancel_teardown("c", "two"));
+        assert!(state.mark_matching_cancelling("c", Some("two"), true));
+        state.clear_cancelling("c");
+        assert!(!state.requires_cancel_teardown("c", "two"));
+    }
 
     #[test]
     fn finish_turn_snapshots_only_this_turn_cancellation_before_release() {

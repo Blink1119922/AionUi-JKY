@@ -277,5 +277,12 @@
   },
   "selectedCount": "已选 {{count}}",
   "selectedSkills": "已选技能",
-  "aiAssistant": "AI 助手"
+  "aiAssistant": "AI 助手",
+  "rendererCrash": {
+    "title": "页面异常中止",
+    "message": "AionUi 界面连续多次异常中止，自动重载未能恢复。",
+    "detail": "建议优先选择「重新加载页面（保留后台任务）」，在不中断运行中智能体与后台任务的前提下恢复界面；如仍异常再选择重启应用。",
+    "reloadButton": "重新加载页面（保留后台任务）",
+    "restartButton": "重启应用（会中断运行中任务）"
+  }
 }

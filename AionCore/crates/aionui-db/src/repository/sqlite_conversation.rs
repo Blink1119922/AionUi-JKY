@@ -15,7 +15,7 @@ use crate::models::{
 use crate::repository::conversation::{
     ConversationFilters, ConversationRowUpdate, IConversationRepository, MentionableCandidatesParams,
     MessagePageCursor, MessagePageDirection, MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow,
-    StaleRuntimeMessageRow,
+    StaleRuntimeMessageRow, TURN_BATCH_SIZE, TextMessageTurnRow,
 };
 
 /// Bump `conversations.updated_at` so the conversation-list sort
@@ -37,6 +37,22 @@ pub struct SqliteConversationRepository {
 const TYPED_MESSAGE_SQL: &str = "SELECT m.* FROM messages AS m INDEXED BY idx_messages_msg_id \
              INNER JOIN conversations c ON c.id = m.conversation_id \
              WHERE c.user_id = ? AND m.conversation_id = ? AND m.msg_id = ? AND m.type = ?";
+
+const STALE_RUNTIME_SQL: &str = "SELECT c.user_id, m.* FROM messages m \
+             INNER JOIN conversations c ON c.id = m.conversation_id \
+             WHERE m.position = 'left' \
+               AND m.status IN ('work', 'pending') \
+               AND m.type IN ('text', 'thinking', 'tool_call', 'tool_group') \
+             ORDER BY m.created_at ASC";
+
+// Seek by timestamp, then break ties by id even across batch boundaries.
+const TURN_BATCH_SQL: &str = "SELECT m.id, m.msg_id, m.created_at, m.position, m.content
+    FROM messages AS m INDEXED BY idx_messages_conv_created
+    INNER JOIN conversations c ON c.id = m.conversation_id
+    WHERE c.user_id = ?1 AND m.conversation_id = ?2
+      AND m.type = 'text' AND m.hidden = 0 AND m.position IN ('right', 'left')
+      AND m.created_at >= ?3 AND (m.created_at > ?3 OR ?4 IS NULL OR m.id > ?4)
+    ORDER BY m.created_at ASC, m.id ASC LIMIT ?5";
 
 impl SqliteConversationRepository {
     pub fn new(pool: SqlitePool) -> Self {
@@ -984,6 +1000,23 @@ impl IConversationRepository for SqliteConversationRepository {
         Ok(row)
     }
 
+    async fn list_visible_text_messages_batch(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        after: Option<&MessagePageCursor>,
+    ) -> Result<Vec<TextMessageTurnRow>, DbError> {
+        self.ensure_conversation_for_user(user_id, conv_id).await?;
+        Ok(sqlx::query_as::<_, TextMessageTurnRow>(TURN_BATCH_SQL)
+            .bind(user_id)
+            .bind(conv_id)
+            .bind(after.map_or(i64::MIN, |c| c.created_at))
+            .bind(after.map(|c| c.id.as_str()))
+            .bind(TURN_BATCH_SIZE as i64)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     async fn list_messages_page(
         &self,
         user_id: &str,
@@ -1399,16 +1432,7 @@ impl IConversationRepository for SqliteConversationRepository {
     }
 
     async fn list_stale_runtime_messages(&self) -> Result<Vec<StaleRuntimeMessageRow>, DbError> {
-        let rows = sqlx::query(
-            "SELECT c.user_id, m.* FROM messages m \
-             INNER JOIN conversations c ON c.id = m.conversation_id \
-             WHERE m.position = 'left' \
-               AND m.status IN ('work', 'pending') \
-               AND m.type IN ('text', 'thinking', 'tool_call', 'tool_group') \
-             ORDER BY m.created_at ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query(STALE_RUNTIME_SQL).fetch_all(&self.pool).await?;
 
         Ok(rows
             .into_iter()
@@ -2832,6 +2856,98 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f.effective_limit(), 50);
+    }
+
+    #[tokio::test]
+    async fn stale_runtime_and_turn_query_plans() {
+        let (repo, db) = setup().await;
+        for i in 0..30 {
+            let mut conv = sample_conversation(SYSTEM_USER_ID);
+            conv.id = format!("c{i}");
+            repo.create(&conv).await.unwrap();
+        }
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n < 9999)
+             INSERT INTO messages (id, conversation_id, type, content, position, status, created_at)
+             SELECT 'm'||n, 'c'||(n%30), 'text', '{}', 'left',
+               CASE n WHEN 0 THEN 'work' WHEN 1 THEN 'pending' ELSE 'finish' END, n FROM seq",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        db.ensure_stale_runtime_index().await;
+        for analyzed in [false, true] {
+            if analyzed {
+                sqlx::query("ANALYZE").execute(db.pool()).await.unwrap();
+            }
+            for (sql, index) in [
+                (STALE_RUNTIME_SQL, "idx_messages_stale_runtime"),
+                (TURN_BATCH_SQL, "idx_messages_conv_created"),
+            ] {
+                let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut query = sqlx::query(&explain);
+                if sql == TURN_BATCH_SQL {
+                    query = query
+                        .bind(SYSTEM_USER_ID)
+                        .bind("c0")
+                        .bind(30_i64)
+                        .bind("m30")
+                        .bind(TURN_BATCH_SIZE as i64);
+                }
+                let plan = query
+                    .fetch_all(db.pool())
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get::<String, _>("detail"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("analyzed={analyzed} {plan}");
+                assert!(
+                    plan.contains(&format!("SEARCH m USING INDEX {index}")) && !plan.contains("SCAN m"),
+                    "{plan}"
+                );
+            }
+            assert_eq!(repo.list_stale_runtime_messages().await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_runtime_index_is_optional_idempotent_and_does_not_migrate() {
+        let (repo, db) = setup().await;
+        let index = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_messages_stale_runtime'";
+        let versions = "SELECT version FROM _sqlx_migrations ORDER BY version";
+        let before = sqlx::query_scalar::<_, i64>(versions)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(before.last(), Some(&43));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(index).fetch_one(db.pool()).await.unwrap(),
+            0
+        );
+        sqlx::query("PRAGMA query_only=ON").execute(db.pool()).await.unwrap();
+        db.ensure_stale_runtime_index().await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(index).fetch_one(db.pool()).await.unwrap(),
+            0
+        );
+        assert!(repo.list_stale_runtime_messages().await.unwrap().is_empty());
+        sqlx::query("PRAGMA query_only=OFF").execute(db.pool()).await.unwrap();
+        db.ensure_stale_runtime_index().await;
+        db.ensure_stale_runtime_index().await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(index).fetch_one(db.pool()).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(versions)
+                .fetch_all(db.pool())
+                .await
+                .unwrap(),
+            before
+        );
     }
 
     #[tokio::test]

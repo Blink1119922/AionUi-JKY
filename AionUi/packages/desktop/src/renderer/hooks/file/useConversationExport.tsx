@@ -4,12 +4,17 @@ import type { TChatConversation } from '@/common/config/storage';
 import { Button } from '@arco-design/web-react';
 import type { SlashCommandMenuItem } from '@/renderer/components/chat/SlashCommandMenu';
 import { getConversationOrNull } from '@/renderer/pages/conversation/utils/conversationCache';
-import { loadAllConversationMessagesPaged } from '@/renderer/utils/chat/messagePagination';
+import {
+  isAbortError,
+  iterateConversationMessagePages,
+  loadConversationTurns,
+} from '@/renderer/utils/chat/messagePagination';
 import {
   type ExportTranscriptLabels,
   buildConversationExportText,
   buildDefaultExportFileName,
-  getDefaultExportFileNameSource,
+  getDefaultExportFileNameSourceFromTurn,
+  isShareableMessage,
   joinFilePath,
   normalizeExportFileName,
   resolveExportBaseDirectory,
@@ -17,6 +22,7 @@ import {
 import { copyText } from '@/renderer/utils/ui/clipboard';
 import React, {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -64,8 +70,10 @@ export function useConversationExport(options: UseConversationExportOptions): Us
   const [loading, setLoading] = useState(false);
   const conversationRef = useRef<TChatConversation | null>(null);
   const baseDirectoryRef = useRef('');
-  const messagesRef = useRef<TMessage[] | null>(null);
   const transcriptRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const flowSeqRef = useRef(0);
+  const activeConversationIdRef = useRef<string | undefined>(conversation_id);
   const transcriptLabels = useMemo<ExportTranscriptLabels>(
     () => ({
       conversation: t('messages.export.conversationLabel'),
@@ -80,11 +88,34 @@ export function useConversationExport(options: UseConversationExportOptions): Us
     [t]
   );
 
+  const abortAndClearRefs = useCallback(() => {
+    flowSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    conversationRef.current = null;
+    transcriptRef.current = null;
+    baseDirectoryRef.current = '';
+  }, []);
+
   const closeExportFlow = useCallback(() => {
+    abortAndClearRefs();
     setStep('closed');
     setActiveIndex(0);
     setLoading(false);
-  }, []);
+  }, [abortAndClearRefs]);
+
+  useEffect(() => {
+    activeConversationIdRef.current = conversation_id;
+    abortAndClearRefs();
+    setStep('closed');
+    setActiveIndex(0);
+    setFilename('');
+    setLoading(false);
+
+    return () => {
+      abortAndClearRefs();
+    };
+  }, [abortAndClearRefs, conversation_id]);
 
   const showMenu = useCallback(() => {
     setStep('menu');
@@ -100,30 +131,43 @@ export function useConversationExport(options: UseConversationExportOptions): Us
     }
 
     const conversation = await getConversationOrNull(conversation_id);
+    if (activeConversationIdRef.current !== conversation_id) {
+      return null;
+    }
     conversationRef.current = conversation;
     transcriptRef.current = null;
     return conversation;
   }, [conversation_id]);
 
-  const loadTranscript = useCallback(async (): Promise<string | null> => {
-    if (!conversation_id) {
-      return null;
-    }
-    if (transcriptRef.current) {
-      return transcriptRef.current;
-    }
+  const loadTranscript = useCallback(
+    async (signal: AbortSignal): Promise<string | null> => {
+      if (!conversation_id) {
+        return null;
+      }
+      if (transcriptRef.current) {
+        return transcriptRef.current;
+      }
 
-    const conversation = await loadConversation();
-    if (!conversation) {
-      return null;
-    }
+      const conversation = await loadConversation();
+      if (!conversation || signal.aborted) {
+        return null;
+      }
 
-    const messages = messagesRef.current ?? (await loadAllConversationMessagesPaged(conversation_id));
-    messagesRef.current = messages;
-    const transcript = buildConversationExportText(conversation, messages, transcriptLabels);
-    transcriptRef.current = transcript;
-    return transcript;
-  }, [conversation_id, loadConversation, transcriptLabels]);
+      const shareablePages: TMessage[][] = [];
+      for await (const pageItems of iterateConversationMessagePages(conversation_id, { signal })) {
+        shareablePages.unshift(pageItems.filter(isShareableMessage));
+      }
+
+      if (signal.aborted) {
+        return null;
+      }
+
+      const transcript = buildConversationExportText(conversation, shareablePages.flat(), transcriptLabels);
+      transcriptRef.current = transcript;
+      return transcript;
+    },
+    [conversation_id, loadConversation, transcriptLabels]
+  );
 
   const openExportFlow = useCallback(async () => {
     if (!conversation_id) {
@@ -131,11 +175,15 @@ export function useConversationExport(options: UseConversationExportOptions): Us
       return;
     }
 
+    const targetConversationId = conversation_id;
+    abortAndClearRefs();
+    const seq = ++flowSeqRef.current;
+
     try {
-      conversationRef.current = null;
-      messagesRef.current = null;
-      transcriptRef.current = null;
       const conversation = await loadConversation();
+      if (flowSeqRef.current !== seq || activeConversationIdRef.current !== targetConversationId) {
+        return;
+      }
       if (!conversation) {
         messageApi.error?.(t('messages.export.unavailable'));
         return;
@@ -150,42 +198,88 @@ export function useConversationExport(options: UseConversationExportOptions): Us
         }
       }
 
+      if (flowSeqRef.current !== seq || activeConversationIdRef.current !== targetConversationId) {
+        return;
+      }
+
+      let firstQuestion: string | undefined;
+      try {
+        const turns = await loadConversationTurns(targetConversationId);
+        firstQuestion = turns.items[0]?.question;
+      } catch {
+        firstQuestion = undefined;
+      }
+
+      if (flowSeqRef.current !== seq || activeConversationIdRef.current !== targetConversationId) {
+        return;
+      }
+
       baseDirectoryRef.current = resolveExportBaseDirectory(workspace, desktopPath);
-      const messages = await loadAllConversationMessagesPaged(conversation_id);
-      messagesRef.current = messages;
-      setFilename(buildDefaultExportFileName(conversation.id, getDefaultExportFileNameSource(conversation, messages)));
+      setFilename(
+        buildDefaultExportFileName(conversation.id, getDefaultExportFileNameSourceFromTurn(conversation, firstQuestion))
+      );
       setActiveIndex(0);
       setStep('menu');
     } catch (error) {
+      if (flowSeqRef.current !== seq || activeConversationIdRef.current !== targetConversationId) {
+        return;
+      }
       console.error('[useConversationExport] Failed to open export flow:', error);
       messageApi.error?.(t('messages.export.prepareFailed'));
     }
-  }, [conversation_id, loadConversation, messageApi, t, workspace]);
+  }, [abortAndClearRefs, conversation_id, loadConversation, messageApi, t, workspace]);
 
   const handleCopy = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = flowSeqRef.current;
+
     try {
       setLoading(true);
-      const transcript = await loadTranscript();
+      const transcript = await loadTranscript(controller.signal);
+      if (controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
       if (!transcript) {
         messageApi.error?.(t('messages.export.unavailable'));
         closeExportFlow();
         return;
       }
       await copyText(transcript);
+      if (controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
       messageApi.success?.(t('messages.export.copySuccess'));
       closeExportFlow();
     } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
       console.error('[useConversationExport] Failed to copy export:', error);
       messageApi.error?.(t('messages.export.copyFailed'));
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (flowSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [closeExportFlow, loadTranscript, messageApi, t]);
 
   const handleSave = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = flowSeqRef.current;
+
     try {
       setLoading(true);
-      const transcript = await loadTranscript();
+      const transcript = await loadTranscript(controller.signal);
+      if (controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
       if (!transcript) {
         messageApi.error?.(t('messages.export.unavailable'));
         closeExportFlow();
@@ -199,6 +293,10 @@ export function useConversationExport(options: UseConversationExportOptions): Us
         data: transcript,
         workspace: baseDirectoryRef.current,
       });
+
+      if (controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
 
       if (!success) {
         messageApi.error?.(t('messages.export.saveFailed'));
@@ -232,10 +330,18 @@ export function useConversationExport(options: UseConversationExportOptions): Us
       });
       closeExportFlow();
     } catch (error) {
+      if (isAbortError(error) || controller.signal.aborted || flowSeqRef.current !== seq) {
+        return;
+      }
       console.error('[useConversationExport] Failed to save export:', error);
       messageApi.error?.(t('messages.export.saveFailed'));
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (flowSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [closeExportFlow, filename, loadTranscript, messageApi, t]);
 

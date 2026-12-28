@@ -270,7 +270,7 @@ function makeAgyTeam(overrides?: Partial<TTeam>): TTeam {
     id: 'team-agy',
     user_id: 'user-1',
     name: 'AGY Team',
-    workspace: 'L:/workspace/team-agy',
+    workspace: 'C:/ExampleWorkspace/team-agy',
     workspace_mode: 'shared',
     leader_assistant_id: 'lead-slot',
     created_at: 1,
@@ -464,7 +464,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
         id: `team-${supportedLeaderBackend}`,
         user_id: 'user-1',
         name: `${supportedLeaderBackend} Team`,
-        workspace: 'L:/workspace/team',
+        workspace: 'C:/ExampleWorkspace/team',
         workspace_mode: 'shared',
         leader_assistant_id: 'lead-slot',
         created_at: 1,
@@ -525,7 +525,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
       id: 'team-qwen',
       user_id: 'user-1',
       name: 'Qwen Team',
-      workspace: 'L:/workspace/team-qwen',
+      workspace: 'C:/ExampleWorkspace/team-qwen',
       workspace_mode: 'shared',
       leader_assistant_id: 'lead-slot',
       created_at: 1,
@@ -1796,7 +1796,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
       id: 'team-auto-reset-blocked',
       user_id: 'user-1',
       name: 'Blocked Auto Reset Team',
-      workspace: 'L:/workspace/team-blocked',
+      workspace: 'C:/ExampleWorkspace/team-blocked',
       workspace_mode: 'shared',
       leader_assistant_id: 'lead-slot',
       created_at: 1,
@@ -2334,7 +2334,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
       id: 'team-yellow-unsupported',
       user_id: 'user-1',
       name: 'Unsupported Reset Team',
-      workspace: 'L:/workspace/team-unsupported',
+      workspace: 'C:/ExampleWorkspace/team-unsupported',
       workspace_mode: 'shared',
       leader_assistant_id: 'lead-aionrs',
       created_at: 1,
@@ -2769,7 +2769,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
         id: 'team-aionrs-lead',
         user_id: 'user-1',
         name: 'AionRS Team',
-        workspace: 'L:/workspace/aionrs',
+        workspace: 'C:/ExampleWorkspace/aionrs',
         workspace_mode: 'shared',
         leader_assistant_id: 'lead-aionrs',
         created_at: 1,
@@ -2885,7 +2885,7 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
         id: 'team-idle-banner',
         user_id: 'user-1',
         name: 'AGY Team',
-        workspace: 'L:/workspace/team-agy',
+        workspace: 'C:/ExampleWorkspace/team-agy',
         workspace_mode: 'shared',
         leader_assistant_id: 'lead-slot',
         created_at: 1,
@@ -3169,6 +3169,124 @@ describe('TeamPage context reset & honest status UI (Ticket 14)', () => {
 
       const leadBView = await screen.findByTestId('chat-view-lead-snap-b-conv');
       expect(Number(leadBView.getAttribute('data-team-snapshot-seq'))).toBeLessThan(seqAfterReset);
+    });
+  });
+
+  describe('paused+queued deadlock release, reset_deferred hint, and tab activity dots (046)', () => {
+    it('allows manual context reset on a paused slot with retained queued work while keeping stopping slots busy', () => {
+      expect(
+        resolveSlotContextResetAvailability({
+          capability: { supported: true, availability: 'ready' },
+          warmupStatus: 'ready',
+          warmupDisabled: false,
+          sessionStopped: false,
+          slotWork: {
+            slot_id: 'worker-slot',
+            role: 'teammate',
+            state: 'paused',
+            queued_foreground_count: 1,
+            queued_background_count: 2,
+            active_turn_id: null,
+            active_turn_started_at_ms: null,
+            active_turn_elapsed_ms: null,
+            active_turn_slow: null,
+            active_turn_slow_threshold_ms: null,
+            blocked_reason: null,
+            team_run_id: null,
+          },
+        })
+      ).toBe('ready');
+
+      expect(
+        resolveSlotContextResetAvailability({
+          capability: { supported: true, availability: 'ready' },
+          warmupStatus: 'ready',
+          warmupDisabled: false,
+          sessionStopped: false,
+          slotWork: {
+            slot_id: 'worker-slot',
+            role: 'teammate',
+            state: 'running',
+            queued_foreground_count: 0,
+            queued_background_count: 0,
+            active_turn_id: 'turn-1',
+            active_turn_started_at_ms: 1_000,
+            active_turn_elapsed_ms: null,
+            active_turn_slow: null,
+            active_turn_slow_threshold_ms: null,
+            blocked_reason: null,
+            team_run_id: 'run-1',
+            active_turn_activity: { phase: 'stopping', tool_count: 0, since_ms: 2_000 },
+          },
+        })
+      ).toBe('busy');
+    });
+
+    it('surfaces quiet tab indicator, shows reset_deferred note, and keeps awaiting-reset button clickable when paused+queued', async () => {
+      const team = makeAgyTeam();
+      team.assistants[1]!.awaiting_context_reset = true;
+      team.assistants[1]!.completed_module_subject = 'Module 046';
+      team.assistants[1]!.context_reset = { supported: true, availability: 'ready' };
+
+      getRunStateMock.mockResolvedValue({
+        session_generation: 'gen-046',
+        active_run: null,
+        slot_work: [
+          {
+            slot_id: 'lead-slot',
+            role: 'lead',
+            state: 'running',
+            queued_foreground_count: 0,
+            queued_background_count: 0,
+            active_turn_id: 'turn-lead',
+            active_turn_started_at_ms: 1_000,
+            active_turn_elapsed_ms: null,
+            active_turn_slow: null,
+            active_turn_slow_threshold_ms: null,
+            blocked_reason: null,
+            team_run_id: null,
+            active_turn_activity: {
+              phase: 'quiet',
+              tool_count: 0,
+              since_ms: 1_000,
+              auto_stop_at_ms: 900_000,
+            },
+          },
+          {
+            slot_id: 'worker-slot',
+            role: 'teammate',
+            state: 'paused',
+            queued_foreground_count: 0,
+            queued_background_count: 2,
+            active_turn_id: null,
+            active_turn_started_at_ms: null,
+            active_turn_elapsed_ms: null,
+            active_turn_slow: null,
+            active_turn_slow_threshold_ms: null,
+            blocked_reason: null,
+            team_run_id: null,
+            last_turn_end: {
+              turn_id: 'turn-prev',
+              cause: 'turn_stalled',
+              at_ms: 5_000,
+              reset_deferred: 'queued',
+            },
+          },
+        ],
+      });
+
+      render(
+        <MemoryRouter>
+          <TeamPage team={team} />
+        </MemoryRouter>
+      );
+
+      await screen.findByTestId('chat-view-worker-conv');
+      expect(await screen.findByTestId('team-tab-activity-quiet-lead-slot')).toBeInTheDocument();
+      expect(screen.getByTestId('team-awaiting-reset-deferred-worker-slot')).toHaveTextContent(
+        'team.contextGovernance.autoResetDeferredQueued'
+      );
+      expect(screen.getByTestId('team-awaiting-reset-btn-worker-slot')).toBeEnabled();
     });
   });
 });

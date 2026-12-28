@@ -50,6 +50,14 @@ pub type SequencedLagTerminalProbe = Arc<dyn Fn(u64) -> Option<(u64, AgentStream
 /// call the concrete manager's inherent methods.
 #[async_trait::async_trait]
 pub trait IAgentTask: Send + Sync {
+    fn is_antigravity_acp(&self) -> bool {
+        false
+    }
+    /// Only a live Antigravity ACP transport supplies a supervised snapshot.
+    fn turn_activity(&self) -> Option<crate::TurnActivity> {
+        None
+    }
+
     /// A confirmed startup resume failure for this exact persisted anchor.
     fn has_positive_resume_failure_proof(&self, _expected_session_id: &str) -> bool {
         false

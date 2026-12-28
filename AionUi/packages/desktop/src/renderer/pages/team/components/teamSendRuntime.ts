@@ -1,15 +1,24 @@
 import { ipcBridge } from '@/common';
 import { isBackendHttpError } from '@/common/adapter/httpBridge';
 import type { ConversationCommandQueueRuntimeGate } from '@/renderer/pages/conversation/platforms/useConversationCommandQueue';
-import type { ITeamSlotWork, TeamSlotBlockedReason } from '@/common/types/team/teamTypes';
+import type { ITeamSlotWork, ITeamTurnActivity, TeamSlotBlockedReason } from '@/common/types/team/teamTypes';
 import type { ChatFileRef } from '@/common/types/chatFile';
-import type { TeamRunReconcileResult, TeamRunViewState } from '../hooks/useTeamRunView';
+import {
+  canDegradeStopToConversationTurn,
+  type TeamRunReconcileResult,
+  type TeamRunViewState,
+  type TeamStopTarget,
+} from '../hooks/useTeamRunView';
+
+export type TeamWorkStatusTone = 'default' | 'warning';
 
 export type TeamSendBoxRuntime = {
   runtimeGate: ConversationCommandQueueRuntimeGate;
   loading: boolean;
+  stopDisabled?: boolean;
   queuedCount: number;
   statusText?: string;
+  statusTone?: TeamWorkStatusTone;
   startedAtMs: number | null;
   onStop?: () => Promise<void>;
   onInterruptSend?: (payload: { input: string; files: ChatFileRef[] }) => Promise<void>;
@@ -56,14 +65,23 @@ type PauseSlotWorkParams = {
   reason: 'user_stop';
 };
 
+type StopConversationTurnParams = {
+  conversation_id: string;
+  turn_id: string;
+};
+
 type BuildTeamStopHandlerOptions = {
   team_id: string;
   slot_id: string;
+  conversation_id?: string;
   runView: TeamRunViewState;
   pauseSlotWork: (params: PauseSlotWorkParams) => Promise<void>;
-  onStopSucceeded?: () => void;
+  stopConversationTurn?: (params: StopConversationTurnParams) => Promise<unknown>;
+  onStopSucceeded?: (target: TeamStopTarget) => void;
   onStopFailed?: () => void;
   onRunStateStale?: () => Promise<TeamRunReconcileResult>;
+  getLatestRunView?: () => TeamRunViewState;
+  inFlightKeysRef?: { current: Set<string> };
 };
 
 // `session_stopped` is intentionally NOT fatal: an idle-reclaimed session is
@@ -72,26 +90,125 @@ type BuildTeamStopHandlerOptions = {
 // `buildTeamWorkStatusText`) but no longer blocks sending.
 const FATAL_BLOCK_REASONS = new Set<TeamSlotBlockedReason>(['runtime_failed', 'removing']);
 
-type TeamWorkStatusTextFormatters = {
+export type TeamWorkStatusTextFormatters = {
   processing: () => string;
   processingWithQueued: (count: number) => string;
   runtimeStarting: () => string;
   runtimeFailed: () => string;
   removing: () => string;
   sessionStopped: () => string;
+  formatDuration?: (seconds: number) => string;
+  formatClockTime?: (timestampMs: number) => string;
+  toolFallback?: () => string;
+  toolRunning?: (tool: string, duration: string) => string;
+  toolRunningWithQueued?: (tool: string, duration: string, count: number) => string;
+  quiet?: (duration: string) => string;
+  quietWithAutoStop?: (duration: string, time: string) => string;
+  waitingUser?: () => string;
+  waitingUserWithQueued?: (count: number) => string;
+  stopping?: () => string;
+  turnEndedCancelled?: () => string;
+  turnEndedCancelledWithQueued?: (count: number) => string;
+  turnEndedInterrupted?: () => string;
+  turnEndedStalled?: () => string;
+  turnEndedStalledPaused?: () => string;
+  turnEndedStalledDelivered?: () => string;
+  turnEndedStalledDeliveredDeferredUnread?: () => string;
+  turnEndedStalledDeliveredDeferredQueued?: () => string;
+  turnEndedFailed?: () => string;
+};
+
+export type TeamWorkStatusTextOptions = {
+  nowMs?: number;
+  awaitingContextReset?: boolean;
+};
+
+export const formatTeamElapsedDuration = (
+  seconds: number,
+  units: { hour: string; minute: string; second: string }
+): string => {
+  const safeSeconds = Math.max(0, Math.floor(seconds));
+  if (safeSeconds < 60) {
+    return `${safeSeconds}${units.second}`;
+  }
+  if (safeSeconds < 3600) {
+    const minutes = Math.floor(safeSeconds / 60);
+    const remainingSeconds = safeSeconds % 60;
+    return `${minutes}${units.minute} ${remainingSeconds}${units.second}`;
+  }
+  const hours = Math.floor(safeSeconds / 3600);
+  const minutes = Math.floor((safeSeconds % 3600) / 60);
+  return `${hours}${units.hour} ${minutes}${units.minute}`;
+};
+
+export const formatTeamClockTime = (timestampMs: number, nowMs = Date.now()): string => {
+  const date = new Date(timestampMs);
+  const now = new Date(nowMs);
+  const hours = date.getHours().toString().padStart(2, '0');
+  const minutes = date.getMinutes().toString().padStart(2, '0');
+  const time = `${hours}:${minutes}`;
+  if (
+    date.getFullYear() !== now.getFullYear() ||
+    date.getMonth() !== now.getMonth() ||
+    date.getDate() !== now.getDate()
+  ) {
+    const month = (date.getMonth() + 1).toString().padStart(2, '0');
+    const day = date.getDate().toString().padStart(2, '0');
+    return `${month}-${day} ${time}`;
+  }
+  return time;
 };
 
 export const getTeamWorkQueuedCount = (work?: ITeamSlotWork): number =>
   (work?.queued_foreground_count ?? 0) + (work?.queued_background_count ?? 0);
 
+export const getActiveTurnActivity = (work?: ITeamSlotWork): ITeamTurnActivity | undefined => {
+  const activity = work?.active_turn_activity;
+  if (!activity) return undefined;
+  if (activity.phase === 'stopping') return activity;
+  if (work?.active_turn_id || work?.state === 'running' || work?.state === 'starting') {
+    return activity;
+  }
+  return undefined;
+};
+
+export const isTeamWorkStopping = (work?: ITeamSlotWork): boolean => getActiveTurnActivity(work)?.phase === 'stopping';
+
+const hasActiveTurn = (work?: ITeamSlotWork): boolean =>
+  Boolean(work?.active_turn_id) || work?.state === 'starting' || work?.state === 'running';
+
+const hasVisibleStalledTurnEnd = (work?: ITeamSlotWork): boolean =>
+  !hasActiveTurn(work) && !isTeamWorkStopping(work) && work?.last_turn_end?.cause === 'turn_stalled';
+
 const isTeamWorkProcessing = (work?: ITeamSlotWork): boolean => {
+  if (isTeamWorkStopping(work)) return true;
   if (work?.state === 'starting' || work?.state === 'running') return true;
+  if (work?.active_turn_id && work?.state !== 'paused' && work?.state !== 'blocked') return true;
   return work?.state === 'queued' && getTeamWorkQueuedCount(work) > 0;
+};
+
+export const resolveTeamWorkStatusTone = (work?: ITeamSlotWork, sessionStopped = false): TeamWorkStatusTone => {
+  if (sessionStopped || work?.blocked_reason) return 'default';
+  const activity = getActiveTurnActivity(work);
+  if (activity?.phase === 'quiet') return 'warning';
+  if (activity) return 'default';
+  if (hasVisibleStalledTurnEnd(work)) return 'warning';
+  if (isTeamWorkProcessing(work)) return 'default';
+  if (work?.last_turn_end?.cause === 'failed') {
+    return 'warning';
+  }
+  return 'default';
+};
+
+const formatActivityElapsedSeconds = (sinceMs: number, nowMs: number): number => {
+  if (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs) || sinceMs <= 0) return 0;
+  return Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
 };
 
 export const buildTeamWorkStatusText = (
   work: ITeamSlotWork | undefined,
-  format: TeamWorkStatusTextFormatters
+  format: TeamWorkStatusTextFormatters,
+  options?: TeamWorkStatusTextOptions
 ): string | undefined => {
   switch (work?.blocked_reason) {
     case 'runtime_starting':
@@ -106,15 +223,101 @@ export const buildTeamWorkStatusText = (
       break;
   }
 
-  if (work?.state === 'paused') return undefined;
-
   const queuedCount = getTeamWorkQueuedCount(work);
-  if (work?.state === 'starting' || work?.state === 'running') {
+  const nowMs = options?.nowMs ?? Date.now();
+  const activity = getActiveTurnActivity(work);
+
+  if (activity) {
+    switch (activity.phase) {
+      case 'stopping':
+        return format.stopping?.();
+      case 'waiting_user':
+        return queuedCount > 0
+          ? (format.waitingUserWithQueued?.(queuedCount) ?? format.waitingUser?.())
+          : format.waitingUser?.();
+      case 'tool_running': {
+        const elapsedSeconds = formatActivityElapsedSeconds(activity.since_ms, nowMs);
+        const duration = format.formatDuration ? format.formatDuration(elapsedSeconds) : `${elapsedSeconds}s`;
+        const rawTool = activity.tool_name?.trim();
+        const baseTool = rawTool || format.toolFallback?.() || 'tool';
+        const toolLabel = rawTool && activity.tool_count > 1 ? `${rawTool} (+${activity.tool_count - 1})` : baseTool;
+        if (queuedCount > 0) {
+          return (
+            format.toolRunningWithQueued?.(toolLabel, duration, queuedCount) ??
+            format.toolRunning?.(toolLabel, duration)
+          );
+        }
+        return format.toolRunning?.(toolLabel, duration);
+      }
+      case 'quiet': {
+        const elapsedSeconds = formatActivityElapsedSeconds(activity.since_ms, nowMs);
+        const duration = format.formatDuration ? format.formatDuration(elapsedSeconds) : `${elapsedSeconds}s`;
+        if (
+          typeof activity.auto_stop_at_ms === 'number' &&
+          Number.isFinite(activity.auto_stop_at_ms) &&
+          activity.auto_stop_at_ms > 0 &&
+          format.quietWithAutoStop
+        ) {
+          const clock = format.formatClockTime
+            ? format.formatClockTime(activity.auto_stop_at_ms)
+            : formatTeamClockTime(activity.auto_stop_at_ms, nowMs);
+          return format.quietWithAutoStop(duration, clock);
+        }
+        return format.quiet?.(duration);
+      }
+      default:
+        break;
+    }
+  }
+
+  if (hasActiveTurn(work)) {
     return queuedCount > 0 ? format.processingWithQueued(queuedCount) : undefined;
   }
 
-  if (queuedCount > 0) {
+  const lastTurnEnd = work?.last_turn_end;
+  if (lastTurnEnd?.cause === 'turn_stalled') {
+    if (options?.awaitingContextReset) {
+      if (lastTurnEnd.reset_deferred === 'unread') {
+        return (
+          format.turnEndedStalledDeliveredDeferredUnread?.() ??
+          format.turnEndedStalledDelivered?.() ??
+          format.turnEndedStalled?.()
+        );
+      }
+      if (lastTurnEnd.reset_deferred === 'queued') {
+        return (
+          format.turnEndedStalledDeliveredDeferredQueued?.() ??
+          format.turnEndedStalledDelivered?.() ??
+          format.turnEndedStalled?.()
+        );
+      }
+      return format.turnEndedStalledDelivered?.() ?? format.turnEndedStalled?.();
+    }
+    if (work?.state === 'paused') {
+      return format.turnEndedStalledPaused?.() ?? format.turnEndedStalled?.();
+    }
+    return format.turnEndedStalled?.();
+  }
+
+  if (work?.state !== 'paused' && queuedCount > 0) {
     return format.processing();
+  }
+
+  if (lastTurnEnd) {
+    switch (lastTurnEnd.cause) {
+      case 'completed':
+        return undefined;
+      case 'user_cancelled':
+        return work?.state === 'paused' && queuedCount > 0
+          ? (format.turnEndedCancelledWithQueued?.(queuedCount) ?? format.turnEndedCancelled?.())
+          : format.turnEndedCancelled?.();
+      case 'interrupted':
+        return format.turnEndedInterrupted?.();
+      case 'failed':
+        return format.turnEndedFailed?.();
+      default:
+        return undefined;
+    }
   }
 
   return undefined;
@@ -132,17 +335,65 @@ export const isStaleTeamRunPauseError = (error: unknown): boolean => {
 export const buildTeamStopHandler = ({
   team_id,
   slot_id,
+  conversation_id,
   runView,
   pauseSlotWork,
+  stopConversationTurn,
   onStopSucceeded,
   onStopFailed,
   onRunStateStale,
+  getLatestRunView,
+  inFlightKeysRef = { current: new Set<string>() },
 }: BuildTeamStopHandlerOptions): (() => Promise<void>) => {
   return async () => {
-    const activeRun = runView.activeRun;
-    if (!activeRun) return;
-
     const work = runView.slotWorkBySlot[slot_id];
+    if (isTeamWorkStopping(work)) return;
+
+    // Lock the exact click-time target identity so stale reconcile responses
+    // or late acks can never cancel or mark a successor turn as stopping.
+    const clickedConversationId = conversation_id;
+    const clickedTurnId = work?.active_turn_id ?? null;
+    const clickedRunId = runView.activeRun?.team_run_id ?? null;
+    const targetKey = clickedTurnId ? `turn:${clickedTurnId}` : `run:${clickedRunId ?? ''}`;
+    const flightKey = `${clickedConversationId ?? ''}:${slot_id}:${targetKey}`;
+    const inFlightKeys = inFlightKeysRef.current;
+    if (inFlightKeys.has(flightKey)) return;
+
+    const clickedTarget: TeamStopTarget = {
+      slotId: slot_id,
+      turnId: clickedTurnId,
+      teamRunId: clickedRunId,
+    };
+
+    const stopActiveConversationTurn = async (turnId: string): Promise<void> => {
+      if (!clickedConversationId || !stopConversationTurn) return;
+      const degradedTarget: TeamStopTarget = {
+        slotId: slot_id,
+        turnId,
+        teamRunId: null,
+      };
+      try {
+        await stopConversationTurn({ conversation_id: clickedConversationId, turn_id: turnId });
+        onStopSucceeded?.(degradedTarget);
+        void onRunStateStale?.();
+      } catch (error) {
+        console.warn('[TeamChatView] stop conversation turn failed', error);
+        onStopFailed?.();
+        void onRunStateStale?.();
+      }
+    };
+
+    if (!clickedRunId) {
+      if (!clickedTurnId) return;
+      inFlightKeys.add(flightKey);
+      try {
+        await stopActiveConversationTurn(clickedTurnId);
+      } finally {
+        inFlightKeys.delete(flightKey);
+      }
+      return;
+    }
+
     const hasSlotWork =
       Boolean(work?.active_turn_id) ||
       (work?.queued_foreground_count ?? 0) > 0 ||
@@ -152,23 +403,37 @@ export const buildTeamStopHandler = ({
       work?.state === 'paused';
     if (!hasSlotWork) return;
 
+    inFlightKeys.add(flightKey);
     try {
       await pauseSlotWork({
         team_id,
-        team_run_id: activeRun.team_run_id,
+        team_run_id: clickedRunId,
         slot_id,
         reason: 'user_stop',
       });
-      onStopSucceeded?.();
+      onStopSucceeded?.(clickedTarget);
       void onRunStateStale?.();
     } catch (error) {
       console.warn('[TeamChatView] pause slot work failed', error);
       if (isStaleTeamRunPauseError(error)) {
         const reconciled = await onRunStateStale?.();
-        if (!reconciled || reconciled === 'failed') onStopFailed?.();
+        if (!reconciled || reconciled === 'failed') {
+          onStopFailed?.();
+          return;
+        }
+        if (reconciled !== 'applied') {
+          return;
+        }
+        const latestRunView = getLatestRunView?.();
+        if (!latestRunView || !clickedTurnId || !canDegradeStopToConversationTurn(latestRunView, clickedTarget)) {
+          return;
+        }
+        await stopActiveConversationTurn(clickedTurnId);
         return;
       }
       onStopFailed?.();
+    } finally {
+      inFlightKeys.delete(flightKey);
     }
   };
 };
@@ -186,12 +451,16 @@ export const buildTeamSendRuntime = ({
   // Stopped session: force the recoverable-stopped shape — keep the gate open
   // and suppress the spinner, overriding any residual fatal block or active work.
   const effectiveFatalBlock = sessionStopped ? false : fatalBlock;
+  const effectiveActivity = sessionStopped || fatalBlock ? undefined : getActiveTurnActivity(work);
+  const stopping = effectiveActivity?.phase === 'stopping';
   const loading = sessionStopped ? false : !fatalBlock && isTeamWorkProcessing(work);
   return {
     loading,
+    stopDisabled: stopping,
     queuedCount,
     statusText,
-    startedAtMs: work?.active_turn_started_at_ms ?? null,
+    statusTone: resolveTeamWorkStatusTone(work, sessionStopped),
+    startedAtMs: effectiveActivity ? null : (work?.active_turn_started_at_ms ?? null),
     runtimeGate: {
       hydrated: true,
       canSendMessage: !effectiveFatalBlock,

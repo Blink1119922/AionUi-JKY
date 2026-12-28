@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { isBackendHttpError } from '@/common/adapter/httpBridge';
 import type { ChatSearchPanelOpenDetail } from '@/renderer/utils/chat/chatMinimapEvents';
 import { CHAT_SEARCH_PANEL_OPEN_EVENT, dispatchChatMessageJump } from '@/renderer/utils/chat/chatMinimapEvents';
-import { loadAllConversationMessagesPaged } from '@/renderer/utils/chat/messagePagination';
+import { loadConversationTurns } from '@/renderer/utils/chat/messagePagination';
 import { isPrimaryApplicationShortcut } from '@/renderer/utils/ui/keyboardShortcuts';
 import type { RefInputType } from '@arco-design/web-react/es/Input/interface';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -21,13 +22,28 @@ import {
   PANEL_OFFSET,
   PANEL_VISIBLE_ITEM_CAP,
 } from './minimapTypes';
-import { buildTurnPreview, getPanelWidth, isIndexMatch, normalizeText, readPopoverVisualStyle } from './minimapUtils';
+import {
+  getPanelWidth,
+  isIndexMatch,
+  normalizeText,
+  readPopoverVisualStyle,
+  turnItemToPreviewItem,
+} from './minimapUtils';
+
+export const MINIMAP_SEARCH_DEBOUNCE_MS = 200;
+
+type ScopedSearchResults = {
+  keyword: string;
+  items: TurnPreviewItem[];
+};
 
 // Return type for the useMinimapPanel hook
 type UseMinimapPanelReturn = {
   visible: boolean;
   loading: boolean;
   items: TurnPreviewItem[];
+  totalCount: number;
+  unsupportedBackend: boolean;
   searchKeyword: string;
   isSearchMode: boolean;
   activeResultIndex: number;
@@ -55,8 +71,12 @@ type UseMinimapPanelReturn = {
  */
 export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn => {
   const [visible, setVisible] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(false);
+  const [searching, setSearching] = useState(false);
   const [items, setItems] = useState<TurnPreviewItem[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [searchResults, setSearchResults] = useState<ScopedSearchResults | null>(null);
+  const [unsupportedBackend, setUnsupportedBackend] = useState(false);
   const [searchKeyword, setSearchKeyword] = useState('');
   const [isSearchMode, setIsSearchMode] = useState(false);
   const [activeResultIndex, setActiveResultIndex] = useState(-1);
@@ -69,19 +89,59 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
   const isSearchInputComposingRef = useRef(false);
   const pendingCloseAfterCompositionRef = useRef(false);
   const searchKeywordRef = useRef('');
+  const activeConversationIdRef = useRef<string | undefined>(conversation_id);
+  const visibleRef = useRef(false);
+  const baseRequestSeqRef = useRef(0);
+  const searchRequestSeqRef = useRef(0);
+  const searchDebounceTimerRef = useRef<number | null>(null);
 
-  // Reset on conversation switch
-  useEffect(() => {
+  const clearPendingSearchTimer = useCallback(() => {
+    if (searchDebounceTimerRef.current !== null) {
+      window.clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+  }, []);
+
+  const invalidatePendingRequests = useCallback(() => {
+    clearPendingSearchTimer();
+    baseRequestSeqRef.current += 1;
+    searchRequestSeqRef.current += 1;
+  }, [clearPendingSearchTimer]);
+
+  const closePanel = useCallback(() => {
+    visibleRef.current = false;
+    invalidatePendingRequests();
     setVisible(false);
-    setLoading(false);
+    setIsSearchMode(false);
+    setInitialLoading(false);
+    setSearching(false);
+    setSearchResults(null);
+  }, [invalidatePendingRequests]);
+
+  // Reset on conversation switch (and invalidate any in-flight responses on unmount)
+  useEffect(() => {
+    activeConversationIdRef.current = conversation_id;
+    visibleRef.current = false;
+    invalidatePendingRequests();
+    setVisible(false);
+    setInitialLoading(false);
+    setSearching(false);
     setItems([]);
+    setTotalCount(0);
+    setSearchResults(null);
+    setUnsupportedBackend(false);
     setSearchKeyword('');
     searchKeywordRef.current = '';
     setIsSearchMode(false);
     setActiveResultIndex(-1);
     isSearchInputComposingRef.current = false;
     pendingCloseAfterCompositionRef.current = false;
-  }, [conversation_id]);
+
+    return () => {
+      visibleRef.current = false;
+      invalidatePendingRequests();
+    };
+  }, [conversation_id, invalidatePendingRequests]);
 
   // Sync searchKeyword to ref
   useEffect(() => {
@@ -104,45 +164,179 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
     };
   }, []);
 
-  // Fetch data
+  // Fetch lightweight turn previews once when opening the panel
   const fetchTurnPreview = useCallback(async () => {
     if (!conversation_id) {
       setItems([]);
+      setTotalCount(0);
+      setSearchResults(null);
+      setUnsupportedBackend(false);
       return;
     }
-    setLoading(true);
+
+    const targetConversationId = conversation_id;
+    const seq = ++baseRequestSeqRef.current;
+    setInitialLoading(true);
+    setUnsupportedBackend(false);
+
     try {
-      const messages = await loadAllConversationMessagesPaged(conversation_id);
-      setItems(buildTurnPreview(messages));
+      const response = await loadConversationTurns(targetConversationId);
+      if (
+        baseRequestSeqRef.current !== seq ||
+        activeConversationIdRef.current !== targetConversationId ||
+        !visibleRef.current
+      ) {
+        return;
+      }
+      const previews = response.items.map(turnItemToPreviewItem);
+      setItems(previews);
+      setTotalCount(response.total);
     } catch (error) {
-      console.error('[ConversationTitleMinimap] Failed to load conversation messages:', error);
-      setItems([]);
+      if (
+        baseRequestSeqRef.current !== seq ||
+        activeConversationIdRef.current !== targetConversationId ||
+        !visibleRef.current
+      ) {
+        return;
+      }
+      if (isBackendHttpError(error) && error.status === 404) {
+        // Old backend without `/turns`: show version upgrade hint and never fall back
+        // to full-history message pagination.
+        setUnsupportedBackend(true);
+        setItems([]);
+        setTotalCount(0);
+        setSearchResults(null);
+      } else {
+        console.error('[ConversationTitleMinimap] Failed to load conversation turns:', error);
+        setItems([]);
+        setTotalCount(0);
+      }
     } finally {
-      setLoading(false);
+      if (
+        baseRequestSeqRef.current === seq &&
+        activeConversationIdRef.current === targetConversationId &&
+        visibleRef.current
+      ) {
+        setInitialLoading(false);
+      }
     }
   }, [conversation_id]);
 
   // Derived values
   const normalizedKeyword = useMemo(() => normalizeText(searchKeyword).toLowerCase(), [searchKeyword]);
 
+  const handleSetSearchKeyword = useCallback((keyword: string) => {
+    const nextNormalized = normalizeText(keyword).toLowerCase();
+    setSearchKeyword(keyword);
+    setSearchResults((prev) => (prev && prev.keyword === nextNormalized ? prev : null));
+  }, []);
+
+  // Debounced server-side `/turns?q=` search for non-empty keywords
+  useEffect(() => {
+    clearPendingSearchTimer();
+
+    if (!visible || !conversation_id) {
+      searchRequestSeqRef.current += 1;
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+
+    if (!normalizedKeyword) {
+      searchRequestSeqRef.current += 1;
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+
+    if (unsupportedBackend) {
+      searchRequestSeqRef.current += 1;
+      setSearchResults({ keyword: normalizedKeyword, items: [] });
+      setSearching(false);
+      return;
+    }
+
+    const targetConversationId = conversation_id;
+    const targetKeyword = normalizedKeyword;
+    const seq = ++searchRequestSeqRef.current;
+    setSearchResults((prev) => (prev && prev.keyword === targetKeyword ? prev : null));
+    setSearching(true);
+
+    searchDebounceTimerRef.current = window.setTimeout(() => {
+      searchDebounceTimerRef.current = null;
+      void loadConversationTurns(targetConversationId, targetKeyword)
+        .then((response) => {
+          if (
+            searchRequestSeqRef.current !== seq ||
+            activeConversationIdRef.current !== targetConversationId ||
+            !visibleRef.current
+          ) {
+            return;
+          }
+          setSearchResults({
+            keyword: targetKeyword,
+            items: response.items.map(turnItemToPreviewItem),
+          });
+          setTotalCount(response.total);
+          setSearching(false);
+        })
+        .catch((error) => {
+          if (
+            searchRequestSeqRef.current !== seq ||
+            activeConversationIdRef.current !== targetConversationId ||
+            !visibleRef.current
+          ) {
+            return;
+          }
+          if (isBackendHttpError(error) && error.status === 404) {
+            setUnsupportedBackend(true);
+            setSearchResults({ keyword: targetKeyword, items: [] });
+          } else {
+            console.error('[ConversationTitleMinimap] Failed to search conversation turns:', error);
+            setSearchResults({ keyword: targetKeyword, items: [] });
+          }
+          setSearching(false);
+        });
+    }, MINIMAP_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearPendingSearchTimer();
+      searchRequestSeqRef.current += 1;
+    };
+  }, [clearPendingSearchTimer, conversation_id, normalizedKeyword, unsupportedBackend, visible]);
+
+  const hasPendingSearch =
+    visible &&
+    Boolean(conversation_id) &&
+    !unsupportedBackend &&
+    Boolean(normalizedKeyword) &&
+    (searching || searchResults?.keyword !== normalizedKeyword);
+  const loading = initialLoading || hasPendingSearch;
+
   const filteredItems = useMemo(() => {
+    if (unsupportedBackend) return [];
     if (!normalizedKeyword) return items;
-    return items.filter((item) => {
-      return (
-        item.questionRaw.toLowerCase().includes(normalizedKeyword) ||
-        item.answerRaw.toLowerCase().includes(normalizedKeyword) ||
-        isIndexMatch(item.index, normalizedKeyword)
-      );
-    });
-  }, [items, normalizedKeyword]);
+    if (loading || searchResults?.keyword !== normalizedKeyword) return [];
+
+    const mergedByIndex = new Map<number, TurnPreviewItem>();
+    for (const item of items) {
+      if (isIndexMatch(item.index, normalizedKeyword)) {
+        mergedByIndex.set(item.index, item);
+      }
+    }
+    for (const item of searchResults.items) {
+      mergedByIndex.set(item.index, item);
+    }
+    return Array.from(mergedByIndex.values()).sort((a, b) => a.index - b.index);
+  }, [items, loading, normalizedKeyword, searchResults, unsupportedBackend]);
 
   const panelHeight = useMemo(() => {
-    if (loading) return PANEL_MIN_HEIGHT;
-    if (!items.length || !filteredItems.length) return PANEL_MIN_HEIGHT;
+    if (loading || unsupportedBackend) return PANEL_MIN_HEIGHT;
+    if (!totalCount || !filteredItems.length) return PANEL_MIN_HEIGHT;
     const visibleRows = Math.min(filteredItems.length, PANEL_VISIBLE_ITEM_CAP);
     const computed = HEADER_HEIGHT + 12 + visibleRows * ITEM_ROW_ESTIMATED_HEIGHT;
     return Math.max(PANEL_MIN_HEIGHT, Math.min(PANEL_HEIGHT, computed));
-  }, [filteredItems.length, items.length, loading]);
+  }, [filteredItems.length, loading, totalCount, unsupportedBackend]);
 
   // Panel positioning — always center within the chat header area
   const updatePanelLayout = useCallback((height = PANEL_HEIGHT) => {
@@ -176,26 +370,28 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
   // Handlers
   const openSearchPanel = useCallback(() => {
     if (!conversation_id) return;
+    const wasVisible = visibleRef.current;
+    visibleRef.current = true;
     updatePanelLayout(panelHeight);
     setVisualStyle(readPopoverVisualStyle());
     setVisible(true);
     setIsSearchMode(true);
-    void fetchTurnPreview();
+    if (!wasVisible) {
+      void fetchTurnPreview();
+    }
   }, [conversation_id, fetchTurnPreview, panelHeight, updatePanelLayout]);
 
   const togglePanel = useCallback(() => {
-    setVisible((prev) => {
-      const next = !prev;
-      if (next) {
-        updatePanelLayout(panelHeight);
-        setVisualStyle(readPopoverVisualStyle());
-        void fetchTurnPreview();
-      } else {
-        setIsSearchMode(false);
-      }
-      return next;
-    });
-  }, [fetchTurnPreview, panelHeight, updatePanelLayout]);
+    if (visibleRef.current) {
+      closePanel();
+      return;
+    }
+    visibleRef.current = true;
+    updatePanelLayout(panelHeight);
+    setVisualStyle(readPopoverVisualStyle());
+    setVisible(true);
+    void fetchTurnPreview();
+  }, [closePanel, fetchTurnPreview, panelHeight, updatePanelLayout]);
 
   const collapseSearchModeIfIdle = useCallback(() => {
     if (isSearchInputComposingRef.current) return;
@@ -219,13 +415,13 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
     isSearchInputComposingRef.current = false;
     if (pendingCloseAfterCompositionRef.current) {
       pendingCloseAfterCompositionRef.current = false;
-      setVisible(false);
+      closePanel();
       return;
     }
     window.setTimeout(() => {
       collapseSearchModeIfIdle();
     }, 0);
-  }, [collapseSearchModeIfIdle]);
+  }, [closePanel, collapseSearchModeIfIdle]);
 
   // Panel positioning on visibility change
   useLayoutEffect(() => {
@@ -254,13 +450,11 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
         pendingCloseAfterCompositionRef.current = true;
         return;
       }
-      setVisible(false);
-      setIsSearchMode(false);
+      closePanel();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setVisible(false);
-        setIsSearchMode(false);
+        closePanel();
       }
     };
     document.addEventListener('mousedown', handleMouseDown, true);
@@ -269,7 +463,7 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
       document.removeEventListener('mousedown', handleMouseDown, true);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [visible]);
+  }, [closePanel, visible]);
 
   // Open on request from the anchor rail, which now carries the primary search
   // entry. Scoped to this conversation so a stale rail cannot open the wrong panel.
@@ -346,15 +540,14 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
         align: 'start',
         behavior: 'smooth',
       });
-      setVisible(false);
-      setIsSearchMode(false);
+      closePanel();
     },
-    [conversation_id]
+    [closePanel, conversation_id]
   );
 
   // Keyboard navigation for search results
   useEffect(() => {
-    if (!visible || !isSearchMode) return;
+    if (!visible || !isSearchMode || loading) return;
     const handleResultNavigate = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       if ((event as unknown as { isComposing?: boolean }).isComposing) return;
@@ -384,12 +577,14 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
     return () => {
       document.removeEventListener('keydown', handleResultNavigate, true);
     };
-  }, [activeResultIndex, filteredItems, isSearchMode, jumpToItem, visible]);
+  }, [activeResultIndex, filteredItems, isSearchMode, jumpToItem, loading, visible]);
 
   return {
     visible,
     loading,
     items,
+    totalCount,
+    unsupportedBackend,
     searchKeyword,
     isSearchMode,
     activeResultIndex,
@@ -402,7 +597,7 @@ export const useMinimapPanel = (conversation_id?: string): UseMinimapPanelReturn
     normalizedKeyword,
     filteredItems,
     panelHeight,
-    setSearchKeyword,
+    setSearchKeyword: handleSetSearchKeyword,
     setActiveResultIndex,
     togglePanel,
     openSearchPanel,

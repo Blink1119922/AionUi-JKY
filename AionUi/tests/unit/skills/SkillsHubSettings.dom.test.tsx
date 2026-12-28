@@ -717,7 +717,7 @@ describe('SkillsHubSettings', () => {
           skillName: 'archived-old',
           description: 'Moved to extra-skills.',
           archivedAt: 1797872000000,
-          extraPath: 'J:\\.agents\\extra-skills\\archived-old',
+          extraPath: 'C:\\ExampleWorkspace\\.agents\\extra-skills\\archived-old',
         },
       ],
     };
@@ -799,10 +799,12 @@ describe('SkillsHubSettings', () => {
       expect(tierSelectEl.tagName).not.toBe('SELECT');
       expect(tierSelectEl.classList.contains('arco-select')).toBe(true);
 
-      // Card metrics: prompt cost + truncated badge + observing/active badges + authoritative auto-mode stack
+      // Card metrics: prompt cost + truncated badge + deduplicated active days (NEVER summed 5+2=7) + observing badge
       expect(screen.getByTestId('skill-prompt-cost-ast-grep')).toHaveTextContent('215 chars');
       expect(screen.getByTestId('skill-truncated-badge-ast-grep')).toHaveTextContent('Truncated (>200)');
-      expect(screen.getByTestId('skill-usage-badge-ast-grep')).toHaveTextContent('Active (7)');
+      const astUsageBadge = screen.getByTestId('skill-usage-badge-ast-grep');
+      expect(astUsageBadge).toHaveTextContent('Active · 4d');
+      expect(astUsageBadge.textContent).not.toContain('7');
       expect(screen.getByTestId('skill-usage-badge-cold-candidate')).toHaveTextContent('Observing 10/21d');
       expect(screen.getByTestId('skill-disabled-used-by-ast-grep')).toHaveTextContent('+1 disabled');
       expect(screen.getByTestId('btn-archive-skill-cold-candidate')).toBeInTheDocument();
@@ -1126,6 +1128,286 @@ describe('SkillsHubSettings', () => {
           expectedRevision: 20,
           action: { type: 'set_config', observationDays: 14 },
         })
+      );
+    });
+
+    it('keeps audit drawer entry persistent with 0 suggestions, renders two-line status bar, origin badges, and synced refresh toast', async () => {
+      mocks.governanceOverview.mockResolvedValue({
+        ...governanceOverviewFixture,
+        skills: [
+          {
+            ...governanceOverviewFixture.skills[0]!,
+            usage30d: {
+              ...governanceOverviewFixture.skills[0]!.usage30d,
+              status: 'insufficient_data',
+              runtimeSessions: 5,
+              runtimeProtocolLoads: 3,
+              memorySessions: 2,
+              observedActiveDays: 4,
+              observedActiveDays7d: 2,
+              memoryActiveDays30d: 2,
+            },
+          },
+          governanceOverviewFixture.skills[1]!,
+        ],
+        hiddenSkills: [{ name: 'aihot', source: 'user', reason: 'deleted', isBuiltin: false }],
+        catalogSync: { refreshedCount: 0, staleCount: 1, hiddenCount: 1, lastRefreshedAt: 1798236580572 },
+        auditSnapshot: {
+          runId: 'gov-daily-v2-zero-sug',
+          generatedAt: '2026-12-27T06:30:10+09:00',
+          stale: false,
+          coverage: {
+            runtimeLedger: false,
+            memoryComplete: false,
+            gaps: ['index_lagging', 'source_blind'],
+            scannedSessions: 812,
+            observed: {
+              listed: 3623,
+              scanned: 812,
+              cached: 751,
+              skippedBlind: 2060,
+              failed: 0,
+              indexVerifiedAtMs: 1798236580572,
+              sourceLimits: { codex: 'shell_only', claude: 'skill_tool_hidden' },
+            },
+          },
+          eligibility: {
+            eligible: false,
+            blockers: ['ledger_immature', 'index_lagging', 'source_blind'],
+            ledgerReadyAtMs: 1800497401035,
+          },
+          assets: {
+            summary: {
+              sharedPrimaryCount: 45,
+              sharedExtraCount: 26,
+              coreExportCount: 70,
+              coreBuiltinCount: 27,
+              unionCount: 76,
+              attentionCount: 2,
+              infoCount: 1,
+              compareScope: 'skill_md_lf_only',
+            },
+            items: [
+              {
+                name: 'ast-grep',
+                origins: ['shared_primary'],
+                status: 'catalog_stale',
+                lastCommitAtMs: 1735689600000,
+              },
+            ],
+            findings: [
+              {
+                id: 'catalog_stale:ast-grep',
+                code: 'catalog_stale',
+                severity: 'attention',
+                skillName: 'ast-grep',
+                canRefreshInApp: true,
+              },
+              {
+                id: 'headroom_low:primary',
+                code: 'headroom_low',
+                severity: 'attention',
+              },
+            ],
+          },
+          suggestions: [],
+        },
+      });
+      mocks.governanceRefreshSuggestions.mockResolvedValueOnce({
+        status: 'ingested',
+        catalogRefreshedCount: 2,
+        auditSnapshot: null,
+      });
+
+      renderIsolated();
+
+      // Row 1: Observable coverage
+      const coverageRow = await screen.findByTestId('governance-coverage-row');
+      expect(coverageRow).toHaveTextContent('Scanned 812 / 3623 sessions (cached 751, skipped blind 2060)');
+      expect(coverageRow).toHaveTextContent('Codex CLI / silent reads excluded');
+
+      // Row 2: Demotion eligibility blockers clearly separated from coverage
+      const eligibilityRow = screen.getByTestId('governance-eligibility-row');
+      expect(eligibilityRow).toHaveTextContent('Auto-demotion suggestions: Disabled');
+      expect(eligibilityRow).toHaveTextContent('Runtime ledger < 30 days');
+      expect(eligibilityRow).toHaveTextContent('Shared memory index lagging');
+      expect(eligibilityRow).toHaveTextContent('Source blind spot (Codex CLI / unobservable reads)');
+
+      // Active skill is NOT masked as "Insufficient data" even when eligibility is false
+      const astUsage = screen.getByTestId('skill-usage-badge-ast-grep');
+      expect(astUsage).toHaveTextContent('Active · 4d');
+      expect(astUsage.getAttribute('title')).toContain('7d: 2');
+      expect(astUsage.getAttribute('title')).toContain('protocol 3');
+      expect(screen.getByTestId('skill-last-used-ast-grep')).toBeInTheDocument();
+
+      // Origin badge + stale status + neutral muted updated date (not warning/danger)
+      expect(screen.getByTestId('skill-origin-badge-ast-grep-shared_primary')).toHaveTextContent('Shared primary');
+      expect(screen.getByTestId('skill-asset-status-ast-grep')).toHaveTextContent('Description stale');
+      const updatedEl = screen.getByTestId('skill-updated-at-ast-grep');
+      expect(updatedEl).toHaveTextContent('Updated');
+      expect(updatedEl.className).not.toContain('danger');
+      expect(updatedEl.className).not.toContain('warning');
+
+      // Persistent audit drawer button works with 0 suggestions and opens Findings tab
+      const openDrawerBtn = screen.getByTestId('btn-open-suggestions-drawer');
+      expect(openDrawerBtn).toHaveTextContent('Audit & asset health (2)');
+      fireEvent.click(openDrawerBtn);
+      expect(await screen.findByTestId('drawer-findings-panel')).toBeInTheDocument();
+
+      // Refresh with catalogRefreshedCount > 0 and status=ingested reloads skills and shows merged toast
+      fireEvent.click(screen.getByTestId('btn-refresh-suggestions'));
+      await waitFor(() =>
+        expect(mocks.messageSuccess).toHaveBeenCalledWith(
+          'Synced 2 skill description(s) from disk and refreshed the audit snapshot'
+        )
+      );
+      expect(mocks.messageInfo).not.toHaveBeenCalled();
+      expect(mocks.messageWarning).not.toHaveBeenCalled();
+      await waitFor(() => expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(2));
+    });
+
+    it.each([
+      {
+        status: 'already_latest' as const,
+        auditSnapshot: governanceOverviewFixture.auditSnapshot,
+        expectedChannel: 'info' as const,
+        expectedStatusMsg: 'Governance suggestions are already up to date',
+      },
+      {
+        status: 'no_staging_file' as const,
+        auditSnapshot: null,
+        expectedChannel: 'info' as const,
+        expectedStatusMsg: 'No new daily audit snapshot found in exchange folder',
+      },
+      {
+        status: 'isolated_disabled' as const,
+        auditSnapshot: null,
+        expectedChannel: 'warning' as const,
+        expectedStatusMsg: 'Suggestion ingestion is disabled in isolated mode without configured exchange path',
+      },
+    ])(
+      'reloads skills and separates catalog sync toast from actual ingestion status when catalogRefreshedCount > 0 and status=$status',
+      async ({ status, auditSnapshot, expectedChannel, expectedStatusMsg }) => {
+        mocks.governanceRefreshSuggestions.mockResolvedValueOnce({
+          status,
+          catalogRefreshedCount: 2,
+          auditSnapshot,
+        });
+
+        renderIsolated();
+        await screen.findByTestId('my-skill-card-ast-grep');
+        expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByTestId('btn-refresh-suggestions'));
+
+        await waitFor(() => expect(mocks.listAvailableSkills).toHaveBeenCalledTimes(2));
+        await waitFor(() =>
+          expect(mocks.messageSuccess).toHaveBeenCalledWith('Synced 2 skill description(s) from disk')
+        );
+        expect(mocks.messageSuccess).not.toHaveBeenCalledWith(
+          'Synced 2 skill description(s) from disk and refreshed the audit snapshot'
+        );
+        if (expectedChannel === 'info') {
+          expect(mocks.messageInfo).toHaveBeenCalledWith(expectedStatusMsg);
+          expect(mocks.messageWarning).not.toHaveBeenCalled();
+        } else {
+          expect(mocks.messageWarning).toHaveBeenCalledWith(expectedStatusMsg);
+          expect(mocks.messageInfo).not.toHaveBeenCalled();
+        }
+      }
+    );
+
+    it('treats a cross-day rolled-out memory skill (memoryActiveDays30d=0, memorySessions=1) as non-active and includes it in unobserved-30d filter', async () => {
+      mocks.governanceOverview.mockResolvedValue({
+        ...governanceOverviewFixture,
+        skills: [
+          {
+            ...governanceOverviewFixture.skills[0]!,
+            usage30d: {
+              ...governanceOverviewFixture.skills[0]!.usage30d,
+              status: 'ok',
+              runtimeSessions: 0,
+              runtimeShowCount: 0,
+              runtimeCatCount: 0,
+              runtimeProtocolLoads: 0,
+              runtimeNativeCalls: 0,
+              observedActiveDays: 0,
+              observedActiveDays7d: 0,
+              memoryActiveDays30d: 0,
+              memorySessions: 1,
+              ageDays: 40,
+              observationDays: 21,
+            },
+          },
+          governanceOverviewFixture.skills[1]!,
+        ],
+      });
+
+      renderIsolated();
+
+      const astUsage = await screen.findByTestId('skill-usage-badge-ast-grep');
+      expect(astUsage.getAttribute('data-usage-kind')).toBe('low');
+      expect(astUsage).not.toHaveTextContent('Recently active');
+      expect(screen.queryByTestId('skill-last-used-ast-grep')).not.toBeInTheDocument();
+
+      const unobservedBtn = screen.getByTestId('tier-filter-unobserved_30d');
+      expect(unobservedBtn).toHaveTextContent('Unobserved 30d (2)');
+
+      fireEvent.click(unobservedBtn);
+      expect(screen.getByTestId('my-skill-card-ast-grep')).toBeInTheDocument();
+      expect(screen.getByTestId('my-skill-card-cold-candidate')).toBeInTheDocument();
+    });
+
+    it('provides pure unobserved-30d Arco filter with blind-spot reminder and zero batch actions', async () => {
+      renderIsolated();
+
+      await screen.findByTestId('my-skill-card-ast-grep');
+      // Enter batch mode first, then switch to unobserved_30d -> must exit batch mode & hide batch manage
+      fireEvent.click(screen.getByTestId('btn-batch-manage'));
+      expect(screen.getByTestId('btn-batch-delete')).toBeInTheDocument();
+
+      const unobservedBtn = screen.getByTestId('tier-filter-unobserved_30d');
+      expect(unobservedBtn.classList.contains('arco-btn')).toBe(true);
+      expect(unobservedBtn).toHaveTextContent('Unobserved 30d (1)');
+
+      fireEvent.click(unobservedBtn);
+
+      // Shows only unobserved skill (cold-candidate), hides active skill (ast-grep)
+      expect(screen.queryByTestId('my-skill-card-ast-grep')).not.toBeInTheDocument();
+      expect(screen.getByTestId('my-skill-card-cold-candidate')).toBeInTheDocument();
+
+      // Fixed blind-spot reminder visible, batch controls completely absent
+      expect(screen.getByTestId('unobserved-30d-notice')).toHaveTextContent(
+        'Unobserved does not mean unused (Codex CLI and direct file reads are not visible).'
+      );
+      expect(screen.queryByTestId('btn-batch-manage')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('btn-batch-delete')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('checkbox-skill-cold-candidate')).not.toBeInTheDocument();
+    });
+
+    it('degrades gracefully on legacy snapshots without observed/eligibility/assets fields', async () => {
+      mocks.governanceOverview.mockResolvedValue({
+        ...governanceOverviewFixture,
+        auditSnapshot: {
+          runId: 'legacy-1',
+          generatedAt: '2026-12-22T06:30:10+09:00',
+          stale: false,
+          coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+          suggestions: [],
+        },
+      });
+
+      renderIsolated();
+
+      const coverageRow = await screen.findByTestId('governance-coverage-row');
+      expect(coverageRow).toHaveTextContent('Coverage breakdown unavailable in legacy snapshot');
+      expect(coverageRow.textContent).not.toContain('0 / 0');
+
+      const openDrawerBtn = screen.getByTestId('btn-open-suggestions-drawer');
+      expect(openDrawerBtn).toHaveTextContent('Audit & asset health');
+      fireEvent.click(openDrawerBtn);
+      expect(await screen.findByTestId('audit-assets-legacy-fallback')).toHaveTextContent(
+        'Cross-source asset inventory is not included in this snapshot'
       );
     });
   });

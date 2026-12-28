@@ -764,6 +764,8 @@ const AionrsSendBox: React.FC<{
         thought={thought}
         running={teamRuntime?.loading ?? running}
         statusText={teamRuntime?.statusText}
+        statusTone={teamRuntime?.statusTone}
+        prioritizeStatus={Boolean(teamRuntime?.stopDisabled)}
         externalElapsedSource={Boolean(teamRuntime) || turnStartedAtMs != null}
         startedAtMs={teamRuntime ? (teamRuntime.startedAtMs ?? null) : turnStartedAtMs}
         onStop={effectiveHandleStop}
@@ -806,6 +808,7 @@ const AionrsSendBox: React.FC<{
             : t('conversation.chat.noModelSelected')
         }
         onStop={effectiveHandleStop}
+        stopDisabled={teamRuntime?.stopDisabled}
         className='z-10'
         onFilesAdded={handleFilesAdded}
         hasPendingAttachments={uploadFile.length > 0 || atPath.length > 0}

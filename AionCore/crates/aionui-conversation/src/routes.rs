@@ -13,10 +13,10 @@ use aionui_api_types::{
     CancelConversationResponse, CloneConversationRequest, ConfirmRequest, ConfirmationListResponse,
     ContextHandoffRetryRequest, ContextHandoffSkipRequest, ContextResetReceipt, ContextResetRequest,
     ContextResetStatus, ConversationArtifactListResponse, ConversationArtifactResponse, ConversationListResponse,
-    ConversationResponse, CreateConversationRequest, EnsureConversationRuntimeResponse, ForkConversationRequest,
-    ListConversationsQuery, ListMessagesQuery, MessageListResponse, MessageResponse, MessageSearchResponse,
-    SearchMessagesQuery, SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest,
-    UpdateConversationRequest,
+    ConversationResponse, ConversationTurnsResponse, CreateConversationRequest, EnsureConversationRuntimeResponse,
+    ForkConversationRequest, ListConversationsQuery, ListMessagesQuery, ListTurnsQuery, MessageListResponse,
+    MessageResponse, MessageSearchResponse, SearchMessagesQuery, SendMessageRequest, SendMessageResponse,
+    UpdateConversationArtifactRequest, UpdateConversationRequest,
 };
 use aionui_auth::{CurrentUser, RuntimeHelperCaller};
 use aionui_common::ApiError;
@@ -175,6 +175,7 @@ pub fn conversation_routes(state: ConversationRouterState) -> Router {
         .route("/api/conversations/{id}/reset", post(reset))
         .route("/api/conversations/{id}/fork", post(fork))
         .route("/api/conversations/{id}/associated", get(associated))
+        .route("/api/conversations/{id}/turns", get(list_turns))
         .route("/api/conversations/{id}/messages", get(list_msg).post(send_msg))
         // MUST precede the `{messageId}` wildcard below: registered after it,
         // "latest" would be captured as a message id and 404.
@@ -406,6 +407,20 @@ async fn associated(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(ApiResponse::ok(items)))
+}
+
+async fn list_turns(
+    State(state): State<ConversationRouterState>,
+    Extension(user): Extension<CurrentUser>,
+    Path(id): Path<String>,
+    Query(query): Query<ListTurnsQuery>,
+) -> Result<Json<ApiResponse<ConversationTurnsResponse>>, ApiError> {
+    let turns = state
+        .service
+        .list_turns(&user.id, &id, query)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ApiResponse::ok(turns)))
 }
 
 async fn list_msg(

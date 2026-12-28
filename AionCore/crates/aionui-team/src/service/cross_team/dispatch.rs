@@ -406,6 +406,90 @@ impl TeamSessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cross_team_ten_consecutive_replies_stay_capped_until_user_turn_starts() {
+        use super::super::tests::{req, seat};
+        use crate::test_utils::workspace_harness::{
+            setup_with_factory_metadata_team_repo_and_conversation_repo, single_agent_team_request,
+        };
+
+        let (svc, _, _, _) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+        let user = "user-test";
+        let team = svc.create_team(user, single_agent_team_request("lead")).await.unwrap();
+        let lead = &team.assistants[0];
+        let sender = TeamSeatIdentity {
+            team_id: team.id.clone(),
+            slot_id: lead.slot_id.clone(),
+            user_id: user.into(),
+            ..seat()
+        };
+        let reply = |key: &str| Request {
+            target_team_id: "a".into(),
+            ..req(key)
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        store
+            .transact(user, |s, now| {
+                // A wakes the lead once. Reply immediately, then space sends to clear both rate limits.
+                let start = now - 1_000_000;
+                let wake = Request {
+                    target_team_id: team.id.clone(),
+                    ..req("wake")
+                };
+                let receipt = s.accept(&seat(), wake, Ok((lead.slot_id.clone(), Status::QueuedBusy)), start)?;
+                s.begin(
+                    &team.id,
+                    receipt["notice_id"].as_str().unwrap(),
+                    "batch".into(),
+                    store.boot.clone(),
+                    start,
+                )?;
+                s.started("batch", "turn".into(), start)?;
+                for i in 1..=10 {
+                    let at = start + (i - 1) * 100_000;
+                    s.accept(
+                        &sender,
+                        reply(&i.to_string()),
+                        Ok(("lead".into(), Status::QueuedBusy)),
+                        at,
+                    )?;
+                    assert_eq!(s.auto_outbound[&team.id], i as u32);
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        // Reopen without a dispatcher so only the user's business turn can change the quota.
+        assert!(svc.inbox.set(Store::new(root.path())).is_ok());
+        let store = svc.inbox.get().unwrap();
+        let eleventh =
+            |s: &mut store::State, now| s.accept(&sender, reply("11"), Ok(("lead".into(), Status::QueuedBusy)), now);
+        store
+            .transact(user, |s, now| {
+                assert_eq!(s.auto_outbound[&team.id], 10);
+                assert_eq!(eleventh(s, now), Err(Error::Hop));
+                Ok(())
+            })
+            .unwrap();
+        svc.send_message(user, &team.id, "continue", None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while store
+                .transact(user, |s, _| Ok(s.auto_outbound.contains_key(&team.id)))
+                .unwrap()
+                .0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("accepted lead user turn must clear the persisted outbound quota");
+        store.transact(user, eleventh).unwrap();
+        svc.stop_session(user, &team.id).await.unwrap();
+    }
+
     #[test]
     fn cross_team_repeated_wakes_share_ten_sends_across_roles_and_restarts() {
         let root = tempfile::tempdir().unwrap();

@@ -256,6 +256,150 @@ describe('message merging', () => {
     expect((result.current.messages[2] as IMessageText).content.content).toBe('live tail');
   });
 
+  it('replaces previously hydrated history windows on far-jump without accumulating old pages as liveOnly', async () => {
+    const { result } = renderHook(() => useAnchorMessageHarness(), {
+      wrapper: TestWrapper,
+    });
+
+    // First anchor window (turns 1..2)
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('hist-1', 'history 1'), status: 'finish' },
+        createTextMessage('hist-2', 'history 2'),
+      ]);
+    });
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['hist-1', 'hist-2']);
+
+    // An actively streaming frame arrives while viewing the first window
+    act(() => {
+      result.current.addOrUpdateMessage({ ...createTextMessage('live-stream', 'streaming now'), status: 'work' });
+    });
+    await flushMessageQueue();
+
+    // Far-jump to a completely different anchor window (turns 50..51)
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        createTextMessage('hist-50', 'history 50'),
+        createTextMessage('hist-51', 'history 51'),
+      ]);
+    });
+
+    // Old history page (hist-1, hist-2) is replaced instead of accumulating;
+    // only the in-flight streaming message survives alongside the new window.
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['hist-50', 'hist-51', 'live-stream']);
+
+    // Once that live frame settles as finish, the next far-jump drops it cleanly too.
+    act(() => {
+      result.current.addOrUpdateMessage({
+        ...createTextMessage('live-stream', 'streaming now'),
+        status: 'finish',
+        content: { content: 'streaming now', replace: true },
+      });
+    });
+    await flushMessageQueue();
+
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [createTextMessage('hist-90', 'history 90')]);
+    });
+
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['hist-90']);
+  });
+
+  it('preserves a winning richer work frame across two consecutive far-jumps with no intermediate frames and drops it after terminal settlement', async () => {
+    const { result } = renderHook(() => useAnchorMessageHarness(), {
+      wrapper: TestWrapper,
+    });
+
+    // Live in-flight work frame is ahead of what the DB has persisted so far.
+    act(() => {
+      result.current.addOrUpdateMessage({
+        ...createTextMessage('agent-1', 'partial streaming response'),
+        status: 'work',
+      });
+    });
+    await flushMessageQueue();
+
+    // First far-jump overlaps with `agent-1` (shorter DB snapshot); the richer live version wins.
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('user-anchor', 'anchor'), status: 'finish' },
+        { ...createTextMessage('agent-1', 'partial'), status: 'work' },
+      ]);
+    });
+
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['user-anchor', 'agent-1']);
+    expect((result.current.messages[1] as IMessageText).content.content).toBe('partial streaming response');
+
+    // Second consecutive far-jump to a completely disjoint older window, with NO new live frames in between:
+    // the hydrated anchor row is replaced, while the still-ahead live work frame MUST survive.
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('old-1', 'old history'), status: 'finish' },
+      ]);
+    });
+
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['old-1', 'agent-1']);
+    expect((result.current.messages[1] as IMessageText).content.content).toBe('partial streaming response');
+
+    // Once DB catches up (or a terminal frame finishes it), a subsequent far-jump evicts it cleanly.
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        {
+          ...createTextMessage('agent-1', 'partial streaming response complete'),
+          status: 'finish',
+        },
+      ]);
+    });
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['agent-1']);
+    expect((result.current.messages[0] as IMessageText).content.content).toBe('partial streaming response complete');
+
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('old-2', 'another old page'), status: 'finish' },
+      ]);
+    });
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['old-2']);
+  });
+
+  it('drops a winning live work frame after a terminal WS frame settles it', async () => {
+    const { result } = renderHook(() => useAnchorMessageHarness(), {
+      wrapper: TestWrapper,
+    });
+
+    act(() => {
+      result.current.addOrUpdateMessage({
+        ...createTextMessage('agent-stream', 'streaming longer text'),
+        status: 'work',
+      });
+    });
+    await flushMessageQueue();
+
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('agent-stream', 'short'), status: 'work' },
+      ]);
+    });
+    expect((result.current.messages[0] as IMessageText).content.content).toBe('streaming longer text');
+
+    // Terminal WS update marks the frame finished.
+    act(() => {
+      result.current.addOrUpdateMessage({
+        ...createTextMessage('agent-stream', 'streaming longer text'),
+        status: 'finish',
+        content: { content: 'streaming longer text', replace: true },
+      });
+    });
+    await flushMessageQueue();
+
+    act(() => {
+      result.current.replaceWithAnchorWindow(CONVERSATION_ID, [
+        { ...createTextMessage('old-3', 'old window'), status: 'finish' },
+      ]);
+    });
+
+    expect(result.current.messages.map((message) => message.msg_id)).toEqual(['old-3']);
+  });
+
   it('requests compact tool content when hydrating historical messages', async () => {
     const invoke = vi.mocked(ipcBridge.database.getConversationMessages.invoke);
     invoke.mockClear();

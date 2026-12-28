@@ -4,6 +4,7 @@ mod cold;
 mod plan;
 mod store;
 mod usage;
+pub(crate) use usage::UsageBuffer;
 
 mod routes;
 use aionui_assistant::{
@@ -11,6 +12,7 @@ use aionui_assistant::{
     service::governance::{SkillChange, SkillSet, resolve_effective_skill_set},
 };
 use aionui_common::{now_ms, user_dir_name};
+use aionui_extension::skill_service::{catalog_manifest, parse_frontmatter_fields, refresh_user_skill_descriptions};
 use anyhow::{Context, Result};
 use audit::Audit;
 use plan::{Action, Catalog};
@@ -63,9 +65,10 @@ pub(super) struct SkillGovernanceService {
     builtin: PathBuf,
     local: bool,
     assistants: Arc<AssistantService>,
-    pending: usage::Pending,
+    usage: Arc<UsageBuffer>,
     deferred_exports: std::sync::Mutex<Map<String, i64>>,
-    gate: tokio::sync::Mutex<()>,
+    skill_repo: Arc<dyn aionui_db::ISkillRepository>,
+    gate: tokio::sync::Mutex<Map<String, (usize, i64)>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,21 +97,29 @@ impl SkillGovernanceService {
     fn config(&self) -> Result<Config> {
         Config::read(self.root.parent().context("no user data root")?)
     }
-    pub(super) fn start(s: &crate::AppServices, assistants: Arc<AssistantService>) -> Arc<Self> {
+    pub(super) async fn start(s: &crate::AppServices, assistants: Arc<AssistantService>) -> Arc<Self> {
         let service = Arc::new(Self {
             pool: s.database.pool().clone(),
             root: s.data_dir.join("skill-governance"),
             builtin: s.skill_paths.builtin_skills_dir.clone(),
             local: s.identity_mode.is_local(),
             assistants,
-            pending: Default::default(),
+            usage: s.skill_usage.clone(),
             deferred_exports: Default::default(),
+            skill_repo: s.skill_repo.clone(),
             gate: Default::default(),
         });
         let weak = Arc::downgrade(&service);
+        // Even with no exchange configured, existing user catalogs need startup repair.
+        let has_catalog = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM skills WHERE source='user' AND enabled=1 AND deleted_at IS NULL)",
+        )
+        .fetch_one(&service.pool)
+        .await
+        .unwrap_or(false);
         tokio::spawn(async move {
             if let Some(s) = weak.upgrade()
-                && (s.root.join("users").exists() || s.config().is_ok_and(|c| c.exchange_dir.is_some()))
+                && (has_catalog || s.root.join("users").exists() || s.config().is_ok_and(|c| c.exchange_dir.is_some()))
             {
                 let users = if s.local {
                     vec!["system_default_user".to_owned()]
@@ -133,7 +144,7 @@ impl SkillGovernanceService {
         service
     }
     async fn run(&self, user: &str, request: Request) -> Result<Value> {
-        let _gate = self.gate.lock().await;
+        let mut sync = self.gate.lock().await;
         let dir = self.root.join("users").join(user_dir_name(user)?);
         let config = self.config()?;
         let writing = match &request {
@@ -147,6 +158,11 @@ impl SkillGovernanceService {
         } else {
             None
         };
+        let refreshing = matches!(request, Request::Startup | Request::Refresh);
+        if refreshing {
+            let count = refresh_user_skill_descriptions(self.skill_repo.as_ref(), user).await?;
+            sync.insert(user.to_owned(), (count, now_ms()));
+        }
         let c = self.catalog(user).await?;
         self.recover(&dir, &c)?;
         let state: Settings = load(&dir.join("state.json"))?.unwrap_or_default();
@@ -159,7 +175,7 @@ impl SkillGovernanceService {
             days: &days,
         };
         let backup: Option<Backup> = load(&dir.join("backups/last-apply.json"))?;
-        if flushed || matches!(request, Request::Flush) {
+        if !refreshing && (flushed || matches!(request, Request::Flush)) {
             let scheduled = match audit.export(self, matches!(request, Request::Flush)) {
                 Ok(next) => next,
                 Err(e) => {
@@ -178,16 +194,19 @@ impl SkillGovernanceService {
         let response = match request {
             Request::Flush => return Ok(Value::Null),
             Request::Startup => {
+                audit.export(self, true)?;
                 if let Err(e) = audit.refresh(self) {
                     tracing::warn!(%e,"skill audit rejected")
                 }
-                audit.export(self, true)?;
                 return Ok(Value::Null);
             }
-            Request::Overview => return self.overview(&audit, backup.as_ref(), &config),
+            Request::Overview => return self.overview(&audit, backup.as_ref(), &config, sync.get(user).copied()),
             Request::Refresh => {
+                audit.export(self, true)?;
                 let status = audit.refresh(self)?;
-                return Ok(json!({"status":status,"auditSnapshot":audit.snapshot()?}));
+                return Ok(
+                    json!({"status":status,"catalogRefreshedCount":sync[user].0,"auditSnapshot":audit.snapshot()?}),
+                );
             }
             Request::Cold(r) => {
                 state.check(r.expected_revision)?;
@@ -282,10 +301,27 @@ impl SkillGovernanceService {
         }
         Ok(response)
     }
-    fn overview(&self, a: &Audit<'_>, backup: Option<&Backup>, config: &Config) -> Result<Value> {
+    fn overview(
+        &self,
+        a: &Audit<'_>,
+        backup: Option<&Backup>,
+        config: &Config,
+        sync: Option<(usize, i64)>,
+    ) -> Result<Value> {
         let c = a.c;
         let state = a.state;
         let snapshot = a.snapshot()?;
+        let ledger = load::<Install>(&self.root.join("install.json"))?.map(|i| i.ledger_started_at);
+        let stale = c
+            .skills
+            .values()
+            .filter(|s| {
+                s.row.source == "user"
+                    && catalog_manifest(Path::new(&s.row.path))
+                        .and_then(|text| parse_frontmatter_fields(&text))
+                        .is_some_and(|(_, d)| s.row.description.as_ref() != Some(&d))
+            })
+            .count();
         let complete = audit::has_coverage(&snapshot);
         let assistants: Vec<_> = c
             .people
@@ -331,6 +367,9 @@ impl SkillGovernanceService {
             "indexFixedChars":aionui_extension::skill_budget::fixed_chars(),
             "skills":skills, "assistants":assistants, "roleTemplates":state.role_templates,
             "auditSnapshot":snapshot, "lastBackup":last,
+            "ledgerStartedAt":ledger,"hiddenSkills":c.hidden.values().collect::<Vec<_>>(),
+            "catalogSync":{"refreshedCount":sync.map_or(0,|s|s.0),"lastRefreshedAt":sync.map(|s|s.1),
+                "hiddenCount":c.hidden.len(),"staleCount":stale},
             "dormantExtras":state.dormant_extras.iter().map(|(name, item)| json!({
                 "skillName":name, "description":item["description"].as_str().unwrap_or_default(),
                 "archivedAt":item["archivedAt"], "extraPath":item["extraPath"]

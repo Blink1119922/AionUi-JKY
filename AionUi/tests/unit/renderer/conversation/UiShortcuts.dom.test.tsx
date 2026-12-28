@@ -10,7 +10,7 @@ const testState = vi.hoisted(() => ({
 }));
 
 const serviceMocks = vi.hoisted(() => ({
-  loadMessages: vi.fn(() => new Promise<never>(() => {})),
+  loadTurns: vi.fn(() => new Promise<never>(() => {})),
   searchMessages: vi.fn().mockResolvedValue({ items: [], has_more: false }),
 }));
 
@@ -33,7 +33,7 @@ vi.mock('@/renderer/utils/platform', () => ({
 }));
 
 vi.mock('@/renderer/utils/chat/messagePagination', () => ({
-  loadAllConversationMessagesPaged: serviceMocks.loadMessages,
+  loadConversationTurns: serviceMocks.loadTurns,
 }));
 
 vi.mock('@/common', () => ({

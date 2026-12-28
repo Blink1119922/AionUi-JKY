@@ -2144,6 +2144,17 @@ mod tests {
             ) -> Result<Vec<ConversationRow>, aionui_db::DbError> {
                 self.inner.list_associated(user_id, conversation_id).await
             }
+            async fn list_visible_text_messages_batch(
+                &self,
+                user_id: &str,
+                conv_id: &str,
+                after: Option<&aionui_db::MessagePageCursor>,
+            ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+                self.inner
+                    .list_visible_text_messages_batch(user_id, conv_id, after)
+                    .await
+            }
+
             async fn list_messages_page(
                 &self,
                 user_id: &str,

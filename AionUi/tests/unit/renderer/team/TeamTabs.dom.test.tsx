@@ -619,4 +619,103 @@ describe('TeamTabs', () => {
       expect(regularTab.querySelector('[data-testid="team-deputy-badge"]')).toBeNull();
     });
   });
+
+  describe('long-running tool and quiet activity dots (046)', () => {
+    it('shows lightweight dots without extra text for tool_running and quiet phases, prioritizing quiet over governance dots', () => {
+      const governanceAssistants: TeamAssistant[] = [
+        { ...assistants[0]!, awaiting_context_reset: false, compaction_count: 2, context_warning: 'yellow' },
+        { ...assistants[1]!, awaiting_context_reset: true, compaction_count: 2, context_warning: 'yellow' },
+        { ...assistants[2]!, awaiting_context_reset: false, compaction_count: 0, context_warning: 'none' },
+      ];
+
+      render(
+        <TeamTabsProvider
+          assistants={governanceAssistants}
+          statusMap={new Map()}
+          defaultActiveSlotId='lead-slot'
+          team_id='team-1'
+          renameAssistant={renameAssistantMock}
+        >
+          <TeamTabs
+            warmingUp={false}
+            slotWorkBySlot={{
+              'lead-slot': {
+                slot_id: 'lead-slot',
+                role: 'lead',
+                state: 'running',
+                queued_foreground_count: 0,
+                queued_background_count: 0,
+                active_turn_id: 'turn-lead',
+                active_turn_started_at_ms: 1_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+                active_turn_activity: {
+                  phase: 'tool_running',
+                  tool_name: 'run_command',
+                  tool_count: 1,
+                  since_ms: 1_000,
+                },
+              },
+              'worker-slot': {
+                slot_id: 'worker-slot',
+                role: 'teammate',
+                state: 'running',
+                queued_foreground_count: 0,
+                queued_background_count: 0,
+                active_turn_id: 'turn-worker',
+                active_turn_started_at_ms: 1_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+                active_turn_activity: {
+                  phase: 'quiet',
+                  tool_count: 0,
+                  since_ms: 1_000,
+                  auto_stop_at_ms: 900_000,
+                },
+              },
+              // Legacy payload without active_turn_activity should not error or show activity dot
+              'worker-2-slot': {
+                slot_id: 'worker-2-slot',
+                role: 'teammate',
+                state: 'running',
+                queued_foreground_count: 0,
+                queued_background_count: 0,
+                active_turn_id: 'turn-worker-2',
+                active_turn_started_at_ms: 1_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+              },
+            }}
+          />
+        </TeamTabsProvider>
+      );
+
+      // Lead shows lightweight tool_running dot with no stacked text inside pill
+      const toolDot = screen.getByTestId('team-tab-activity-tool-lead-slot');
+      expect(toolDot).toBeInTheDocument();
+      expect(toolDot).toHaveTextContent('');
+      expect(screen.getByTestId('team-tab-lead-slot')).toHaveTextContent('Lead');
+      expect(screen.queryByTestId('team-tab-compaction-yellow-lead-slot')).not.toBeInTheDocument();
+
+      // Worker shows quiet warning dot taking priority over awaiting_context_reset (scenario 046)
+      const quietDot = screen.getByTestId('team-tab-activity-quiet-worker-slot');
+      expect(quietDot).toBeInTheDocument();
+      expect(quietDot).toHaveClass('bg-warning');
+      expect(quietDot).toHaveTextContent('');
+      expect(screen.queryByTestId('team-tab-awaiting-reset-worker-slot')).not.toBeInTheDocument();
+
+      // Worker 2 with legacy payload shows no activity dot
+      expect(screen.queryByTestId('team-tab-activity-tool-worker-2-slot')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('team-tab-activity-quiet-worker-2-slot')).not.toBeInTheDocument();
+    });
+  });
 });

@@ -442,7 +442,8 @@
     "noMatch": "Keine übereinstimmenden Inhalte gefunden",
     "count": "{{count}} Runden",
     "count_one": "{{count}} Runde",
-    "count_other": "{{count}} Runden"
+    "count_other": "{{count}} Runden",
+    "unsupportedBackend": "Die aktuelle Backend-Version unterstützt die Suche nach Gesprächsrunden nicht. Bitte aktualisieren Sie AionCore."
   },
   "chat": {
     "noModelSelected": "Kein Modell für die aktuelle Sitzung ausgewählt, Nachricht kann nicht gesendet werden",

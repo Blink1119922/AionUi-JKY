@@ -51,6 +51,7 @@ pub fn latest_known_migration_version() -> Option<i64> {
 pub struct Database {
     pool: SqlitePool,
     write_gate: Arc<Semaphore>,
+    migration_lock: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,8 +96,9 @@ impl std::error::Error for DatabaseInitError {
 }
 
 impl Database {
-    fn new(pool: SqlitePool) -> Self {
+    fn new(pool: SqlitePool, migration_lock: Option<PathBuf>) -> Self {
         Self {
+            migration_lock,
             pool,
             write_gate: Arc::new(Semaphore::new(1)),
         }
@@ -110,6 +112,32 @@ impl Database {
     /// Returns a reference to the underlying connection pool.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Server startup only. Reuse the migrator's lock without waiting for
+    /// another process: recovery still works without this optional index.
+    pub async fn ensure_stale_runtime_index(&self) {
+        let _guard = match self
+            .migration_lock
+            .as_deref()
+            .map(MigrateLockGuard::try_acquire)
+            .transpose()
+        {
+            Ok(guard) => guard,
+            Err(error) => {
+                warn!(%error, "Skipping stale runtime index: migration lock unavailable");
+                return;
+            }
+        };
+        if let Err(error) = sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_messages_stale_runtime
+             ON messages(status, created_at) WHERE status IN ('work', 'pending')",
+        )
+        .execute(&self.pool)
+        .await
+        {
+            warn!(%error, "Could not create stale runtime index; continuing with normal recovery");
+        }
     }
 
     /// Closes all connections in the pool.
@@ -206,7 +234,7 @@ pub async fn init_database_memory() -> Result<Database, DbError> {
     ensure_system_user(&pool).await?;
 
     info!("In-memory database initialized");
-    Ok(Database::new(pool))
+    Ok(Database::new(pool, None))
 }
 
 /// Copy the legacy `aionui.db` to the new target path if the target does not exist.
@@ -322,7 +350,7 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
         .map_err(|e| DatabaseInitError::new("database.seed", e))?;
 
     info!("Database initialized at {}", path.display());
-    Ok(Database::new(pool))
+    Ok(Database::new(pool, Some(lock_path)))
 }
 
 /// Path of the cross-process advisory lock file used to serialize concurrent
@@ -519,6 +547,12 @@ struct MigrateLockGuard {
 }
 
 impl MigrateLockGuard {
+    fn try_acquire(path: &Path) -> std::io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        FileExt::try_lock_exclusive(&file)?;
+        Ok(Self { file })
+    }
+
     fn acquire(path: &Path) -> std::io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()

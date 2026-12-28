@@ -37,7 +37,28 @@
     "runtimeFailed": "此成員啟動失敗。",
     "removing": "正在移除此成員……",
     "sessionStopped": "團隊工作階段已停止。",
-    "retryStart": "重試啟動"
+    "retryStart": "重試啟動",
+    "hourShort": "小時",
+    "toolFallback": "工具",
+    "toolRunning": "正在等待 {{tool}}，已 {{duration}}",
+    "toolRunningWithQueued": "正在等待 {{tool}}，已 {{duration}}，排隊 {{count}} 則",
+    "quiet": "已 {{duration}} 沒有新進展",
+    "quietWithAutoStop": "已 {{duration}} 沒有新進展，將於 {{time}} 自動結束",
+    "waitingUser": "等待你確認",
+    "waitingUserWithQueued": "等待你確認，排隊 {{count}} 則",
+    "stopping": "正在停止…",
+    "turnEndedCancelled": "已停止目前回合。",
+    "turnEndedCancelledWithQueued": "已停止目前回合，佇列中還有 {{count}} 則訊息已暫停。",
+    "turnEndedInterrupted": "目前回合已被新指令打斷。",
+    "turnEndedStalled": "上輪長時間無進展已自動結束，請核對輸出並在需要時重試或開始新上下文。",
+    "turnEndedStalledPaused": "上輪長時間無進展已自動結束，此成員已暫停。請核對輸出後傳送訊息或開始新上下文恢復。",
+    "turnEndedStalledDelivered": "上輪長時間無進展已自動結束。本輪成果已交付，請核對狀態或開始新上下文後恢復。",
+    "turnEndedStalledDeliveredDeferredUnread": "上輪長時間無進展已自動結束。本輪成果已交付，因仍有未讀訊息暫緩自動換上下文。",
+    "turnEndedStalledDeliveredDeferredQueued": "上輪長時間無進展已自動結束。本輪成果已交付，因仍有排隊工作暫緩自動換上下文。",
+    "turnEndedFailed": "上輪執行異常結束，請核對輸出後重試。",
+    "tabToolRunningTooltip": "正在等待工具 {{tool}}",
+    "tabToolRunningGenericTooltip": "正在等待長時間工具執行",
+    "tabQuietTooltip": "較長時間沒有新進展"
   },
   "sendBox": {
     "placeholder": "向團隊 Leader 助手發訊息..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "偵測到多個不一致的交接檔案路徑，已保留原上下文以避免誤讀。請確認路徑後開始新上下文。",
     "autoResetBlockedUnreadableFile": "指定的交接檔案不存在或無法讀取，已保留原上下文。請核對路徑後開始新上下文。",
     "autoResetBlockedAction": "補充交接並開始新上下文",
-    "leaderAutoIdleResetBanner": "已於 {{time}} 因閒置滿 {{hours}} 小時自動開啟新上下文"
+    "leaderAutoIdleResetBanner": "已於 {{time}} 因閒置滿 {{hours}} 小時自動開啟新上下文",
+    "autoResetDeferredUnread": "因仍有未讀訊息，已暫緩自動開始新上下文。",
+    "autoResetDeferredQueued": "因仍有排隊工作，已暫緩自動開始新上下文。"
   },
   "driver": {
     "customRuleBadge": "專屬規則"

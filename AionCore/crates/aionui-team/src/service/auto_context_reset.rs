@@ -1,4 +1,6 @@
-use aionui_api_types::{AutoResetBlockReason, ContextHandoffState, ContextResetReceipt, ContextResetRequest};
+use aionui_api_types::{
+    AutoResetBlockReason, ContextHandoffState, ContextResetReceipt, ContextResetRequest, TeamResetDeferred,
+};
 use aionui_db::models::MailboxMessageRow;
 
 use super::handoff_directive::{HandoffDecision, local_handoff_path, resolve_handoff};
@@ -68,6 +70,7 @@ impl TeamSession {
         if (work.context_reset_busy(slot_id) && work.context_reset_gate(slot_id).is_none())
             || service.capture_published_session(self).is_none()
         {
+            work.defer_reset(slot_id, TeamResetDeferred::Queued);
             return false;
         }
         let Some(claim) = self.try_claim_auto_reset(slot_id) else {
@@ -113,6 +116,27 @@ impl TeamSessionService {
                 session.maybe_spawn_auto_context_reset(&agent.slot_id).await;
             }
         }
+    }
+
+    // Suppress later recovery sweeps too. Manual reset and task reopen clear
+    // the existing attempt marker together with the module lock.
+    pub(crate) async fn hold_module_lock(&self, session: &TeamSession, slot_id: &str) -> Result<(), TeamError> {
+        let agent = session.scheduler().get_agent(slot_id).await?;
+        if let Some(expected) = ExpectedModuleLock::for_agent(&agent) {
+            self.mutate_agent_context_governance(
+                session.user_id(),
+                session.team_id(),
+                slot_id,
+                false,
+                |role, deputy, gov| {
+                    if expected.is_current(role, deputy, gov) {
+                        gov.auto_reset_attempted_epoch = Some(expected.epoch);
+                    }
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn capture_auto_reset_turn(
@@ -248,15 +272,19 @@ impl TeamSessionService {
     ) -> Result<bool, TeamError> {
         let work = session.work_coordinator();
         if work.context_reset_busy(slot_id) {
+            work.defer_reset(slot_id, TeamResetDeferred::Queued);
             return Ok(false);
         }
         let unread = session.mailbox().peek_unread(session.team_id(), slot_id).await?;
         let has_deputy = session.scheduler().has_deputy().await;
-        Ok(!unread
+        if unread
             .iter()
             .any(|message| is_wakeable_message(message, slot_id, has_deputy))
-            && !work.context_reset_busy(slot_id)
-            && self.capture_published_session(session).is_some())
+        {
+            work.defer_reset(slot_id, TeamResetDeferred::Unread);
+            return Ok(false);
+        }
+        Ok(!work.context_reset_busy(slot_id) && self.capture_published_session(session).is_some())
     }
 
     async fn run_automatic_context_reset(

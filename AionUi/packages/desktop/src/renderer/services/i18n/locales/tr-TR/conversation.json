@@ -427,7 +427,8 @@
     "noMatch": "Eşleşen içerik bulunamadı",
     "count": "{{count}} dönüş",
     "count_one": "{{count}} dönüş",
-    "count_other": "{{count}} dönüş"
+    "count_other": "{{count}} dönüş",
+    "unsupportedBackend": "Mevcut arka uç sürümü konuşma turu aramasını desteklemiyor. Lütfen AionCore sürümünü güncelleyin."
   },
   "chat": {
     "noModelSelected": "Mevcut oturum için model seçilmedi, mesaj gönderilemiyor",

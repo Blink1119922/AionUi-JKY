@@ -194,6 +194,26 @@ export type TeamSlotWorkState = 'idle' | 'queued' | 'starting' | 'running' | 'pa
 export type TeamSlotBlockedReason = 'runtime_starting' | 'runtime_failed' | 'removing' | 'session_stopped';
 export type TeamMessageEnqueueStatus = 'accepted' | 'queued' | 'blocked_runtime_starting';
 
+export type TeamTurnActivityPhase = 'tool_running' | 'quiet' | 'waiting_user' | 'stopping';
+
+export type ITeamTurnActivity = {
+  phase: TeamTurnActivityPhase;
+  tool_name?: string | null;
+  tool_count: number;
+  since_ms: number;
+  auto_stop_at_ms?: number | null;
+};
+
+export type TeamTurnEndCause = 'completed' | 'user_cancelled' | 'interrupted' | 'turn_stalled' | 'failed';
+export type TeamResetDeferredReason = 'unread' | 'queued';
+
+export type ITeamLastTurnEnd = {
+  turn_id: string;
+  cause: TeamTurnEndCause;
+  at_ms: number;
+  reset_deferred?: TeamResetDeferredReason | null;
+};
+
 export type ITeamSlotWork = {
   slot_id: string;
   role: TeamRunTargetRole;
@@ -207,6 +227,8 @@ export type ITeamSlotWork = {
   active_turn_slow_threshold_ms: number | null;
   blocked_reason: TeamSlotBlockedReason | null;
   team_run_id: string | null;
+  active_turn_activity?: ITeamTurnActivity | null;
+  last_turn_end?: ITeamLastTurnEnd | null;
 };
 
 export type ITeamRunAck = {

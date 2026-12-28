@@ -277,5 +277,12 @@
   },
   "selectedCount": "{{count}} seçili",
   "selectedSkills": "Seçili beceriler",
-  "aiAssistant": "Yapay Zekâ Asistanı"
+  "aiAssistant": "Yapay Zekâ Asistanı",
+  "rendererCrash": {
+    "title": "Sayfa Yanıt Vermeyi Durdurdu",
+    "message": "Birden fazla kurtarma denemesinden sonra AionUi penceresi beklenmedik şekilde kapandı.",
+    "detail": "Çalışan arka plan ajanlarını ve görevlerini koruyarak pencereyi yenilemek için \"Sayfayı Yeniden Yükle\"yi, her şeyi yeniden başlatmak için \"Uygulamayı Yeniden Başlat\"ı seçin.",
+    "reloadButton": "Sayfayı Yeniden Yükle (Arka Plan Görevlerini Koru)",
+    "restartButton": "Uygulamayı Yeniden Başlat (Çalışan Görevleri Durdurur)"
+  }
 }

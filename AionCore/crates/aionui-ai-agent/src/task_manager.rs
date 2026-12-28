@@ -410,6 +410,7 @@ enum LifecycleEntry {
         slot: TaskSlot,
     },
     Terminating {
+        slot: TaskSlot,
         teardown_seq: u64,
         wait: SharedTeardownResult,
     },
@@ -789,8 +790,10 @@ impl WorkerTaskManagerImpl {
         {
             dashmap::mapref::entry::Entry::Vacant(_) => return None,
             dashmap::mapref::entry::Entry::Occupied(mut occ) => match occ.get() {
-                LifecycleEntry::Terminating { wait, .. } => {
-                    return expected.is_none().then(|| wait.clone());
+                LifecycleEntry::Terminating { slot, wait, .. } => {
+                    return expected
+                        .is_none_or(|task| slot.get().is_some_and(|m| m.agent.is_same_task(task)))
+                        .then(|| wait.clone());
                 }
                 LifecycleEntry::Active { slot } | LifecycleEntry::TeardownUnconfirmed { slot, .. } => {
                     if expected
@@ -805,6 +808,7 @@ impl WorkerTaskManagerImpl {
                     let shared = make_shared_teardown_result(done_rx);
                     slot.revoke_with_wait(shared.clone());
                     occ.insert(LifecycleEntry::Terminating {
+                        slot: slot.clone(),
                         teardown_seq,
                         wait: shared.clone(),
                     });
@@ -881,6 +885,7 @@ impl WorkerTaskManagerImpl {
                     let shared = make_shared_teardown_result(done_rx);
                     slot.revoke_with_wait(shared.clone());
                     occ.insert(LifecycleEntry::Terminating {
+                        slot: slot.clone(),
                         teardown_seq,
                         wait: shared.clone(),
                     });
@@ -1958,11 +1963,13 @@ mod tests {
         let b = manager.get_or_build_task(cid, make_options(cid)).await.unwrap();
         assert!(manager.kill_matching_task_and_wait(cid, &a, None).is_none());
         assert!(manager.get_task(cid).unwrap().is_same_task(&b));
-        manager
+        let first = manager.kill_matching_task_and_wait(cid, &b, None).unwrap();
+        assert!(manager.kill_matching_task_and_wait(cid, &a, None).is_none());
+        let joined = manager
             .kill_matching_task_and_wait(cid, &b, None)
-            .unwrap()
-            .await
-            .unwrap();
+            .expect("join teardown for same task");
+        first.await.unwrap();
+        joined.await.unwrap();
     }
 
     fn capture_logs(max_level: tracing::Level, f: impl FnOnce()) -> String {

@@ -46,6 +46,8 @@ impl UsageBreakdown {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)] // +Serialize/Deserialize (Addendum 2a, 007 §C2). only PartialEq — see FIX 4a above
 pub enum SessionEvent {
+    /// ACP liveness only. The authoritative payload arrives in ToolResult.
+    ToolProgress { tool_use_id: String },
     // ---- command lower (FIX 2): orchestration lowers Command::Send here ----
     /// Turn starter (C3/D1). Carries this turn's epoch (current_epoch, already
     /// +1 at lower time, I3/D9). The ONLY Running trigger; on receipt the
@@ -983,6 +985,7 @@ pub fn classify(event: &SessionEvent) -> EventClass {
         MessageDelta { .. }
         | ThoughtDelta { .. }
         | ToolCall { .. }
+        | ToolProgress { .. }
         | ToolResult { .. }
         | TurnResult { .. }
         | Detached { .. }
@@ -1038,7 +1041,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
             MessageDelta { .. } | ThoughtDelta { .. } => PersistTier::Ephemeral, // deltas folded → MessageFinalized
             // live tool-output / turn-diff streams: never persisted — the durable
             // record is the completed ToolResult (full aggregatedOutput / per-file diff).
-            ToolOutputDelta { .. } | TurnDiffUpdated { .. } => PersistTier::Ephemeral,
+            ToolProgress {..} | ToolOutputDelta { .. } | TurnDiffUpdated { .. } => PersistTier::Ephemeral,
             ItemStarted { .. } | ItemCompleted { .. } => PersistTier::Ephemeral, // lifecycle brackets
             CheckpointList { .. } => PersistTier::Ephemeral,                     // query response, not history
             CatalogUpdated { .. } => PersistTier::Ephemeral, // async catalog discovery, re-discovered on open (not history)
@@ -1377,6 +1380,14 @@ mod additive_tests {
                 Display,
             ),
             (
+                "ToolProgress",
+                SessionEvent::ToolProgress {
+                    tool_use_id: "t".into(),
+                },
+                BackendProduced,
+                Ephemeral,
+            ),
+            (
                 "ToolResult",
                 SessionEvent::ToolResult {
                     tool_use_id: "t".into(),
@@ -1515,14 +1526,14 @@ mod additive_tests {
             ),
         ];
 
-        // Tripwire: every SessionEvent variant must appear. 34 variants today
-        // (7 orchestration-lowered + 27 backend-produced, incl. Notice +
-        // ToolOutputDelta + TurnDiffUpdated + SessionInfo + SessionTitle +
+        // Tripwire: every SessionEvent variant must appear. 35 variants today
+        // (7 orchestration-lowered + 28 backend-produced, incl. Notice +
+        // ToolProgress + ToolOutputDelta + TurnDiffUpdated + SessionInfo + SessionTitle +
         // MessageLifecycle); AdapterSpecific appears twice for its raw-timing
-        // vs structured split → 35 rows. A new variant trips.
+        // vs structured split → 36 rows. A new variant trips.
         assert_eq!(
             table.len(),
-            35,
+            36,
             "every SessionEvent variant (+ the AdapterSpecific timing split) must be routed here"
         );
 

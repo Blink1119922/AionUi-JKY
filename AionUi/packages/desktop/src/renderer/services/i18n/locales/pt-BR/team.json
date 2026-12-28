@@ -37,7 +37,28 @@
     "runtimeFailed": "Não foi possível iniciar este membro.",
     "removing": "Removendo este membro…",
     "sessionStopped": "A sessão da equipe foi encerrada.",
-    "retryStart": "Tentar iniciar novamente"
+    "retryStart": "Tentar iniciar novamente",
+    "hourShort": "h",
+    "toolFallback": "a ferramenta",
+    "toolRunning": "Aguardando {{tool}}, {{duration}} decorridos",
+    "toolRunningWithQueued": "Aguardando {{tool}}, {{duration}} decorridos, {{count}} na fila",
+    "quiet": "Sem progresso há {{duration}}",
+    "quietWithAutoStop": "Sem progresso há {{duration}}, encerramento automático às {{time}}",
+    "waitingUser": "Aguardando sua confirmação",
+    "waitingUserWithQueued": "Aguardando sua confirmação, {{count}} na fila",
+    "stopping": "Parando…",
+    "turnEndedCancelled": "Turno encerrado.",
+    "turnEndedCancelledWithQueued": "Turno encerrado. {{count}} mensagem(ns) na fila pausada(s).",
+    "turnEndedInterrupted": "Turno interrompido por uma nova instrução.",
+    "turnEndedStalled": "O turno anterior foi encerrado automaticamente após silêncio prolongado. Verifique a saída e tente novamente ou inicie um novo contexto se necessário.",
+    "turnEndedStalledPaused": "O turno anterior foi encerrado automaticamente após silêncio prolongado e este membro está pausado. Verifique a saída e envie uma mensagem ou inicie um novo contexto para retomar.",
+    "turnEndedStalledDelivered": "O turno anterior foi encerrado automaticamente após silêncio prolongado. O resultado foi entregue; verifique o estado ou inicie um novo contexto para retomar.",
+    "turnEndedStalledDeliveredDeferredUnread": "O turno anterior foi encerrado automaticamente após silêncio prolongado. O resultado foi entregue; a redefinição automática de contexto foi adiada devido a mensagens não lidas.",
+    "turnEndedStalledDeliveredDeferredQueued": "O turno anterior foi encerrado automaticamente após silêncio prolongado. O resultado foi entregue; a redefinição automática de contexto foi adiada devido a tarefas na fila.",
+    "turnEndedFailed": "O turno anterior terminou com erro. Verifique a saída e tente novamente.",
+    "tabToolRunningTooltip": "Aguardando {{tool}}",
+    "tabToolRunningGenericTooltip": "Aguardando uma ferramenta de longa duração",
+    "tabQuietTooltip": "Sem progresso recente"
   },
   "sendBox": {
     "placeholder": "Enviar mensagem ao assistente líder da equipe..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Vários caminhos de arquivo de transferência conflitantes foram detectados; o contexto atual foi mantido. Confirme o caminho para iniciar um novo contexto.",
     "autoResetBlockedUnreadableFile": "O arquivo de transferência especificado não existe ou não pode ser lido; o contexto atual foi mantido. Verifique o caminho para iniciar um novo contexto.",
     "autoResetBlockedAction": "Definir transferência e iniciar novo contexto",
-    "leaderAutoIdleResetBanner": "Novo contexto iniciado automaticamente às {{time}} após {{hours}} h de inatividade"
+    "leaderAutoIdleResetBanner": "Novo contexto iniciado automaticamente às {{time}} após {{hours}} h de inatividade",
+    "autoResetDeferredUnread": "A redefinição automática de contexto foi adiada porque ainda há mensagens não lidas.",
+    "autoResetDeferredQueued": "A redefinição automática de contexto foi adiada porque ainda há trabalho na fila."
   },
   "driver": {
     "customRuleBadge": "Regra"

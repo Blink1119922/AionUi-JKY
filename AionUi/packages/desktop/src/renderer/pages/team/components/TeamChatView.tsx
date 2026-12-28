@@ -2,7 +2,7 @@ import { ipcBridge } from '@/common';
 import type { ChatFileRef } from '@/common/types/chatFile';
 import type { IConversationMcpStatus, IProvider, TChatConversation, TProviderWithModel } from '@/common/config/storage';
 import { Message, Spin } from '@arco-design/web-react';
-import React, { Suspense, useCallback } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAionrsModelSelection } from '@/renderer/pages/conversation/platforms/aionrs/useAionrsModelSelection';
 import { isLegacyReadOnlyConversationType } from '@/renderer/pages/conversation/utils/conversationRuntime';
@@ -12,9 +12,13 @@ import {
   buildTeamSendRuntime,
   buildTeamStopHandler,
   buildTeamWorkStatusText,
+  formatTeamClockTime,
+  formatTeamElapsedDuration,
+  getActiveTurnActivity,
+  isTeamWorkStopping,
 } from './teamSendRuntime';
 import type { TeamSendBoxRuntime } from './teamSendRuntime';
-import type { TeamRunReconcileResult, TeamRunViewState } from '../hooks/useTeamRunView';
+import type { TeamRunReconcileResult, TeamRunViewState, TeamStopTarget } from '../hooks/useTeamRunView';
 import TeamChatEmptyState from './TeamChatEmptyState';
 import { useTeamTabs } from '@/renderer/pages/team/hooks/TeamTabsContext';
 import { usePresetAssistantInfo } from '@/renderer/hooks/agent/usePresetAssistantInfo';
@@ -117,6 +121,7 @@ type TeamChatViewProps = {
   assistant_backend?: string;
   agent_icon?: string;
   isLeader?: boolean;
+  awaitingContextReset?: boolean;
   compactionCount?: number;
   contextResetEpoch?: number;
   lastAutoIdleResetAtMs?: number | null;
@@ -124,7 +129,8 @@ type TeamChatViewProps = {
   teamRunView?: TeamRunViewState;
   onTeamRunAck?: (ack: ITeamRunAck) => void;
   onRunStateStale?: () => Promise<TeamRunReconcileResult>;
-  onTeamSlotPaused?: (slot_id: string) => void;
+  onTeamSlotPaused?: (target: TeamStopTarget) => void;
+  getLatestRunView?: () => TeamRunViewState;
 };
 
 /**
@@ -140,6 +146,7 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
   assistant_backend,
   agent_icon,
   isLeader,
+  awaitingContextReset = false,
   compactionCount = 0,
   contextResetEpoch,
   lastAutoIdleResetAtMs,
@@ -148,10 +155,13 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
   onTeamRunAck,
   onRunStateStale,
   onTeamSlotPaused,
+  getLatestRunView,
 }) => {
   const { t } = useTranslation();
   const { activeSlotId, switchTab } = useTeamTabs();
   const { info: presetAssistantInfo } = usePresetAssistantInfo(conversation);
+  const stopInFlightKeysRef = useRef<Set<string>>(new Set());
+
   const capabilitySnapshot = conversation.extra as TeamConversationCapabilitySnapshot | undefined;
   // Single source of truth for the team greeting. Each *Chat simply forwards
   // `emptySlot` to MessageList. The empty state can derive preset assistant
@@ -190,25 +200,123 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
     assistant_name
   );
   const slotWork = slot_id ? teamRunView.slotWorkBySlot[slot_id] : undefined;
+  const activeActivity = !teamRunView.sessionStopped ? getActiveTurnActivity(slotWork) : undefined;
+  const needsLiveActivityTick = activeActivity?.phase === 'tool_running' || activeActivity?.phase === 'quiet';
+  const [, setActivityTick] = useState(0);
+  useEffect(() => {
+    if (!needsLiveActivityTick) return;
+    const timer = setInterval(() => {
+      setActivityTick((tick) => tick + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [needsLiveActivityTick, activeActivity?.phase, activeActivity?.since_ms]);
+
+  const effectiveNowMs = Date.now();
+  const durationUnits = {
+    hour: t('team.work.hourShort', { defaultValue: 'h' }),
+    minute: t('common.unit.minute_short', { defaultValue: 'm' }),
+    second: t('common.unit.second_short', { defaultValue: 's' }),
+  };
+
   // Prefer the event-driven stopped flag so the prompt shows even when the stale
   // slot has no `blocked_reason`; fall back to slot-derived status text otherwise.
   const teamWorkStatusText = teamRunView.sessionStopped
     ? t('team.work.sessionStopped', { defaultValue: 'The team session has stopped.' })
-    : buildTeamWorkStatusText(slotWork, {
-        processing: () => t('conversation.chat.processing', { defaultValue: 'Processing…' }),
-        processingWithQueued: (count) =>
-          t('team.work.processingWithQueued', {
-            count,
-            defaultValue: `Processing… ${count} queued`,
-          }),
-        runtimeStarting: () => t('team.work.runtimeStarting', { defaultValue: 'Waiting for this assistant to start…' }),
-        runtimeFailed: () => t('team.work.runtimeFailed', { defaultValue: 'This assistant failed to start.' }),
-        removing: () => t('team.work.removing', { defaultValue: 'Removing this assistant…' }),
-        sessionStopped: () => t('team.work.sessionStopped', { defaultValue: 'The team session has stopped.' }),
-      });
+    : buildTeamWorkStatusText(
+        slotWork,
+        {
+          processing: () => t('conversation.chat.processing', { defaultValue: 'Processing…' }),
+          processingWithQueued: (count) =>
+            t('team.work.processingWithQueued', {
+              count,
+              defaultValue: `Processing… ${count} queued`,
+            }),
+          runtimeStarting: () =>
+            t('team.work.runtimeStarting', { defaultValue: 'Waiting for this assistant to start…' }),
+          runtimeFailed: () => t('team.work.runtimeFailed', { defaultValue: 'This assistant failed to start.' }),
+          removing: () => t('team.work.removing', { defaultValue: 'Removing this assistant…' }),
+          sessionStopped: () => t('team.work.sessionStopped', { defaultValue: 'The team session has stopped.' }),
+          formatDuration: (seconds) => formatTeamElapsedDuration(seconds, durationUnits),
+          formatClockTime: (timestampMs) => formatTeamClockTime(timestampMs, effectiveNowMs),
+          toolFallback: () => t('team.work.toolFallback', { defaultValue: 'tool' }),
+          toolRunning: (tool, duration) =>
+            t('team.work.toolRunning', {
+              tool,
+              duration,
+              defaultValue: 'Waiting for {{tool}}, {{duration}} elapsed',
+            }),
+          toolRunningWithQueued: (tool, duration, count) =>
+            t('team.work.toolRunningWithQueued', {
+              tool,
+              duration,
+              count,
+              defaultValue: 'Waiting for {{tool}}, {{duration}} elapsed, {{count}} queued',
+            }),
+          quiet: (duration) =>
+            t('team.work.quiet', {
+              duration,
+              defaultValue: 'No progress for {{duration}}',
+            }),
+          quietWithAutoStop: (duration, time) =>
+            t('team.work.quietWithAutoStop', {
+              duration,
+              time,
+              defaultValue: 'No progress for {{duration}}, will auto-stop at {{time}}',
+            }),
+          waitingUser: () => t('team.work.waitingUser', { defaultValue: 'Waiting for your confirmation' }),
+          waitingUserWithQueued: (count) =>
+            t('team.work.waitingUserWithQueued', {
+              count,
+              defaultValue: 'Waiting for your confirmation, {{count}} queued',
+            }),
+          stopping: () => t('team.work.stopping', { defaultValue: 'Stopping…' }),
+          turnEndedCancelled: () => t('team.work.turnEndedCancelled', { defaultValue: 'Turn stopped.' }),
+          turnEndedCancelledWithQueued: (count) =>
+            t('team.work.turnEndedCancelledWithQueued', {
+              count,
+              defaultValue: 'Turn stopped. {{count}} queued message(s) paused.',
+            }),
+          turnEndedInterrupted: () =>
+            t('team.work.turnEndedInterrupted', { defaultValue: 'Turn interrupted by a new instruction.' }),
+          turnEndedStalled: () =>
+            t('team.work.turnEndedStalled', {
+              defaultValue:
+                'Previous turn auto-stopped after prolonged silence. Check the output and retry or start a new context if needed.',
+            }),
+          turnEndedStalledPaused: () =>
+            t('team.work.turnEndedStalledPaused', {
+              defaultValue:
+                'Previous turn auto-stopped after prolonged silence and this member is paused. Check the output, then send a message or start a new context to resume.',
+            }),
+          turnEndedStalledDelivered: () =>
+            t('team.work.turnEndedStalledDelivered', {
+              defaultValue:
+                'Previous turn auto-stopped after prolonged silence. Work was delivered; verify or start a new context to resume.',
+            }),
+          turnEndedStalledDeliveredDeferredUnread: () =>
+            t('team.work.turnEndedStalledDeliveredDeferredUnread', {
+              defaultValue:
+                'Previous turn auto-stopped after prolonged silence. Work was delivered; auto context reset was deferred due to unread messages.',
+            }),
+          turnEndedStalledDeliveredDeferredQueued: () =>
+            t('team.work.turnEndedStalledDeliveredDeferredQueued', {
+              defaultValue:
+                'Previous turn auto-stopped after prolonged silence. Work was delivered; auto context reset was deferred due to queued work.',
+            }),
+          turnEndedFailed: () =>
+            t('team.work.turnEndedFailed', {
+              defaultValue: 'Previous turn ended with an error. Check the output and try again.',
+            }),
+        },
+        {
+          nowMs: effectiveNowMs,
+          awaitingContextReset,
+        }
+      );
   const isRuntimeFailed = slot_id ? slotWork?.blocked_reason === 'runtime_failed' : false;
+  const isStopping = isTeamWorkStopping(slotWork);
   const interruptAndSend =
-    team_id && slot_id && !isLeader && slotWork?.active_turn_id
+    team_id && slot_id && !isLeader && slotWork?.active_turn_id && !isStopping
       ? async ({ input, files }: Parameters<NonNullable<TeamSendBoxRuntime['onInterruptSend']>>[0]) => {
           try {
             await ipcBridge.team.interruptAgent.invoke({
@@ -237,15 +345,19 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
             onStop: buildTeamStopHandler({
               team_id,
               slot_id,
+              conversation_id: conversation.id,
               runView: teamRunView,
               pauseSlotWork: (params) => ipcBridge.team.pauseSlotWork.invoke(params),
-              onStopSucceeded: () => onTeamSlotPaused?.(slot_id),
+              stopConversationTurn: (params) => ipcBridge.conversation.stop.invoke(params),
+              onStopSucceeded: (target) => onTeamSlotPaused?.(target),
               onStopFailed: () => {
                 Message.error(
                   t('team.stopAgentFailed', { defaultValue: 'Failed to stop this agent. Please try again.' })
                 );
               },
               onRunStateStale,
+              getLatestRunView,
+              inFlightKeysRef: stopInFlightKeysRef,
             }),
           }),
           // Only offer "retry start" when this slot's runtime failed; it triggers

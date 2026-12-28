@@ -26,7 +26,7 @@ pub use delivery_attempt::{DeliveryAttemptBudget, DeliveryAttemptOutcome, MAX_DE
 pub use enums::{
     AgentKillReason, AgentType, ConversationSource, ConversationStatus, FileChangeOperation, McpServerStatus,
     McpSource, MessagePosition, MessageStatus, MessageType, ProtocolType, RemoteAgentAuthType, RemoteAgentProtocol,
-    RemoteAgentStatus,
+    RemoteAgentStatus, TurnEndCause,
 };
 #[allow(clippy::disallowed_types)]
 pub use error::{

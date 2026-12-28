@@ -7,6 +7,7 @@
 import { ipcBridge } from '@/common';
 import { isBackendHttpError } from '@/common/adapter/httpBridge';
 import type {
+  SkillAuditAssetItem,
   SkillGovernanceAction,
   SkillGovernanceApplyResponse,
   SkillGovernanceAssistantItem,
@@ -315,6 +316,9 @@ export function useSkillGovernance(options?: UseSkillGovernanceOptions) {
     try {
       const result = await ipcBridge.skillGovernance.refreshSuggestions.invoke();
       await refreshOverview();
+      if (typeof result?.catalogRefreshedCount === 'number' && result.catalogRefreshedCount > 0) {
+        await swrMutate('skills.list');
+      }
       return result;
     } finally {
       setBusyAction(null);
@@ -367,6 +371,14 @@ export function useSkillGovernance(options?: UseSkillGovernanceOptions) {
     return map;
   }, [overview?.assistants]);
 
+  const assetMap = useMemo(() => {
+    const map = new Map<string, SkillAuditAssetItem>();
+    for (const item of overview?.auditSnapshot?.assets?.items ?? []) {
+      map.set(item.name, item);
+    }
+    return map;
+  }, [overview?.auditSnapshot?.assets?.items]);
+
   return {
     overview,
     error,
@@ -376,6 +388,7 @@ export function useSkillGovernance(options?: UseSkillGovernanceOptions) {
     hasBridge,
     skillMap,
     assistantMap,
+    assetMap,
     getLatestOverview,
     refreshOverview,
     revalidateRelated,

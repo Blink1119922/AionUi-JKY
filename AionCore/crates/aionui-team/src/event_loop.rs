@@ -21,7 +21,7 @@ use crate::scheduler::TeammateManager;
 use crate::session::{PrepareBatchResult, SettleSignal, TeamSession, WakeInput};
 use crate::team_run::target_role_for;
 use crate::types::{TeammateRole, TeammateStatus};
-use crate::work_coordinator::{BatchFailureResult, CommitResult, StartCommitResult, WorkBatch};
+use crate::work_coordinator::{BatchFailureResult, StartCommitResult, WorkBatch};
 
 pub struct EventLoopRegistry {
     notifiers: DashMap<String, Arc<Notify>>,
@@ -339,6 +339,7 @@ async fn continue_after_turn_settlement(
     ctx: &AgentLoopContext,
     recorded_idle: bool,
     signal: Option<SettleSignal<'_>>,
+    hold_lock: bool,
 ) -> ExecuteResult {
     if recorded_idle {
         if let Some(service) = ctx.session.upgrade_service()
@@ -353,7 +354,7 @@ async fn continue_after_turn_settlement(
             warn!(team_id = %ctx.team_id, slot_id = %ctx.slot_id, error = %error, "team settlement signal enqueue failed");
         }
     }
-    if ctx.session.maybe_spawn_auto_context_reset(&ctx.slot_id).await {
+    if !hold_lock && ctx.session.maybe_spawn_auto_context_reset(&ctx.slot_id).await {
         ExecuteResult::WaitForSignal
     } else {
         ExecuteResult::ContinueDraining
@@ -500,7 +501,6 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
                     }
                 }
                 StartCommitResult::CancelImmediately => {
-                    let interrupt = coordinator.take_interrupt_metadata(&batch.batch_id);
                     if let Err(error) = cancellation_port
                         .cancel_agent_turn(&user_id, &conversation_id, &started.turn_id)
                         .await
@@ -512,32 +512,19 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
                             error = %error,
                             "late-start team batch cancellation failed"
                         );
+                        coordinator.stop_failed(&batch);
                     }
-                    let (_commit, _settle_guard) =
-                        coordinator.cancel_batch_for_settlement(&batch, "late_start_cancelled");
-                    if let Some(team_run_id) = started.team_run_id {
-                        emitter.broadcast_child_turn(
-                            TEAM_CHILD_TURN_CANCELLED_EVENT,
-                            TeamChildTurnPayload {
-                                team_id: emitter.team_id().to_owned(),
-                                team_run_id,
-                                slot_id: started.slot_id,
-                                role: started.role,
-                                conversation_id: started.conversation_id,
-                                turn_id: started.turn_id,
-                                status: TeamRunStatus::Cancelled,
-                                reason: interrupt.as_ref().and_then(|metadata| metadata.reason.clone()),
-                                replacement_message_id: interrupt.map(|metadata| metadata.replacement_message_id),
-                            },
-                        );
-                    }
-                    drop(_settle_guard);
                 }
                 StartCommitResult::StaleOwner => {}
             }
         })
     });
+    let work = ctx.session.work_coordinator().clone();
+    let deliverable_settled = work.deliverable_flag(&batch, turn_started_at_ms);
+    let activity_batch = batch.clone();
     let request = AgentTurnRequest {
+        deliverable_settled,
+        on_activity: Arc::new(move |activity| work.update_activity(&activity_batch, activity)),
         team_run_id: batch.team_run_ids.first().cloned(),
         team_id: ctx.team_id.clone(),
         slot_id: ctx.slot_id.clone(),
@@ -636,6 +623,23 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
     }
     let outcome = match result {
         Ok(outcome) => outcome,
+        Err(_) if ctx.session.work_coordinator().stopping(&batch) => {
+            let turn_id = ctx
+                .session
+                .work_coordinator()
+                .slot_snapshot(&batch.slot_id)
+                .and_then(|s| s.active_turn_id)
+                .unwrap_or_default();
+            crate::ports::AgentTurnOutcome {
+                end_cause: aionui_common::TurnEndCause::UserCancelled,
+                conversation_id: input.conversation_id.clone(),
+                turn_id,
+                status: crate::ports::AgentTurnStatus::Failed,
+                runtime: None,
+                delivery_attempts: Default::default(),
+                compaction_delta: 0,
+            }
+        }
         Err(error) if !started_seen.load(Ordering::SeqCst) && is_retryable_start_skip(&error) => {
             if batch.cross_team_notice_id.is_some() {
                 ctx.session.work_coordinator().cancel_batch(&batch, "cross_team_retry");
@@ -646,26 +650,6 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
             return ExecuteResult::WaitForSignal;
         }
         Err(error) => {
-            if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
-                // The turn never reached `mark_started`, so neither the interrupting
-                // caller (it had no turn_id) nor the late-start callback claimed this
-                // batch's interrupt metadata. Drain it here or it stays in the
-                // coordinator for the rest of the session. There is no turn_id to
-                // hang a child-turn event on, so the reason is logged instead.
-                if let Some(metadata) = ctx.session.work_coordinator().take_interrupt_metadata(&batch.batch_id) {
-                    info!(
-                        team_id = %ctx.team_id,
-                        slot_id = %ctx.slot_id,
-                        batch_id = %batch.batch_id,
-                        replacement_message_id = %metadata.replacement_message_id,
-                        has_reason = metadata.reason.is_some(),
-                        "interrupted team batch never started; interrupt metadata drained without a child-turn event"
-                    );
-                }
-                let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
-                record_scheduler_idle(ctx).await;
-                return continue_after_turn_settlement(ctx, true, None).await;
-            }
             warn!(
                 team_id = %ctx.team_id,
                 slot_id = %ctx.slot_id,
@@ -681,7 +665,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
             finalize_failed_delivery(ctx, &input.conversation_id, &batch, &failure).await;
             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
             drop(_settle_guard);
-            return continue_after_turn_settlement(ctx, false, None).await;
+            return continue_after_turn_settlement(ctx, false, None, false).await;
         }
     };
 
@@ -713,39 +697,57 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
     } else {
         None
     };
-    let mut _batch_settle_guard = None;
-    let (terminal_status, terminal_team_run_ids) = if ctx.session.work_coordinator().is_batch_cancelled(&batch) {
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Idle).await;
-        (None, batch.team_run_ids.clone())
-    } else if outcome.status.is_success() {
-        let (completion, settle_guard) = ctx.session.work_coordinator().complete_batch_for_settlement(&batch);
-        _batch_settle_guard = settle_guard;
-        if completion.commit_result == CommitResult::Committed {
-            mark_message_ids_read(ctx, &input.conversation_id, &batch, &completion.ack_message_ids).await;
-        }
-        (
-            (completion.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Completed),
-            completion.team_run_ids,
-        )
-    } else {
-        let (failure, settle_guard) =
-            ctx.session
-                .work_coordinator()
-                .fail_batch_for_settlement(&batch, "turn_failed", outcome.delivery_attempts);
-        _batch_settle_guard = settle_guard;
-        finalize_failed_delivery(ctx, &input.conversation_id, &batch, &failure).await;
-        let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
-        (
-            (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
-            batch.team_run_ids.clone(),
-        )
+    let Some(settlement) = ctx.session.work_coordinator().settle_turn(
+        &batch,
+        &outcome.turn_id,
+        outcome.end_cause,
+        outcome.delivery_attempts,
+    ) else {
+        record_scheduler_idle(ctx).await;
+        return ExecuteResult::ContinueDraining;
     };
-    let signal = signal.filter(|_| terminal_status.is_some());
-    if let Some(status) = terminal_status {
+    if settlement.hold_lock
+        && let Some(service) = ctx.session.upgrade_service()
+        && let Err(error) = service.hold_module_lock(&ctx.session, &ctx.slot_id).await
+    {
+        warn!(%error,"failed to persist manual context reset requirement");
+    }
+    let terminal_team_run_ids = if let Some(completion) = &settlement.completion {
+        mark_message_ids_read(ctx, &input.conversation_id, &batch, &completion.ack_message_ids).await;
+        &completion.team_run_ids
+    } else {
+        if let Some(failure) = &settlement.failure {
+            finalize_failed_delivery(ctx, &input.conversation_id, &batch, failure).await;
+            let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+        }
+        &batch.team_run_ids
+    };
+    if settlement.circuit_open
+        && let Err(error) = ctx
+            .session
+            .notify_leader_child_interrupted(
+                &ctx.slot_id,
+                Some(format!(
+                    "Agent {} paused after two consecutive stalled turns. Check delivery and reset context manually.",
+                    ctx.slot_id
+                )),
+                "Repeated stalled turns",
+            )
+            .await
+    {
+        warn!(%error,"failed to notify leader about stalled turns");
+    }
+    let status = &settlement.status;
+    let cancelled = *status == TeamRunStatus::Cancelled;
+    if !outcome.turn_id.is_empty() {
         let emitter = ctx.session.team_event_emitter();
-        for team_run_id in &terminal_team_run_ids {
+        for team_run_id in terminal_team_run_ids {
             emitter.broadcast_child_turn(
-                TEAM_CHILD_TURN_COMPLETED_EVENT,
+                if cancelled {
+                    TEAM_CHILD_TURN_CANCELLED_EVENT
+                } else {
+                    TEAM_CHILD_TURN_COMPLETED_EVENT
+                },
                 TeamChildTurnPayload {
                     team_id: ctx.team_id.clone(),
                     team_run_id: team_run_id.clone(),
@@ -754,16 +756,17 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
                     conversation_id: outcome.conversation_id.clone(),
                     turn_id: outcome.turn_id.clone(),
                     status: status.clone(),
-                    reason: None,
-                    replacement_message_id: None,
+                    reason: settlement.interrupt.as_ref().and_then(|m| m.reason.clone()),
+                    replacement_message_id: settlement.interrupt.as_ref().map(|m| m.replacement_message_id.clone()),
                 },
             );
         }
     }
 
     record_scheduler_idle(ctx).await;
-    drop(_batch_settle_guard);
-    continue_after_turn_settlement(ctx, true, signal).await
+    let hold = settlement.hold_lock;
+    drop(settlement);
+    continue_after_turn_settlement(ctx, true, signal, hold).await
 }
 
 async fn record_scheduler_idle(ctx: &AgentLoopContext) {

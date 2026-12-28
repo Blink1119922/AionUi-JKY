@@ -37,7 +37,28 @@
     "runtimeFailed": "Bu üye başlatılamadı.",
     "removing": "Bu üye kaldırılıyor…",
     "sessionStopped": "Takım oturumu durdu.",
-    "retryStart": "Başlatmayı yeniden dene"
+    "retryStart": "Başlatmayı yeniden dene",
+    "hourShort": "sa",
+    "toolFallback": "araç",
+    "toolRunning": "{{tool}} bekleniyor, {{duration}} geçti",
+    "toolRunningWithQueued": "{{tool}} bekleniyor, {{duration}} geçti, {{count}} sırada",
+    "quiet": "{{duration}} süredir yeni ilerleme yok",
+    "quietWithAutoStop": "{{duration}} süredir yeni ilerleme yok, {{time}} saatinde otomatik sonlanacak",
+    "waitingUser": "Onayınız bekleniyor",
+    "waitingUserWithQueued": "Onayınız bekleniyor, {{count}} sırada",
+    "stopping": "Durduruluyor…",
+    "turnEndedCancelled": "Tur durduruldu.",
+    "turnEndedCancelledWithQueued": "Tur durduruldu. Sıradaki {{count}} mesaj duraklatıldı.",
+    "turnEndedInterrupted": "Tur yeni bir talimatla kesildi.",
+    "turnEndedStalled": "Önceki tur uzun süreli sessizlik sonrası otomatik sonlandırıldı. Çıktıyı kontrol edin ve gerekirse yeniden deneyin veya yeni bağlam başlatın.",
+    "turnEndedStalledPaused": "Önceki tur uzun süreli sessizlik sonrası otomatik sonlandırıldı ve bu üye duraklatıldı. Çıktıyı kontrol edip devam etmek için mesaj gönderin veya yeni bağlam başlatın.",
+    "turnEndedStalledDelivered": "Önceki tur uzun süreli sessizlik sonrası otomatik sonlandırıldı. Çalışma teslim edildi; durumu doğrulayın veya devam etmek için yeni bağlam başlatın.",
+    "turnEndedStalledDeliveredDeferredUnread": "Önceki tur uzun süreli sessizlik sonrası otomatik sonlandırıldı. Çalışma teslim edildi; okunmamış mesajlar nedeniyle otomatik bağlam sıfırlama ertelendi.",
+    "turnEndedStalledDeliveredDeferredQueued": "Önceki tur uzun süreli sessizlik sonrası otomatik sonlandırıldı. Çalışma teslim edildi; sıradaki işler nedeniyle otomatik bağlam sıfırlama ertelendi.",
+    "turnEndedFailed": "Önceki tur bir hatayla sonlandı. Çıktıyı kontrol edip tekrar deneyin.",
+    "tabToolRunningTooltip": "{{tool}} bekleniyor",
+    "tabToolRunningGenericTooltip": "Uzun süren araç bekleniyor",
+    "tabQuietTooltip": "Yakın zamanda ilerleme yok"
   },
   "sendBox": {
     "placeholder": "Takım lideri asistana mesaj gönder..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Birden fazla çelişkili devir dosya yolu algılandı; mevcut bağlam korundu. Yeni bağlam başlatmak için yolu doğrulayın.",
     "autoResetBlockedUnreadableFile": "Belirtilen devir dosyası bulunamadı veya okunamıyor; mevcut bağlam korundu. Yeni bağlam başlatmak için yolu kontrol edin.",
     "autoResetBlockedAction": "Devir yolunu ayarla ve yeni bağlam başlat",
-    "leaderAutoIdleResetBanner": "{{hours}} sa boşta kalma sonrası {{time}} saatinde otomatik olarak yeni bağlam başlatıldı"
+    "leaderAutoIdleResetBanner": "{{hours}} sa boşta kalma sonrası {{time}} saatinde otomatik olarak yeni bağlam başlatıldı",
+    "autoResetDeferredUnread": "Okunmamış mesajlar bulunduğu için otomatik bağlam sıfırlama ertelendi.",
+    "autoResetDeferredQueued": "Sırada bekleyen işler bulunduğu için otomatik bağlam sıfırlama ertelendi."
   },
   "driver": {
     "customRuleBadge": "Kural"

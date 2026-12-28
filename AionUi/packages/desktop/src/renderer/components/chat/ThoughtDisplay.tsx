@@ -18,6 +18,9 @@ type ThoughtDisplayProps = {
   style?: 'default' | 'compact';
   running?: boolean;
   statusText?: string;
+  statusTone?: 'default' | 'warning';
+  // When true (e.g. team stopping), show `statusText` ahead of `thought.subject`.
+  prioritizeStatus?: boolean;
   onStop?: () => void;
   // Directed per-member attach retry, shown next to a runtime-failed status text.
   onRetryStart?: () => void;
@@ -32,6 +35,8 @@ const ThoughtDisplay: React.FC<ThoughtDisplayProps> = ({
   style = 'default',
   running = false,
   statusText,
+  statusTone = 'default',
+  prioritizeStatus = false,
   onStop: _onStop,
   onRetryStart,
   startedAtMs,
@@ -132,8 +137,10 @@ const ThoughtDisplay: React.FC<ThoughtDisplayProps> = ({
     return null;
   }
 
-  // Loading-only mode: running without thought data (used by ACP when thinking is inline)
-  if (!thought?.subject && (running || statusText)) {
+  // Loading-only / prioritized-status mode: used when there is no thought data
+  // (ACP inline thinking), or when an authoritative status (such as team
+  // `stopping`) must take precedence over an active thought subject.
+  if ((!thought?.subject || (prioritizeStatus && Boolean(statusText))) && (running || statusText)) {
     return (
       <div
         className='relative z-1 mb--20px pb-30px px-10px py-10px rd-t-20px text-14px lh-20px text-t-primary flex items-center gap-8px'
@@ -144,7 +151,11 @@ const ThoughtDisplay: React.FC<ThoughtDisplayProps> = ({
             full message); the retry button stays pinned on the right and never
             shrinks, so a long/localized status can't push it out of a narrow
             parallel-view column. */}
-        <span className='text-t-secondary min-w-0 flex-1 truncate' title={statusText}>
+        <span
+          className={`${statusTone === 'warning' ? 'text-warning-6 font-500' : 'text-t-secondary'} min-w-0 flex-1 truncate`}
+          title={statusText}
+          data-status-tone={statusTone !== 'default' ? statusTone : undefined}
+        >
           {statusText ?? t('conversation.chat.processing')}
           {showElapsed && <span className='ms-8px opacity-60'>({formatElapsedTime(elapsedTime)})</span>}
         </span>

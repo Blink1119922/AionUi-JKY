@@ -37,7 +37,28 @@
     "runtimeFailed": "No se pudo iniciar este miembro.",
     "removing": "Eliminando este miembro…",
     "sessionStopped": "La sesión del equipo se detuvo.",
-    "retryStart": "Reintentar inicio"
+    "retryStart": "Reintentar inicio",
+    "hourShort": "h",
+    "toolFallback": "la herramienta",
+    "toolRunning": "Esperando a {{tool}}, {{duration}} transcurrido",
+    "toolRunningWithQueued": "Esperando a {{tool}}, {{duration}} transcurrido, {{count}} en cola",
+    "quiet": "Sin progreso desde hace {{duration}}",
+    "quietWithAutoStop": "Sin progreso desde hace {{duration}}, se detendrá automáticamente a las {{time}}",
+    "waitingUser": "Esperando tu confirmación",
+    "waitingUserWithQueued": "Esperando tu confirmación, {{count}} en cola",
+    "stopping": "Deteniendo…",
+    "turnEndedCancelled": "Turno detenido.",
+    "turnEndedCancelledWithQueued": "Turno detenido. {{count}} mensaje(s) en cola en pausa.",
+    "turnEndedInterrupted": "Turno interrumpido por una nueva instrucción.",
+    "turnEndedStalled": "El turno anterior se detuvo automáticamente tras un silencio prolongado. Revisa la salida y vuelve a intentarlo o inicia un contexto nuevo si hace falta.",
+    "turnEndedStalledPaused": "El turno anterior se detuvo automáticamente tras un silencio prolongado y este miembro está en pausa. Revisa la salida y envía un mensaje o inicia un contexto nuevo para continuar.",
+    "turnEndedStalledDelivered": "El turno anterior se detuvo automáticamente tras un silencio prolongado. El resultado fue entregado; revisa el estado o inicia un contexto nuevo para continuar.",
+    "turnEndedStalledDeliveredDeferredUnread": "El turno anterior se detuvo automáticamente tras un silencio prolongado. El resultado fue entregado; el reinicio automático de contexto se pospuso por mensajes sin leer.",
+    "turnEndedStalledDeliveredDeferredQueued": "El turno anterior se detuvo automáticamente tras un silencio prolongado. El resultado fue entregado; el reinicio automático de contexto se pospuso por trabajo en cola.",
+    "turnEndedFailed": "El turno anterior terminó con un error. Revisa la salida e inténtalo de nuevo.",
+    "tabToolRunningTooltip": "Esperando a {{tool}}",
+    "tabToolRunningGenericTooltip": "Esperando una herramienta de larga duración",
+    "tabQuietTooltip": "Sin progreso reciente"
   },
   "sendBox": {
     "placeholder": "Mensaje al agente coordinador..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Se detectaron varias rutas de traspaso en conflicto; se conservó el contexto actual. Confirma la ruta para iniciar un contexto nuevo.",
     "autoResetBlockedUnreadableFile": "El archivo de traspaso indicado no existe o no se puede leer; se conservó el contexto actual. Verifica la ruta para iniciar un contexto nuevo.",
     "autoResetBlockedAction": "Indicar traspaso e iniciar contexto nuevo",
-    "leaderAutoIdleResetBanner": "Se inició automáticamente un nuevo contexto a las {{time}} tras {{hours}} h de inactividad"
+    "leaderAutoIdleResetBanner": "Se inició automáticamente un nuevo contexto a las {{time}} tras {{hours}} h de inactividad",
+    "autoResetDeferredUnread": "El reinicio automático de contexto se pospuso porque quedan mensajes sin leer.",
+    "autoResetDeferredQueued": "El reinicio automático de contexto se pospuso porque queda trabajo en cola."
   },
   "driver": {
     "customRuleBadge": "Regla"

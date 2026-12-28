@@ -99,20 +99,26 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         let outcome = loop {
             match self
                 .conversation_service
-                .run_agent_turn(ConversationAgentTurnRequest {
-                    user_id: request.user_id.clone(),
-                    conversation_id: conversation_id.clone(),
-                    content: request.content.clone(),
-                    files: request.files.clone(),
-                    inject_skills: Vec::new(),
-                    required_runtime_mode: None,
-                    required_runtime_model: None,
-                    required_runtime_thought_level: None,
-                    persist_user_message: false,
-                    user_message_hidden: false,
-                    on_started: on_started.clone(),
-                    delivery_budget: request.delivery_budget.clone(),
-                })
+                .run_team_agent_turn(
+                    ConversationAgentTurnRequest {
+                        user_id: request.user_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                        content: request.content.clone(),
+                        files: request.files.clone(),
+                        inject_skills: Vec::new(),
+                        required_runtime_mode: None,
+                        required_runtime_model: None,
+                        required_runtime_thought_level: None,
+                        persist_user_message: false,
+                        user_message_hidden: false,
+                        on_started: on_started.clone(),
+                        delivery_budget: request.delivery_budget.clone(),
+                    },
+                    aionui_conversation::TurnHints {
+                        deliverable_settled: request.deliverable_settled.clone(),
+                        on_activity: Some(request.on_activity.clone()),
+                    },
+                )
                 .await
             {
                 Ok(outcome) => break outcome,
@@ -139,6 +145,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
         };
 
         Ok(AgentTurnOutcome {
+            end_cause: outcome.end_cause,
             conversation_id: outcome.conversation_id,
             turn_id: outcome.turn_id,
             status: match outcome.status {

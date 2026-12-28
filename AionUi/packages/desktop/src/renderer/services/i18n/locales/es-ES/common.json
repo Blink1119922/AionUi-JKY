@@ -277,5 +277,12 @@
   "goBack": "Back",
   "selectedCount": "{{count}} seleccionado(s)",
   "selectedSkills": "Habilidades seleccionadas",
-  "aiAssistant": "Asistente de IA"
+  "aiAssistant": "Asistente de IA",
+  "rendererCrash": {
+    "title": "La página dejó de responder",
+    "message": "La ventana de AionUi se cerró inesperadamente tras varios intentos de recuperación.",
+    "detail": "Elige \"Recargar página\" para actualizar la ventana manteniendo activos los agentes y tareas en segundo plano, o \"Reiniciar aplicación\" para reiniciar todo (detendrá las tareas en curso).",
+    "reloadButton": "Recargar página (mantener tareas en segundo plano)",
+    "restartButton": "Reiniciar aplicación (detiene las tareas en curso)"
+  }
 }

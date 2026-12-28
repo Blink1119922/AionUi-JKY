@@ -37,7 +37,28 @@
     "runtimeFailed": "Cet assistant n'a pas pu démarrer.",
     "removing": "Suppression de cet assistant…",
     "sessionStopped": "La session d'équipe est arrêtée.",
-    "retryStart": "Réessayer le démarrage"
+    "retryStart": "Réessayer le démarrage",
+    "hourShort": "h",
+    "toolFallback": "l'outil",
+    "toolRunning": "En attente de {{tool}}, {{duration}} écoulé",
+    "toolRunningWithQueued": "En attente de {{tool}}, {{duration}} écoulé, {{count}} en attente",
+    "quiet": "Aucune progression depuis {{duration}}",
+    "quietWithAutoStop": "Aucune progression depuis {{duration}}, arrêt automatique à {{time}}",
+    "waitingUser": "En attente de votre confirmation",
+    "waitingUserWithQueued": "En attente de votre confirmation, {{count}} en attente",
+    "stopping": "Arrêt en cours…",
+    "turnEndedCancelled": "Tour arrêté.",
+    "turnEndedCancelledWithQueued": "Tour arrêté. {{count}} message(s) en file d'attente en pause.",
+    "turnEndedInterrupted": "Tour interrompu par une nouvelle instruction.",
+    "turnEndedStalled": "Le tour précédent s'est arrêté automatiquement après un silence prolongé. Vérifiez la sortie puis réessayez ou démarrez un nouveau contexte si nécessaire.",
+    "turnEndedStalledPaused": "Le tour précédent s'est arrêté automatiquement après un silence prolongé et cet assistant est en pause. Vérifiez la sortie puis envoyez un message ou démarrez un nouveau contexte pour reprendre.",
+    "turnEndedStalledDelivered": "Le tour précédent s'est arrêté automatiquement après un silence prolongé. Le résultat a été livré ; vérifiez l'état ou démarrez un nouveau contexte pour reprendre.",
+    "turnEndedStalledDeliveredDeferredUnread": "Le tour précédent s'est arrêté automatiquement après un silence prolongé. Le résultat a été livré ; la réinitialisation automatique du contexte est différée en raison de messages non lus.",
+    "turnEndedStalledDeliveredDeferredQueued": "Le tour précédent s'est arrêté automatiquement après un silence prolongé. Le résultat a été livré ; la réinitialisation automatique du contexte est différée en raison de tâches en file d'attente.",
+    "turnEndedFailed": "Le tour précédent s'est terminé par une erreur. Vérifiez la sortie et réessayez.",
+    "tabToolRunningTooltip": "En attente de {{tool}}",
+    "tabToolRunningGenericTooltip": "En attente d'un outil de longue durée",
+    "tabQuietTooltip": "Aucune progression récente"
   },
   "sendBox": {
     "placeholder": "Envoyer un message à l'agent coordinateur..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Plusieurs chemins de passation contradictoires ont été détectés ; le contexte actuel a été conservé. Confirmez le chemin pour démarrer un nouveau contexte.",
     "autoResetBlockedUnreadableFile": "Le fichier de passation indiqué est introuvable ou illisible ; le contexte actuel a été conservé. Vérifiez le chemin pour démarrer un nouveau contexte.",
     "autoResetBlockedAction": "Définir la passation et démarrer un nouveau contexte",
-    "leaderAutoIdleResetBanner": "Nouveau contexte démarré automatiquement à {{time}} après {{hours}} h d'inactivité"
+    "leaderAutoIdleResetBanner": "Nouveau contexte démarré automatiquement à {{time}} après {{hours}} h d'inactivité",
+    "autoResetDeferredUnread": "La réinitialisation automatique du contexte a été différée car des messages non lus restent en attente.",
+    "autoResetDeferredQueued": "La réinitialisation automatique du contexte a été différée car des tâches restent en file d'attente."
   },
   "driver": {
     "customRuleBadge": "Règle"

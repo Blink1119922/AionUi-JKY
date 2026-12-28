@@ -442,7 +442,8 @@
     "noMatch": "محتوای منطبقی یافت نشد",
     "count": "{{count}} نوبت",
     "count_one": "{{count}} نوبت",
-    "count_other": "{{count}} نوبت"
+    "count_other": "{{count}} نوبت",
+    "unsupportedBackend": "نسخه فعلی بک‌اند از جستجوی نوبت‌های گفتگو پشتیبانی نمی‌کند. لطفاً AionCore را به‌روزرسانی کنید."
   },
   "chat": {
     "noModelSelected": "مدلی برای جلسه فعلی انتخاب نشده، امکان ارسال پیام وجود ندارد",

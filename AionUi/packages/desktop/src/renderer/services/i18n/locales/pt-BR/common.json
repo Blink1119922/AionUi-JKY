@@ -277,5 +277,12 @@
   },
   "selectedCount": "{{count}} selecionado(s)",
   "selectedSkills": "Habilidades selecionadas",
-  "aiAssistant": "Assistente de IA"
+  "aiAssistant": "Assistente de IA",
+  "rendererCrash": {
+    "title": "A página parou de responder",
+    "message": "A janela do AionUi foi encerrada inesperadamente após várias tentativas de recuperação.",
+    "detail": "Escolha \"Recarregar página\" para atualizar a janela mantendo os agentes e tarefas em segundo plano em execução, ou \"Reiniciar aplicativo\" para reiniciar tudo (interrompendo tarefas em andamento).",
+    "reloadButton": "Recarregar página (manter tarefas em segundo plano)",
+    "restartButton": "Reiniciar aplicativo (interrompe tarefas em andamento)"
+  }
 }

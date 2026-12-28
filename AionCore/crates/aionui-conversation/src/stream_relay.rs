@@ -16,6 +16,7 @@ use crate::stream_persistence::{
 };
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
+use aionui_skill_runtime::{SkillUsageRecorder, SkillUse, SkillUseKind};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -194,6 +195,7 @@ pub struct StreamRelay {
     repo: Arc<dyn IConversationRepository>,
     broadcaster: Arc<dyn EventBroadcaster>,
     skill_resolver: Option<Arc<dyn SkillResolver>>,
+    usage: Option<RelayUsage>,
     allowed_skill_names: Vec<String>,
     runtime_state: Option<Arc<ConversationRuntimeStateService>>,
     persistence: Option<RuntimePersistenceCoordinator>,
@@ -217,6 +219,28 @@ struct RelayRunState {
     first_agent_event_logged: bool,
     first_visible_output_logged: bool,
     attempt: TurnAttemptSummary,
+    // A settled id stays as None so replays cannot count twice.
+    native_calls: std::collections::HashMap<String, Option<String>>,
+}
+
+#[derive(Clone)]
+struct RelayUsage {
+    recorder: Arc<dyn SkillUsageRecorder>,
+    user: String,
+    conversation: String,
+    driver: String,
+}
+impl RelayUsage {
+    fn record(&self, skill: &str, kind: SkillUseKind) {
+        self.recorder.record(SkillUse {
+            user: self.user.clone(),
+            conversation: self.conversation.clone(),
+            driver: self.driver.clone(),
+            assistant: None,
+            skill: skill.to_owned(),
+            kind,
+        });
+    }
 }
 
 impl StreamRelay {
@@ -243,6 +267,7 @@ impl StreamRelay {
             repo,
             broadcaster,
             skill_resolver: None,
+            usage: None,
             allowed_skill_names: Vec::new(),
             runtime_state: None,
             persistence: None,
@@ -258,6 +283,54 @@ impl StreamRelay {
     pub fn with_runtime_state(mut self, runtime_state: Arc<ConversationRuntimeStateService>) -> Self {
         self.runtime_state = Some(runtime_state);
         self
+    }
+
+    pub(crate) fn with_skill_usage(mut self, recorder: Option<Arc<dyn SkillUsageRecorder>>, driver: &str) -> Self {
+        self.usage = recorder.map(|recorder| RelayUsage {
+            recorder,
+            driver: driver.to_owned(),
+            user: self.user_id.clone(),
+            conversation: self.conversation_id.clone(),
+        });
+        self
+    }
+
+    fn track_native_skill(
+        &self,
+        state: &mut RelayRunState,
+        data: &aionui_ai_agent::protocol::events::ToolCallEventData,
+    ) {
+        use aionui_ai_agent::protocol::events::ToolCallStatus;
+        let Some(usage) = self.usage.as_ref().filter(|u| u.driver == "claude") else {
+            return;
+        };
+        if data.call_id.is_empty() {
+            return;
+        }
+        match data.status {
+            ToolCallStatus::Running => {
+                // adapter/claude.rs labels the step "Skill <detail>" and session_agent.rs
+                // preserves the original input in args. Never extract names from labels.
+                if let Some(raw) = data.args["skill"].as_str()
+                    && (data.name == "Skill" || data.name.starts_with("Skill "))
+                {
+                    let name = raw.strip_prefix("aionui:").unwrap_or(raw);
+                    if !name.is_empty() && self.allowed_skill_names.iter().any(|n| n == name) {
+                        state
+                            .native_calls
+                            .entry(data.call_id.clone())
+                            .or_insert_with(|| Some(name.to_owned()));
+                    }
+                }
+            }
+            ToolCallStatus::Completed | ToolCallStatus::Error | ToolCallStatus::Canceled => {
+                if let Some(name) = state.native_calls.get_mut(&data.call_id).and_then(Option::take)
+                    && data.status == ToolCallStatus::Completed
+                {
+                    usage.record(&name, SkillUseKind::NativeSkill);
+                }
+            }
+        }
     }
 
     pub fn with_skill_resolver(mut self, skill_resolver: Arc<dyn SkillResolver>) -> Self {
@@ -821,6 +894,7 @@ impl StreamRelay {
                 return std::ops::ControlFlow::Break(outcome);
             }
             AgentStreamEvent::ToolCall(data) => {
+                self.track_native_skill(state,data);
                 state.attempt.saw_tool_or_side_effect = true;
                 self.complete_active_thinking(&mut state.active_thinking).await;
                 self.split_text_segment(state).await;
@@ -1190,6 +1264,7 @@ impl StreamRelay {
         let middleware = MessageMiddleware::new_with_skill_loader(self.skill_resolver.as_ref().map(|resolver| {
             Box::new(SharedSkillResolver {
                 resolver: Arc::clone(resolver),
+                usage: self.usage.clone(),
                 user_id: self.user_id.clone(),
                 allowed_skill_names: self.allowed_skill_names.clone(),
             }) as Box<dyn ISkillLoadService>
@@ -1285,6 +1360,7 @@ impl StreamRelay {
 }
 
 struct SharedSkillResolver {
+    usage: Option<RelayUsage>,
     resolver: Arc<dyn SkillResolver>,
     user_id: String,
     allowed_skill_names: Vec<String>,
@@ -1301,7 +1377,16 @@ impl ISkillLoadService for SharedSkillResolver {
             .filter(|name| self.allowed_skill_names.iter().any(|allowed| allowed == *name))
             .cloned()
             .collect();
-        self.resolver.load_skill_bodies_for_user(&self.user_id, &filtered).await
+        let loaded = self.resolver.load_skill_bodies_for_user(&self.user_id, &filtered).await;
+        if let Some(usage) = &self.usage {
+            let mut seen = std::collections::HashSet::new();
+            for item in &loaded {
+                if filtered.contains(&item.name) && !item.body.trim().is_empty() && seen.insert(&item.name) {
+                    usage.record(&item.name, SkillUseKind::ProtocolBody);
+                }
+            }
+        }
+        loaded
     }
 }
 
@@ -1372,6 +1457,7 @@ mod tests {
             self.requested.lock().unwrap().extend(names.iter().cloned());
             names
                 .iter()
+                .filter(|name| name.as_str() != "missing")
                 .map(|name| LoadedAgentSkill {
                     name: name.clone(),
                     body: format!("{name} body"),
@@ -1386,6 +1472,7 @@ mod tests {
         let concrete = Arc::new(RecordingSkillResolverForRelay::default());
         let resolver: Arc<dyn SkillResolver> = concrete.clone();
         let loader = SharedSkillResolver {
+            usage: None,
             resolver,
             user_id: "system_default_user".into(),
             allowed_skill_names: vec!["cron".into()],
@@ -1476,6 +1563,79 @@ mod tests {
         .with_allowed_skill_names(vec!["cron".into()])
         .consume(rx)
         .await
+    }
+
+    #[tokio::test]
+    async fn usage_requires_loaded_body_or_successful_native_call() {
+        use aionui_ai_agent::protocol::events::{ToolCallEventData, ToolCallStatus};
+        #[derive(Default)]
+        struct Uses(Mutex<Vec<SkillUse>>);
+        impl SkillUsageRecorder for Uses {
+            fn record(&self, u: SkillUse) {
+                self.0.lock().unwrap().push(u);
+            }
+        }
+        let uses = Arc::new(Uses::default());
+        let (tx, rx) = broadcast::channel(32);
+        let tool = |id: &str, status: ToolCallStatus, skill: &str| {
+            let running = status == ToolCallStatus::Running;
+            AgentStreamEvent::ToolCall(ToolCallEventData {
+                started_at: None,
+                completed_at: None,
+                call_id: id.into(),
+                name: if running {
+                    format!("Skill {skill}")
+                } else {
+                    String::new()
+                },
+                args: if running { json!({"skill":skill}) } else { json!(null) },
+                status,
+                input: None,
+                output: None,
+                description: None,
+                parent_call_id: None,
+            })
+        };
+        for (id, terminal, skill) in [
+            ("a", ToolCallStatus::Completed, "aionui:cron"),
+            ("b", ToolCallStatus::Error, "cron"),
+            ("c", ToolCallStatus::Canceled, "cron"),
+            ("d", ToolCallStatus::Completed, "forbidden"),
+            ("e", ToolCallStatus::Completed, "other:cron"),
+            ("a", ToolCallStatus::Completed, "aionui:cron"),
+        ] {
+            tx.send(tool(id, ToolCallStatus::Running, skill)).unwrap();
+            tx.send(tool(id, terminal, skill)).unwrap();
+            tx.send(tool(id, ToolCallStatus::Completed, skill)).unwrap();
+        }
+        tx.send(article_text(
+            "[LOAD_SKILL: cron] [LOAD_SKILL: cron] [LOAD_SKILL: forbidden] [LOAD_SKILL: missing]",
+        ))
+        .unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData::default())).unwrap();
+        StreamRelay::new(
+            "conv".into(),
+            "msg".into(),
+            "turn".into(),
+            "user".into(),
+            Arc::new(RecordingRepo::new()),
+            Arc::new(aionui_realtime::BroadcastEventBus::new(64)),
+        )
+        .with_skill_resolver(Arc::new(RecordingSkillResolverForRelay::default()))
+        .with_skill_usage(Some(uses.clone()), "claude")
+        .with_allowed_skill_names(vec!["cron".into(), "missing".into()])
+        .consume(rx)
+        .await;
+        let events = uses.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, SkillUseKind::NativeSkill);
+        assert_eq!(events[1].kind, SkillUseKind::ProtocolBody);
+        for u in events.iter() {
+            assert_eq!(
+                (&*u.user, &*u.conversation, &*u.skill, &*u.driver),
+                ("user", "conv", "cron", "claude")
+            );
+        }
     }
 
     #[tokio::test]
@@ -4014,6 +4174,15 @@ mod tests {
         ) -> Result<Vec<aionui_db::models::ConversationRow>, DbError> {
             Ok(vec![])
         }
+        async fn list_visible_text_messages_batch(
+            &self,
+            _user_id: &str,
+            _conv_id: &str,
+            _after: Option<&aionui_db::MessagePageCursor>,
+        ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+            Ok(Vec::new())
+        }
+
         async fn list_messages_page(
             &self,
             _user_id: &str,

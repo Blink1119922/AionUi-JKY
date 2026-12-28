@@ -740,6 +740,38 @@ fn remove_fixture_dir(root: tempfile::TempDir) -> std::io::Result<()> {
 
 #[test]
 fn native_agy_bridge_and_legacy_helper_share_live_seat_generations() {
+    run_protocol(false);
+}
+
+#[test]
+fn team_agy_guard_process_tree() {
+    guard_subprocess("team_agy_guard_process_tree");
+}
+
+#[test]
+fn team_agy_guard_settled_stalls() {
+    guard_subprocess("team_agy_guard_settled_stalls");
+}
+
+fn guard_subprocess(name: &str) {
+    // Keep shortened deadlines local to a dedicated child test process.
+    if std::env::var_os("AGY_GUARD_FIXTURE").is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("AGY_GUARD_FIXTURE", name)
+                .env("AIONUI_TURN_SILENCE_SETTLED_TIMEOUT_SECS", "2")
+                .env("AIONUI_TURN_SILENCE_TIMEOUT_SECS", "30")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    run_protocol(true);
+}
+
+fn run_protocol(guard: bool) {
     // Warm up the cross-process shim cache before starting the 90s protocol timeout
     // so cold rustc compilation or lock contention never eats into E2E protocol time.
     #[cfg(windows)]
@@ -754,8 +786,8 @@ fn native_agy_bridge_and_legacy_helper_share_live_seat_generations() {
     let (result, cleanup) = executor.block_on(async {
         let mut fixture = FixtureCleanup::default();
         let result = AssertUnwindSafe(tokio::time::timeout(
-            std::time::Duration::from_secs(90),
-            native_agy_bridge_and_legacy_helper_inner(&root, &mut fixture),
+            std::time::Duration::from_secs(if guard { 220 } else { 90 }),
+            native_agy_bridge_and_legacy_helper_inner(&root, &mut fixture, guard),
         ))
         .catch_unwind()
         .await;
@@ -780,7 +812,11 @@ fn native_agy_bridge_and_legacy_helper_share_live_seat_generations() {
     removed.expect("Team MCP fixture directory cleanup failed");
 }
 
-async fn native_agy_bridge_and_legacy_helper_inner(root: &tempfile::TempDir, fixture: &mut FixtureCleanup) {
+async fn native_agy_bridge_and_legacy_helper_inner(
+    root: &tempfile::TempDir,
+    fixture: &mut FixtureCleanup,
+    guard: bool,
+) {
     let node = aionui_runtime::resolve_command_path("node").expect("Node fixture runtime");
     let acp = fake_agy(root.path(), &node, "1.5.12").await;
     let legacy = fake_agy(root.path(), &node, "1.5.0").await;
@@ -796,6 +832,11 @@ async fn native_agy_bridge_and_legacy_helper_inner(root: &tempfile::TempDir, fix
     let database = aionui_db::init_database(&root.path().join("team_mcp_protocol_e2e.db"))
         .await
         .unwrap();
+    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success=1")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(applied, 43);
     fixture.database = Some(database.clone());
     let services = AppServices::from_config_with_backend_binary_path(database, &configuration, PathBuf::from(CORE))
         .await
@@ -865,6 +906,276 @@ async fn native_agy_bridge_and_legacy_helper_inner(root: &tempfile::TempDir, fix
         .set_session_mode(USER, team, "default")
         .await
         .unwrap();
+    if guard {
+        use aionui_ai_agent::AgentStreamEvent;
+        use aionui_api_types::{AgentErrorCode, TeamSlotWorkState, TeamTurnEndCause, TeamTurnPhase};
+        use std::time::{Duration, Instant};
+        let worker = &created["data"]["assistants"][1];
+        let worker_slot = worker["slot_id"].as_str().unwrap();
+        let worker_conv = worker["conversation_id"].as_str().unwrap();
+        let send = async |marker: &str| {
+            let response = owner_request(
+                "POST",
+                &format!("/api/teams/{team}/agents/{worker_slot}/messages"),
+                json!({"content":marker}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+        let snapshot = async || {
+            runtime
+                .team_service
+                .get_run_state(USER, team)
+                .await
+                .unwrap()
+                .slot_work
+                .into_iter()
+                .find(|w| w.slot_id == worker_slot)
+                .unwrap()
+        };
+        let seat = async || {
+            let response = app
+                .clone()
+                .oneshot(get_with_token(&format!("/api/teams/{team}"), &jwt))
+                .await
+                .unwrap();
+            body_json(response).await["data"]["assistants"][1].clone()
+        };
+        let frame = |name: &str| {
+            std::fs::read_to_string(&events)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|row| row["guard"] == name)
+                .unwrap()
+        };
+        let alive = |pid: &Value| {
+            std::process::Command::new(&node)
+                .args(["-e", &format!("try{{process.kill({pid},0)}}catch{{process.exit(1)}}")])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let wait_end = async |id: &str| {
+            tokio::time::timeout(Duration::from_secs(35), async {
+                loop {
+                    let work = snapshot().await;
+                    if work.last_turn_end.as_ref().is_some_and(|e| e.turn_id == id) {
+                        break work;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            })
+            .await
+            .expect("missing batch settlement")
+        };
+        if std::env::var("AGY_GUARD_FIXTURE").unwrap() == "team_agy_guard_process_tree" {
+            // A mode change can retire the initial warmup process. Require
+            // the same live lead to answer on both sides of worker teardown.
+            let ping_lead = async |name: &str| {
+                let response = owner_request(
+                    "POST",
+                    &format!("/api/teams/{team}/messages"),
+                    json!({"content":format!("guard-test-{name}")}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                wait_for_frame(&events, |e| e["guard"] == name).await;
+                frame(name)["pid"].clone()
+            };
+            let sibling_pid = ping_lead("before").await;
+            let sibling = services.worker_task_manager.get_task(conversation).unwrap();
+            assert!(sibling_pid.is_u64() && alive(&sibling_pid));
+            for (marker, resume) in [("pauseTree", "resumePause"), ("cancelTree", "resumeCancel")] {
+                send(&format!("guard-test-{marker}")).await;
+                wait_for_frame(&events, |e| e["guard"] == marker).await;
+                let tree = frame(marker);
+                assert!(alive(&tree["pid"]) && alive(&tree["child"]));
+                let work = snapshot().await;
+                let turn = work.active_turn_id.unwrap();
+                let (path, body) = if marker == "pauseTree" {
+                    let run = work.team_run_id.unwrap();
+                    (
+                        format!("/api/teams/{team}/runs/{run}/agents/{worker_slot}/pause"),
+                        json!({"reason":"fixture pause"}),
+                    )
+                } else {
+                    (
+                        format!("/api/conversations/{worker_conv}/cancel"),
+                        json!({"turn_id":turn}),
+                    )
+                };
+                let start = Instant::now();
+                let response = owner_request("POST", &path, body).await.unwrap();
+                assert!(response.status().is_success(), "{marker}: {}", response.status());
+                assert_eq!(
+                    wait_end(&turn).await.last_turn_end.unwrap().cause,
+                    TeamTurnEndCause::UserCancelled
+                );
+                assert!(
+                    !alive(&tree["pid"]) && !alive(&tree["child"]),
+                    "{marker} left live processes"
+                );
+                assert!(start.elapsed() < Duration::from_secs(15));
+                wait_for_frame(&events, |e| e["failedOnCancel"] == marker).await;
+                assert!(alive(&sibling_pid));
+                send(&format!("guard-test-{resume}")).await;
+                wait_for_frame(&events, |e| e["guard"] == resume).await;
+                assert_ne!(frame(resume)["pid"], tree["pid"]);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let work = snapshot().await;
+                        if work.active_turn_id.is_none()
+                            && work
+                                .last_turn_end
+                                .as_ref()
+                                .is_some_and(|t| t.turn_id != turn && t.cause == TeamTurnEndCause::Completed)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("restored worker failed to complete");
+            }
+            send("guard-test-quick").await;
+            wait_for_frame(&events, |e| e["guard"] == "quick").await;
+            let quick = snapshot().await.active_turn_id.unwrap();
+            let response = owner_request(
+                "POST",
+                &format!("/api/conversations/{worker_conv}/cancel"),
+                json!({"turn_id":quick}),
+            )
+            .await
+            .unwrap();
+            assert!(response.status().is_success());
+            assert_eq!(
+                wait_end(&quick).await.last_turn_end.unwrap().cause,
+                TeamTurnEndCause::UserCancelled
+            );
+            send("guard-test-hang").await;
+            wait_for_frame(&events, |e| e["guard"] == "hang").await;
+            let tree = frame("hang");
+            assert!(alive(&tree["child"]));
+            assert_eq!(
+                frame("quick")["pid"],
+                tree["pid"],
+                "the next turn must reuse the process while the previous cancel timer remains armed"
+            );
+            tokio::time::timeout(Duration::from_secs(85), async {
+                loop {
+                    let work = snapshot().await;
+                    if work
+                        .active_turn_activity
+                        .as_ref()
+                        .is_some_and(|a| a.phase == TeamTurnPhase::ToolRunning)
+                    {
+                        break;
+                    }
+                    assert!(work.active_turn_id.is_some(), "{work:?}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("open tool remained active");
+            let started = Instant::now();
+            let turn = snapshot().await.active_turn_id.unwrap();
+            let response = owner_request(
+                "POST",
+                &format!("/api/conversations/{worker_conv}/cancel"),
+                json!({"turn_id":turn}),
+            )
+            .await
+            .unwrap();
+            assert!(response.status().is_success());
+            wait_for_frame(&events, |e| e["ignoredCancel"] == tree["pid"]).await;
+            assert_eq!(
+                wait_end(&turn).await.last_turn_end.unwrap().cause,
+                TeamTurnEndCause::UserCancelled
+            );
+            assert!(started.elapsed() >= Duration::from_secs(14));
+            assert!(!alive(&tree["pid"]) && !alive(&tree["child"]));
+            assert!(
+                services
+                    .worker_task_manager
+                    .get_task(conversation)
+                    .unwrap()
+                    .is_same_task(&sibling)
+            );
+            assert!(
+                alive(&sibling_pid),
+                "cancelling the worker killed the original lead process"
+            );
+            assert_eq!(ping_lead("after").await, sibling_pid);
+            send("guard-test-probe").await;
+            wait_for_frame(&events, |e| e["guard"] == "probe").await;
+            assert_ne!(frame("probe")["pid"], tree["pid"]);
+        } else {
+            for marker in ["stall1", "stall2"] {
+                let created = helper(
+                    &base,
+                    conversation,
+                    &first_issue.token,
+                    &["team", "task", "create"],
+                    Some(json!({"subject":format!("guard-test-{marker}"),"owner":worker_slot})),
+                )
+                .await;
+                assert_eq!(created["success"], true, "{created}");
+                wait_for_frame(&events, |e| e["guard"] == marker).await;
+                let mut stream = services.worker_task_manager.get_task(worker_conv).unwrap().subscribe();
+                let id = snapshot().await.active_turn_id.unwrap();
+                let work = wait_end(&id).await;
+                assert_eq!(work.last_turn_end.unwrap().cause, TeamTurnEndCause::TurnStalled);
+                let mut errors = 0;
+                while let Ok(event) = stream.try_recv() {
+                    match event {
+                        AgentStreamEvent::Error(e) => {
+                            assert_eq!(e.code, Some(AgentErrorCode::UserAgentTurnStalled));
+                            errors += 1;
+                        }
+                        AgentStreamEvent::Finish(_) => panic!("stalled turn emitted clean finish"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(errors, 1);
+                assert!(!alive(&frame(marker)["pid"]));
+                if marker == "stall1" {
+                    assert_ne!(work.state, TeamSlotWorkState::Paused);
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        loop {
+                            let agent = seat().await;
+                            let receipt = &agent["context_reset_state"];
+                            assert!(receipt["failure_reason"].is_null(), "{receipt}");
+                            if agent["context_reset_epoch"] == 1 && receipt["binding_state"] == "backend_bound" {
+                                assert_eq!(agent["awaiting_context_reset"], false);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    })
+                    .await
+                    .expect("automatic recovery after first delivery");
+                } else {
+                    assert_eq!(work.state, TeamSlotWorkState::Paused);
+                    assert_eq!(seat().await["awaiting_context_reset"], true);
+                    tokio::time::timeout(Duration::from_secs(5),async{
+                        loop {
+                            let notices:i64=sqlx::query_scalar("SELECT COUNT(*) FROM mailbox WHERE team_id=? AND to_agent_id=? AND content LIKE '%two consecutive stalled turns%'")
+                                .bind(team).bind(slot).fetch_one(services.database.pool()).await.unwrap();
+                            if notices>0 {assert_eq!(notices,1); break;}
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }).await.expect("circuit breaker not reported to lead");
+                }
+            }
+        }
+        runtime.team_service.stop_sessions_for_user(USER).await;
+        services.worker_task_manager.clear().await;
+        return;
+    }
     for (answer, outcome) in [("allow", "allow"), ("reject", "deny")] {
         let response = owner_request(
             "POST",

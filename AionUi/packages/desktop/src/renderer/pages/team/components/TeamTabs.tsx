@@ -5,10 +5,11 @@ import { CSS } from '@dnd-kit/utilities';
 import { CloseSmall, Drag, Edit, Plus } from '@icon-park/react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { TeammateStatus } from '@/common/types/team/teamTypes';
+import type { ITeamSlotWork, ITeamTurnActivity, TeammateStatus } from '@/common/types/team/teamTypes';
 import { restrictToHorizontalAxis } from '@/renderer/utils/ui/dndModifiers';
 import AgentStatusBadge from './AgentStatusBadge';
 import TeamAgentIdentity from './TeamAgentIdentity';
+import { getActiveTurnActivity } from './teamSendRuntime';
 import { useTeamTabs } from '../hooks/TeamTabsContext';
 import TeamAddMemberPopover from './memberPicker/TeamAddMemberPopover';
 import { attachHorizontalWheelScroller, getHorizontalScrollOverflow } from '../utils/horizontalWheelScroll';
@@ -33,6 +34,8 @@ type TeamTabViewProps = {
   compactionYellowWarning?: boolean;
   /** Cumulative auto-compaction count in the current context epoch. */
   compactionCount?: number;
+  /** Lightweight active-turn activity phase (`tool_running` or `quiet`) surfaced as a small status dot. */
+  turnActivity?: ITeamTurnActivity;
   /** 成员身份色 CSS 值（胶囊底色 / 选中描边）。 */
   color: string;
   /** Number of pending permission confirmations for this agent */
@@ -58,6 +61,7 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   awaitingContextReset = false,
   compactionYellowWarning = false,
   compactionCount = 0,
+  turnActivity,
   color,
   pendingCount = 0,
   dragActive,
@@ -125,8 +129,25 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   const effectiveDeputy = !isLeader && isDeputy;
   const showDragHandle = !isLeader && !editing && ((hovered && !dragActive) || isDragging);
   const showHoverActions = !editing && ((hovered && !dragActive) || isDragging);
-  const showAwaitingResetBadge = !isLeader && awaitingContextReset;
-  const showCompactionYellowBadge = !showAwaitingResetBadge && compactionYellowWarning;
+  const showQuietActivityDot = turnActivity?.phase === 'quiet';
+  const showToolRunningActivityDot = !showQuietActivityDot && turnActivity?.phase === 'tool_running';
+  const toolRunningTooltip = showToolRunningActivityDot
+    ? turnActivity?.tool_name?.trim()
+      ? t('team.work.tabToolRunningTooltip', {
+          tool: turnActivity.tool_name.trim(),
+          defaultValue: 'Waiting for {{tool}}',
+        })
+      : t('team.work.tabToolRunningGenericTooltip', {
+          defaultValue: 'Waiting for a long-running tool',
+        })
+    : undefined;
+  const quietActivityTooltip = showQuietActivityDot
+    ? t('team.work.tabQuietTooltip', { defaultValue: 'No recent progress' })
+    : undefined;
+  const showAwaitingResetBadge =
+    !showQuietActivityDot && !showToolRunningActivityDot && !isLeader && awaitingContextReset;
+  const showCompactionYellowBadge =
+    !showQuietActivityDot && !showToolRunningActivityDot && !showAwaitingResetBadge && compactionYellowWarning;
   const compactionYellowTooltipKey = isLeader
     ? 'team.contextGovernance.tabCompactionYellowTooltipLeader'
     : effectiveDeputy
@@ -219,7 +240,25 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
               )
             }
           />
-          {showAwaitingResetBadge ? (
+          {showQuietActivityDot ? (
+            <Tooltip content={quietActivityTooltip}>
+              <span
+                data-testid={`team-tab-activity-quiet-${slot_id}`}
+                data-activity-phase='quiet'
+                aria-label={quietActivityTooltip}
+                className='shrink-0 inline-block w-8px h-8px rounded-full bg-warning animate-pulse'
+              />
+            </Tooltip>
+          ) : showToolRunningActivityDot ? (
+            <Tooltip content={toolRunningTooltip}>
+              <span
+                data-testid={`team-tab-activity-tool-${slot_id}`}
+                data-activity-phase='tool_running'
+                aria-label={toolRunningTooltip}
+                className='shrink-0 inline-block w-8px h-8px rounded-full bg-info animate-pulse'
+              />
+            </Tooltip>
+          ) : showAwaitingResetBadge ? (
             <Tooltip content={t('team.contextGovernance.tabAwaitingResetTooltip')}>
               <span
                 data-testid={`team-tab-awaiting-reset-${slot_id}`}
@@ -272,13 +311,21 @@ type TeamTabsProps = {
   warmingUp?: boolean;
   /** warmup 失败的成员 slot：胶囊头像标红提示，引导用户移除/换模型自救。 */
   failedSlotIds?: Set<string>;
+  /** Authoritative per-slot work state used for lightweight tool_running / quiet status dots. */
+  slotWorkBySlot?: Record<string, ITeamSlotWork | undefined>;
 };
 
 /**
  * Tab bar for team mode showing assistant tabs with status badges.
  * Supports scroll overflow with fade indicators.
  */
-const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingUp = false, failedSlotIds }) => {
+const TeamTabs: React.FC<TeamTabsProps> = ({
+  onTabClick,
+  pendingCounts,
+  warmingUp = false,
+  failedSlotIds,
+  slotWorkBySlot,
+}) => {
   const { t } = useTranslation();
   const {
     assistants,
@@ -397,6 +444,7 @@ const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingU
                   const hasCompactionYellowWarning =
                     assistant.awaiting_context_reset !== true &&
                     (assistant.context_warning === 'yellow' || compactionCount >= 2);
+                  const turnActivity = getActiveTurnActivity(slotWorkBySlot?.[assistant.slot_id]);
                   return (
                     <TeamTabView
                       key={assistant.slot_id}
@@ -413,6 +461,7 @@ const TeamTabs: React.FC<TeamTabsProps> = ({ onTabClick, pendingCounts, warmingU
                       awaitingContextReset={assistant.role !== 'leader' && assistant.awaiting_context_reset === true}
                       compactionYellowWarning={hasCompactionYellowWarning}
                       compactionCount={compactionCount}
+                      turnActivity={turnActivity}
                       color={colorOf(assistant.slot_id)}
                       pendingCount={pendingCounts?.get(assistant.slot_id) ?? 0}
                       dragActive={dragActive}

@@ -19,14 +19,25 @@ import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import useSWR from 'swr';
 import SkillColdStandbyModal from './SkillColdStandbyModal';
-import { SkillPromptCostBadge, SkillTierSelect, SkillUsageBadge, getSkillTierLabel } from './SkillGovernanceBadges';
+import {
+  SkillOriginMetaBadges,
+  SkillPromptCostBadge,
+  SkillTierSelect,
+  SkillUsageBadge,
+  getAuditBlockerLabel,
+  getSkillTierLabel,
+} from './SkillGovernanceBadges';
 import SkillRoleMatrixTab from './SkillRoleMatrixTab';
 import SkillSuggestionsDrawer from './SkillSuggestionsDrawer';
 import SkillUsedByStack from './SkillUsedByStack';
 import {
+  formatGovernanceDate,
   formatGovernanceDateTime,
-  isAuditCoverageComplete,
+  isActionableDemotionSuggestion,
   isProtectedCoreSkill,
+  isSkillUnobserved30d,
+  normalizeFindingSeverity,
+  resolveAuditEligibility,
   resolveUsedByAssistants,
 } from './skillGovernanceHelpers';
 import SettingsPageWrapper from '../components/SettingsPageWrapper';
@@ -151,7 +162,7 @@ interface SkillsHubSettingsProps {
 }
 
 type SkillsTab = 'custom' | 'official' | 'matrix';
-type TierFilter = 'all' | SkillTier | 'archived';
+type TierFilter = 'all' | SkillTier | 'unobserved_30d' | 'archived';
 
 const getSkillsTabFromState = (state: unknown): SkillsTab => {
   if (typeof state === 'object' && state !== null && 'skillsTab' in state) {
@@ -221,6 +232,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     busyAction: governanceBusyAction,
     hasBridge: hasGovernanceBridge,
     skillMap: governanceSkillMap,
+    assetMap: governanceAssetMap,
     getLatestOverview: getLatestGovernanceOverview,
     refreshOverview: refreshGovernanceOverview,
     previewAction: previewGovernanceAction,
@@ -260,7 +272,10 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     (list: SkillInfo[]) => {
       const lowerQuery = search_query.trim().toLowerCase();
       return list.filter((s) => {
-        if (tierFilter !== 'all' && tierFilter !== 'archived') {
+        if (tierFilter === 'unobserved_30d') {
+          const gov = governanceSkillMap.get(s.name);
+          if (!gov || !isSkillUnobserved30d(gov.usage30d)) return false;
+        } else if (tierFilter !== 'all' && tierFilter !== 'archived') {
           const gov = governanceSkillMap.get(s.name);
           if (!gov || gov.tier !== tierFilter) return false;
         }
@@ -273,6 +288,19 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     },
     [governanceSkillMap, search_query, tierFilter]
   );
+
+  const unobserved30dCount = useMemo(() => {
+    const scopeList =
+      activeTab === 'official' ? [...officialSkills, ...extensionSkills, ...builtinAutoSkills] : mySkills;
+    let count = 0;
+    for (const item of scopeList) {
+      const gov = governanceSkillMap.get(item.name);
+      if (gov && isSkillUnobserved30d(gov.usage30d)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [activeTab, builtinAutoSkills, extensionSkills, governanceSkillMap, mySkills, officialSkills]);
 
   const filteredSkills = useMemo(() => matchesQueryAndTier(mySkills), [matchesQueryAndTier, mySkills]);
   const filteredOfficialSkills = useMemo(
@@ -478,6 +506,25 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
   const handleRefreshSuggestions = useCallback(async () => {
     try {
       const result = await refreshGovernanceSuggestions();
+      const refreshedCount = typeof result.catalogRefreshedCount === 'number' ? result.catalogRefreshedCount : 0;
+      if (refreshedCount > 0) {
+        await reloadAvailableSkills();
+        if (result.status === 'ingested') {
+          Message.success(
+            t('settings.skillGovernance.refreshCatalogAndSnapshotSuccess', {
+              count: refreshedCount,
+              defaultValue: 'Synced {{count}} skill description(s) from disk and refreshed the audit snapshot',
+            })
+          );
+          return;
+        }
+        Message.success(
+          t('settings.skillGovernance.refreshCatalogOnlySuccess', {
+            count: refreshedCount,
+            defaultValue: 'Synced {{count}} skill description(s) from disk',
+          })
+        );
+      }
       switch (result.status) {
         case 'ingested':
           Message.success(
@@ -516,7 +563,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
         })
       );
     }
-  }, [refreshGovernanceSuggestions, t]);
+  }, [refreshGovernanceSuggestions, reloadAvailableSkills, t]);
 
   const warnRollbackTargetChanged = useCallback(() => {
     Message.warning(
@@ -988,6 +1035,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
   const renderSkillGovernanceMeta = (skillName: string) => {
     const gov = governanceSkillMap.get(skillName);
     if (!gov) return null;
+    const assetItem = governanceAssetMap.get(skillName);
     return (
       <div className='mt-4px flex flex-wrap items-center gap-6px'>
         <SkillPromptCostBadge skillName={skillName} promptCost={gov.promptCost} />
@@ -996,6 +1044,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
           usage30d={gov.usage30d}
           auditSnapshot={governanceOverview?.auditSnapshot}
         />
+        <SkillOriginMetaBadges skillName={skillName} assetItem={assetItem} />
         {gov.usedByDisabledAssistantCount > 0 ? (
           <span
             data-testid={`skill-disabled-used-by-${normalizeTestId(skillName)}`}
@@ -1134,79 +1183,187 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     });
   };
 
-  // Top governance status bar (audit snapshot banner, refresh, rollback, observation window).
+  // Top governance status bar: two orthogonal rows (observable coverage vs demotion eligibility),
+  // persistent audit & asset health drawer entry, refresh, rollback, and observation window.
   const auditSnapshot = governanceOverview?.auditSnapshot ?? null;
-  const auditCoverageComplete = isAuditCoverageComplete(auditSnapshot);
-  const suggestionCount = auditSnapshot?.suggestions.length ?? 0;
+  const auditEligibility = resolveAuditEligibility(auditSnapshot);
+  const actionableSuggestions = useMemo(
+    () => (auditSnapshot?.suggestions ?? []).filter(isActionableDemotionSuggestion),
+    [auditSnapshot?.suggestions]
+  );
+  const suggestionCount = actionableSuggestions.length;
+  const attentionFindingsCount = useMemo(() => {
+    const findings = auditSnapshot?.assets?.findings ?? [];
+    if (findings.length > 0) {
+      return findings.filter((item) => normalizeFindingSeverity(item.severity) === 'attention').length;
+    }
+    return typeof auditSnapshot?.assets?.summary?.attentionCount === 'number'
+      ? auditSnapshot.assets.summary.attentionCount
+      : 0;
+  }, [auditSnapshot?.assets?.findings, auditSnapshot?.assets?.summary?.attentionCount]);
   const observationDaysDirty =
     governanceOverview !== undefined && observationDaysDraft !== governanceOverview.settings.observationDays;
+
+  const observedCoverage = auditSnapshot?.coverage?.observed ?? null;
+  const ledgerReadyDate = auditEligibility?.ledgerReadyAtMs
+    ? formatGovernanceDate(auditEligibility.ledgerReadyAtMs, i18n.language)
+    : undefined;
+  const eligibilityBlockerTexts = (auditEligibility?.blockers ?? []).map((code) =>
+    getAuditBlockerLabel(code, t, ledgerReadyDate)
+  );
 
   const governanceStatusBar = governanceOverview ? (
     <div
       data-testid='skill-governance-status-bar'
       className='flex flex-col gap-10px rounded-12px border border-border-2 bg-2 px-14px py-12px md:rounded-16px'
     >
-      <div className='flex flex-wrap items-center justify-between gap-10px'>
-        <div className='flex min-w-0 flex-wrap items-center gap-8px text-12px'>
-          {auditSnapshot && !auditCoverageComplete ? (
-            <span
-              data-testid='governance-insufficient-data-banner'
-              className='rounded-6px border border-[rgba(var(--warning-6),0.3)] bg-[rgba(var(--warning-6),0.10)] px-8px py-3px font-500 text-warning-6'
-            >
-              {t('settings.skillGovernance.insufficientDataBanner', {
-                defaultValue: 'Insufficient data — automatic demotion was skipped in this run.',
-              })}
-            </span>
-          ) : null}
-
-          {suggestionCount > 0 ? (
-            <div className='flex flex-wrap items-center gap-8px' data-testid='governance-suggestions-banner'>
-              <span className='font-500 text-t-primary'>
-                {t('settings.skillGovernance.suggestionsBannerText', {
-                  count: suggestionCount,
-                  defaultValue: '06:30 daily audit found {{count}} optimization suggestion(s).',
+      <div className='flex flex-col gap-10px lg:flex-row lg:items-start lg:justify-between'>
+        {/* Two orthogonal status rows: Row 1 observable coverage, Row 2 demotion eligibility */}
+        <div className='flex min-w-0 flex-1 flex-col gap-6px text-12px'>
+          {/* Row 1: Observable coverage */}
+          <div data-testid='governance-coverage-row' className='flex flex-wrap items-center gap-6px text-t-secondary'>
+            {auditSnapshot ? (
+              observedCoverage ? (
+                <span className='tabular-nums'>
+                  {observedCoverage.failed > 0
+                    ? t('settings.skillGovernance.coverageRowObservedWithFailed', {
+                        scanned: auditSnapshot.coverage.scannedSessions ?? observedCoverage.scanned,
+                        listed: observedCoverage.listed,
+                        cached: observedCoverage.cached,
+                        skippedBlind: observedCoverage.skippedBlind,
+                        failed: observedCoverage.failed,
+                        indexTime:
+                          typeof observedCoverage.indexVerifiedAtMs === 'number' &&
+                          observedCoverage.indexVerifiedAtMs > 0
+                            ? formatGovernanceDateTime(observedCoverage.indexVerifiedAtMs, i18n.language)
+                            : t('settings.skillGovernance.coverageIndexTimeUnknown', { defaultValue: 'Unknown' }),
+                        defaultValue:
+                          'Scanned {{scanned}} / {{listed}} sessions (cached {{cached}}, skipped blind {{skippedBlind}}, failed {{failed}}), index through {{indexTime}}; Codex CLI / silent reads excluded',
+                      })
+                    : t('settings.skillGovernance.coverageRowObserved', {
+                        scanned: auditSnapshot.coverage.scannedSessions ?? observedCoverage.scanned,
+                        listed: observedCoverage.listed,
+                        cached: observedCoverage.cached,
+                        skippedBlind: observedCoverage.skippedBlind,
+                        indexTime:
+                          typeof observedCoverage.indexVerifiedAtMs === 'number' &&
+                          observedCoverage.indexVerifiedAtMs > 0
+                            ? formatGovernanceDateTime(observedCoverage.indexVerifiedAtMs, i18n.language)
+                            : t('settings.skillGovernance.coverageIndexTimeUnknown', { defaultValue: 'Unknown' }),
+                        defaultValue:
+                          'Scanned {{scanned}} / {{listed}} sessions (cached {{cached}}, skipped blind {{skippedBlind}}), index through {{indexTime}}; Codex CLI / silent reads excluded',
+                      })}
+                </span>
+              ) : typeof auditSnapshot.coverage.scannedSessions === 'number' ? (
+                <span className='tabular-nums' data-testid='governance-audit-clean-status'>
+                  {t('settings.skillGovernance.coverageRowLegacyWithCount', {
+                    scanned: auditSnapshot.coverage.scannedSessions,
+                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
+                    defaultValue:
+                      'Scanned {{scanned}} session(s) · Snapshot: {{time}}; Codex CLI / silent reads excluded',
+                  })}
+                </span>
+              ) : (
+                <span data-testid='governance-audit-clean-status'>
+                  {t('settings.skillGovernance.coverageRowLegacyUnknown', {
+                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
+                    defaultValue: 'Coverage breakdown unavailable in legacy snapshot · Snapshot: {{time}}',
+                  })}
+                </span>
+              )
+            ) : (
+              <span className='text-t-tertiary' data-testid='governance-audit-empty-status'>
+                {t('settings.skillGovernance.noAuditSnapshotYet', {
+                  defaultValue: 'No 06:30 daily audit snapshot ingested yet.',
                 })}
               </span>
-              <Button
-                size='mini'
-                type='primary'
-                data-testid='btn-open-suggestions-drawer'
-                onClick={() => setSuggestionsDrawerOpen(true)}
-              >
-                {t('settings.skillGovernance.previewSuggestionsAction', {
-                  count: suggestionCount,
-                  defaultValue: 'Review & preview ({{count}})',
-                })}
-              </Button>
-            </div>
-          ) : auditSnapshot ? (
-            <span className='text-t-secondary' data-testid='governance-audit-clean-status'>
-              {auditCoverageComplete
-                ? t('settings.skillGovernance.auditUpToDateSummary', {
-                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
-                    defaultValue: 'Last 06:30 audit: {{time}} · No pending suggestions.',
-                  })
-                : t('settings.skillGovernance.snapshotGeneratedAt', {
-                    time: formatGovernanceDateTime(auditSnapshot.generatedAt, i18n.language),
-                    defaultValue: 'Snapshot: {{time}}',
-                  })}
-            </span>
-          ) : (
-            <span className='text-t-tertiary' data-testid='governance-audit-empty-status'>
-              {t('settings.skillGovernance.noAuditSnapshotYet', {
-                defaultValue: 'No 06:30 daily audit snapshot ingested yet.',
-              })}
-            </span>
-          )}
+            )}
+            {auditSnapshot?.stale ? (
+              <Tag size='small' color='orangered'>
+                {t('settings.skillGovernance.snapshotStale', { defaultValue: 'Stale (>7d)' })}
+              </Tag>
+            ) : null}
+          </div>
 
-          {auditSnapshot?.stale ? (
-            <Tag size='small' color='orangered'>
-              {t('settings.skillGovernance.snapshotStale', { defaultValue: 'Stale (>7d)' })}
-            </Tag>
-          ) : null}
+          {/* Row 2: Demotion eligibility */}
+          <div data-testid='governance-eligibility-row' className='flex flex-wrap items-center gap-8px'>
+            {!auditSnapshot || !auditEligibility ? (
+              <span className='text-t-tertiary'>
+                {t('settings.skillGovernance.eligibilityWaiting', {
+                  defaultValue: 'Auto-demotion suggestions: Waiting for audit snapshot',
+                })}
+              </span>
+            ) : auditEligibility.eligible ? (
+              <>
+                <span className='rounded-6px border border-[rgba(var(--success-6),0.28)] bg-[rgba(var(--success-6),0.10)] px-8px py-2px font-500 text-[rgb(var(--success-6))]'>
+                  {t('settings.skillGovernance.eligibilityEnabled', {
+                    defaultValue: 'Auto-demotion suggestions: Enabled',
+                  })}
+                </span>
+                {suggestionCount > 0 ? (
+                  <span className='font-500 text-t-primary' data-testid='governance-suggestions-banner'>
+                    {t('settings.skillGovernance.suggestionsBannerText', {
+                      count: suggestionCount,
+                      defaultValue: '06:30 daily audit found {{count}} optimization suggestion(s).',
+                    })}
+                  </span>
+                ) : (
+                  <span className='text-t-secondary'>
+                    {t('settings.skillGovernance.noSuggestions', {
+                      defaultValue: 'No optimization suggestions in the latest audit snapshot.',
+                    })}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span
+                data-testid='governance-insufficient-data-banner'
+                className='rounded-6px border border-[rgba(var(--warning-6),0.3)] bg-[rgba(var(--warning-6),0.10)] px-8px py-3px font-500 text-warning-6'
+              >
+                {auditEligibility.fromExplicitEligibility
+                  ? eligibilityBlockerTexts.length > 0
+                    ? `${t('settings.skillGovernance.eligibilityDisabled', {
+                        defaultValue: 'Auto-demotion suggestions: Disabled',
+                      })} · ${t('settings.skillGovernance.eligibilityBlockersPrefix', {
+                        reasons: eligibilityBlockerTexts.join(' / '),
+                        defaultValue: 'Blockers: {{reasons}}',
+                      })}`
+                    : t('settings.skillGovernance.eligibilityDisabled', {
+                        defaultValue: 'Auto-demotion suggestions: Disabled',
+                      })
+                  : `${t('settings.skillGovernance.eligibilityDisabled', {
+                      defaultValue: 'Auto-demotion suggestions: Disabled',
+                    })} — ${t('settings.skillGovernance.insufficientDataBanner', {
+                      defaultValue: 'Insufficient data — automatic demotion was skipped in this run.',
+                    })}`}
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className='flex flex-wrap items-center gap-8px'>
+        {/* Persistent audit drawer entry + controls */}
+        <div className='flex shrink-0 flex-wrap items-center gap-8px'>
+          <Button
+            size='mini'
+            type={suggestionCount > 0 ? 'primary' : 'outline'}
+            data-testid='btn-open-suggestions-drawer'
+            onClick={() => setSuggestionsDrawerOpen(true)}
+          >
+            {suggestionCount > 0
+              ? t('settings.skillGovernance.previewSuggestionsAction', {
+                  count: suggestionCount,
+                  defaultValue: 'Review & preview ({{count}})',
+                })
+              : attentionFindingsCount > 0
+                ? t('settings.skillGovernance.openAuditDrawerAttention', {
+                    count: attentionFindingsCount,
+                    defaultValue: 'Audit & asset health ({{count}})',
+                  })
+                : t('settings.skillGovernance.openAuditDrawer', {
+                    defaultValue: 'Audit & asset health',
+                  })}
+          </Button>
+
           <div className='flex items-center gap-6px text-12px text-t-secondary'>
             <span>{t('settings.skillGovernance.observationDaysLabel', { defaultValue: 'Observation' })}</span>
             <InputNumber
@@ -1263,43 +1420,72 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
     </div>
   ) : null;
 
+  const handleSelectTierFilter = useCallback(
+    (nextFilter: TierFilter) => {
+      setTierFilter(nextFilter);
+      if (nextFilter === 'unobserved_30d' || nextFilter === 'archived') {
+        exitBatchMode();
+      }
+    },
+    [exitBatchMode]
+  );
+
   const tierFilterBar = governanceOverview ? (
-    <div className='flex flex-wrap items-center gap-6px' data-testid='skill-tier-filter-bar'>
-      {(
-        [
-          { key: 'all', label: t('settings.skillGovernance.filterAll', { defaultValue: 'All' }) },
-          { key: 'core', label: getSkillTierLabel('core', t) },
-          { key: 'role', label: getSkillTierLabel('role', t) },
-          { key: 'dormant', label: getSkillTierLabel('dormant', t) },
-          {
-            key: 'archived',
-            label: t('settings.skillGovernance.filterArchived', {
-              count: governanceOverview.dormantExtras.length,
-              defaultValue: 'Archived standby ({{count}})',
-            }),
-          },
-        ] as const
-      ).map((pill) => {
-        const active = tierFilter === pill.key;
-        return (
-          <Button
-            key={pill.key}
-            size='mini'
-            shape='round'
-            type={active ? 'outline' : 'secondary'}
-            aria-pressed={active}
-            data-testid={`tier-filter-${pill.key}`}
-            onClick={() => setTierFilter(pill.key)}
-            className={`!h-26px !px-10px !text-12px !font-500 ${
-              active
-                ? '!border-primary-6 !bg-[rgba(var(--primary-6),0.10)] !text-primary-6'
-                : '!border-border-2 !bg-base !text-t-secondary hover:!border-border-1 hover:!text-t-primary'
-            }`}
-          >
-            {pill.label}
-          </Button>
-        );
-      })}
+    <div className='flex flex-col gap-6px'>
+      <div className='flex flex-wrap items-center gap-6px' data-testid='skill-tier-filter-bar'>
+        {(
+          [
+            { key: 'all', label: t('settings.skillGovernance.filterAll', { defaultValue: 'All' }) },
+            { key: 'core', label: getSkillTierLabel('core', t) },
+            { key: 'role', label: getSkillTierLabel('role', t) },
+            { key: 'dormant', label: getSkillTierLabel('dormant', t) },
+            {
+              key: 'unobserved_30d',
+              label: t('settings.skillGovernance.filterUnobserved30d', {
+                count: unobserved30dCount,
+                defaultValue: 'Unobserved 30d ({{count}})',
+              }),
+            },
+            {
+              key: 'archived',
+              label: t('settings.skillGovernance.filterArchived', {
+                count: governanceOverview.dormantExtras.length,
+                defaultValue: 'Archived standby ({{count}})',
+              }),
+            },
+          ] as const
+        ).map((pill) => {
+          const active = tierFilter === pill.key;
+          return (
+            <Button
+              key={pill.key}
+              size='mini'
+              shape='round'
+              type={active ? 'outline' : 'secondary'}
+              aria-pressed={active}
+              data-testid={`tier-filter-${pill.key}`}
+              onClick={() => handleSelectTierFilter(pill.key)}
+              className={`!h-26px !px-10px !text-12px !font-500 ${
+                active
+                  ? '!border-primary-6 !bg-[rgba(var(--primary-6),0.10)] !text-primary-6'
+                  : '!border-border-2 !bg-base !text-t-secondary hover:!border-border-1 hover:!text-t-primary'
+              }`}
+            >
+              {pill.label}
+            </Button>
+          );
+        })}
+      </div>
+      {tierFilter === 'unobserved_30d' ? (
+        <div
+          data-testid='unobserved-30d-notice'
+          className='rounded-8px border border-border-2 bg-fill-1 px-10px py-6px text-12px text-t-secondary'
+        >
+          {t('settings.skillGovernance.unobserved30dNotice', {
+            defaultValue: 'Unobserved does not mean unused (Codex CLI and direct file reads are not visible).',
+          })}
+        </div>
+      ) : null}
     </div>
   ) : null;
 
@@ -1378,7 +1564,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
                   'Import a skill folder, parent folder, or zip; up to {{maxFileSize}} per file and {{maxTotalSize}} per skill; importing the same name overwrites the existing skill.',
               })}
             </p>
-            {mySkills.length > 0 && (
+            {mySkills.length > 0 && tierFilter !== 'unobserved_30d' && (
               <div className='flex shrink-0 items-center gap-8px'>
                 {batchMode ? (
                   <>
@@ -1419,7 +1605,7 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
               </div>
             )}
           </div>
-          {batchMode && mySkills.length > 0 && (
+          {batchMode && mySkills.length > 0 && tierFilter !== 'unobserved_30d' && (
             <div className='flex items-center justify-between gap-12px text-12px text-t-secondary'>
               <Checkbox
                 data-testid='checkbox-select-all-skills'
@@ -1730,6 +1916,8 @@ const SkillsHubSettings: React.FC<SkillsHubSettingsProps> = ({ withWrapper = tru
       <SkillSuggestionsDrawer
         visible={suggestionsDrawerOpen}
         auditSnapshot={auditSnapshot}
+        hiddenSkills={governanceOverview?.hiddenSkills}
+        catalogSync={governanceOverview?.catalogSync}
         onClose={() => setSuggestionsDrawerOpen(false)}
         onPreviewAction={previewGovernanceAction}
         onApplyAction={applyGovernanceAction}

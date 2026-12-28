@@ -37,7 +37,28 @@
     "runtimeFailed": "このメンバーを起動できませんでした。",
     "removing": "このメンバーを削除しています…",
     "sessionStopped": "チームセッションは停止しました。",
-    "retryStart": "起動を再試行"
+    "retryStart": "起動を再試行",
+    "hourShort": "時間",
+    "toolFallback": "ツール",
+    "toolRunning": "{{tool}} を待機中（{{duration}} 経過）",
+    "toolRunningWithQueued": "{{tool}} を待機中（{{duration}} 経過）・{{count}} 件待機中",
+    "quiet": "{{duration}} 進展がありません",
+    "quietWithAutoStop": "{{duration}} 進展がありません（{{time}} に自動終了予定）",
+    "waitingUser": "確認待ち",
+    "waitingUserWithQueued": "確認待ち・{{count}} 件待機中",
+    "stopping": "停止中…",
+    "turnEndedCancelled": "現在のターンを停止しました。",
+    "turnEndedCancelledWithQueued": "現在のターンを停止しました。キュー内の {{count}} 件は一時停止中です。",
+    "turnEndedInterrupted": "新しい指示によりターンが中断されました。",
+    "turnEndedStalled": "長時間進展がなかったため前のターンを自動終了しました。出力を確認し、必要に応じて再試行または新しいコンテキストを開始してください。",
+    "turnEndedStalledPaused": "長時間進展がなかったため前のターンを自動終了し、このメンバーを一時停止しました。出力を確認後、メッセージを送信するか新しいコンテキストを開始して再開してください。",
+    "turnEndedStalledDelivered": "長時間進展がなかったため前のターンを自動終了しました。成果物は納品済みです。状態を確認するか新しいコンテキストを開始して再開してください。",
+    "turnEndedStalledDeliveredDeferredUnread": "長時間進展がなかったため前のターンを自動終了しました。成果物は納品済みですが、未読メッセージがあるため自動コンテキストリセットを保留しました。",
+    "turnEndedStalledDeliveredDeferredQueued": "長時間進展がなかったため前のターンを自動終了しました。成果物は納品済みですが、待機中の作業があるため自動コンテキストリセットを保留しました。",
+    "turnEndedFailed": "前のターンはエラーで終了しました。出力を確認して再試行してください。",
+    "tabToolRunningTooltip": "ツール {{tool}} を待機中",
+    "tabToolRunningGenericTooltip": "長時間のツール実行を待機中",
+    "tabQuietTooltip": "しばらく進展がありません"
   },
   "sendBox": {
     "placeholder": "チームリーダーアシスタントにメッセージを送信..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "複数の異なる引き継ぎファイルパスが検出されたため、現在のコンテキストを保持しました。パスを確認して新しいコンテキストを開始してください。",
     "autoResetBlockedUnreadableFile": "指定された引き継ぎファイルが存在しないか読み取れないため、現在のコンテキストを保持しました。パスを確認して新しいコンテキストを開始してください。",
     "autoResetBlockedAction": "引き継ぎを指定して新しいコンテキストを開始",
-    "leaderAutoIdleResetBanner": "{{time}} に {{hours}} 時間のアイドル状態のため新しいコンテキストを自動開始しました"
+    "leaderAutoIdleResetBanner": "{{time}} に {{hours}} 時間のアイドル状態のため新しいコンテキストを自動開始しました",
+    "autoResetDeferredUnread": "未読メッセージが残っているため、自動コンテキストリセットを保留しました。",
+    "autoResetDeferredQueued": "待機中の作業が残っているため、自動コンテキストリセットを保留しました。"
   },
   "driver": {
     "customRuleBadge": "専用"

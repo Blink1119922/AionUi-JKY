@@ -464,6 +464,7 @@ async fn cross_team_reset_gate_and_failed_lock_write_prevent_turn_until_safe() {
         slot,
         aionui_api_types::TeamRunTargetRole::Lead,
         &ContextResetGate {
+            resume_paused: false,
             request_id: "reset".into(),
             handoff: None,
             _anchor_pin: None,

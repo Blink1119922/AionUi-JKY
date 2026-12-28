@@ -16,19 +16,20 @@ import {
 // 持久化文件：userData/renderer-recovery.json
 const STATE_FILE = 'renderer-recovery.json';
 
-// 同一崩溃窗口内的重载退避序列；超出后升级为整个应用重启。
+// 同一崩溃窗口内的重载退避序列；超出后交由用户确认原地重载或重启应用，避免误杀后台运行中任务。
 export const RENDERER_RELOAD_BACKOFF_MS = [0, 1000, 3000];
 
 // 距上次崩溃超过此时间后视作新一轮故障，重置重载计数。
 export const RENDERER_CRASH_RESET_MS = 60 * 1000;
 
-// 应用级自动重启的最小间隔；窗口内再次触发则放弃自动恢复，避免重启死循环。
+// 应用级自动重启的最小间隔；窗口内再次触发则退化为弹窗询问用户，避免重启死循环或静默死窗。
 export const RENDERER_RELAUNCH_THROTTLE_MS = 5 * 60 * 1000;
 
-export type RendererCrashAction = { kind: 'reload'; delayMs: number } | { kind: 'relaunch' } | { kind: 'give-up' };
+export type RendererCrashAction = { kind: 'reload'; delayMs: number } | { kind: 'relaunch' } | { kind: 'prompt' };
 
 export interface RendererRecoveryPolicy {
   onCrash(reason: string): RendererCrashAction;
+  reset(): void;
 }
 
 type RecoveryState = {
@@ -58,14 +59,7 @@ function readState(): { ok: boolean; state: RecoveryState } {
       : readLocalStateFile(statePath);
     if (raw === null) return { ok: true, state: {} };
 
-    let state: RecoveryState | null;
-    try {
-      state = JSON.parse(raw.toString('utf8')) as RecoveryState | null;
-    } catch (error) {
-      // Keep malformed JSON repair for ordinary launches. Isolated state must be trustworthy.
-      if (!verifiedRoot && error instanceof SyntaxError) return { ok: true, state: {} };
-      throw error;
-    }
+    const state = JSON.parse(raw.toString('utf8')) as RecoveryState | null;
     if (
       !state ||
       typeof state !== 'object' ||
@@ -101,24 +95,24 @@ function writeState(state: RecoveryState): boolean {
 /**
  * Decides how to recover from a renderer `render-process-gone` event.
  *
- * Ordinary crashes get an in-place reload with backoff. A `launch-failed`
- * renderer can never be recovered by reloading (the process fails before it
- * starts — e.g. app files were replaced by an update while running), so it
- * escalates straight to an app relaunch. Relaunches are throttled through a
- * timestamp persisted in userData so a fresh process that still cannot launch
- * its renderer gives up instead of relaunch-looping.
+ * Ordinary crashes get an in-place reload with backoff; once exhausted, we
+ * return `{ kind: 'prompt' }` so the main process asks the user whether to
+ * reload the page (preserving running background agents) or restart the app.
+ * A `launch-failed` renderer cannot be recovered by reloading (e.g. app files
+ * were replaced while running), so it escalates to a throttled app relaunch and
+ * falls back to `{ kind: 'prompt' }` if throttled or recovery state is unusable.
  */
 export function createRendererRecoveryPolicy(now: () => number = Date.now): RendererRecoveryPolicy {
   let attempts = 0;
   let lastCrashAt = 0;
 
-  const escalate = (t: number): RendererCrashAction => {
+  const escalateRelaunch = (t: number): RendererCrashAction => {
     const { ok, state } = readState();
     if (!ok || (state.lastRelaunchAt !== undefined && t - state.lastRelaunchAt < RENDERER_RELAUNCH_THROTTLE_MS)) {
-      return { kind: 'give-up' };
+      return { kind: 'prompt' };
     }
     if (!writeState({ ...state, lastRelaunchAt: t })) {
-      return { kind: 'give-up' };
+      return { kind: 'prompt' };
     }
     return { kind: 'relaunch' };
   };
@@ -131,12 +125,18 @@ export function createRendererRecoveryPolicy(now: () => number = Date.now): Rend
 
       // Reloading spawns another renderer launch attempt, which hits the same
       // failure — retrying in-place would recreate the crash storm.
-      if (reason === 'launch-failed') return escalate(t);
+      if (reason === 'launch-failed') return escalateRelaunch(t);
 
-      if (attempts >= RENDERER_RELOAD_BACKOFF_MS.length) return escalate(t);
+      // Do not silently relaunch on ordinary crashes: relaunch kills aioncore
+      // and in-flight background agents. Let the user choose via native dialog.
+      if (attempts >= RENDERER_RELOAD_BACKOFF_MS.length) return { kind: 'prompt' };
       const delayMs = RENDERER_RELOAD_BACKOFF_MS[attempts];
       attempts++;
       return { kind: 'reload', delayMs };
+    },
+    reset(): void {
+      attempts = 0;
+      lastCrashAt = 0;
     },
   };
 }

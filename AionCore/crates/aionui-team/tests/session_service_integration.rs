@@ -201,6 +201,15 @@ impl IConversationRepository for MockConversationRepo {
     async fn list_associated(&self, _user_id: &str, _conversation_id: &str) -> Result<Vec<ConversationRow>, DbError> {
         Ok(vec![])
     }
+    async fn list_visible_text_messages_batch(
+        &self,
+        _user_id: &str,
+        _conv_id: &str,
+        _after: Option<&aionui_db::MessagePageCursor>,
+    ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+        Ok(Vec::new())
+    }
+
     async fn list_messages_page(
         &self,
         _user_id: &str,
@@ -286,6 +295,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-test".into(),
@@ -316,6 +326,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
         }
         self.requests.lock().unwrap().push(request.clone());
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-recorded".into(),

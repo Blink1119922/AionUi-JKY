@@ -82,6 +82,7 @@ pub struct AppServices {
     pub skill_paths: Arc<aionui_extension::SkillPaths>,
     /// User skill metadata and import history repository.
     pub skill_repo: Arc<dyn ISkillRepository>,
+    pub(crate) skill_usage: Arc<crate::router::UsageBuffer>,
     backend_binary_path: Arc<PathBuf>,
     runtime_helper_bin: String,
     runtime_base_url: String,
@@ -148,6 +149,7 @@ impl AppServices {
             event_bus: self.event_bus.clone(),
             skill_paths: self.skill_paths.clone(),
             skill_repo: self.skill_repo.clone(),
+            skill_usage: self.skill_usage.clone(),
             worker_task_manager: self.worker_task_manager.clone(),
             conversation_runtime_state: self.conversation_runtime_state.clone(),
             conversation_repo: self.conversation_repo.clone(),
@@ -423,6 +425,7 @@ impl AppServices {
         let worker_task_manager: Arc<dyn IWorkerTaskManager> = task_manager_concrete.clone();
         let task_manager_delete_hook: Arc<dyn OnConversationDelete> = task_manager_concrete;
         let conversation_runtime_state = Arc::new(ConversationRuntimeStateService::default());
+        let skill_usage = Arc::new(crate::router::UsageBuffer::default());
         let conversation_service = build_conversation_service(ConversationServiceDeps {
             database: &database,
             work_dir: work_dir.clone(),
@@ -431,6 +434,7 @@ impl AppServices {
             event_bus: event_bus.clone(),
             skill_paths: skill_paths.clone(),
             skill_repo: skill_repo.clone(),
+            skill_usage: skill_usage.clone(),
             worker_task_manager: worker_task_manager.clone(),
             conversation_runtime_state: conversation_runtime_state.clone(),
             conversation_repo: conversation_repo.clone(),
@@ -495,6 +499,7 @@ impl AppServices {
             app_version,
             skill_paths,
             skill_repo,
+            skill_usage,
             backend_binary_path,
             runtime_helper_bin,
             runtime_base_url,
@@ -511,6 +516,7 @@ struct ConversationServiceDeps<'a> {
     event_bus: Arc<BroadcastEventBus>,
     skill_paths: Arc<aionui_extension::SkillPaths>,
     skill_repo: Arc<dyn ISkillRepository>,
+    skill_usage: Arc<crate::router::UsageBuffer>,
     worker_task_manager: Arc<dyn IWorkerTaskManager>,
     conversation_runtime_state: Arc<ConversationRuntimeStateService>,
     conversation_repo: Arc<dyn IConversationRepository>,
@@ -540,6 +546,7 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
         Arc::new(SqliteAgentMetadataRepository::new(deps.database.pool().clone())),
         Arc::new(SqliteAcpSessionRepository::new(deps.database.pool().clone())),
     )
+    .with_skill_usage(deps.skill_usage)
     .with_data_dir(deps.data_dir)
     .with_local_context_routes(deps.local_mode)
     .with_runtime_state(deps.conversation_runtime_state)

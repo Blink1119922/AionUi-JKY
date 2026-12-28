@@ -419,6 +419,12 @@ impl ChannelManager {
             .plugins
             .get(&Self::runtime_key(owner_user_id, plugin_id))
             .ok_or_else(|| ChannelError::PluginNotFound(plugin_id.to_owned()))?;
+        #[cfg(feature = "weixin")]
+        if let Some(wx) = plugin.weixin() {
+            let snapshot = wx.send_snapshot(chat_id)?;
+            drop(plugin);
+            return snapshot.deliver(message).await;
+        }
         plugin.send_message(chat_id, message).await
     }
 
@@ -435,6 +441,13 @@ impl ChannelManager {
             .plugins
             .get(&Self::runtime_key(owner_user_id, plugin_id))
             .ok_or_else(|| ChannelError::PluginNotFound(plugin_id.to_owned()))?;
+        // WeChat implements edits by sending a new reply.
+        #[cfg(feature = "weixin")]
+        if let Some(wx) = plugin.weixin() {
+            let snapshot = wx.send_snapshot(chat_id)?;
+            drop(plugin);
+            return snapshot.deliver(message).await.map(|_| ());
+        }
         plugin.edit_message(chat_id, message_id, message).await
     }
 
@@ -765,18 +778,27 @@ impl crate::stream_relay::ChannelSender for ChannelManager {
         message: crate::types::UnifiedOutgoingMessage,
         instance: Option<&crate::stream_relay::BotInstance>,
     ) -> Result<String, ChannelError> {
-        // Pin the map entry across instance verification and delivery.
+        // Verify and capture the same instance, then release the shard before HTTP.
         let missing = || ChannelError::PluginNotFound("weixin".into());
-        let plugin = self
-            .plugins
-            .get(&Self::runtime_key(owner, plugin_id))
-            .ok_or_else(missing)?;
-        let api = plugin.weixin().and_then(|wx| wx.api()).ok_or_else(missing)?;
-        let live = Arc::downgrade(&api) as crate::stream_relay::BotInstance;
-        if plugin.status() != PluginStatus::Running || !instance.is_some_and(|expected| expected.ptr_eq(&live)) {
-            return Err(missing());
-        }
-        plugin.send_message(chat, message).await
+        let expected = instance.ok_or_else(missing)?;
+        let snapshot = {
+            let plugin = self
+                .plugins
+                .get(&Self::runtime_key(owner, plugin_id))
+                .filter(|p| p.status() == PluginStatus::Running)
+                .ok_or_else(missing)?;
+            let snapshot = plugin
+                .weixin()
+                .ok_or_else(missing)?
+                .send_snapshot(chat)
+                .map_err(|_| missing())?;
+            let live = Arc::downgrade(&snapshot.api) as crate::stream_relay::BotInstance;
+            if !expected.ptr_eq(&live) {
+                return Err(missing());
+            }
+            snapshot
+        };
+        snapshot.deliver(message).await
     }
     async fn send_message(
         &self,
@@ -812,6 +834,9 @@ mod tests {
     use aionui_db::{DbError, IChannelRepository, UpdatePluginStatusParams};
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[cfg(feature = "weixin")]
+    mod weixin_send;
 
     // ── Mock EventBroadcaster ──────────────────────────────────────────
 

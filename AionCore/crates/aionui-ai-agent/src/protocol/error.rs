@@ -54,6 +54,7 @@ impl CloseReason {
         match self {
             CloseReason::UserCancel => "Conversation cancelled".to_owned(),
             CloseReason::Killed { reason } => match reason {
+                Some(AgentKillReason::TurnStalled) => "Agent stopped responding".to_owned(),
                 Some(AgentKillReason::IdleTimeout) => "Agent killed: idle timeout".to_owned(),
                 Some(AgentKillReason::AgentErrorRecovery) => "Agent killed: error recovery".to_owned(),
                 Some(AgentKillReason::TeamMcpRebuild) => "Agent killed: team MCP rebuild".to_owned(),

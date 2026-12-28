@@ -2842,6 +2842,15 @@ pub(crate) mod tests {
             ) -> Result<Vec<aionui_db::models::ConversationRow>, aionui_db::DbError> {
                 Ok(vec![])
             }
+            async fn list_visible_text_messages_batch(
+                &self,
+                _user_id: &str,
+                _conv_id: &str,
+                _after: Option<&aionui_db::MessagePageCursor>,
+            ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+                Ok(Vec::new())
+            }
+
             async fn list_messages_page(
                 &self,
                 _user_id: &str,
@@ -3327,6 +3336,15 @@ pub(crate) mod tests {
             Ok(vec![])
         }
 
+        async fn list_visible_text_messages_batch(
+            &self,
+            _user_id: &str,
+            _conv_id: &str,
+            _after: Option<&aionui_db::MessagePageCursor>,
+        ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+            Ok(Vec::new())
+        }
+
         async fn list_messages_page(
             &self,
             _user_id: &str,
@@ -3545,6 +3563,15 @@ pub(crate) mod tests {
             _conversation_id: &str,
         ) -> Result<Vec<aionui_db::models::ConversationRow>, aionui_db::DbError> {
             Ok(vec![])
+        }
+
+        async fn list_visible_text_messages_batch(
+            &self,
+            _user_id: &str,
+            _conv_id: &str,
+            _after: Option<&aionui_db::MessagePageCursor>,
+        ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+            Ok(Vec::new())
         }
 
         async fn list_messages_page(

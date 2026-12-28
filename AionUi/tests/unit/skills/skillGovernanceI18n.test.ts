@@ -67,4 +67,18 @@ describe('skill governance 13-locale i18n (030)', () => {
       expect(dts).toContain(`'settings.skillGovernance.${key}'`);
     }
   });
+
+  it('explicitly preserves the "suggestions" qualifier on de-DE/fr-FR/pt-BR eligibility labels', () => {
+    const expectedSubstrings: Record<string, RegExp> = {
+      'de-DE': /vorschläge/i,
+      'fr-FR': /suggestions/i,
+      'pt-BR': /sugestões/i,
+    };
+    for (const [locale, pattern] of Object.entries(expectedSubstrings)) {
+      const section = (loadSettingsJson(locale).skillGovernance ?? {}) as Record<string, string>;
+      for (const key of ['eligibilityEnabled', 'eligibilityDisabled', 'eligibilityWaiting']) {
+        expect(section[key], `${locale} ${key} should specify suggestions`).toMatch(pattern);
+      }
+    }
+  });
 });

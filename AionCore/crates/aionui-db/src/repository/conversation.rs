@@ -18,6 +18,19 @@ pub struct TeamDriverRebind {
     pub roster_slot: serde_json::Value,
 }
 
+pub const TURN_BATCH_SIZE: usize = 1000;
+
+/// Only visible text rows enter the turn builder. Keep content raw so a
+/// malformed historical payload cannot fail the whole query.
+#[derive(Debug, sqlx::FromRow)]
+pub struct TextMessageTurnRow {
+    pub id: String,
+    pub msg_id: Option<String>,
+    pub created_at: TimestampMs,
+    pub position: String,
+    pub content: String,
+}
+
 /// Conversation + message data access abstraction.
 ///
 /// Covers conversation CRUD, extended queries (source/chat, cron-job,
@@ -217,6 +230,14 @@ pub trait IConversationRepository: Send + Sync {
     }
 
     // ── Message operations ──────────────────────────────────────────
+
+    /// Read up to TURN_BATCH_SIZE visible rows strictly after the cursor.
+    async fn list_visible_text_messages_batch(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        after: Option<&MessagePageCursor>,
+    ) -> Result<Vec<TextMessageTurnRow>, DbError>;
 
     /// Returns cursor-paginated messages for a conversation in ascending display order.
     async fn list_messages_page(

@@ -91,6 +91,12 @@ impl TeamSessionService {
         emit_event: bool,
     ) {
         let slot_id = updated_agent.slot_id.as_str();
+        if let Some(session) = self.sessions.get(team_id) {
+            session
+                .session
+                .work_coordinator()
+                .update_deliverable(slot_id, updated_agent.context_governance.locked_at_ms);
+        }
         if let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))
             && let Err(error) = session
                 .scheduler()

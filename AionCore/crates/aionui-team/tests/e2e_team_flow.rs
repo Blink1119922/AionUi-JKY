@@ -89,6 +89,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
@@ -156,6 +157,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
@@ -218,6 +220,11 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            end_cause: if attempt == 1 {
+                aionui_common::TurnEndCause::Failed
+            } else {
+                aionui_common::TurnEndCause::Completed
+            },
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
@@ -288,6 +295,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
             }
         }
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id,
@@ -328,6 +336,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
             .await;
         }
         Ok(AgentTurnOutcome {
+            end_cause: aionui_common::TurnEndCause::Completed,
             delivery_attempts: Default::default(),
             conversation_id: request.conversation_id,
             turn_id: "turn-late-start".into(),

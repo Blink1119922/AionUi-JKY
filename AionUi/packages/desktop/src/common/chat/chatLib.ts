@@ -606,19 +606,23 @@ export const mergeTextMessageContent = (
   };
 };
 
-export const preferTextMessageVersion = (primary: IMessageText, secondary: IMessageText): IMessageText => {
+export const resolvePreferredTextMessageVersion = (
+  primary: IMessageText,
+  secondary: IMessageText
+): { message: IMessageText; source: 'primary' | 'secondary' } => {
   const primaryIsReplace = isTextContentReplacement(primary.content);
   const secondaryIsReplace = isTextContentReplacement(secondary.content);
 
-  const chosen =
+  const source: 'primary' | 'secondary' =
     primaryIsReplace !== secondaryIsReplace
       ? primaryIsReplace
-        ? primary
-        : secondary
+        ? 'primary'
+        : 'secondary'
       : secondary.content.content.length > primary.content.content.length
-        ? secondary
-        : primary;
-  const other = chosen === primary ? secondary : primary;
+        ? 'secondary'
+        : 'primary';
+  const chosen = source === 'primary' ? primary : secondary;
+  const other = source === 'primary' ? secondary : primary;
 
   const createdAt = mergeCreatedAt(primary.created_at, secondary.created_at);
   const startedAt = mergeStartedAt(primary.content.started_at, secondary.content.started_at);
@@ -629,7 +633,7 @@ export const preferTextMessageVersion = (primary: IMessageText, secondary: IMess
     startedAt === chosen.content.started_at &&
     completedAt === chosen.content.completed_at
   ) {
-    return chosen;
+    return { message: chosen, source };
   }
 
   const nextContent: IMessageText['content'] = { ...chosen.content };
@@ -641,11 +645,17 @@ export const preferTextMessageVersion = (primary: IMessageText, secondary: IMess
   }
 
   return {
-    ...chosen,
-    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
-    content: nextContent,
+    message: {
+      ...chosen,
+      ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+      content: nextContent,
+    },
+    source,
   };
 };
+
+export const preferTextMessageVersion = (primary: IMessageText, secondary: IMessageText): IMessageText =>
+  resolvePreferredTextMessageVersion(primary, secondary).message;
 
 export type IMessagePlan = IMessage<
   'plan',

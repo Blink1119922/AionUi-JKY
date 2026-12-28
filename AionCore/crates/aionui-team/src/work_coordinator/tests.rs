@@ -3,6 +3,23 @@ use std::sync::{Arc, Barrier, Mutex};
 use aionui_api_types::TeamRunTargetRole;
 
 use super::*;
+use aionui_api_types::{TeamTurnEndCause, TeamTurnPhase};
+use aionui_common::TurnEndCause;
+
+fn interrupt(
+    coordinator: &SlotWorkCoordinator,
+    batch: &WorkBatch,
+    reason: Option<String>,
+    id: &str,
+) -> Option<BatchCancelTarget> {
+    coordinator.request_stop(
+        batch,
+        StopIntent::Interrupt(BatchInterruptMetadata {
+            reason,
+            replacement_message_id: id.into(),
+        }),
+    )
+}
 use crate::{TeamError, work_source::WorkSource};
 
 #[derive(Default)]
@@ -551,6 +568,7 @@ fn context_reset_gate_blocks_an_uncommitted_enqueue_and_survives_ready_projectio
         })
         .unwrap();
     let gate = ContextResetGate {
+        resume_paused: false,
         request_id: "reset".into(),
         handoff: None,
         _anchor_pin: None,
@@ -580,6 +598,46 @@ fn context_reset_gate_blocks_an_uncommitted_enqueue_and_survives_ready_projectio
 }
 
 #[test]
+fn regression_046_idle_lead_reset_keeps_pause_and_only_success_clears_deferral() {
+    use aionui_api_types::TeamResetDeferred;
+    let (coordinator, recorder) = coordinator_with_recorder();
+    let slot = "lead-1";
+    coordinator.set_runtime_constraint(slot, RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "one");
+    let ReconcileDecision::Claim(batch) = coordinator.next(slot) else {
+        panic!("expected claim")
+    };
+    coordinator.mark_started(&batch, "one");
+    let settlement = coordinator
+        .settle_turn(&batch, "one", TurnEndCause::TurnStalled, Default::default())
+        .unwrap();
+    coordinator.clear_settling_batch(slot, &batch.batch_id);
+    drop(settlement);
+    coordinator.pause_slot(slot);
+    coordinator.defer_reset(slot, TeamResetDeferred::Unread);
+    for success in [false, true] {
+        let gate = ContextResetGate {
+            request_id: "idle-lead".into(),
+            resume_paused: false,
+            handoff: None,
+            _anchor_pin: None,
+        };
+        coordinator
+            .begin_context_reset(slot, TeamRunTargetRole::Lead, &gate, false)
+            .unwrap();
+        recorder.slot_work.lock().unwrap().clear();
+        coordinator.finish_context_reset(slot, &gate.request_id, success);
+        assert!(coordinator.context_reset_gate(slot).is_none());
+        let snapshot = coordinator.slot_snapshot(slot).unwrap();
+        assert_eq!(snapshot.state, SlotPhase::Paused);
+        let end = snapshot.last_turn_end.unwrap();
+        assert_eq!(end.cause, TeamTurnEndCause::TurnStalled);
+        assert_eq!(end.reset_deferred, (!success).then_some(TeamResetDeferred::Unread));
+        assert_eq!(recorder.slot_work.lock().unwrap().len(), usize::from(success));
+    }
+}
+
+#[test]
 fn runtime_restart_blocks_context_reset_and_delivery_across_a_stale_ready_projection() {
     let coordinator = coordinator();
     let slot = "lead-1";
@@ -588,6 +646,7 @@ fn runtime_restart_blocks_context_reset_and_delivery_across_a_stale_ready_projec
     // The drain can have read Ready before the registry reserves the attach.
     coordinator.set_runtime_constraint_for_settlement(slot, RuntimeConstraint::Ready);
     let reset = ContextResetGate {
+        resume_paused: false,
         request_id: "competing-reset".into(),
         handoff: None,
         _anchor_pin: None,
@@ -930,19 +989,13 @@ fn observed_messages_remain_queued_when_the_active_batch_is_cancelled_or_interru
         coordinator.observe_messages("lead-1", &batch.batch_id, &["late".into()]);
 
         if interruption {
-            assert_eq!(
-                coordinator
-                    .interrupt_batch(&batch, Some("replace".into()), "replacement".into())
-                    .commit_result,
-                CommitResult::Committed
-            );
-        } else {
-            assert_eq!(
-                coordinator.cancel_batch(&batch, "turn_cancelled"),
-                CommitResult::Committed
-            );
+            interrupt(&coordinator, &batch, Some("replace".into()), "replacement").unwrap();
         }
-
+        let settled = coordinator
+            .settle_turn(&batch, "turn-1", TurnEndCause::UserCancelled, Default::default())
+            .unwrap();
+        assert_eq!(settled.completion.unwrap().ack_message_ids, vec!["initial"]);
+        coordinator.clear_settling_batch("lead-1", &batch.batch_id);
         let ReconcileDecision::Claim(next) = coordinator.next("lead-1") else {
             panic!("observed late message must survive cancellation/interruption");
         };
@@ -1055,10 +1108,22 @@ fn pause_cancels_running_batch_and_retains_queued_work() {
         assert_eq!(snapshots[0].state, SlotPhase::Paused);
         assert_eq!(snapshots[0].active_turn_id.as_deref(), Some("turn-1"));
     }
+    coordinator.update_activity(&running, None);
     assert_eq!(
-        coordinator.cancel_batch(&running, "slot_paused"),
-        CommitResult::Committed
+        coordinator
+            .slot_snapshot("lead-1")
+            .unwrap()
+            .active_turn_activity
+            .unwrap()
+            .phase,
+        TeamTurnPhase::Stopping
     );
+    let result = coordinator
+        .settle_turn(&running, "turn-1", TurnEndCause::Completed, Default::default())
+        .unwrap();
+    assert!(result.hold_lock);
+    assert_eq!(result.completion.unwrap().ack_message_ids, vec!["running"]);
+    coordinator.clear_settling_batch("lead-1", &running.batch_id);
     {
         let snapshots = recorder.slot_work.lock().unwrap();
         assert_eq!(snapshots.len(), 2);
@@ -1122,7 +1187,12 @@ fn cancel_run_terminalizes_every_associated_intent_and_lease() {
 
     let cancelled = coordinator.cancel_run("run-1");
     assert_eq!(cancelled.cancel_targets[0].batch, running);
-    assert_eq!(cancelled.terminal_message_ids, vec!["running", "queued"]);
+    assert_eq!(cancelled.terminal_message_ids, vec!["queued"]);
+    assert!(coordinator.stopping(&running));
+    let settled = coordinator
+        .settle_turn(&running, "turn", TurnEndCause::Completed, Default::default())
+        .unwrap();
+    assert_eq!(settled.completion.unwrap().ack_message_ids, vec!["running"]);
     assert_eq!(cancelled.summary.active_enqueue_lease_count, 0);
     assert_eq!(cancelled.summary.queued_intent_count, 0);
     assert_eq!(
@@ -1174,7 +1244,16 @@ fn late_terminal_after_cancel_is_rejected() {
         panic!("user work must be claimable");
     };
     coordinator.cancel_run("run-1");
-
+    assert!(
+        coordinator
+            .settle_turn(&batch, "turn", TurnEndCause::Completed, Default::default())
+            .is_some()
+    );
+    assert!(
+        coordinator
+            .settle_turn(&batch, "turn", TurnEndCause::Completed, Default::default())
+            .is_none()
+    );
     assert_eq!(coordinator.complete_batch(&batch), CommitResult::StaleOwner);
 }
 
@@ -1248,12 +1327,21 @@ fn lead_intervention_interrupts_active_batch_and_runs_before_retained_queue() {
     enqueue(&coordinator, WorkSource::UserIntervention, "older-queued");
     enqueue(&coordinator, WorkSource::LeadIntervention, "replacement");
 
-    let interrupted = coordinator.interrupt_batch(&active, Some("requirements changed".into()), "replacement".into());
-    assert_eq!(interrupted.commit_result, CommitResult::Committed);
-    assert_eq!(interrupted.terminal_message_ids, vec!["active"]);
-    assert!(coordinator.is_batch_cancelled(&active));
+    interrupt(
+        &coordinator,
+        &active,
+        Some("requirements changed".into()),
+        "replacement",
+    )
+    .unwrap();
+    assert!(coordinator.stopping(&active));
+    let settled = coordinator
+        .settle_turn(&active, "turn-1", TurnEndCause::Completed, Default::default())
+        .unwrap();
+    assert_eq!(settled.completion.unwrap().ack_message_ids, vec!["active"]);
+    coordinator.clear_settling_batch("lead-1", &active.batch_id);
     assert_eq!(
-        coordinator.take_interrupt_metadata(&active.batch_id),
+        settled.interrupt,
         Some(BatchInterruptMetadata {
             reason: Some("requirements changed".into()),
             replacement_message_id: "replacement".into(),
@@ -1281,9 +1369,7 @@ fn interrupt_compare_and_set_reports_completion_race() {
     };
     assert_eq!(coordinator.complete_batch(&active), CommitResult::Committed);
 
-    let result = coordinator.interrupt_batch(&active, None, "replacement".into());
-    assert_eq!(result.commit_result, CommitResult::StaleOwner);
-    assert!(result.terminal_message_ids.is_empty());
+    assert!(interrupt(&coordinator, &active, None, "replacement").is_none());
 }
 
 #[test]
@@ -1294,14 +1380,21 @@ fn starting_batch_interrupt_defers_stream_cancel_until_late_start_callback() {
     let ReconcileDecision::Claim(starting) = coordinator.next("lead-1") else {
         panic!("active work must be claimed");
     };
-    let result = coordinator.interrupt_batch(&starting, None, "replacement".into());
-    assert_eq!(result.commit_result, CommitResult::Committed);
+    assert!(
+        interrupt(&coordinator, &starting, None, "replacement")
+            .unwrap()
+            .turn_id
+            .is_none()
+    );
     assert_eq!(
         coordinator.mark_started(&starting, "late-turn"),
         StartCommitResult::CancelImmediately
     );
     assert_eq!(
-        coordinator.take_interrupt_metadata(&starting.batch_id),
+        coordinator
+            .settle_turn(&starting, "late-turn", TurnEndCause::UserCancelled, Default::default())
+            .unwrap()
+            .interrupt,
         Some(BatchInterruptMetadata {
             reason: None,
             replacement_message_id: "replacement".into(),
@@ -1628,12 +1721,18 @@ fn per_settlement_tokens_and_remove_slot_preserve_concurrent_settlement_barriers
     let ReconcileDecision::Claim(lead_batch) = coordinator.next("lead-1") else {
         panic!("expected lead claim");
     };
-    let (interrupt_res, interrupt_guard) = coordinator.interrupt_batch_for_settlement(
+    interrupt(
+        &coordinator,
         &lead_batch,
         Some("supersede".into()),
-        "msg-lead-replacement".into(),
-    );
-    assert_eq!(interrupt_res.commit_result, CommitResult::Committed);
+        "msg-lead-replacement",
+    )
+    .unwrap();
+    let interrupt_guard = coordinator
+        .settle_turn(&lead_batch, "turn", TurnEndCause::UserCancelled, Default::default())
+        .unwrap()
+        ._guard;
+    coordinator.clear_settling_batch("lead-1", &lead_batch.batch_id);
     assert!(interrupt_guard.is_some());
 
     let (_remove_res, remove_guard) = coordinator.remove_slot_for_settlement("worker-1");
@@ -1687,7 +1786,7 @@ fn per_settlement_tokens_and_remove_slot_preserve_concurrent_settlement_barriers
     );
 
     coordinator.clear_settling_batch("worker-1", "batch-worker-inflight");
-    let _ = coordinator.take_interrupt_metadata(&lead_batch.batch_id);
+    assert_eq!(coordinator.interrupted_batch_count(), 0);
     assert!(
         coordinator.try_stop_if_idle("generation-1").is_ok(),
         "idle stop succeeds once every independent settlement token and settling batch has drained"
@@ -1794,4 +1893,116 @@ fn cross_team_neither_resumes_paused_slot_nor_merges_with_directed_work() {
     assert!(!WorkSource::CrossTeam.resumes_paused_slot());
     assert!(!WorkSource::CrossTeam.requires_mailbox_message());
     assert_eq!(WorkSource::CrossTeam.priority(), WorkPriority::Directed);
+}
+
+#[test]
+fn stalled_delivery_tracks_current_lock_and_consecutive_turns() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    for (i, cause) in [
+        TurnEndCause::TurnStalled,
+        TurnEndCause::Completed,
+        TurnEndCause::TurnStalled,
+        TurnEndCause::TurnStalled,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("turn-{i}");
+        enqueue(&coordinator, WorkSource::UserMessage, &id);
+        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+            panic!("expected claim")
+        };
+        let flag = coordinator.deliverable_flag(&batch, 100);
+        coordinator.mark_started(&batch, &id);
+        for (at, expected) in [(Some(99), false), (Some(100), true), (None, false), (Some(101), true)] {
+            coordinator.update_deliverable("lead-1", at);
+            assert_eq!(flag.load(std::sync::atomic::Ordering::Acquire), expected);
+        }
+        let late = format!("late-{i}");
+        enqueue(&coordinator, WorkSource::McpSendMessage, &late);
+        coordinator.observe_messages("lead-1", &batch.batch_id, std::slice::from_ref(&late));
+        let settled = coordinator.settle_turn(&batch, &id, cause, Default::default()).unwrap();
+        assert_eq!(settled.circuit_open, i == 3);
+        assert_eq!(settled.completion.unwrap().ack_message_ids, vec![id, late]);
+        coordinator.clear_settling_batch("lead-1", &batch.batch_id);
+        let snapshot = coordinator.slot_snapshot("lead-1").unwrap();
+        assert_eq!(snapshot.state == SlotPhase::Paused, i == 3);
+        assert_eq!(
+            snapshot.last_turn_end.unwrap().cause,
+            if i == 1 {
+                TeamTurnEndCause::Completed
+            } else {
+                TeamTurnEndCause::TurnStalled
+            }
+        );
+    }
+}
+
+#[test]
+fn stale_activity_cannot_touch_next_turn_and_deferred_reason_clears_on_start() {
+    use aionui_api_types::{TeamResetDeferred, TeamTurnActivity};
+    let (coordinator, recorder) = coordinator_with_recorder();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "one");
+    let ReconcileDecision::Claim(old) = coordinator.next("lead-1") else {
+        panic!("expected first claim")
+    };
+    coordinator.mark_started(&old, "one");
+    let activity = |since_ms| {
+        Some(TeamTurnActivity {
+            phase: TeamTurnPhase::Quiet,
+            tool_name: None,
+            tool_count: 0,
+            since_ms,
+            auto_stop_at_ms: None,
+        })
+    };
+    recorder.slot_work.lock().unwrap().clear();
+    coordinator.update_activity(&old, activity(1));
+    coordinator.update_activity(&old, activity(1));
+    assert_eq!(recorder.slot_work.lock().unwrap().len(), 1);
+    let mut shorter = activity(1).unwrap();
+    shorter.auto_stop_at_ms = Some(300_001);
+    coordinator.update_activity(&old, Some(shorter.clone()));
+    assert_eq!(
+        recorder.slot_work.lock().unwrap().last().unwrap().active_turn_activity,
+        Some(shorter)
+    );
+    coordinator.update_activity(&old, None);
+    assert_eq!(recorder.slot_work.lock().unwrap().len(), 3);
+    let end = coordinator
+        .settle_turn(&old, "one", TurnEndCause::UserCancelled, Default::default())
+        .unwrap();
+    assert!(end.hold_lock);
+    assert_eq!(end.completion.unwrap().ack_message_ids, vec!["one"]);
+    coordinator.clear_settling_batch("lead-1", &old.batch_id);
+    coordinator.defer_reset("lead-1", TeamResetDeferred::Unread);
+    assert_eq!(
+        coordinator
+            .slot_snapshot("lead-1")
+            .unwrap()
+            .last_turn_end
+            .unwrap()
+            .reset_deferred,
+        Some(TeamResetDeferred::Unread)
+    );
+    enqueue(&coordinator, WorkSource::McpSendMessage, "two");
+    coordinator.defer_reset("lead-1", TeamResetDeferred::Queued);
+    assert_eq!(
+        coordinator
+            .slot_snapshot("lead-1")
+            .unwrap()
+            .last_turn_end
+            .unwrap()
+            .reset_deferred,
+        Some(TeamResetDeferred::Queued)
+    );
+    let ReconcileDecision::Claim(new) = coordinator.next("lead-1") else {
+        panic!("expected second claim")
+    };
+    coordinator.mark_started(&new, "two");
+    coordinator.update_activity(&old, activity(3));
+    let slot = coordinator.slot_snapshot("lead-1").unwrap();
+    assert!(slot.active_turn_activity.is_none() && slot.last_turn_end.is_none());
 }

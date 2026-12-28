@@ -183,6 +183,8 @@ pub enum AgentTurnSource {
 
 #[derive(Clone)]
 pub struct AgentTurnRequest {
+    pub deliverable_settled: Arc<std::sync::atomic::AtomicBool>,
+    pub on_activity: Arc<dyn Fn(Option<aionui_api_types::TeamTurnActivity>) + Send + Sync>,
     pub team_run_id: Option<String>,
     pub team_id: String,
     pub slot_id: String,
@@ -239,6 +241,7 @@ impl AgentTurnStatus {
 
 #[derive(Debug, Clone)]
 pub struct AgentTurnOutcome {
+    pub end_cause: aionui_common::TurnEndCause,
     pub conversation_id: String,
     pub turn_id: String,
     pub status: AgentTurnStatus,

@@ -534,8 +534,54 @@ pub enum TeamMessageEnqueueStatus {
     BlockedRuntimeStarting,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTurnPhase {
+    ToolRunning,
+    Quiet,
+    WaitingUser,
+    Stopping,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTurnEndCause {
+    Completed,
+    UserCancelled,
+    Interrupted,
+    TurnStalled,
+    Failed,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamResetDeferred {
+    Unread,
+    Queued,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTurnActivity {
+    pub phase: TeamTurnPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub tool_count: usize,
+    pub since_ms: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop_at_ms: Option<TimestampMs>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTurnEnd {
+    pub turn_id: String,
+    pub cause: TeamTurnEndCause,
+    pub at_ms: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_deferred: Option<TeamResetDeferred>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamSlotWorkPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_activity: Option<TeamTurnActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_end: Option<TeamTurnEnd>,
     pub slot_id: String,
     pub role: TeamRunTargetRole,
     pub state: TeamSlotWorkState,
@@ -2124,8 +2170,26 @@ mod tests {
         assert_eq!(json["from_name"], "Lead");
     }
 
+    #[test]
+    fn slot_work_activity_is_additive() {
+        let mut old = serde_json::to_value(active_slot_work()).unwrap();
+        assert!(old.get("active_turn_activity").is_none() && old.get("last_turn_end").is_none());
+        assert_eq!(
+            serde_json::from_value::<TeamSlotWorkPayload>(old.clone()).unwrap(),
+            active_slot_work()
+        );
+        old["active_turn_activity"] =
+            serde_json::json!({"phase":"tool_running","tool_count":1,"tool_name":"shell","since_ms":12});
+        old["last_turn_end"] =
+            serde_json::json!({"turn_id":"t","cause":"turn_stalled","at_ms":32,"reset_deferred":"unread"});
+        let parsed: TeamSlotWorkPayload = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old);
+    }
+
     fn active_slot_work() -> TeamSlotWorkPayload {
         TeamSlotWorkPayload {
+            active_turn_activity: None,
+            last_turn_end: None,
             slot_id: "lead-1".into(),
             role: TeamRunTargetRole::Lead,
             state: TeamSlotWorkState::Running,

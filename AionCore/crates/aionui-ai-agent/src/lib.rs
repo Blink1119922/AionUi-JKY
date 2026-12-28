@@ -2,6 +2,8 @@
 
 //! AI agent lifecycle, worker task dispatch, and skill management.
 pub mod active_lease;
+mod activity;
+pub use activity::TurnActivity;
 pub(crate) mod agent_runtime;
 pub mod agent_task;
 mod anchor_binding;

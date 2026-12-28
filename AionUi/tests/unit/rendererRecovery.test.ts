@@ -61,13 +61,26 @@ describe('rendererRecovery', () => {
     expect(policy.onCrash('crashed')).toEqual({ kind: 'reload', delayMs: 3000 });
   });
 
-  it('escalates to relaunch once reload attempts are exhausted', async () => {
+  it('prompts the user once ordinary reload attempts are exhausted without silently relaunching', async () => {
     const { createRendererRecoveryPolicy } = await loadPolicy();
     const policy = createRendererRecoveryPolicy(now);
     policy.onCrash('crashed');
     policy.onCrash('crashed');
     policy.onCrash('crashed');
-    expect(policy.onCrash('crashed')).toEqual({ kind: 'relaunch' });
+    expect(policy.onCrash('crashed')).toEqual({ kind: 'prompt' });
+    expect(fs.existsSync(stateFile())).toBe(false);
+  });
+
+  it('resets reload attempts when reset() is called after user chooses to reload', async () => {
+    const { createRendererRecoveryPolicy } = await loadPolicy();
+    const policy = createRendererRecoveryPolicy(now);
+    policy.onCrash('crashed');
+    policy.onCrash('crashed');
+    policy.onCrash('crashed');
+    expect(policy.onCrash('crashed')).toEqual({ kind: 'prompt' });
+
+    policy.reset();
+    expect(policy.onCrash('crashed')).toEqual({ kind: 'reload', delayMs: 0 });
   });
 
   it('relaunches directly on launch-failed without trying to reload', async () => {
@@ -84,11 +97,18 @@ describe('rendererRecovery', () => {
     expect(persisted.lastRelaunchAt).toBe(fakeNow);
   });
 
-  it('gives up instead of relaunching again within the throttle window', async () => {
+  it('falls back to prompt instead of relaunching again within the throttle window', async () => {
     fs.writeFileSync(stateFile(), JSON.stringify({ lastRelaunchAt: fakeNow - 1000 }));
     const { createRendererRecoveryPolicy } = await loadPolicy();
     const policy = createRendererRecoveryPolicy(now);
-    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'give-up' });
+    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'prompt' });
+  });
+
+  it('falls back to prompt when state file has an invalid schema', async () => {
+    fs.writeFileSync(stateFile(), JSON.stringify({ lastRelaunchAt: -5 }));
+    const { createRendererRecoveryPolicy } = await loadPolicy();
+    const policy = createRendererRecoveryPolicy(now);
+    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'prompt' });
   });
 
   it('relaunches again once the throttle window has passed', async () => {
@@ -107,10 +127,19 @@ describe('rendererRecovery', () => {
     expect(policy.onCrash('crashed')).toEqual({ kind: 'reload', delayMs: 0 });
   });
 
-  it('treats a corrupt state file as no prior relaunch', async () => {
+  it('falls back to prompt without overwriting state when state file contains corrupt JSON', async () => {
+    fs.writeFileSync(stateFile(), '{');
+    const { createRendererRecoveryPolicy } = await loadPolicy();
+    const policy = createRendererRecoveryPolicy(now);
+    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'prompt' });
+    expect(fs.readFileSync(stateFile(), 'utf-8')).toBe('{');
+  });
+
+  it('falls back to prompt without overwriting state when state file is non-JSON text', async () => {
     fs.writeFileSync(stateFile(), 'not-json');
     const { createRendererRecoveryPolicy } = await loadPolicy();
     const policy = createRendererRecoveryPolicy(now);
-    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'relaunch' });
+    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'prompt' });
+    expect(fs.readFileSync(stateFile(), 'utf-8')).toBe('not-json');
   });
 });

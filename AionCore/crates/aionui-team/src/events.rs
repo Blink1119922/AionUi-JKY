@@ -501,6 +501,8 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                active_turn_activity: None,
+                last_turn_end: None,
                 slot_id: "lead-1".into(),
                 role: aionui_api_types::TeamRunTargetRole::Lead,
                 state: aionui_api_types::TeamSlotWorkState::Idle,
@@ -537,6 +539,8 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                active_turn_activity: None,
+                last_turn_end: None,
                 slot_id: "lead-1".into(),
                 role: aionui_api_types::TeamRunTargetRole::Lead,
                 state: aionui_api_types::TeamSlotWorkState::Running,

@@ -145,6 +145,8 @@ impl SlotWorkCoordinator {
                 })
             });
         Some(SlotWorkSnapshot {
+            active_turn_activity: slot.active.as_ref().and_then(|a| a.activity.clone()),
+            last_turn_end: slot.last_turn_end.clone(),
             slot_id: slot_id.to_owned(),
             role: slot.role.clone(),
             state: state_phase,

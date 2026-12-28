@@ -37,7 +37,28 @@
     "runtimeFailed": "이 멤버를 시작하지 못했습니다.",
     "removing": "이 멤버를 제거하는 중…",
     "sessionStopped": "팀 세션이 중지되었습니다.",
-    "retryStart": "시작 재시도"
+    "retryStart": "시작 재시도",
+    "hourShort": "시간",
+    "toolFallback": "도구",
+    "toolRunning": "{{tool}} 대기 중 ({{duration}} 경과)",
+    "toolRunningWithQueued": "{{tool}} 대기 중 ({{duration}} 경과), {{count}}개 대기 중",
+    "quiet": "{{duration}} 동안 새 진행 없음",
+    "quietWithAutoStop": "{{duration}} 동안 새 진행 없음, {{time}}에 자동 종료 예정",
+    "waitingUser": "사용자 확인 대기 중",
+    "waitingUserWithQueued": "사용자 확인 대기 중, {{count}}개 대기 중",
+    "stopping": "중지 중…",
+    "turnEndedCancelled": "현재 턴을 중지했습니다.",
+    "turnEndedCancelledWithQueued": "현재 턴을 중지했습니다. 대기 중인 메시지 {{count}}개가 일시 중지되었습니다.",
+    "turnEndedInterrupted": "새 지시로 현재 턴이 중단되었습니다.",
+    "turnEndedStalled": "장시간 진행이 없어 이전 턴이 자동 종료되었습니다. 출력을 확인한 뒤 필요 시 재시도하거나 새 컨텍스트를 시작하세요.",
+    "turnEndedStalledPaused": "장시간 진행이 없어 이전 턴이 자동 종료되었고 이 멤버가 일시 중지되었습니다. 출력을 확인한 뒤 메시지를 보내거나 새 컨텍스트를 시작해 재개하세요.",
+    "turnEndedStalledDelivered": "장시간 진행이 없어 이전 턴이 자동 종료되었습니다. 이번 턴 결과물은 전달되었으며, 상태를 확인하거나 새 컨텍스트를 시작해 재개하세요.",
+    "turnEndedStalledDeliveredDeferredUnread": "장시간 진행이 없어 이전 턴이 자동 종료되었습니다. 결과물은 전달되었으나 읽지 않은 메시지가 남아 자동 컨텍스트 초기화를 보류했습니다.",
+    "turnEndedStalledDeliveredDeferredQueued": "장시간 진행이 없어 이전 턴이 자동 종료되었습니다. 결과물은 전달되었으나 대기 중인 작업이 남아 자동 컨텍스트 초기화를 보류했습니다.",
+    "turnEndedFailed": "이전 턴이 오류로 종료되었습니다. 출력을 확인한 뒤 다시 시도하세요.",
+    "tabToolRunningTooltip": "{{tool}} 대기 중",
+    "tabToolRunningGenericTooltip": "장시간 도구 실행 대기 중",
+    "tabQuietTooltip": "최근 진행 없음"
   },
   "sendBox": {
     "placeholder": "팀 리더 어시스턴트에게 메시지 보내기..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "일치하지 않는 여러 인계 파일 경로가 감지되어 현재 컨텍스트를 유지했습니다. 경로를 확인한 뒤 새 컨텍스트를 시작하세요.",
     "autoResetBlockedUnreadableFile": "지정한 인계 파일이 없거나 읽을 수 없어 현재 컨텍스트를 유지했습니다. 경로를 확인한 뒤 새 컨텍스트를 시작하세요.",
     "autoResetBlockedAction": "인계 경로 지정 후 새 컨텍스트 시작",
-    "leaderAutoIdleResetBanner": "{{time}}에 {{hours}}시간 유휴 상태로 새 컨텍스트를 자동 시작했습니다"
+    "leaderAutoIdleResetBanner": "{{time}}에 {{hours}}시간 유휴 상태로 새 컨텍스트를 자동 시작했습니다",
+    "autoResetDeferredUnread": "읽지 않은 메시지가 남아 있어 자동 컨텍스트 초기화를 보류했습니다.",
+    "autoResetDeferredQueued": "대기 중인 작업이 남아 있어 자동 컨텍스트 초기화를 보류했습니다."
   },
   "driver": {
     "customRuleBadge": "전용"

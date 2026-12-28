@@ -17,7 +17,7 @@ import {
   mergeToolCallMessage,
   normalizeAgentStreamError,
   normalizeTextMessageContent,
-  preferTextMessageVersion,
+  resolvePreferredTextMessageVersion,
   sanitizeAcpToolCallContent,
 } from '@/common/chat/chatLib';
 import { useCallback, useEffect, useRef } from 'react';
@@ -52,6 +52,21 @@ const EMPTY_MESSAGE_PAGINATION_STATE: MessagePaginationState = {
 
 const [useMessagePaginationState, MessagePaginationProvider, useUpdateMessagePaginationState] =
   createContext<MessagePaginationState>(EMPTY_MESSAGE_PAGINATION_STATE);
+
+// Coordinates window-replacing pagination requests (anchor jump vs. restore
+// latest page) per MessagePaginationProvider instance so stale responses from
+// one request never overwrite a newer navigation in the same conversation.
+const paginationWindowSeqBySetter = new WeakMap<object, number>();
+
+function nextPaginationWindowSeq(setter: object): number {
+  const next = (paginationWindowSeqBySetter.get(setter) ?? 0) + 1;
+  paginationWindowSeqBySetter.set(setter, next);
+  return next;
+}
+
+function getCurrentPaginationWindowSeq(setter: object): number {
+  return paginationWindowSeqBySetter.get(setter) ?? 0;
+}
 
 const beforeUpdateMessageListStack: Array<(list: TMessage[]) => TMessage[]> = [];
 
@@ -805,37 +820,129 @@ const getMessageMergeKey = (message: TMessage): string => {
   return `id:${message.id}`;
 };
 
-const preferPersistedOrLiveMessage = (persisted: TMessage, live: TMessage): TMessage => {
+const resolvePersistedOrLiveMessage = (
+  persisted: TMessage,
+  live: TMessage
+): { message: TMessage; source: 'persisted' | 'live' } => {
   if (persisted.type === 'text' && live.type === 'text') {
-    return preferTextMessageVersion(persisted, live);
+    const resolved = resolvePreferredTextMessageVersion(persisted, live);
+    return {
+      message: resolved.message,
+      source: resolved.source === 'secondary' ? 'live' : 'persisted',
+    };
   }
-  return persisted;
+  return { message: persisted, source: 'persisted' };
 };
 
-function mergeLoadedPageWithCurrent(conversationId: string, messages: TMessage[], currentList: TMessage[]): TMessage[] {
-  if (!currentList.length) return foldSupersededTips(messages);
+// Tracks message objects hydrated from DB history pages (latest page, previous
+// page, or anchor jump window) without mutating TMessage fields. Used when
+// replacing with a far-jump anchor window or restoring the latest page so
+// previously hydrated history pages are replaced cleanly instead of accumulating
+// as `liveOnly` forever.
+const hydratedHistoryMessages = new WeakSet<TMessage>();
+
+function markHydratedHistoryMessages(messages: TMessage[]): TMessage[] {
+  for (const message of messages) {
+    hydratedHistoryMessages.add(message);
+  }
+  return messages;
+}
+
+function isLiveUnpersistedCandidate(message: TMessage): boolean {
+  if (hydratedHistoryMessages.has(message)) {
+    return false;
+  }
+  if (message.status === 'finish' || message.status === 'error') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Shared DB-page merge for latest-page hydration and anchor-window replacement.
+ *
+ * Same-key version precedence and hydrated-history attribution live here in one
+ * place: when a still-active unpersisted live frame outpaces the DB row, the
+ * winning live object stays un-hydrated so subsequent far-jumps preserve it
+ * until DB catches up or a terminal frame settles it.
+ */
+function mergePageWithCurrent(
+  conversationId: string,
+  messages: TMessage[],
+  currentList: TMessage[],
+  options: { offWindowPolicy: 'keep-all' | 'live-only' }
+): TMessage[] {
+  if (!currentList.length) return markHydratedHistoryMessages(foldSupersededTips(messages));
 
   const sameConversation = currentList.filter((message) => message.conversation_id === conversationId);
-  if (!sameConversation.length) return foldSupersededTips(messages);
+  if (!sameConversation.length) return markHydratedHistoryMessages(foldSupersededTips(messages));
 
   const currentById = new Map(sameConversation.map((message) => [message.id, message]));
   const currentByKey = new Map(sameConversation.map((message) => [getMessageMergeKey(message), message]));
   const loadedIds = new Set(messages.map((message) => message.id));
   const loadedKeys = new Set(messages.map(getMessageMergeKey));
 
+  const preservedLiveItems = new Set<TMessage>();
+
   const mergedMessages = messages.map((message) => {
     const live = currentById.get(message.id) ?? currentByKey.get(getMessageMergeKey(message));
-    return live ? preferPersistedOrLiveMessage(message, live) : message;
+    if (!live) {
+      return message;
+    }
+    const { message: resolved, source } = resolvePersistedOrLiveMessage(message, live);
+    if (source === 'live' && isLiveUnpersistedCandidate(live) && isLiveUnpersistedCandidate(resolved)) {
+      preservedLiveItems.add(resolved);
+    }
+    return resolved;
   });
-  const liveOnly = sameConversation.filter(
-    (message) => !loadedIds.has(message.id) && !loadedKeys.has(getMessageMergeKey(message))
-  );
+
+  const offWindowMessages = sameConversation.filter((message) => {
+    if (loadedIds.has(message.id) || loadedKeys.has(getMessageMergeKey(message))) {
+      return false;
+    }
+    if (options.offWindowPolicy === 'live-only') {
+      return isLiveUnpersistedCandidate(message);
+    }
+    return true;
+  });
+
+  for (const message of offWindowMessages) {
+    if (isLiveUnpersistedCandidate(message)) {
+      preservedLiveItems.add(message);
+    }
+  }
 
   // Fold after the concat, not before: the live card and the persisted rows of
   // the same retry run reach this point as separate entries (a persisted tip has
   // no msg_id, so neither merge key matches), and only a key-based fold sees
   // that they are one card.
-  return foldSupersededTips(liveOnly.length ? [...mergedMessages, ...liveOnly] : mergedMessages);
+  const result = foldSupersededTips(
+    offWindowMessages.length ? [...mergedMessages, ...offWindowMessages] : mergedMessages
+  );
+  for (const item of result) {
+    if (!preservedLiveItems.has(item)) {
+      hydratedHistoryMessages.add(item);
+    }
+  }
+  return result;
+}
+
+function mergeLoadedPageWithCurrent(conversationId: string, messages: TMessage[], currentList: TMessage[]): TMessage[] {
+  return mergePageWithCurrent(conversationId, messages, currentList, { offWindowPolicy: 'keep-all' });
+}
+
+/**
+ * Replaces the visible window with an anchor-jump history page (or restored
+ * latest page) without carrying unrelated previously hydrated history pages
+ * forward as `liveOnly`. Only unpersisted in-flight/live messages (and richer
+ * live versions of messages in the loaded window) are preserved.
+ */
+export function replaceWithAnchorWindowMessages(
+  conversationId: string,
+  messages: TMessage[],
+  currentList: TMessage[]
+): TMessage[] {
+  return mergePageWithCurrent(conversationId, messages, currentList, { offWindowPolicy: 'live-only' });
 }
 
 export function prependHistoryMessages(currentList: TMessage[], messages: TMessage[]): TMessage[] {
@@ -846,9 +953,18 @@ export function prependHistoryMessages(currentList: TMessage[], messages: TMessa
   const uniqueHistory = messages.filter(
     (message) => !currentIds.has(message.id) && !currentKeys.has(getMessageMergeKey(message))
   );
+  if (!uniqueHistory.length) return currentList;
+  markHydratedHistoryMessages(uniqueHistory);
   // Folding the combined list (not the page alone) also covers a retry run whose
   // attempts straddle a page boundary.
-  return uniqueHistory.length ? foldSupersededTips([...uniqueHistory, ...currentList]) : currentList;
+  const currentSet = new Set(currentList);
+  const result = foldSupersededTips([...uniqueHistory, ...currentList]);
+  for (const item of result) {
+    if (!currentSet.has(item)) {
+      hydratedHistoryMessages.add(item);
+    }
+  }
+  return result;
 }
 
 export const usePrependHistoryPage = () => {
@@ -865,7 +981,7 @@ export const useReplaceWithAnchorWindow = () => {
   const update = useUpdateMessageList();
   return useCallback(
     (conversationId: string, messages: TMessage[]) => {
-      update((list) => mergeLoadedPageWithCurrent(conversationId, messages, list));
+      update((list) => replaceWithAnchorWindowMessages(conversationId, messages, list));
     },
     [update]
   );
@@ -917,18 +1033,42 @@ export const useLoadPreviousMessagePage = (conversationId?: string) => {
 export const useLoadAnchorMessageWindow = (conversationId?: string) => {
   const setPagination = useUpdateMessagePaginationState();
   const replaceWithAnchorWindow = useReplaceWithAnchorWindow();
+  const activeConversationIdRef = useRef(conversationId);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      nextPaginationWindowSeq(setPagination);
+    };
+  }, [setPagination]);
+
+  useEffect(() => {
+    activeConversationIdRef.current = conversationId;
+    nextPaginationWindowSeq(setPagination);
+  }, [conversationId, setPagination]);
 
   return useCallback(
     async (messageId: string) => {
       if (!conversationId || !messageId) return false;
 
+      const targetConversationId = conversationId;
+      const seq = nextPaginationWindowSeq(setPagination);
       setPagination((current) => ({ ...current, isLoadingAnchor: true }));
       try {
-        const page = await loadConversationAnchorWindow(conversationId, messageId, {
+        const page = await loadConversationAnchorWindow(targetConversationId, messageId, {
           limit: DEFAULT_MESSAGE_PAGE_LIMIT,
           contentMode: 'compact',
         });
-        replaceWithAnchorWindow(conversationId, page.items.map(normalizeDbMessage));
+        if (
+          !mountedRef.current ||
+          activeConversationIdRef.current !== targetConversationId ||
+          getCurrentPaginationWindowSeq(setPagination) !== seq
+        ) {
+          return false;
+        }
+        replaceWithAnchorWindow(targetConversationId, page.items.map(normalizeDbMessage));
         setPagination({
           oldestCursor: page.oldest_cursor ?? undefined,
           newestCursor: page.newest_cursor ?? undefined,
@@ -940,12 +1080,83 @@ export const useLoadAnchorMessageWindow = (conversationId?: string) => {
         return true;
       } catch (error) {
         console.error('[useLoadAnchorMessageWindow] Failed to load anchor messages:', error);
-        setPagination((current) => ({ ...current, isLoadingAnchor: false }));
+        if (
+          mountedRef.current &&
+          activeConversationIdRef.current === targetConversationId &&
+          getCurrentPaginationWindowSeq(setPagination) === seq
+        ) {
+          setPagination((current) => ({ ...current, isLoadingAnchor: false }));
+        }
         return false;
       }
     },
     [conversationId, replaceWithAnchorWindow, setPagination]
   );
+};
+
+/**
+ * Reloads the latest message page on demand (e.g. clicking "Scroll to bottom"
+ * after far-jumping into an older anchor window where `hasMoreAfter === true`).
+ * Replaces hydrated old-window pages cleanly without accumulating them.
+ */
+export const useLoadLatestMessagePage = (conversationId?: string) => {
+  const setPagination = useUpdateMessagePaginationState();
+  const replaceWithAnchorWindow = useReplaceWithAnchorWindow();
+  const activeConversationIdRef = useRef(conversationId);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      nextPaginationWindowSeq(setPagination);
+    };
+  }, [setPagination]);
+
+  useEffect(() => {
+    activeConversationIdRef.current = conversationId;
+  }, [conversationId]);
+
+  return useCallback(async (): Promise<boolean> => {
+    if (!conversationId) return false;
+
+    const targetConversationId = conversationId;
+    const seq = nextPaginationWindowSeq(setPagination);
+    setPagination((current) => ({ ...current, isLoadingAnchor: true }));
+    try {
+      const page = await loadLatestConversationMessages(targetConversationId, {
+        limit: DEFAULT_MESSAGE_PAGE_LIMIT,
+        contentMode: 'compact',
+      });
+      if (
+        !mountedRef.current ||
+        activeConversationIdRef.current !== targetConversationId ||
+        getCurrentPaginationWindowSeq(setPagination) !== seq
+      ) {
+        return false;
+      }
+      replaceWithAnchorWindow(targetConversationId, page.items.map(normalizeDbMessage));
+      setPagination({
+        oldestCursor: page.oldest_cursor ?? undefined,
+        newestCursor: page.newest_cursor ?? undefined,
+        hasMoreBefore: page.has_more_before,
+        hasMoreAfter: page.has_more_after,
+        isLoadingBefore: false,
+        isLoadingAnchor: false,
+      });
+      return true;
+    } catch (error) {
+      console.error('[useLoadLatestMessagePage] Failed to load latest messages:', error);
+      if (
+        mountedRef.current &&
+        activeConversationIdRef.current === targetConversationId &&
+        getCurrentPaginationWindowSeq(setPagination) === seq
+      ) {
+        setPagination((current) => ({ ...current, isLoadingAnchor: false }));
+      }
+      return false;
+    }
+  }, [conversationId, replaceWithAnchorWindow, setPagination]);
 };
 
 export const useMessageLstCache = (key: string) => {

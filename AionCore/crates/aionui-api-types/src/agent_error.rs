@@ -28,6 +28,7 @@ pub enum AgentErrorCode {
     #[serde(rename = "USER_AGENT_OPENCLAW_GATEWAY_UNREACHABLE")]
     UserAgentOpenClawGatewayUnreachable,
     UserAgentDisconnected,
+    UserAgentTurnStalled,
     UserAgentAuthRequired,
     UserAgentSessionNotFound,
     UserAgentNoPreviousSession,

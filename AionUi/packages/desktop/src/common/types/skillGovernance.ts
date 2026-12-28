@@ -32,6 +32,12 @@ export interface SkillUsage30d {
   ageDays: number;
   observationDays: number;
   silentReadsUnobserved: boolean;
+  runtimeProtocolLoads?: number;
+  runtimeNativeCalls?: number;
+  observedActiveDays7d?: number;
+  memoryActiveDays30d?: number;
+  memoryActiveDays7d?: number;
+  memoryLastUsedAt?: number | null;
 }
 
 export interface SkillGovernanceSkillItem {
@@ -73,10 +79,125 @@ export interface SkillGovernanceAssistantItem {
   templateDiff: SkillAssistantTemplateDiff;
 }
 
+export interface SkillAuditObservedCoverage {
+  listed: number;
+  scanned: number;
+  cached: number;
+  skippedBlind: number;
+  failed: number;
+  indexVerifiedAtMs?: number | null;
+  sourceLimits?: Record<string, string>;
+}
+
 export interface SkillAuditCoverage {
   runtimeLedger: boolean;
   memoryComplete: boolean;
   gaps: string[];
+  scannedSessions?: number;
+  observed?: SkillAuditObservedCoverage | null;
+}
+
+export type SkillAuditBlockerCode =
+  | 'ledger_immature'
+  | 'export_stale'
+  | 'index_lagging'
+  | 'sessions_unscanned'
+  | 'source_blind'
+  | 'incomplete_index'
+  | 'incomplete_listing'
+  | 'incomplete_session'
+  | 'timeout'
+  | string;
+
+export interface SkillAuditEligibility {
+  eligible: boolean;
+  blockers: SkillAuditBlockerCode[];
+  ledgerReadyAtMs?: number | null;
+}
+
+export type SkillAuditAssetStatus =
+  | 'synced'
+  | 'catalog_stale'
+  | 'catalog_hidden'
+  | 'catalog_missing'
+  | 'shadowed_by_builtin'
+  | 'variant_drift'
+  | 'external_only'
+  | string;
+
+export type SkillAuditFindingCode =
+  | 'catalog_stale'
+  | 'catalog_hidden'
+  | 'catalog_missing'
+  | 'untracked_skill'
+  | 'headroom_low'
+  | 'link_conflict'
+  | 'shadowed_by_builtin'
+  | 'variant_drift'
+  | 'uncommitted_changes'
+  | string;
+
+export type SkillAuditFindingSeverity = 'attention' | 'info';
+
+export interface SkillAuditAssetsSummary {
+  sharedPrimaryCount?: number;
+  sharedExtraCount?: number;
+  coreExportCount?: number;
+  coreBuiltinCount?: number;
+  unionCount?: number;
+  attentionCount?: number;
+  infoCount?: number;
+  uncommittedChangesCount?: number;
+  compareScope?: string;
+}
+
+export interface SkillAuditRatchet {
+  primaryBytes?: number;
+  primaryLimitBytes?: number;
+  primaryHeadroomBytes?: number;
+  extraBytes?: number;
+  extraLimitBytes?: number;
+  extraHeadroomBytes?: number;
+  implicitBytes?: number;
+  implicitLimitBytes?: number;
+  implicitHeadroomBytes?: number;
+}
+
+export interface SkillAuditHubSync {
+  available?: boolean;
+  ok?: boolean;
+  conflictCount?: number;
+  coldStandbySkippedCount?: number | null;
+}
+
+export interface SkillAuditAssetItem {
+  name: string;
+  origins: string[];
+  effectiveOrigin?: string | null;
+  status: SkillAuditAssetStatus;
+  gitTracked?: boolean | null;
+  gitDirty?: boolean | null;
+  lastCommitAtMs?: number | null;
+  hiddenReason?: 'deleted' | 'disabled' | string | null;
+  variantDiffers?: boolean | null;
+}
+
+export interface SkillAuditFinding {
+  id: string;
+  code: SkillAuditFindingCode;
+  severity: SkillAuditFindingSeverity | string;
+  skillName?: string | null;
+  target?: string | null;
+  canRefreshInApp?: boolean;
+}
+
+export interface SkillAuditAssets {
+  summary?: SkillAuditAssetsSummary | null;
+  ratchet?: SkillAuditRatchet | null;
+  hubSync?: SkillAuditHubSync | null;
+  items?: SkillAuditAssetItem[];
+  findings?: SkillAuditFinding[];
+  truncated?: boolean;
 }
 
 export interface SkillGovernanceSuggestion {
@@ -95,6 +216,22 @@ export interface SkillAuditSnapshot {
   stale: boolean;
   coverage: SkillAuditCoverage;
   suggestions: SkillGovernanceSuggestion[];
+  eligibility?: SkillAuditEligibility | null;
+  assets?: SkillAuditAssets | null;
+}
+
+export interface SkillHiddenItem {
+  name: string;
+  source: string;
+  reason: 'deleted' | 'disabled' | string;
+  isBuiltin: boolean;
+}
+
+export interface SkillCatalogSyncStatus {
+  refreshedCount: number;
+  staleCount: number;
+  hiddenCount: number;
+  lastRefreshedAt: number | null;
 }
 
 export interface SkillGovernanceBackupSummary {
@@ -122,6 +259,9 @@ export interface SkillGovernanceOverview {
   auditSnapshot: SkillAuditSnapshot | null;
   lastBackup: SkillGovernanceBackupSummary | null;
   dormantExtras: SkillDormantExtraItem[];
+  ledgerStartedAt?: number | null;
+  hiddenSkills?: SkillHiddenItem[];
+  catalogSync?: SkillCatalogSyncStatus | null;
 }
 
 export interface SkillGovernanceAssistantOperation {
@@ -223,6 +363,7 @@ export type SkillGovernanceRefreshStatus = 'ingested' | 'already_latest' | 'no_s
 
 export interface SkillGovernanceRefreshSuggestionsResponse {
   status: SkillGovernanceRefreshStatus;
+  catalogRefreshedCount?: number;
   auditSnapshot: SkillAuditSnapshot | null;
 }
 

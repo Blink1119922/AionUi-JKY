@@ -37,7 +37,28 @@
     "runtimeFailed": "This assistant failed to start.",
     "removing": "Removing this assistant…",
     "sessionStopped": "The team session has stopped.",
-    "retryStart": "Retry start"
+    "retryStart": "Retry start",
+    "hourShort": "h",
+    "toolFallback": "tool",
+    "toolRunning": "Waiting for {{tool}}, {{duration}} elapsed",
+    "toolRunningWithQueued": "Waiting for {{tool}}, {{duration}} elapsed, {{count}} queued",
+    "quiet": "No progress for {{duration}}",
+    "quietWithAutoStop": "No progress for {{duration}}, will auto-stop at {{time}}",
+    "waitingUser": "Waiting for your confirmation",
+    "waitingUserWithQueued": "Waiting for your confirmation, {{count}} queued",
+    "stopping": "Stopping…",
+    "turnEndedCancelled": "Turn stopped.",
+    "turnEndedCancelledWithQueued": "Turn stopped. {{count}} queued message(s) paused.",
+    "turnEndedInterrupted": "Turn interrupted by a new instruction.",
+    "turnEndedStalled": "Previous turn auto-stopped after prolonged silence. Check the output and retry or start a new context if needed.",
+    "turnEndedStalledPaused": "Previous turn auto-stopped after prolonged silence and this member is paused. Check the output, then send a message or start a new context to resume.",
+    "turnEndedStalledDelivered": "Previous turn auto-stopped after prolonged silence. Work was delivered; verify or start a new context to resume.",
+    "turnEndedStalledDeliveredDeferredUnread": "Previous turn auto-stopped after prolonged silence. Work was delivered; auto context reset was deferred due to unread messages.",
+    "turnEndedStalledDeliveredDeferredQueued": "Previous turn auto-stopped after prolonged silence. Work was delivered; auto context reset was deferred due to queued work.",
+    "turnEndedFailed": "Previous turn ended with an error. Check the output and try again.",
+    "tabToolRunningTooltip": "Waiting for {{tool}}",
+    "tabToolRunningGenericTooltip": "Waiting for a long-running tool",
+    "tabQuietTooltip": "No recent progress"
   },
   "sendBox": {
     "placeholder": "Message the team leader assistant..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Multiple conflicting handoff file paths were detected; the current context was kept. Confirm the path to start a new context.",
     "autoResetBlockedUnreadableFile": "The specified handoff file is missing or unreadable; the current context was kept. Verify the path to start a new context.",
     "autoResetBlockedAction": "Set handoff & start new context",
-    "leaderAutoIdleResetBanner": "Automatically started a new context at {{time}} after {{hours}}h idle"
+    "leaderAutoIdleResetBanner": "Automatically started a new context at {{time}} after {{hours}}h idle",
+    "autoResetDeferredUnread": "Automatic context reset was deferred because unread messages remain.",
+    "autoResetDeferredQueued": "Automatic context reset was deferred because queued work remains."
   },
   "driver": {
     "customRuleBadge": "Rule"

@@ -918,6 +918,285 @@ describe('SkillSuggestionsDrawer', () => {
     expect(messageMocks.success).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });
+
+  it('renders all 9 deterministic findings read-only (attention before info, zero checkboxes) with inventory & ratchet headroom', () => {
+    const nineFindings = [
+      { id: 'uncommitted_changes:repo', code: 'uncommitted_changes', severity: 'info' },
+      {
+        id: 'catalog_stale:handoff',
+        code: 'catalog_stale',
+        severity: 'attention',
+        skillName: 'handoff',
+        canRefreshInApp: true,
+      },
+      { id: 'variant_drift:docx', code: 'variant_drift', severity: 'info', skillName: 'docx' },
+      { id: 'catalog_hidden:aihot', code: 'catalog_hidden', severity: 'info', skillName: 'aihot' },
+      { id: 'headroom_low:primary', code: 'headroom_low', severity: 'attention' },
+      { id: 'catalog_missing:extra-one', code: 'catalog_missing', severity: 'attention', skillName: 'extra-one' },
+      { id: 'untracked_skill:officecli', code: 'untracked_skill', severity: 'attention', skillName: 'officecli' },
+      { id: 'link_conflict:codex', code: 'link_conflict', severity: 'attention', target: 'codex' },
+      { id: 'shadowed_by_builtin:docx', code: 'shadowed_by_builtin', severity: 'info', skillName: 'docx' },
+    ];
+
+    render(
+      <SkillSuggestionsDrawer
+        visible
+        hiddenSkills={[{ name: 'aihot', source: 'user', reason: 'deleted', isBuiltin: false }]}
+        catalogSync={{ refreshedCount: 1, staleCount: 2, hiddenCount: 1, lastRefreshedAt: 1798236580572 }}
+        auditSnapshot={{
+          runId: 'gov-daily-v2-findings',
+          generatedAt: '2026-12-27T06:30:10+09:00',
+          stale: false,
+          coverage: {
+            runtimeLedger: false,
+            memoryComplete: false,
+            gaps: ['index_lagging', 'source_blind'],
+            scannedSessions: 812,
+            observed: {
+              listed: 3623,
+              scanned: 812,
+              cached: 751,
+              skippedBlind: 2060,
+              failed: 0,
+              indexVerifiedAtMs: 1798236580572,
+            },
+          },
+          eligibility: {
+            eligible: false,
+            blockers: ['ledger_immature', 'source_blind'],
+            ledgerReadyAtMs: 1800497401035,
+          },
+          assets: {
+            summary: {
+              sharedPrimaryCount: 45,
+              sharedExtraCount: 26,
+              coreExportCount: 70,
+              coreBuiltinCount: 27,
+              unionCount: 76,
+              attentionCount: 5,
+              infoCount: 4,
+              compareScope: 'skill_md_lf_only',
+            },
+            ratchet: {
+              primaryBytes: 8000,
+              primaryLimitBytes: 8014,
+              primaryHeadroomBytes: 14,
+              extraBytes: 12848,
+              extraLimitBytes: 12986,
+              extraHeadroomBytes: 138,
+              implicitBytes: 14980,
+              implicitLimitBytes: 15118,
+              implicitHeadroomBytes: 138,
+            },
+            hubSync: { available: true, ok: false, conflictCount: 1, coldStandbySkippedCount: 2 },
+            items: [
+              { name: 'handoff', origins: ['shared_primary'], status: 'catalog_stale' },
+              { name: 'aihot', origins: ['shared_primary'], status: 'catalog_hidden', hiddenReason: 'deleted' },
+            ],
+            findings: nineFindings,
+          },
+          suggestions: [],
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={vi.fn()}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    const panel = screen.getByTestId('drawer-findings-panel');
+    expect(panel).toBeInTheDocument();
+
+    // Inventory & ratchet bars rendered accurately
+    expect(screen.getByTestId('audit-inventory-sharedPrimary')).toHaveTextContent('45');
+    expect(screen.getByTestId('audit-inventory-union')).toHaveTextContent('76');
+    expect(screen.getByTestId('audit-inventory-hidden')).toHaveTextContent('1');
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveAttribute('data-hub-sync-state', 'conflicts');
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveTextContent('Hub sync conflicts: 1');
+    expect(screen.getByTestId('audit-hub-sync-skipped')).toHaveTextContent('Cold standby skipped: 2');
+    expect(screen.getByTestId('ratchet-bar-primary')).toHaveTextContent('8000 / 8014 B (14 B headroom)');
+    expect(screen.getByTestId('ratchet-bar-extra')).toHaveTextContent('12848 / 12986 B (138 B headroom)');
+    expect(screen.getByTestId('ratchet-bar-implicit')).toHaveTextContent('14980 / 15118 B (138 B headroom)');
+
+    // All 9 findings rendered, attention grouped strictly before info, never error
+    const findingEls = Array.from(screen.getByTestId('audit-findings-list').querySelectorAll('[data-finding-code]'));
+    expect(findingEls).toHaveLength(9);
+    const severities = findingEls.map((el) => el.getAttribute('data-finding-severity'));
+    expect(severities).toEqual([
+      'attention',
+      'attention',
+      'attention',
+      'attention',
+      'attention',
+      'info',
+      'info',
+      'info',
+      'info',
+    ]);
+    expect(screen.getByTestId('audit-finding-catalog_stale-handoff')).toHaveTextContent(
+      'Click Refresh in the top governance bar'
+    );
+    expect(screen.getByTestId('audit-finding-catalog_hidden-aihot')).toHaveTextContent('will not be auto-restored');
+    expect(screen.getByTestId('audit-finding-variant_drift-docx')).toHaveTextContent(
+      'Only SKILL.md (LF-normalized) was compared'
+    );
+
+    // Findings panel is strictly read-only: ZERO checkboxes and NO bulk preview/apply buttons
+    expect(panel.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(screen.queryByTestId('btn-preview-apply-suggestions')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('btn-confirm-apply-suggestions')).not.toBeInTheDocument();
+    expect(screen.getByTestId('audit-hidden-skills-section')).toHaveTextContent('aihot');
+  });
+
+  it('restricts suggestion selection strictly to demote_to_dormant actions', async () => {
+    const onPreviewAction = vi.fn().mockResolvedValue({
+      revision: 15,
+      planDigest: 'demote-only',
+      affectedAssistants: [],
+      skippedSuggestions: [],
+      warnings: [],
+      totalCharDelta: -100,
+    });
+
+    render(
+      <SkillSuggestionsDrawer
+        visible
+        auditSnapshot={{
+          ...overviewFixture.auditSnapshot!,
+          suggestions: [
+            {
+              id: 'sug-demote',
+              skillName: 'old-skill',
+              action: 'demote_to_dormant',
+              reason: 'unused_30d',
+              estimatedSavedChars: 100,
+              affectedAssistantIds: [],
+              canSuggestArchive: true,
+            },
+            {
+              id: 'sug-non-demote',
+              skillName: 'hot-skill',
+              action: 'promote_to_role',
+              reason: 'frequently_used_30d',
+              estimatedSavedChars: 0,
+              affectedAssistantIds: [],
+              canSuggestArchive: false,
+            },
+          ],
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={onPreviewAction}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('suggestion-item-sug-demote')).toBeInTheDocument();
+    expect(screen.queryByTestId('suggestion-item-sug-non-demote')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('btn-preview-apply-suggestions'));
+    await waitFor(() =>
+      expect(onPreviewAction).toHaveBeenCalledWith({
+        type: 'apply_suggestions',
+        suggestionIds: ['sug-demote'],
+      })
+    );
+  });
+
+  it('renders hubSync failed state when available=true and ok=false with 0 conflicts, and shows Unknown for null/missing coldStandbySkippedCount', () => {
+    const baseSnapshot = {
+      runId: 'gov-daily-hubsync',
+      generatedAt: '2026-12-27T06:30:10+09:00',
+      stale: false,
+      coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+      suggestions: [],
+    };
+
+    const { rerender } = render(
+      <SkillSuggestionsDrawer
+        visible
+        auditSnapshot={{
+          ...baseSnapshot,
+          assets: {
+            summary: { unionCount: 76 },
+            hubSync: { available: true, ok: false, conflictCount: 0, coldStandbySkippedCount: null },
+            findings: [],
+          },
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={vi.fn()}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveAttribute('data-hub-sync-state', 'failed');
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveTextContent('Hub sync failed');
+    expect(screen.getByTestId('audit-hub-sync-status')).not.toHaveTextContent('Hub sync healthy');
+    expect(screen.getByTestId('audit-hub-sync-skipped')).toHaveTextContent('Cold standby skipped: Unknown');
+    expect(screen.getByTestId('audit-hub-sync-skipped').textContent).not.toContain('0');
+
+    // Missing coldStandbySkippedCount also shows Unknown (never fabricates 0)
+    rerender(
+      <SkillSuggestionsDrawer
+        visible
+        auditSnapshot={{
+          ...baseSnapshot,
+          assets: {
+            summary: { unionCount: 76 },
+            hubSync: { available: true, ok: true, conflictCount: 0 },
+            findings: [],
+          },
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={vi.fn()}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveAttribute('data-hub-sync-state', 'healthy');
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveTextContent('Hub sync healthy');
+    expect(screen.getByTestId('audit-hub-sync-skipped')).toHaveTextContent('Cold standby skipped: Unknown');
+
+    // Real numeric 0 hides skipped badge cleanly while healthy
+    rerender(
+      <SkillSuggestionsDrawer
+        visible
+        auditSnapshot={{
+          ...baseSnapshot,
+          assets: {
+            summary: { unionCount: 76 },
+            hubSync: { available: true, ok: true, conflictCount: 0, coldStandbySkippedCount: 0 },
+            findings: [],
+          },
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={vi.fn()}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveAttribute('data-hub-sync-state', 'healthy');
+    expect(screen.queryByTestId('audit-hub-sync-skipped')).not.toBeInTheDocument();
+
+    // Unavailable hubSync hides skipped badge and displays unavailable
+    rerender(
+      <SkillSuggestionsDrawer
+        visible
+        auditSnapshot={{
+          ...baseSnapshot,
+          assets: {
+            summary: { unionCount: 76 },
+            hubSync: { available: false, ok: false, conflictCount: 0, coldStandbySkippedCount: 3 },
+            findings: [],
+          },
+        }}
+        onClose={vi.fn()}
+        onPreviewAction={vi.fn()}
+        onApplyAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('audit-hub-sync-status')).toHaveAttribute('data-hub-sync-state', 'unavailable');
+    expect(screen.queryByTestId('audit-hub-sync-skipped')).not.toBeInTheDocument();
+  });
 });
 
 describe('SkillColdStandbyModal', () => {
@@ -932,7 +1211,7 @@ describe('SkillColdStandbyModal', () => {
       skillName: 'ast-grep',
       location: 'extra',
       blockers: ['STILL_ATTACHED', 'NOT_DORMANT', 'IN_TEMPLATE'],
-      cliTargets: [{ name: 'codex', targetPath: 'J:\\Codex\\skills\\ast-grep', action: 'unlink', status: 'blocked' }],
+      cliTargets: [{ name: 'codex', targetPath: 'C:\\ExampleWorkspace\\Codex\\skills\\ast-grep', action: 'unlink', status: 'blocked' }],
     };
     const onColdStandby = vi.fn().mockResolvedValue(blockedResponse);
 
@@ -966,7 +1245,7 @@ describe('SkillColdStandbyModal', () => {
         location: 'extra',
         blockers: [],
         cliTargets: [
-          { name: 'Codex', targetPath: 'J:\\Codex\\skills\\old-rare', action: 'create_junction', status: 'ready' },
+          { name: 'Codex', targetPath: 'C:\\ExampleWorkspace\\Codex\\skills\\old-rare', action: 'create_junction', status: 'ready' },
         ],
       })
       .mockResolvedValueOnce({

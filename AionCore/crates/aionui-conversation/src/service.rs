@@ -27,13 +27,13 @@ use aionui_api_types::{
     AssistantMcpBindingChanged, CancelConversationResponse, CloneConversationRequest, ConfirmRequest,
     ConfirmationListResponse, ConversationArtifactKind, ConversationArtifactListResponse, ConversationArtifactResponse,
     ConversationArtifactStatus, ConversationListResponse, ConversationMcpStatus, ConversationMcpStatusKind,
-    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, CreateConversationRequest,
-    EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest, ListConversationsQuery,
-    ListMessagesQuery, McpRuntimeSnapshot, MessageListResponse, MessageResponse, MessageSearchResponse,
-    PromptCapabilityView, SearchMessagesQuery, SendMessageRequest, SendMessageResponse, SessionMcpServer,
-    SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection, TeamSessionBinding, UpdateConversationArtifactRequest,
-    UpdateConversationRequest, WebSocketMessage, assistant_avatar_response_value,
-    assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
+    ConversationNameUpdatedPayload, ConversationResponse, ConversationRuntimeSummary, ConversationTurnsResponse,
+    CreateConversationRequest, EnsureConversationRuntimeResponse, ForkCapabilityView, ForkConversationRequest,
+    ListConversationsQuery, ListMessagesQuery, ListTurnsQuery, McpRuntimeSnapshot, MessageListResponse,
+    MessageResponse, MessageSearchResponse, PromptCapabilityView, SearchMessagesQuery, SendMessageRequest,
+    SendMessageResponse, SessionMcpServer, SessionMcpTransport, TEAM_MCP_SERVER_NAME, TeamMcpSelection,
+    TeamSessionBinding, UpdateConversationArtifactRequest, UpdateConversationRequest, WebSocketMessage,
+    assistant_avatar_response_value, assistant_avatar_response_value_with_version, assistant_mcp_binding_fingerprint,
 };
 use aionui_api_types::{ChatFileRef, SessionRef};
 use aionui_common::{
@@ -74,7 +74,7 @@ use crate::turn_orchestrator::{ConversationTurnOrchestrator, ConversationTurnSta
 use std::sync::RwLock;
 
 pub(crate) const MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN: usize = 4;
-const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const LEGACY_CONVERSATION_ARCHIVED_MESSAGE: &str =
     "This historical conversation can no longer be continued. Please start a new conversation.";
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
@@ -330,6 +330,7 @@ pub struct ConversationService {
     local_context_routes: bool,
     broadcaster: Arc<dyn EventBroadcaster>,
     skill_resolver: Arc<dyn SkillResolver>,
+    pub(crate) skill_usage: Option<Arc<dyn aionui_skill_runtime::SkillUsageRecorder>>,
     task_manager: Arc<dyn IWorkerTaskManager>,
     /// Hooks invoked during `delete()` before the DB row is removed so other services
     /// (`WorkerTaskManagerImpl`, `CronService`, …) can clean up their
@@ -412,6 +413,7 @@ pub enum ConversationAgentTurnStatus {
 
 #[derive(Debug, Clone)]
 pub struct ConversationAgentTurnOutcome {
+    pub end_cause: aionui_common::TurnEndCause,
     pub final_article_ref: Option<crate::stream_relay::FinalArticleRef>,
     pub conversation_id: String,
     pub turn_id: String,
@@ -441,6 +443,7 @@ impl ConversationService {
             local_context_routes: false,
             broadcaster,
             skill_resolver,
+            skill_usage: None,
             task_manager,
             delete_hooks: Arc::new(RwLock::new(Vec::new())),
             turn_cancelled_hooks: Arc::new(RwLock::new(Vec::new())),
@@ -493,6 +496,11 @@ impl ConversationService {
 
     pub fn with_runtime_token_service(mut self, runtime_token_service: Arc<RuntimeTokenService>) -> Self {
         self.runtime_token_service = Some(runtime_token_service);
+        self
+    }
+
+    pub fn with_skill_usage(mut self, usage: Arc<dyn aionui_skill_runtime::SkillUsageRecorder>) -> Self {
+        self.skill_usage = Some(usage);
         self
     }
 
@@ -3450,6 +3458,35 @@ fn message_locator_count(query: &ListMessagesQuery) -> usize {
 }
 
 impl ConversationService {
+    pub async fn list_turns(
+        &self,
+        user_id: &str,
+        conversation_id: &str,
+        query: ListTurnsQuery,
+    ) -> Result<ConversationTurnsResponse, ConversationError> {
+        let mut index = crate::turn_index::TurnIndex::new(query.q.as_deref());
+        let mut after = None;
+        loop {
+            // The repository fetches owned rows and releases its pool connection
+            // before JSON parsing. A question and its reply can span batches.
+            let rows = self
+                .conversation_repo
+                .list_visible_text_messages_batch(user_id, conversation_id, after.as_ref())
+                .await?;
+            let last_batch = rows.len() < aionui_db::TURN_BATCH_SIZE;
+            after = rows.last().map(|row| MessagePageCursor {
+                created_at: row.created_at,
+                id: row.id.clone(),
+            });
+            for row in rows {
+                index.push(row);
+            }
+            if last_batch {
+                return Ok(index.finish());
+            }
+        }
+    }
+
     /// List messages for a conversation with cursor-based pagination.
     pub async fn list_messages(
         &self,
@@ -4386,6 +4423,7 @@ impl ConversationService {
 
         let user_msg_id_ret = user_msg_id.clone();
         ConversationTurnOrchestrator::new(self.clone(), Arc::clone(task_manager)).spawn_user_turn(TurnStartInput {
+            hints: None,
             user_id: user_id.to_owned(),
             conversation: row,
             content: resolved.content,
@@ -4420,6 +4458,22 @@ impl ConversationService {
     pub async fn run_agent_turn(
         &self,
         request: ConversationAgentTurnRequest,
+    ) -> Result<ConversationAgentTurnOutcome, ConversationError> {
+        self.run_agent_turn_inner(request, None).await
+    }
+
+    pub async fn run_team_agent_turn(
+        &self,
+        request: ConversationAgentTurnRequest,
+        hints: crate::TurnHints,
+    ) -> Result<ConversationAgentTurnOutcome, ConversationError> {
+        self.run_agent_turn_inner(request, Some(hints)).await
+    }
+
+    async fn run_agent_turn_inner(
+        &self,
+        request: ConversationAgentTurnRequest,
+        hints: Option<crate::TurnHints>,
     ) -> Result<ConversationAgentTurnOutcome, ConversationError> {
         if request.content.trim().is_empty() {
             return Err(ConversationError::BadRequest {
@@ -4500,6 +4554,7 @@ impl ConversationService {
                     || serde_json::from_str::<serde_json::Value>(&row.extra)
                         .is_ok_and(|extra| extra["backend"] == "antigravity");
                 return Ok(ConversationAgentTurnOutcome {
+                    end_cause: aionui_common::TurnEndCause::Failed,
                     conversation_id: request.conversation_id.clone(),
                     turn_id,
                     status: ConversationAgentTurnStatus::Failed,
@@ -4528,6 +4583,7 @@ impl ConversationService {
         let conversation_id = request.conversation_id.clone();
         let result = ConversationTurnOrchestrator::new(self.clone(), self.task_manager.clone())
             .run_user_turn(TurnStartInput {
+                hints,
                 user_id: request.user_id,
                 conversation: row,
                 content: request.content,
@@ -4545,6 +4601,7 @@ impl ConversationService {
             .await;
 
         Ok(ConversationAgentTurnOutcome {
+            end_cause: result.end_cause,
             runtime: self.runtime_summary_for(&conversation_id).await,
             conversation_id,
             turn_id,
@@ -4794,39 +4851,53 @@ impl ConversationService {
             });
         };
 
-        self.runtime_state.mark_cancelling(conversation_id);
-        if let Err(e) = agent.cancel().await {
+        // session/cancel can close the protocol tool while its subprocess still runs.
+        let acp = matches!(agent.agent_type(), AgentType::Acp | AgentType::Antigravity);
+        let require_teardown = acp && agent.as_task().turn_activity().is_some_and(|a| a.tool_count > 0);
+        if !self
+            .runtime_state
+            .mark_matching_cancelling(conversation_id, Some(turn_id), require_teardown)
+        {
+            return Ok(CancelConversationResponse {
+                runtime: self.runtime_summary_for(conversation_id).await,
+            });
+        }
+        if acp {
+            // The deadline owns the cancel future, so dropping the HTTP caller
+            // cannot disarm escalation. Acknowledgement does not imply drain.
+            let deadline = tokio::time::Instant::now() + ACP_CANCEL_DRAIN_TIMEOUT;
+            let runtime = self.runtime_state();
+            let manager = task_manager.clone();
+            let id = conversation_id.to_owned();
+            let turn = turn_id.to_owned();
+            let (ack, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if runtime.active_turn_id_for(&id).as_deref() != Some(&turn)
+                    || !manager.get_task(&id).is_some_and(|a| a.is_same_task(&agent))
+                {
+                    return;
+                }
+                let mut ack = Some(ack);
+                if let Ok(Ok(())) = tokio::time::timeout_at(deadline, agent.cancel()).await {
+                    let _ = ack.take().unwrap().send(());
+                    tokio::time::sleep_until(deadline).await;
+                }
+                let wait = runtime.for_matching_turn(&id, &turn, true, || {
+                    manager.kill_matching_task_and_wait(&id, &agent, Some(AgentKillReason::UserCancelTimeout))
+                });
+                drop(ack);
+                if let Some(wait) = wait {
+                    warn!(conversation_id=%id,turn_id=%turn,"CLI cancel failed or did not drain, escalating");
+                    if wait.await.is_err() {
+                        warn!(conversation_id=%id,"CLI teardown unconfirmed");
+                    }
+                }
+            });
+            let _ = rx.await;
+        } else if let Err(e) = agent.cancel().await {
             self.runtime_state.clear_cancelling(conversation_id);
             warn!(conversation_id, turn_id, error = %ErrorChain(&e), "Failed to cancel agent");
             return Err(e.into());
-        }
-
-        // The watchdog is runtime-agnostic — it only checks whether the turn is
-        // still claimed and kills the task. agy cancels by killing its per-turn
-        // child, but nothing guarantees the pump drains, and without this net a
-        // stuck cancel leaves the conversation wedged with no way back.
-        if matches!(agent.agent_type(), AgentType::Acp | AgentType::Antigravity) {
-            let runtime_state = self.runtime_state();
-            let task_manager = Arc::clone(task_manager);
-            let conv_id = conversation_id.to_owned();
-            let active_turn = turn_id.to_owned();
-
-            tokio::spawn(async move {
-                tokio::time::sleep(ACP_CANCEL_DRAIN_TIMEOUT).await;
-                if runtime_state.active_turn_id_for(&conv_id).as_deref() == Some(active_turn.as_str())
-                    && runtime_state.is_cancelling(&conv_id)
-                {
-                    warn!(
-                        conversation_id = %conv_id,
-                        turn_id = %active_turn,
-                        timeout_ms = ACP_CANCEL_DRAIN_TIMEOUT.as_millis() as u64,
-                        "CLI agent cancel did not drain before timeout; killing task"
-                    );
-                    task_manager
-                        .kill_and_wait(&conv_id, Some(AgentKillReason::UserCancelTimeout))
-                        .await;
-                }
-            });
         }
 
         info!(conversation_id, turn_id, "Stream cancel acknowledged");

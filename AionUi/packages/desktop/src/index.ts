@@ -11,12 +11,18 @@ import { installGpuCrashHandler } from './process/utils/gpuRecovery';
 import { describeUncaughtError } from './process/utils/describeUncaughtError';
 import type { UncaughtErrorDiagnostics } from './process/utils/describeUncaughtError';
 import { createRendererRecoveryPolicy, type RendererCrashAction } from './process/utils/rendererRecovery';
+import {
+  createAppMetricsSampler,
+  createRendererCrashPromptHandler,
+  initLocalCrashReporter,
+  pruneCrashDumpFiles,
+} from './process/utils/rendererCrashDiagnostics';
 import { captureBackendStartupFailure, initSentry, scheduleStartupLogReport, setSentryDeviceId } from './sentry';
 
 initSentry();
 
 import './process/utils/configureConsoleLog';
-import { app, BrowserWindow, ipcMain, nativeImage, powerMonitor, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, powerMonitor, session } from 'electron';
 import fixPath from 'fix-path';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -41,7 +47,7 @@ import { resolveBinaryPath } from '@process/backend';
 import './process/bridge/feedbackBridge';
 import { wasLaunchedAtLogin } from '@process/bridge/applicationBridge';
 import { onLanguageChanged } from './process/bridge/systemSettingsBridge';
-import { setInitialLanguage } from '@process/services/i18n';
+import i18n, { setInitialLanguage } from '@process/services/i18n';
 import { setupApplicationMenu } from './process/utils/appMenu';
 import { startWebHost } from '@aionui/web-host';
 import { initializeZoomFactor, setupZoomForWindow } from './process/utils/zoom';
@@ -259,6 +265,8 @@ const backendManager = new BackendLifecycleManager(
   resolveBinaryPath
 );
 let disposeCronResumeListener: (() => void) | null = null;
+const appMetricsSampler = createAppMetricsSampler();
+let localCrashDumpsDir: string | null = null;
 
 // Flag tracking whether the backend subprocess started successfully. Read by
 // the deferred runBackendMigrations trigger in createWindow().
@@ -640,14 +648,55 @@ const createWindow = ({ showOnReady = true }: { showOnReady?: boolean } = {}): v
   });
 
   // Recovery policy for renderer crashes: reload with backoff for ordinary
-  // crashes, escalate to a throttled app relaunch when the renderer cannot
-  // launch at all (e.g. app files replaced by an update while running).
-  // An unconditional immediate reload here caused a ~50/s crash storm on
-  // `launch-failed` (Sentry AIONUI-DESKTOP-A).
+  // crashes, then ask the user via a main-process native dialog so running
+  // background tasks are not silently terminated. `launch-failed` still
+  // escalates to a throttled app relaunch (falling back to the prompt if
+  // throttled or state cannot be read/written).
   const rendererRecovery = createRendererRecoveryPolicy();
+
+  const reloadRenderer = () => {
+    if (mainWindow.isDestroyed()) return;
+    console.log('[AionUi] Attempting to recover from renderer crash by reloading...');
+
+    if (!app.isPackaged && rendererUrl) {
+      mainWindow.loadURL(rendererUrl).catch((error) => {
+        console.error('[AionUi] Recovery loadURL failed:', error.message || error);
+      });
+    } else {
+      mainWindow.loadFile(fallbackFile).catch((error) => {
+        console.error('[AionUi] Recovery loadFile failed:', error.message || error);
+      });
+    }
+  };
+
+  const promptRendererCrashRecovery = createRendererCrashPromptHandler({
+    isWindowDestroyed: () => mainWindow.isDestroyed(),
+    showMessageBox: (options) =>
+      mainWindow.isDestroyed() ? dialog.showMessageBox(options) : dialog.showMessageBox(mainWindow, options),
+    t: (key, options) => i18n.t(key, options),
+    onReload: () => {
+      rendererRecovery.reset();
+      reloadRenderer();
+    },
+    onRestart: () => {
+      app.relaunch();
+      app.exit(0);
+    },
+  });
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[AionUi] render-process-gone:', details);
+    const recentMetrics = appMetricsSampler.getSamples();
+    if (recentMetrics.length > 0) {
+      console.error('[AionUi] Recent app metrics before render-process-gone:', JSON.stringify(recentMetrics));
+    }
+    if (localCrashDumpsDir) {
+      const targetDir = localCrashDumpsDir;
+      const pruneTimer = setTimeout(() => {
+        pruneCrashDumpFiles(targetDir);
+      }, 2000);
+      pruneTimer.unref?.();
+    }
     if (mainWindow.isDestroyed()) return;
 
     let action: RendererCrashAction;
@@ -655,7 +704,7 @@ const createWindow = ({ showOnReady = true }: { showOnReady?: boolean } = {}): v
       action = rendererRecovery.onCrash(details.reason);
     } catch (error) {
       console.error('[AionUi] Renderer recovery policy failed:', error);
-      action = { kind: 'give-up' };
+      action = { kind: 'prompt' };
     }
 
     if (action.kind === 'relaunch') {
@@ -665,32 +714,18 @@ const createWindow = ({ showOnReady = true }: { showOnReady?: boolean } = {}): v
       return;
     }
 
-    if (action.kind === 'give-up') {
-      console.error(`[AionUi] Stopped renderer recovery (reason=${details.reason})`);
+    if (action.kind === 'prompt') {
+      console.warn(`[AionUi] Prompting user for renderer recovery (reason=${details.reason})`);
+      void promptRendererCrashRecovery(details.reason);
       return;
     }
 
     // The isDestroyed() guard in adapter/main.ts prevents further sends
     // to the dead webContents while the reload is in progress.
-    const reload = () => {
-      if (mainWindow.isDestroyed()) return;
-      console.log('[AionUi] Attempting to recover from renderer crash by reloading...');
-
-      if (!app.isPackaged && rendererUrl) {
-        mainWindow.loadURL(rendererUrl).catch((error) => {
-          console.error('[AionUi] Recovery loadURL failed:', error.message || error);
-        });
-      } else {
-        mainWindow.loadFile(fallbackFile).catch((error) => {
-          console.error('[AionUi] Recovery loadFile failed:', error.message || error);
-        });
-      }
-    };
-
     if (action.delayMs === 0) {
-      reload();
+      reloadRenderer();
     } else {
-      setTimeout(reload, action.delayMs);
+      setTimeout(reloadRenderer, action.delayMs);
     }
   });
 
@@ -1055,6 +1090,14 @@ const handleAppReady = async (): Promise<void> => {
       }
     }
 
+    const crashReporterResult = initLocalCrashReporter({
+      isWebUIMode,
+      isResetPasswordMode,
+      isVersionMode,
+    });
+    localCrashDumpsDir = crashReporterResult.crashDumpsDir ?? null;
+    appMetricsSampler.start();
+
     const showMainWindowOnReady = !(wasLaunchedAtLogin() && getCloseToTrayEnabled());
 
     createWindow({ showOnReady: showMainWindowOnReady });
@@ -1216,6 +1259,7 @@ installQuitCleanup({
 });
 
 app.on('will-quit', () => {
+  appMetricsSampler.stop();
   console.log('[AionUi] will-quit — all cleanup should be complete');
 });
 

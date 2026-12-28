@@ -57,6 +57,7 @@ import { useConversationArtifacts } from './artifacts';
 import { MessageAnchorRail } from './anchorRail';
 import {
   useLoadAnchorMessageWindow,
+  useLoadLatestMessagePage,
   useLoadPreviousMessagePage,
   useMessageList,
   useMessageListLoading,
@@ -614,6 +615,7 @@ const MessageList: React.FC<{ className?: string; emptySlot?: React.ReactNode }>
   const conversationId = conversationContext?.conversation_id ?? '';
   const loadPreviousMessagePage = useLoadPreviousMessagePage(conversationContext?.conversation_id);
   const loadAnchorMessageWindow = useLoadAnchorMessageWindow(conversationContext?.conversation_id);
+  const loadLatestMessagePage = useLoadLatestMessagePage(conversationContext?.conversation_id);
   // While the agent is still streaming, the in-progress turn's last text keeps
   // moving down, so we defer its copy/timestamp row until the turn finishes to
   // avoid the row flashing in and the layout reflowing mid-stream.
@@ -1017,11 +1019,27 @@ const MessageList: React.FC<{ className?: string; emptySlot?: React.ReactNode }>
     scrollElementIntoView,
   ]);
 
-  // Click scroll button
+  // Click scroll button: if detached on an older anchor window (`hasMoreAfter`),
+  // reload the latest page cleanly (replacing old hydrated pages) before scrolling.
   const handleScrollButtonClick = () => {
+    if (pagination.hasMoreAfter) {
+      if (pagination.isLoadingAnchor) return;
+      void loadLatestMessagePage().then((loaded) => {
+        if (!loaded) return;
+        hideScrollButton();
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            scrollToBottom('smooth');
+          });
+        });
+      });
+      return;
+    }
     hideScrollButton();
     scrollToBottom('smooth');
   };
+
+  const shouldShowScrollButton = showScrollButton || pagination.hasMoreAfter;
 
   const renderStepLeaf = (step: TurnStepLeafItem) => {
     const stepHighlighted = matchesTargetMessage(step, highlightedMessageId);
@@ -1221,13 +1239,14 @@ const MessageList: React.FC<{ className?: string; emptySlot?: React.ReactNode }>
         </ImagePreviewContext.Provider>
       </Image.PreviewGroup>
 
-      {showScrollButton && (
+      {shouldShowScrollButton && (
         <>
           {/* Gradient mask */}
           <div className='absolute bottom-0 start-0 end-0 h-100px pointer-events-none' />
           {/* Scroll button */}
           <div className='absolute bottom-20px left-50% transform -translate-x-50% z-100'>
             <div
+              data-testid='message-list-scroll-to-bottom'
               className='flex items-center justify-center w-40px h-40px rd-full bg-base shadow-lg cursor-pointer hover:bg-1 transition-all hover:scale-110 border-1 border-solid border-3'
               onClick={handleScrollButtonClick}
               title={t('messages.scrollToBottom')}

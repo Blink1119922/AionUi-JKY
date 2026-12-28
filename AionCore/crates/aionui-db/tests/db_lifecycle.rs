@@ -21,6 +21,34 @@ async fn init_creates_users_table() {
     );
 }
 
+#[tokio::test]
+async fn stale_runtime_index_skips_a_busy_migration_lock_and_survives_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("server.db");
+    let db = init_database(&path).await.unwrap();
+    let index = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_stale_runtime')";
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp.path().join("server.db.migrate.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    db.ensure_stale_runtime_index().await;
+    assert!(!sqlx::query_scalar::<_, bool>(index).fetch_one(db.pool()).await.unwrap());
+    drop(lock);
+    db.ensure_stale_runtime_index().await;
+    db.close().await;
+
+    let reopened = init_database(&path).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(index)
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap()
+    );
+    reopened.close().await;
+}
+
 // -- T1.2 Pragma configuration --
 
 #[tokio::test]

@@ -27,7 +27,7 @@ async fn call(app: &Router, path: &str, body: Value, expected: u16) -> Value {
     }
 }
 
-async fn fixture(root: &tempfile::TempDir) -> (Router, aionui_app::AppServices) {
+async fn services_for(root: &tempfile::TempDir) -> aionui_app::AppServices {
     let config = aionui_app::AppConfig {
         data_dir: root.path().into(),
         work_dir: root.path().into(),
@@ -36,7 +36,11 @@ async fn fixture(root: &tempfile::TempDir) -> (Router, aionui_app::AppServices) 
         ..Default::default()
     };
     let db = aionui_db::init_database_memory().await.unwrap();
-    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
+    aionui_app::AppServices::from_config(db, &config).await.unwrap()
+}
+
+async fn fixture(root: &tempfile::TempDir) -> (Router, aionui_app::AppServices) {
+    let services = services_for(root).await;
     let app = aionui_app::create_router(&services).await.unwrap();
     (app, services)
 }
@@ -124,6 +128,142 @@ fn foo(v: &Value) -> &Value {
         .iter()
         .find(|s| s["name"] == "foo")
         .unwrap()
+}
+
+#[tokio::test]
+async fn startup_repairs_existing_rows_without_reviving_or_crossing_users() {
+    let root = tempfile::tempdir().unwrap();
+    let s = services_for(&root).await;
+    seed(&s, &root).await;
+    let pool = s.database.pool();
+    sqlx::query(
+        "INSERT INTO users(id,user_type,username,password_hash,status,session_generation,created_at,updated_at)
+        VALUES('foreign','local','foreign','hash','active',0,1,1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE skills SET user_id='foreign' WHERE id='bar'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE skills SET source='builtin', user_id=NULL WHERE id='baz'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO skills(id,name,path,description,source,enabled,created_at,updated_at)
+        VALUES('hidden-foo','foo','ignored','hidden','builtin',0,1,1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = aionui_app::create_router(&s).await.unwrap();
+    let v = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let v = call(&app, "overview", Value::Null, 200).await;
+            if v["catalogSync"]["lastRefreshedAt"].is_i64() {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(foo(&v)["description"], "test");
+    assert_eq!(v["catalogSync"]["refreshedCount"], 1);
+    assert_eq!(v["hiddenSkills"], json!([]));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM skills WHERE id IN ('bar','baz') AND description='Test' AND updated_at=1"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        2
+    );
+    for invalid in [
+        b"---\nname: foo\n---".as_slice(),
+        b"\xff",
+        b"---\nname: different\ndescription: oops\n---\n",
+    ] {
+        fs::write(root.path().join("primary/foo/SKILL.md"), invalid).unwrap();
+        assert_eq!(
+            call(&app, "suggestions/refresh", json!({}), 200).await["catalogRefreshedCount"],
+            0
+        );
+    }
+    assert_eq!(
+        foo(&call(&app, "overview", Value::Null, 200).await)["description"],
+        "test"
+    );
+    s.database.close().await;
+}
+
+#[tokio::test]
+async fn refresh_updates_only_live_owned_descriptions() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, s) = fixture(&root).await;
+    seed(&s, &root).await;
+    let pool = s.database.pool();
+    sqlx::query("UPDATE skills SET deleted_at=42 WHERE id='bar'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE skills SET enabled=0 WHERE id='baz'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let exchange = root.path().join("exchange");
+    write(
+        root.path().join("skill-governance/config.json"),
+        &json!({"exchangeDir":exchange}),
+    );
+    let lf = "---\nname: foo\ndescription: test\n---\nsecret content";
+    fs::write(root.path().join("primary/foo/SKILL.md"), lf.replace('\n', "\r\n")).unwrap();
+    assert!(s.skill_paths.builtin_skills_dir.starts_with(root.path()));
+    let builtin = s.skill_paths.builtin_skills_dir.join("foo");
+    fs::create_dir_all(&builtin).unwrap();
+    fs::write(builtin.join("SKILL.md"), lf).unwrap();
+    write(
+        root.path().join("skill-governance/install.json"),
+        &json!({"installId":"legacy","ledgerStartedAt":1}),
+    );
+    let result = call(&app, "suggestions/refresh", json!({}), 200).await;
+    assert_eq!(result["catalogRefreshedCount"], 1);
+    let v = call(&app, "overview", Value::Null, 200).await;
+    assert_eq!(foo(&v)["description"], "test");
+    assert_eq!(v["catalogSync"]["refreshedCount"], 1);
+    assert_eq!(v["catalogSync"]["hiddenCount"], 2);
+    let export = read(exchange.join("exports/system_default_user.json"));
+    assert_eq!(
+        export["hiddenSkills"],
+        json!([
+            {"name":"bar","source":"user","reason":"deleted","isBuiltin":false},
+            {"name":"baz","source":"user","reason":"disabled","isBuiltin":false}
+        ])
+    );
+    assert_eq!(v["hiddenSkills"], export["hiddenSkills"]);
+    assert_eq!(export["installId"], "legacy");
+    assert_eq!(v["ledgerStartedAt"], 1);
+    assert_eq!(v["ledgerStartedAt"], export["channelStartedAt"]["showCat"]);
+    assert!(export["channelStartedAt"]["protocolBody"].is_i64());
+    assert!(export["channelStartedAt"]["nativeSkill"].is_i64());
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(lf));
+    assert_eq!(export["builtinSkillHashes"]["foo"], hash);
+    assert_eq!(foo(&export)["manifestSha256"], hash);
+    assert_eq!(foo(&export)["diskDescriptionMatches"], true);
+    assert_eq!(foo(&export)["isAutoInject"], false);
+    assert!(!export.to_string().contains("secret content"));
+    assert_eq!(v["catalogSync"]["staleCount"], 0);
+    assert!(v["catalogSync"]["lastRefreshedAt"].is_i64());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM skills WHERE id IN ('foo','bar','baz') AND created_at=1 AND (id='foo' OR (description='Test' AND updated_at=1 AND (deleted_at=42 OR enabled=0)))").fetch_one(pool).await.unwrap(),3);
+    assert_eq!(
+        call(&app, "suggestions/refresh", json!({}), 200).await["catalogRefreshedCount"],
+        0
+    );
+    s.database.close().await;
 }
 
 #[tokio::test]
@@ -540,6 +680,9 @@ async fn successful_show_cat_only_attribute_and_deduplicate() {
     assert_eq!(usage["runtimeSessions"], 1);
     assert_eq!(usage["runtimeShowCount"], 2);
     assert_eq!(usage["runtimeCatCount"], 1);
+    assert_eq!(usage["runtimeProtocolLoads"], 0);
+    assert_eq!(usage["runtimeNativeCalls"], 0);
+    assert_eq!(usage["observedActiveDays7d"], 1);
     let ledger = fs::read_dir(root.path().join(DIR).join("usage"))
         .unwrap()
         .flatten()
@@ -626,6 +769,37 @@ async fn audit_exchange_revalidates_coverage_age_and_core() {
     assert_eq!(snap["auditSnapshot"]["stale"], true);
     assert_eq!(snap["auditSnapshot"]["suggestions"], json!([]));
     payload["memoryCoverage"]["complete"] = json!(true);
+    let mut blocked = payload.clone();
+    blocked["memoryCoverage"]["observed"] = json!({"listed":3623,"scanned":812});
+    blocked["memoryCoverage"]["scannedSessions"] = json!(812);
+    let user = &mut blocked["users"][USER];
+    user["eligibility"] = json!({"eligible":false,"blockers":["source_blind"],"ledgerReadyAtMs":1800497401035i64});
+    user["assets"] = json!({"summary":{"unionCount":76}});
+    user["skills"]["foo"] = json!({"status":"ok","memorySessions30d":0,"runtimeSessions30d":0,
+        "observedActiveDays7d":3,"memoryActiveDays30d":4,"memoryLastUsedAt":123});
+    write(&path, &report("blocked", 1, &blocked));
+    let blocked_response = call(&app, refresh, json!({}), 200).await;
+    let v = call(&app, "overview", Value::Null, 200).await;
+    let snap = &v["auditSnapshot"];
+    assert_eq!(snap, &blocked_response["auditSnapshot"]);
+    assert_eq!(snap["suggestions"], json!([]));
+    assert_eq!(snap["coverage"]["observed"]["listed"], 3623);
+    assert_eq!(snap["coverage"]["scannedSessions"], 812);
+    assert_eq!(snap["eligibility"]["eligible"], false);
+    assert_eq!(snap["assets"]["summary"]["unionCount"], 76);
+    assert_eq!(foo(&v)["usage30d"]["observedActiveDays7d"], 3);
+    assert_eq!(foo(&v)["usage30d"]["memoryActiveDays30d"], 4);
+    assert_eq!(foo(&v)["usage30d"]["memoryLastUsedAt"], 123);
+    let mut masked = payload.clone();
+    masked["users"][USER]["skills"]["foo"]["memoryActiveDayMask30d"] = json!((1 << 29) | 1);
+    write(&path, &report("masked", 1, &masked));
+    let masked_response = call(&app, refresh, json!({}), 200).await;
+    let v = call(&app, "overview", Value::Null, 200).await;
+    assert_eq!(v["auditSnapshot"], masked_response["auditSnapshot"]);
+    assert_eq!(v["auditSnapshot"]["suggestions"], json!([]));
+    assert_eq!(foo(&v)["usage30d"]["memoryActiveDays30d"], 1);
+    assert_eq!(foo(&v)["usage30d"]["observedActiveDays"], 1);
+    assert_eq!(foo(&v)["usage30d"]["observedActiveDays7d"], 1);
     write(&path, &report("valid", 0, &payload));
     assert_eq!(
         call(&app, refresh, json!({}), 200).await["auditSnapshot"]["suggestions"][0]["id"],

@@ -86,8 +86,14 @@ import {
 import {
   computeTemplateDiff,
   estimateRoleTemplatePromptChars,
+  hasObservedSkillActivity,
+  isActionableDemotionSuggestion,
+  isSkillUnobserved30d,
+  normalizeFindingSeverity,
+  resolveAuditEligibility,
   resolveSkillUsageBadge,
   resolveUsedByAssistants,
+  sortAuditFindings,
 } from '@/renderer/pages/settings/SkillsSettings/skillGovernanceHelpers';
 
 const sampleOverview: SkillGovernanceOverview = {
@@ -394,11 +400,56 @@ describe('useSkillGovernance', () => {
       expect(swrMutateMock).toHaveBeenCalledWith(key);
     }
   });
+
+  it('revalidates skills.list when refreshSuggestions reports catalogRefreshedCount > 0 and builds assetMap', async () => {
+    const v2Overview: SkillGovernanceOverview = {
+      ...sampleOverview,
+      auditSnapshot: {
+        runId: 'gov-daily-v2',
+        generatedAt: '2026-12-27T06:30:00+09:00',
+        stale: false,
+        coverage: { runtimeLedger: false, memoryComplete: false, gaps: ['source_blind'] },
+        suggestions: [],
+        assets: {
+          items: [
+            {
+              name: 'ast-grep',
+              origins: ['shared_primary'],
+              status: 'catalog_stale',
+              lastCommitAtMs: 1795600000000,
+            },
+          ],
+        },
+      },
+    };
+    overviewInvoke.mockResolvedValue(v2Overview);
+    refreshSuggestionsInvoke.mockResolvedValueOnce({
+      status: 'ingested',
+      catalogRefreshedCount: 3,
+      auditSnapshot: v2Overview.auditSnapshot,
+    });
+
+    const { result } = renderHook(() => useSkillGovernance(), { wrapper: createWrapper() });
+    await waitFor(() => expect(result.current.assetMap.get('ast-grep')?.status).toBe('catalog_stale'));
+
+    await act(async () => {
+      const receipt = await result.current.refreshSuggestions();
+      expect(receipt.catalogRefreshedCount).toBe(3);
+    });
+
+    expect(swrMutateMock).toHaveBeenCalledWith(SKILL_GOVERNANCE_OVERVIEW_SWR_KEY);
+    expect(swrMutateMock).toHaveBeenCalledWith('skills.list');
+  });
 });
 
 describe('skillGovernanceHelpers', () => {
-  it('resolves all 5 usage badge states accurately including Core exempt and runtime active override', () => {
-    expect(resolveSkillUsageBadge(sampleOverview.skills[0]!.usage30d, null).kind).toBe('active');
+  it('resolves all 5 usage badge states accurately using deduplicated active days without summing runtime + memory sessions', () => {
+    const activeBadge = resolveSkillUsageBadge(sampleOverview.skills[0]!.usage30d, null);
+    expect(activeBadge.kind).toBe('active');
+    expect(activeBadge.observedActiveDays).toBe(4);
+    expect('totalSessions' in activeBadge).toBe(false);
+
+    // Observable activity stays active even when eligibility is blocked and status is insufficient_data
     expect(
       resolveSkillUsageBadge(
         {
@@ -406,10 +457,19 @@ describe('skillGovernanceHelpers', () => {
           status: 'insufficient_data',
           runtimeSessions: 2,
           memorySessions: 0,
+          observedActiveDays: 2,
         },
-        null
-      ).kind
-    ).toBe('active');
+        {
+          runId: 'r-blocked',
+          generatedAt: '2026-12-27T06:30:00+09:00',
+          stale: false,
+          coverage: { runtimeLedger: false, memoryComplete: false, gaps: ['source_blind'] },
+          eligibility: { eligible: false, blockers: ['ledger_immature', 'source_blind'] },
+          suggestions: [],
+        }
+      )
+    ).toMatchObject({ kind: 'active', observedActiveDays: 2 });
+
     expect(
       resolveSkillUsageBadge(
         {
@@ -417,6 +477,7 @@ describe('skillGovernanceHelpers', () => {
           status: 'exempt',
           runtimeSessions: 0,
           memorySessions: 0,
+          observedActiveDays: 0,
           lastUsedAt: 0,
         },
         null
@@ -429,13 +490,26 @@ describe('skillGovernanceHelpers', () => {
     });
     expect(
       resolveSkillUsageBadge(
-        { ...sampleOverview.skills[0]!.usage30d, status: 'insufficient_data', runtimeSessions: 0, memorySessions: 0 },
+        {
+          ...sampleOverview.skills[0]!.usage30d,
+          status: 'insufficient_data',
+          runtimeSessions: 0,
+          memorySessions: 0,
+          observedActiveDays: 0,
+        },
         null
       ).kind
     ).toBe('insufficient_data');
     expect(
       resolveSkillUsageBadge(
-        { ...sampleOverview.skills[0]!.usage30d, status: 'ok', runtimeSessions: 0, memorySessions: 0, ageDays: 40 },
+        {
+          ...sampleOverview.skills[0]!.usage30d,
+          status: 'ok',
+          runtimeSessions: 0,
+          memorySessions: 0,
+          observedActiveDays: 0,
+          ageDays: 40,
+        },
         {
           runId: 'r1',
           generatedAt: '2026-12-22T06:30:00+09:00',
@@ -447,7 +521,14 @@ describe('skillGovernanceHelpers', () => {
     ).toBe('low');
     expect(
       resolveSkillUsageBadge(
-        { ...sampleOverview.skills[0]!.usage30d, status: 'ok', runtimeSessions: 0, memorySessions: 0, ageDays: 40 },
+        {
+          ...sampleOverview.skills[0]!.usage30d,
+          status: 'ok',
+          runtimeSessions: 0,
+          memorySessions: 0,
+          observedActiveDays: 0,
+          ageDays: 40,
+        },
         {
           runId: 'r1',
           generatedAt: '2026-12-22T06:30:00+09:00',
@@ -459,7 +540,14 @@ describe('skillGovernanceHelpers', () => {
     ).toBe('insufficient_data');
     expect(
       resolveSkillUsageBadge(
-        { ...sampleOverview.skills[0]!.usage30d, status: 'ok', runtimeSessions: 0, memorySessions: 0, ageDays: 40 },
+        {
+          ...sampleOverview.skills[0]!.usage30d,
+          status: 'ok',
+          runtimeSessions: 0,
+          memorySessions: 0,
+          observedActiveDays: 0,
+          ageDays: 40,
+        },
         {
           runId: 'r2',
           generatedAt: '2026-12-22T06:30:00+09:00',
@@ -469,6 +557,158 @@ describe('skillGovernanceHelpers', () => {
         }
       ).kind
     ).toBe('insufficient_data');
+  });
+
+  it('resolves v2 eligibility, legacy fallback, unobserved30d filter, finding sort, and demotion suggestion gate', () => {
+    expect(resolveAuditEligibility(null)).toBeNull();
+    expect(
+      resolveAuditEligibility({
+        runId: 'r-v2',
+        generatedAt: '2026-12-27T06:30:00+09:00',
+        stale: false,
+        coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+        eligibility: { eligible: false, blockers: ['source_blind'], ledgerReadyAtMs: 1800497401035 },
+        suggestions: [],
+      })
+    ).toEqual({
+      eligible: false,
+      blockers: ['source_blind'],
+      ledgerReadyAtMs: 1800497401035,
+      fromExplicitEligibility: true,
+    });
+    expect(
+      resolveAuditEligibility({
+        runId: 'r-legacy',
+        generatedAt: '2026-12-22T06:30:00+09:00',
+        stale: false,
+        coverage: { runtimeLedger: false, memoryComplete: true, gaps: ['ledger_immature'] },
+        suggestions: [],
+      })
+    ).toEqual({
+      eligible: false,
+      blockers: ['ledger_immature'],
+      ledgerReadyAtMs: null,
+      fromExplicitEligibility: false,
+    });
+
+    expect(isSkillUnobserved30d(sampleOverview.skills[0]!.usage30d)).toBe(false);
+    expect(isSkillUnobserved30d(sampleOverview.skills[1]!.usage30d)).toBe(true);
+    expect(isSkillUnobserved30d({ ...sampleOverview.skills[1]!.usage30d, runtimeProtocolLoads: 1 })).toBe(false);
+
+    // Cross-day shifted v2 window: memory usage rolled out of 30d window
+    // (`memoryActiveDays30d=0`, `observedActiveDays=0`, runtime counts 0) while
+    // unshifted snapshot `memorySessions` still holds 1 -> must NOT be active
+    // and MUST match the unobserved-30d filter.
+    const rolledOutMemoryUsage = {
+      ...sampleOverview.skills[0]!.usage30d,
+      status: 'ok',
+      runtimeSessions: 0,
+      runtimeShowCount: 0,
+      runtimeCatCount: 0,
+      runtimeProtocolLoads: 0,
+      runtimeNativeCalls: 0,
+      observedActiveDays: 0,
+      observedActiveDays7d: 0,
+      memoryActiveDays30d: 0,
+      memorySessions: 1,
+      ageDays: 40,
+      observationDays: 21,
+    };
+    expect(hasObservedSkillActivity(rolledOutMemoryUsage)).toBe(false);
+    expect(isSkillUnobserved30d(rolledOutMemoryUsage)).toBe(true);
+    expect(
+      resolveSkillUsageBadge(rolledOutMemoryUsage, {
+        runId: 'r-complete',
+        generatedAt: '2026-12-27T06:30:00+09:00',
+        stale: false,
+        coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+        eligibility: { eligible: true, blockers: [] },
+        suggestions: [],
+      }).kind
+    ).toBe('low');
+    expect(
+      resolveSkillUsageBadge(
+        { ...rolledOutMemoryUsage, status: 'insufficient_data' },
+        {
+          runId: 'r-blocked',
+          generatedAt: '2026-12-27T06:30:00+09:00',
+          stale: false,
+          coverage: { runtimeLedger: false, memoryComplete: false, gaps: ['source_blind'] },
+          eligibility: { eligible: false, blockers: ['ledger_immature', 'source_blind'] },
+          suggestions: [],
+        }
+      ).kind
+    ).toBe('insufficient_data');
+
+    // v2 shifted memory activity still in window -> stays active even if eligibility blocked
+    const inWindowMemoryUsage = {
+      ...rolledOutMemoryUsage,
+      memoryActiveDays30d: 1,
+    };
+    expect(hasObservedSkillActivity(inWindowMemoryUsage)).toBe(true);
+    expect(isSkillUnobserved30d(inWindowMemoryUsage)).toBe(false);
+    expect(resolveSkillUsageBadge({ ...inWindowMemoryUsage, status: 'insufficient_data' }, null).kind).toBe('active');
+
+    // v2 rolled-out memory + fresh runtime evidence -> active
+    const freshRuntimeUsage = {
+      ...rolledOutMemoryUsage,
+      runtimeSessions: 1,
+      observedActiveDays: 1,
+    };
+    expect(hasObservedSkillActivity(freshRuntimeUsage)).toBe(true);
+    expect(isSkillUnobserved30d(freshRuntimeUsage)).toBe(false);
+    expect(resolveSkillUsageBadge(freshRuntimeUsage, null).kind).toBe('active');
+
+    // Legacy snapshot fallback: `memoryActiveDays30d` omitted -> falls back to `memorySessions > 0`
+    const legacyMemoryOnlyUsage = {
+      ...sampleOverview.skills[0]!.usage30d,
+      status: 'ok',
+      runtimeSessions: 0,
+      runtimeShowCount: 0,
+      runtimeCatCount: 0,
+      observedActiveDays: 0,
+      memorySessions: 1,
+      ageDays: 40,
+      observationDays: 21,
+    };
+    expect(legacyMemoryOnlyUsage.memoryActiveDays30d).toBeUndefined();
+    expect(hasObservedSkillActivity(legacyMemoryOnlyUsage)).toBe(true);
+    expect(isSkillUnobserved30d(legacyMemoryOnlyUsage)).toBe(false);
+    expect(resolveSkillUsageBadge(legacyMemoryOnlyUsage, null).kind).toBe('active');
+    expect(isSkillUnobserved30d({ ...legacyMemoryOnlyUsage, memorySessions: 0 })).toBe(true);
+
+    const sorted = sortAuditFindings([
+      { id: 'i1', code: 'variant_drift', severity: 'info' },
+      { id: 'a1', code: 'catalog_stale', severity: 'attention' },
+      { id: 'e1', code: 'uncommitted_changes', severity: 'error' },
+      { id: 'a2', code: 'headroom_low', severity: 'attention' },
+    ]);
+    expect(sorted.map((item) => item.id)).toEqual(['a1', 'a2', 'i1', 'e1']);
+    expect(normalizeFindingSeverity('error')).toBe('info');
+    expect(normalizeFindingSeverity('attention')).toBe('attention');
+
+    expect(
+      isActionableDemotionSuggestion({
+        id: 's1',
+        skillName: 'a',
+        action: 'demote_to_dormant',
+        reason: 'unused_30d',
+        estimatedSavedChars: 10,
+        affectedAssistantIds: [],
+        canSuggestArchive: false,
+      })
+    ).toBe(true);
+    expect(
+      isActionableDemotionSuggestion({
+        id: 's2',
+        skillName: 'a',
+        action: 'promote_to_role',
+        reason: 'frequently_used_30d',
+        estimatedSavedChars: 0,
+        affectedAssistantIds: [],
+        canSuggestArchive: false,
+      })
+    ).toBe(false);
   });
 
   it('estimates role template prompt characters including auto-inject minus disabledAutoInjectSkills', () => {

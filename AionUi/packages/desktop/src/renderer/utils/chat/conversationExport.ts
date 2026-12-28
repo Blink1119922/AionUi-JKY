@@ -72,7 +72,7 @@ export const getMessageRoleKey = (message: TMessage): MessageRole => {
   return 'system';
 };
 
-const isShareableMessage = (message: TMessage): boolean => {
+export const isShareableMessage = (message: TMessage): boolean => {
   return message.type === 'text' || message.type === 'tips';
 };
 
@@ -117,6 +117,13 @@ export const getDefaultExportFileNameSource = (conversation: TChatConversation, 
   const firstUserMessageContent = firstUserMessage ? readMessageContent(firstUserMessage).trim() : '';
 
   return firstUserMessageContent || conversation.name || 'conversation';
+};
+
+export const getDefaultExportFileNameSourceFromTurn = (
+  conversation: TChatConversation,
+  firstQuestion?: string
+): string => {
+  return firstQuestion?.trim() || conversation.name || 'conversation';
 };
 
 export const normalizeExportFileName = (input: string): string => {

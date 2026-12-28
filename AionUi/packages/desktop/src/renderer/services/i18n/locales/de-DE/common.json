@@ -277,5 +277,12 @@
   "goBack": "Zurück",
   "selectedCount": "{{count}} ausgewählt",
   "selectedSkills": "Ausgewählte Skills",
-  "aiAssistant": "KI-Assistent"
+  "aiAssistant": "KI-Assistent",
+  "rendererCrash": {
+    "title": "Seite reagiert nicht mehr",
+    "message": "Das AionUi-Fenster wurde nach mehreren Wiederherstellungsversuchen unerwartet beendet.",
+    "detail": "Wählen Sie „Seite neu laden“, um das Fenster zu aktualisieren und laufende Hintergrund-Agenten sowie Aufgaben beizubehalten, oder „App neu starten“ (laufende Aufgaben werden abgebrochen).",
+    "reloadButton": "Seite neu laden (Hintergrundaufgaben behalten)",
+    "restartButton": "App neu starten (beendet laufende Aufgaben)"
+  }
 }

@@ -53,9 +53,36 @@ impl Default for WeixinPlugin {
     }
 }
 
+/// A reply is bound to one bot and chat, independent of the plugin registry.
+pub(crate) struct WeixinSend<'a> {
+    pub(crate) api: Arc<WeixinApi>,
+    chat_id: &'a str,
+    context_token: Option<String>,
+}
+
+impl WeixinSend<'_> {
+    pub(crate) async fn deliver(self, message: UnifiedOutgoingMessage) -> Result<String, ChannelError> {
+        let text = message.text.as_deref().unwrap_or_default();
+        self.api
+            .send_message(self.chat_id, text, self.context_token.as_deref())
+            .await?;
+        Ok(String::new())
+    }
+}
+
 impl WeixinPlugin {
     pub(crate) fn api(&self) -> Option<Arc<WeixinApi>> {
         self.api.clone()
+    }
+
+    pub(crate) fn send_snapshot<'a>(&self, chat_id: &'a str) -> Result<WeixinSend<'a>, ChannelError> {
+        Ok(WeixinSend {
+            api: self
+                .api()
+                .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?,
+            chat_id,
+            context_token: self.context_tokens.get(chat_id).map(|v| v.clone()),
+        })
     }
 
     pub(crate) fn forget_chat(&self, wx: &str) {
@@ -181,16 +208,7 @@ impl ChannelPlugin for WeixinPlugin {
     }
 
     async fn send_message(&self, chat_id: &str, message: UnifiedOutgoingMessage) -> Result<String, ChannelError> {
-        let api = self
-            .api
-            .as_ref()
-            .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
-
-        let text = message.text.as_deref().unwrap_or("").to_string();
-        let context_token = self.context_tokens.get(chat_id).map(|v| v.clone());
-
-        api.send_message(chat_id, &text, context_token.as_deref()).await?;
-        Ok(String::new())
+        self.send_snapshot(chat_id)?.deliver(message).await
     }
 
     /// WeChat does not support editing messages.

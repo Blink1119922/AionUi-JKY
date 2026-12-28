@@ -277,6 +277,31 @@ pub struct ListConversationsQuery {
     pub pinned: Option<bool>,
 }
 
+/// Optional full-text filter for the conversation turn index.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListTurnsQuery {
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ConversationTurnItem {
+    /// One-based position before filtering.
+    pub index: usize,
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg_id: Option<String>,
+    pub created_at: TimestampMs,
+    pub question: String,
+    pub answer: String,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub struct ConversationTurnsResponse {
+    pub items: Vec<ConversationTurnItem>,
+    /// Number of questions before filtering.
+    pub total: usize,
+}
+
 /// Query parameters for `GET /api/conversations/:id/messages`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListMessagesQuery {

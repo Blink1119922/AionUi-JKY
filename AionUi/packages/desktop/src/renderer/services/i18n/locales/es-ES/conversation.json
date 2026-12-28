@@ -442,7 +442,8 @@
     "noMatch": "No se encontró contenido coincidente",
     "count": "{{count}} turnos",
     "count_one": "{{count}} turno",
-    "count_other": "{{count}} turnos"
+    "count_other": "{{count}} turnos",
+    "unsupportedBackend": "La versión actual del backend no admite la búsqueda por turnos de conversación. Actualiza AionCore."
   },
   "chat": {
     "noModelSelected": "No hay modelo seleccionado para la sesión actual, no se puede enviar el mensaje",

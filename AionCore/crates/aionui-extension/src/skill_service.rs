@@ -1604,6 +1604,64 @@ fn dedupe_user_visible_skill_rows(rows: Vec<SkillRow>) -> Vec<SkillRow> {
     merged
 }
 
+/// The shared skills root may itself be a junction. Do not follow a link
+/// substituted for a skill directory or for its manifest below that root.
+pub fn catalog_manifest(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    fn regular(meta: &std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 == 0
+        }
+        #[cfg(not(windows))]
+        {
+            !meta.is_symlink()
+        }
+    }
+    if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let root = std::fs::symlink_metadata(dir).ok()?;
+    let path = dir.join(SKILL_MANIFEST_FILE);
+    if !root.is_dir() || !regular(&root) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || !regular(&meta) || meta.len() > MAX_SKILL_IMPORT_FILE_BYTES {
+        return None;
+    }
+    let mut content = String::new();
+    let bytes = std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SKILL_IMPORT_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (bytes as u64 <= MAX_SKILL_IMPORT_FILE_BYTES).then(|| content.replace("\r\n", "\n"))
+}
+
+/// Never backfill or upsert during refresh. Only the original active row can change.
+pub async fn refresh_user_skill_descriptions(
+    repo: &dyn ISkillRepository,
+    user_id: &str,
+) -> Result<usize, ExtensionError> {
+    let mut changed = 0;
+    for row in repo.description_candidates(user_id).await? {
+        let Some((name, description)) =
+            catalog_manifest(Path::new(&row.path)).and_then(|text| parse_frontmatter_fields(&text))
+        else {
+            continue;
+        };
+        if (name.is_empty() || name == row.name)
+            && row.description.as_deref() != Some(&description)
+            && repo.update_user_description(user_id, &row, &description).await?
+        {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Synchronize filesystem-backed skill catalogs into the database.
 ///
 /// Listing endpoints read the database only. This synchronization is intended

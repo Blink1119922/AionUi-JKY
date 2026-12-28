@@ -1,15 +1,16 @@
 use std::sync::{Arc, OnceLock};
 
+use crate::turn_supervisor::{SendFailure, TurnSupervisor};
 use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
 use aionui_ai_agent::{
     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
 };
+use aionui_common::TurnEndCause;
 use aionui_common::{
     AgentType, ConversationStatus, DeliveryAttemptBudget, DeliveryAttemptOutcome, ErrorChain, MAX_DELIVERY_ATTEMPTS,
     now_ms,
 };
 use aionui_db::models::ConversationRow;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -45,6 +46,7 @@ fn expected_resume_session_id_from_build_options(options: &BuildTaskOptions) -> 
 }
 
 pub(crate) struct TurnStartInput {
+    pub hints: Option<crate::TurnHints>,
     pub user_id: String,
     pub conversation: ConversationRow,
     /// User message content, already resolved to the inlined `[[AION_FILES]]`
@@ -71,6 +73,7 @@ pub(crate) enum ConversationTurnStatus {
 }
 
 pub(crate) struct ConversationTurnResult {
+    pub end_cause: TurnEndCause,
     pub final_article_ref: Option<FinalArticleRef>,
     pub status: ConversationTurnStatus,
     pub error_message: Option<String>,
@@ -85,6 +88,7 @@ pub(crate) struct ConversationTurnOrchestrator {
 }
 
 struct TurnAttemptInput {
+    hints: Option<crate::TurnHints>,
     conv_id: String,
     turn_id: String,
     user_id: String,
@@ -288,6 +292,7 @@ impl ConversationTurnOrchestrator {
                     )
                     .await;
                 return Err(ConversationTurnResult {
+                    end_cause: TurnEndCause::Failed,
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
                     delivery_attempts: DeliveryAttemptOutcome::default(),
@@ -327,6 +332,7 @@ impl ConversationTurnOrchestrator {
                 )
                 .await;
             return Err(ConversationTurnResult {
+                end_cause: TurnEndCause::Failed,
                 status: ConversationTurnStatus::Failed,
                 error_message: Some(failure_message),
                 delivery_attempts: DeliveryAttemptOutcome::default(),
@@ -389,6 +395,7 @@ impl ConversationTurnOrchestrator {
                 &input.msg_id,
             );
             return Err(ConversationTurnResult {
+                end_cause: TurnEndCause::UserCancelled,
                 status: ConversationTurnStatus::Completed,
                 error_message: None,
                 delivery_attempts: DeliveryAttemptOutcome::default(),
@@ -419,6 +426,10 @@ impl ConversationTurnOrchestrator {
                 self.service.broadcaster().clone(),
             )
             .with_skill_resolver(self.service.skill_resolver())
+            .with_skill_usage(
+                self.service.skill_usage.clone(),
+                backend.as_deref().unwrap_or("unknown"),
+            )
             .with_allowed_skill_names(input.allowed_skill_names.clone())
             .with_runtime_state(Arc::clone(&runtime_state))
             .with_persistence(persistence.clone())
@@ -491,6 +502,7 @@ impl ConversationTurnOrchestrator {
                             )
                             .await;
                         return Err(ConversationTurnResult {
+                            end_cause: TurnEndCause::Failed,
                             status: ConversationTurnStatus::Failed,
                             error_message: Some(failure_message),
                             delivery_attempts: DeliveryAttemptOutcome::default(),
@@ -522,6 +534,7 @@ impl ConversationTurnOrchestrator {
                     )
                     .await;
                 return Err(ConversationTurnResult {
+                    end_cause: TurnEndCause::Failed,
                     status: ConversationTurnStatus::Failed,
                     error_message: Some(failure_message),
                     delivery_attempts: DeliveryAttemptOutcome::default(),
@@ -536,7 +549,8 @@ impl ConversationTurnOrchestrator {
             let feedback_service = self.service.clone();
             let feedback_agent_id = availability_agent_id.clone();
             let turn_model = input.turn_model.clone();
-            let (send_error_tx, send_error_rx) = oneshot::channel();
+            let (send_error_tx, send_error_rx) = SendFailure::channel();
+            let fallback = send_error_tx.clone();
 
             tokio::spawn(async move {
                 let result = if let Some(turn_model) = turn_model {
@@ -580,11 +594,20 @@ impl ConversationTurnOrchestrator {
                         ownership = ?e.ownership(),
                         "Agent send_message returned error; offering fallback stream error to relay"
                     );
-                    let _ = send_error_tx.send(e);
+                    send_error_tx.send(e);
                 }
             });
 
-            let outcome = relay.consume_with_send_error(rx, send_error_rx).await;
+            let outcome = TurnSupervisor {
+                hints: input.hints.as_ref(),
+                runtime: &runtime_state,
+                manager: self.task_manager.as_ref(),
+                agent: &agent,
+                conversation_id: &input.conv_id,
+                turn_id: &input.turn_id,
+            }
+            .guard(relay.consume_with_send_error(rx, send_error_rx), fallback)
+            .await;
             aggregate_summary.merge(&outcome.attempt);
 
             if let Some(session_key) = agent.get_session_key() {
@@ -688,6 +711,8 @@ impl ConversationTurnOrchestrator {
 
         info!(conversation_id = %conv_id, turn_id = %turn_id, "conversation turn orchestrator started");
 
+        let mut end_cause = TurnEndCause::Failed;
+        let mut turn_task = None;
         let final_failed = loop {
             if antigravity && spent == 0 {
                 let Some(reserved_prior) =
@@ -719,6 +744,7 @@ impl ConversationTurnOrchestrator {
             };
             let attempt_result = match self
                 .run_attempt(TurnAttemptInput {
+                    hints: input.hints.clone(),
                     conv_id: conv_id.clone(),
                     turn_id: turn_id.clone(),
                     user_id: input.user_id.clone(),
@@ -740,11 +766,13 @@ impl ConversationTurnOrchestrator {
                 Ok(result) => result,
                 Err(result) => {
                     spent = spent.saturating_add(1);
+                    end_cause = result.end_cause;
                     final_error_message = result.error_message;
                     break result.status == ConversationTurnStatus::Failed;
                 }
             };
 
+            turn_task = attempt_result.task.clone();
             // Track the final attempt's auth signal so the post-loop availability
             // write-back can reflect "needs sign-in" (last iteration wins).
             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
@@ -752,6 +780,23 @@ impl ConversationTurnOrchestrator {
 
             let lifecycle = runtime_state.lifecycle_for(&conv_id);
             spent = spent.saturating_add(consumed_attempts(&attempt_result.summary));
+            end_cause = match attempt_result.outcome.terminal {
+                RelayTerminal::Error {
+                    code: Some(AgentErrorCode::UserAgentTurnStalled),
+                    ..
+                } => {
+                    final_error_message = turn_attempt_error_message(&attempt_result.summary);
+                    end_cause = TurnEndCause::TurnStalled;
+                    break true;
+                }
+                RelayTerminal::ChannelClosed
+                | RelayTerminal::Error {
+                    code: Some(AgentErrorCode::UserAgentDisconnected),
+                    ..
+                } => TurnEndCause::Disconnected,
+                RelayTerminal::Finish => TurnEndCause::Completed,
+                _ => TurnEndCause::Failed,
+            };
             if antigravity && runtime_state.turn_retry_interrupted(&conv_id, &turn_id) {
                 if attempt_result.outcome.attempt.terminal_error_deferred {
                     self.service.broadcast_turn_settled_without_relay(
@@ -958,7 +1003,28 @@ impl ConversationTurnOrchestrator {
             .await;
         }
 
+        // Keep the claim until the original process tree drains. The cancel
+        // deadline may already own teardown; in that case join the same wait.
+        if let Some(task) = turn_task.as_ref()
+            && matches!(task.agent_type(), AgentType::Acp | AgentType::Antigravity)
+            && runtime_state.requires_cancel_teardown(&conv_id, &turn_id)
+            && let Some(wait) = self.task_manager.kill_matching_task_and_wait(
+                &conv_id,
+                task,
+                Some(aionui_common::AgentKillReason::UserCancelTimeout),
+            )
+            && !matches!(
+                tokio::time::timeout(crate::service::ACP_CANCEL_DRAIN_TIMEOUT, wait).await,
+                Ok(Ok(()))
+            )
+        {
+            // The manager still gates new builds on the outstanding teardown.
+            warn!(conversation_id=%conv_id,turn_id=%turn_id,"Cancelled tool tree teardown unconfirmed");
+        }
         let release = turn_claim.finish_turn(&turn_id);
+        if release.as_ref().is_some_and(|r| r.was_cancelled) {
+            end_cause = TurnEndCause::UserCancelled;
+        }
         let was_deleting = release.as_ref().is_some_and(|r| r.was_deleting);
         if release.is_none_or(|r| r.was_cancelled || r.was_deleting) {
             final_article_ref = None;
@@ -977,13 +1043,16 @@ impl ConversationTurnOrchestrator {
             final_error_message = Some(format!("{backend} (model={model}, effort={effort}): {cause}"));
         }
         ConversationTurnResult {
+            end_cause,
             status: if final_failed {
                 ConversationTurnStatus::Failed
             } else {
                 ConversationTurnStatus::Completed
             },
             error_message: if final_failed { final_error_message } else { None },
-            delivery_attempts: if antigravity {
+            delivery_attempts: if antigravity
+                || matches!(end_cause, TurnEndCause::UserCancelled | TurnEndCause::TurnStalled)
+            {
                 DeliveryAttemptOutcome {
                     attempts_consumed: spent.max(1),
                     stop_delivery_replay: true,

@@ -24,7 +24,8 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
   const {
     visible,
     loading,
-    items,
+    totalCount,
+    unsupportedBackend,
     searchKeyword,
     isSearchMode,
     activeResultIndex,
@@ -60,7 +61,7 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
       boxShadow: visualStyle.boxShadow,
     };
 
-    const countNode = (
+    const countNode = !unsupportedBackend ? (
       <span
         className={classNames('conversation-minimap-count shrink-0 text-12px font-semibold leading-none', styles.count)}
         style={{
@@ -72,10 +73,10 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
         }}
       >
         {normalizedKeyword
-          ? `${filteredItems.length}/${items.length}`
-          : t('conversation.minimap.count', { count: items.length })}
+          ? `${filteredItems.length}/${totalCount}`
+          : t('conversation.minimap.count', { count: totalCount })}
       </span>
-    );
+    ) : null;
 
     const titleNode = (
       <div className={styles.headerShell} style={{ height: `${HEADER_HEIGHT}px` }}>
@@ -126,7 +127,18 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
       );
     }
 
-    if (!items.length) {
+    if (unsupportedBackend) {
+      return (
+        <div className='conversation-minimap-panel' style={frameStyle}>
+          {titleNode}
+          <div className='flex-center p-12px box-border' style={{ height: `calc(100% - ${HEADER_HEIGHT}px)` }}>
+            <Empty description={t('conversation.minimap.unsupportedBackend')} />
+          </div>
+        </div>
+      );
+    }
+
+    if (!totalCount) {
       return (
         <div className='conversation-minimap-panel' style={frameStyle}>
           {titleNode}
@@ -192,14 +204,14 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
                     className='text-13px text-t-primary font-medium leading-18px'
                     style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}
                   >
-                    Q: {renderHighlightedText(item.questionRaw || item.question, normalizedKeyword)}
+                    Q: {renderHighlightedText(item.questionRaw || item.question, normalizedKeyword, 120)}
                   </div>
                   {item.answer && (
                     <div
                       className='text-12px text-t-secondary leading-18px mt-2px'
                       style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}
                     >
-                      A: {renderHighlightedText(item.answerRaw || item.answer, normalizedKeyword)}
+                      A: {renderHighlightedText(item.answerRaw || item.answer, normalizedKeyword, 120)}
                     </div>
                   )}
                 </button>
@@ -212,15 +224,23 @@ const ConversationTitleMinimap: React.FC<ConversationTitleMinimapProps> = ({
   }, [
     activeResultIndex,
     filteredItems,
+    handleSearchInputBlur,
+    handleSearchInputCompositionEnd,
+    handleSearchInputCompositionStart,
     isSearchMode,
-    items.length,
     jumpToItem,
     loading,
     normalizedKeyword,
+    openSearchPanel,
     panelHeight,
     panelWidth,
+    searchInputRef,
     searchKeyword,
+    setActiveResultIndex,
+    setSearchKeyword,
     t,
+    totalCount,
+    unsupportedBackend,
     visualStyle.borderColor,
     visualStyle.border,
     visualStyle.borderRadius,

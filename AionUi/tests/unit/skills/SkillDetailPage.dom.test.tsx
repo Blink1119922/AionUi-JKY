@@ -159,8 +159,11 @@ const baseOverview: SkillGovernanceOverview = {
         runtimeSessions: 4,
         runtimeShowCount: 5,
         runtimeCatCount: 1,
+        runtimeProtocolLoads: 2,
         memorySessions: 2,
+        memoryActiveDays30d: 2,
         observedActiveDays: 3,
+        observedActiveDays7d: 1,
         lastUsedAt: 1797870000000,
         ageDays: 40,
         observationDays: 21,
@@ -221,7 +224,23 @@ const baseOverview: SkillGovernanceOverview = {
       templateDiff: { added: [], removed: [] },
     },
   ],
-  auditSnapshot: null,
+  auditSnapshot: {
+    runId: 'gov-daily-detail',
+    generatedAt: '2026-12-27T06:30:00+09:00',
+    stale: false,
+    coverage: { runtimeLedger: true, memoryComplete: true, gaps: [] },
+    assets: {
+      items: [
+        {
+          name: 'demo-skill',
+          origins: ['shared_primary'],
+          status: 'variant_drift',
+          lastCommitAtMs: 1795600000000,
+        },
+      ],
+    },
+    suggestions: [],
+  },
   lastBackup: null,
   dormantExtras: [],
 };
@@ -293,12 +312,22 @@ describe('SkillDetailPage', () => {
     await waitFor(() => expect(screen.getByTestId('skill-detail-info')).toBeInTheDocument());
     expect(screen.getByText('A demo skill.')).toBeInTheDocument();
 
-    // Prompt cost + truncated (>200) + 30d usage badge with silent reads tooltip
+    // Prompt cost + truncated (>200) + deduplicated 30d active days badge (never 4+2=6) + separated source breakdown
     expect(await screen.findByTestId('skill-prompt-cost-demo-skill')).toHaveTextContent('218 chars');
     expect(screen.getByTestId('skill-truncated-badge-demo-skill')).toHaveTextContent('Truncated (>200)');
     const usageBadge = screen.getByTestId('skill-usage-badge-demo-skill');
-    expect(usageBadge).toHaveTextContent('Active (6)');
+    expect(usageBadge).toHaveTextContent('Active · 3d');
+    expect(usageBadge.textContent).not.toContain('Active (6)');
     expect(usageBadge.getAttribute('title')).toContain('silent file reads');
+
+    const breakdown = screen.getByTestId('skill-usage-source-breakdown');
+    expect(breakdown).toHaveTextContent('30d active days: 3 (7d: 1)');
+    expect(breakdown).toHaveTextContent('Runtime ledger: 4 session(s) (show 5, cat 1), protocol 2');
+    expect(breakdown).toHaveTextContent('Shared memory: 2 session(s) (2 active day(s))');
+
+    expect(screen.getByTestId('skill-origin-badge-demo-skill-shared_primary')).toHaveTextContent('Shared primary');
+    expect(screen.getByTestId('skill-asset-status-demo-skill')).toHaveTextContent('SKILL.md differs');
+    expect(screen.getByTestId('skill-updated-at-demo-skill')).toHaveTextContent('Updated');
 
     // Authoritative used-by includes Butler (b1, builtin, auto mode with empty legacy enabled_skills)
     expect(screen.getByTestId('skill-used-by-row-a1')).toBeInTheDocument();

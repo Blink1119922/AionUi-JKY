@@ -91,12 +91,12 @@ vi.mock('@process/services/database/runLegacyDatabaseMigrations', () => ({
 }));
 
 const mockElectronPathState = vi.hoisted(() => ({
-  appData: 'D:\\MockHostUsers\\tester\\AppData\\Roaming',
-  home: 'D:\\MockHostUsers\\tester',
-  temp: 'D:\\MockHostUsers\\tester\\AppData\\Local\\Temp',
-  userData: 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi',
-  sessionData: 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi',
-  logs: 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi\\logs',
+  appData: 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming',
+  home: 'D:\\MockHostUsers\\ExampleWorkspace',
+  temp: 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Local\\Temp',
+  userData: 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi',
+  sessionData: 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi',
+  logs: 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi\\logs',
 }));
 
 vi.mock('electron', () => ({
@@ -164,12 +164,12 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockElectronPathState.appData = 'D:\\MockHostUsers\\tester\\AppData\\Roaming';
-    mockElectronPathState.home = 'D:\\MockHostUsers\\tester';
-    mockElectronPathState.temp = 'D:\\MockHostUsers\\tester\\AppData\\Local\\Temp';
-    mockElectronPathState.userData = 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi';
-    mockElectronPathState.sessionData = 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi';
-    mockElectronPathState.logs = 'D:\\MockHostUsers\\tester\\AppData\\Roaming\\AionUi\\logs';
+    mockElectronPathState.appData = 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming';
+    mockElectronPathState.home = 'D:\\MockHostUsers\\ExampleWorkspace';
+    mockElectronPathState.temp = 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Local\\Temp';
+    mockElectronPathState.userData = 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi';
+    mockElectronPathState.sessionData = 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi';
+    mockElectronPathState.logs = 'D:\\MockHostUsers\\ExampleWorkspace\\AppData\\Roaming\\AionUi\\logs';
     webuiStartProviders.length = 0;
     process.env = { ...originalEnv };
     delete process.env.AIONUI_E2E_TEST;
@@ -211,7 +211,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_E2E_TEST: '1' },
         argv: ['AionUi.exe'],
-        realAppDataDir: 'C:\\Users\\blink\\AppData\\Roaming',
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\AppData\\Roaming',
         platform: 'win32',
       })
     ).toThrow(/requires an explicit --user-data-dir or AIONUI_E2E_USER_DATA_DIR/);
@@ -220,7 +220,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-only' },
         argv: ['AionUi.exe'],
-        realAppDataDir: 'C:\\Users\\blink\\AppData\\Roaming',
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\AppData\\Roaming',
         platform: 'win32',
       })
     ).toThrow(/requires an explicit --user-data-dir or AIONUI_E2E_USER_DATA_DIR/);
@@ -228,8 +228,8 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     expect(() =>
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-bad' },
-        argv: ['AionUi.exe', '--user-data-dir=C:\\Users\\blink\\AppData\\Roaming\\AionUi'],
-        realAppDataDir: 'C:\\Users\\blink\\AppData\\Roaming',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\Users\\ExampleWorkspace\\AppData\\Roaming\\AionUi'],
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\AppData\\Roaming',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -237,20 +237,20 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     expect(() =>
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-bad-home' },
-        argv: ['AionUi.exe', '--user-data-dir=C:\\Users\\blink'],
-        realAppDataDir: 'C:\\Users\\blink\\AppData\\Roaming',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\Users\\ExampleWorkspace'],
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\AppData\\Roaming',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
 
-    // Round-3 #2: Broad ancestor candidates (C:\Users, Program Files, or parent of custom host profile root)
+    // Round-3 #2: Broad ancestor candidates (the Users directory, Program Files, or parent of custom host profile root)
     // must NOT swallow host production roots.
     expect(() =>
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-bad-users-parent' },
-        argv: ['AionUi.exe', '--user-data-dir=C:\\Users'],
-        realAppDataDir: 'C:\\Users\\blink\\AppData\\Roaming',
-        trustedHostHomeDir: 'C:\\Users\\blink',
+        argv: ['AionUi.exe', `--user-data-dir=${path.win32.dirname('D:\\Users\\ExampleWorkspace')}`],
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\AppData\\Roaming',
+        trustedHostHomeDir: 'D:\\Users\\ExampleWorkspace',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -258,7 +258,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     expect(() =>
       resolveVerifiedIsolatedUserDataDir({
         env: { AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-bad-progfiles' },
-        argv: ['AionUi.exe', '--user-data-dir=C:\\Program Files'],
+        argv: ['AionUi.exe', `--user-data-dir=${path.win32.join('C:', 'Program Files')}`],
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -267,11 +267,11 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: {
           AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-bad-custom-ancestor',
-          APPDATA: 'D:\\CorpProfiles\\RoamingAppData',
+          APPDATA: 'D:\\ExampleWorkspace\\CorpProfiles\\RoamingAppData',
         },
-        argv: ['AionUi.exe', '--user-data-dir=D:\\CorpProfiles'],
-        realAppDataDir: 'D:\\CorpProfiles\\alice\\AppData\\Roaming',
-        trustedHostHomeDir: 'D:\\CorpProfiles\\alice',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\ExampleWorkspace\\CorpProfiles'],
+        realAppDataDir: 'D:\\ExampleWorkspace\\CorpProfiles\\alice\\AppData\\Roaming',
+        trustedHostHomeDir: 'D:\\ExampleWorkspace\\CorpProfiles\\alice',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -279,7 +279,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     expect(() =>
       resolveVerifiedIsolatedUserDataDir({
         env: {},
-        argv: ['AionUi.exe', '--user-data-dir=L:\\AionUi\\sub'],
+        argv: ['AionUi.exe', `--user-data-dir=${path.win32.join('C:', 'Program Files', 'AionUi', 'ExampleProject')}`],
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -588,10 +588,10 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: {
           AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-unknown-home',
-          APPDATA: 'D:\\CustomHostRoot\\RoamingAppData',
+          APPDATA: 'D:\\ExampleWorkspace\\CustomHostRoot\\RoamingAppData',
         },
-        argv: ['AionUi.exe', '--user-data-dir=D:\\CustomHostRoot'],
-        realAppDataDir: 'D:\\CustomHostRoot\\RoamingAppData',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\ExampleWorkspace\\CustomHostRoot'],
+        realAppDataDir: 'D:\\ExampleWorkspace\\CustomHostRoot\\RoamingAppData',
         trustedHostHomeDir: '',
         platform: 'win32',
       })
@@ -638,7 +638,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     vi.resetModules();
     const { createRendererRecoveryPolicy } = await import('@/process/utils/rendererRecovery');
     const policy = createRendererRecoveryPolicy(() => 1_700_000_000_000);
-    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'give-up' });
+    expect(policy.onCrash('launch-failed')).toEqual({ kind: 'prompt' });
     expect(readFileSync(extSentinel, 'utf8')).toBe(extOriginal);
     rmSync(rrHardlink, { force: true });
 
@@ -944,7 +944,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     expect(readFileSync(markerFile, 'utf8')).toBe('replacement');
   });
 
-  it('returns give-up instead of relaunch when renderer-recovery.json persistence fails or is rejected by isolation guard (Round-5 #3)', async () => {
+  it('returns prompt instead of relaunch when renderer-recovery.json persistence fails or is rejected by isolation guard (Round-5 #3)', async () => {
     startIsolated('aionui-renderer-persist-');
     const { createRendererRecoveryPolicy, RENDERER_RELOAD_BACKOFF_MS } =
       await import('@/process/utils/rendererRecovery');
@@ -953,18 +953,19 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     });
     syncBuiltinESMExports();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(createRendererRecoveryPolicy(rendererTestTime).onCrash('launch-failed')).toEqual({ kind: 'give-up' });
+    expect(createRendererRecoveryPolicy(rendererTestTime).onCrash('launch-failed')).toEqual({ kind: 'prompt' });
     expect(truncate).toHaveBeenCalledTimes(1);
     writeFileSync(path.join(mockElectronPathState.userData, 'renderer-recovery.json'), '{}');
     const ordinary = createRendererRecoveryPolicy(rendererTestTime);
     for (const delayMs of RENDERER_RELOAD_BACKOFF_MS) {
       expect(ordinary.onCrash('crashed')).toEqual({ kind: 'reload', delayMs });
     }
-    expect(ordinary.onCrash('crashed')).toEqual({ kind: 'give-up' });
-    expect(truncate).toHaveBeenCalledTimes(2);
+    // Ordinary 4th crash degrades directly to prompt without writing renderer-recovery.json.
+    expect(ordinary.onCrash('crashed')).toEqual({ kind: 'prompt' });
+    expect(truncate).toHaveBeenCalledTimes(1);
   });
 
-  it('returns give-up if reading the renderer relaunch timestamp fails (Round-5 #3)', async () => {
+  it('returns prompt if reading the renderer relaunch timestamp fails (Round-5 #3)', async () => {
     const root = startIsolated('aionui-renderer-read-failure-');
     const stateFile = path.join(root, 'renderer-recovery.json');
     const original = '{"lastRelaunchAt":1}';
@@ -976,18 +977,18 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
     syncBuiltinESMExports();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    expect(createRendererRecoveryPolicy(() => 1_700_000_000_000).onCrash('launch-failed')).toEqual({ kind: 'give-up' });
+    expect(createRendererRecoveryPolicy(() => 1_700_000_000_000).onCrash('launch-failed')).toEqual({ kind: 'prompt' });
     expect(readFileSync(stateFile, 'utf8')).toBe(original);
   });
 
-  it('leaves corrupt isolated recovery state in place and gives up (Round-5 #3)', async () => {
+  it('leaves corrupt isolated recovery state in place and falls back to prompt (Round-5 #3)', async () => {
     const root = startIsolated('aionui-renderer-corrupt-');
     const stateFile = path.join(root, 'renderer-recovery.json');
     writeFileSync(stateFile, 'corrupt');
     const { createRendererRecoveryPolicy } = await import('@/process/utils/rendererRecovery');
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    expect(createRendererRecoveryPolicy(rendererTestTime).onCrash('launch-failed')).toEqual({ kind: 'give-up' });
+    expect(createRendererRecoveryPolicy(rendererTestTime).onCrash('launch-failed')).toEqual({ kind: 'prompt' });
     expect(readFileSync(stateFile, 'utf8')).toBe('corrupt');
   });
 
@@ -999,7 +1000,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       lastRelaunchAt: rendererTestTime(),
     });
     expect(createRendererRecoveryPolicy(() => rendererTestTime() + 10).onCrash('launch-failed')).toEqual({
-      kind: 'give-up',
+      kind: 'prompt',
     });
   });
 
@@ -1078,7 +1079,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
         realAppDataDir: electron37AppData,
         realHomeDir: userProfileIso,
         realTempDir: tempIso,
-        trustedHostHomeDir: 'C:\\Users\\blink',
+        trustedHostHomeDir: 'D:\\Users\\ExampleWorkspace',
         platform: 'win32',
       })
     ).toBe(canonicalData);
@@ -1099,14 +1100,14 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: {
           AIONUI_AUTH_STORAGE_NAMESPACE: 'isolated-host-overlap',
-          USERPROFILE: 'C:\\Users\\blink\\UserProfile',
-          APPDATA: 'C:\\Users\\blink\\RoamingAppData',
-          LOCALAPPDATA: 'C:\\Users\\blink\\LocalAppData',
+          USERPROFILE: 'D:\\Users\\ExampleWorkspace\\UserProfile',
+          APPDATA: 'D:\\Users\\ExampleWorkspace\\RoamingAppData',
+          LOCALAPPDATA: 'D:\\Users\\ExampleWorkspace\\LocalAppData',
         },
-        argv: ['AionUi.exe', '--user-data-dir=C:\\Users\\blink'],
-        realAppDataDir: 'C:\\Users\\blink\\UserProfile\\AppData\\Roaming',
-        realHomeDir: 'C:\\Users\\blink\\UserProfile',
-        trustedHostHomeDir: 'C:\\Users\\blink',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\Users\\ExampleWorkspace'],
+        realAppDataDir: 'D:\\Users\\ExampleWorkspace\\UserProfile\\AppData\\Roaming',
+        realHomeDir: 'D:\\Users\\ExampleWorkspace\\UserProfile',
+        trustedHostHomeDir: 'D:\\Users\\ExampleWorkspace',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path/);
@@ -1115,12 +1116,12 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
       resolveVerifiedIsolatedUserDataDir({
         env: {
           ...isoEnv,
-          LOCALAPPDATA: 'D:\\UnredirectedHostLocal',
+          LOCALAPPDATA: 'D:\\ExampleWorkspace\\UnredirectedHostLocal',
         },
-        argv: ['AionUi.exe', '--user-data-dir=D:\\UnredirectedHostLocal\\AionUi'],
-        realAppDataDir: 'D:\\UnredirectedHostLocal\\AionUi\\UserProfile\\AppData\\Roaming',
-        realHomeDir: 'D:\\UnredirectedHostLocal\\AionUi\\UserProfile',
-        trustedHostHomeDir: 'C:\\Users\\blink',
+        argv: ['AionUi.exe', '--user-data-dir=D:\\ExampleWorkspace\\UnredirectedHostLocal\\AionUi'],
+        realAppDataDir: 'D:\\ExampleWorkspace\\UnredirectedHostLocal\\AionUi\\UserProfile\\AppData\\Roaming',
+        realHomeDir: 'D:\\ExampleWorkspace\\UnredirectedHostLocal\\AionUi\\UserProfile',
+        trustedHostHomeDir: 'D:\\Users\\ExampleWorkspace',
         platform: 'win32',
       })
     ).toThrow(/Refusing isolated userData path overlapping protected directory/);
@@ -1195,7 +1196,7 @@ describe('isolatedRuntime protections (B1, B2, B3, #1, #2, #4 / R4, R9)', () => 
           realAppDataDir: path.join(badProfile, 'AppData', 'Roaming'),
           realHomeDir: badProfile,
           realTempDir: path.join(badData, 'Temp'),
-          trustedHostHomeDir: 'C:\\Users\\blink',
+          trustedHostHomeDir: 'D:\\Users\\ExampleWorkspace',
           platform: 'win32',
         })
       ).toThrow(/Refusing symlink or junction|escapes verified isolated userData root/);

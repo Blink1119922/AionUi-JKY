@@ -66,6 +66,7 @@ function rpc(stream, frame) {
   stream.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
 }
 
+let quickCancel;
 let bridge;
 let bridgeClosed;
 let closing = false;
@@ -179,12 +180,62 @@ async function handle(frame) {
     const mcp = await initializeBridge(params.mcpServers);
     const spec = params.mcpServers.find(server => server.name === "aionui-team");
     const slot = spec?.env.find(variable => variable.name === "TEAM_AGENT_SLOT_ID")?.value;
-    const sessionId = params.sessionId || ("team-mcp-test-anchor-" + (slot || "solo"));
-    record({ method, mcp, slot, sessionId });
+    const sessionId = params.sessionId || ("team-mcp-test-anchor-" + (slot ? slot + "-" + process.pid : "solo"));
+    record({ method, mcp, slot, sessionId, pid: process.pid });
     return finish({ ...session, sessionId });
+  }
+  if (method === "session/cancel") {
+    if (quickCancel) {
+      quickCancel({ stopReason: "cancelled" });
+      quickCancel = undefined;
+      return;
+    }
+    record({ ignoredCancel: process.pid });
+    return;
   }
   if (method === "session/prompt") {
     const prompt = params.prompt.filter(block => block.type === "text").map(block => block.text).join(" ");
+    const guard = prompt.match(/guard-test-(quick|hang|pauseTree|cancelTree|resumePause|resumeCancel|stall1|stall2|probe|before|after)/)?.[1];
+    if (guard) {
+      const tool = (sessionUpdate, status) => rpc(process.stdout, {
+        method: "session/update",
+        params: { sessionId: params.sessionId, update: {
+          sessionUpdate, toolCallId: "fixture-tool", title: guard === "stall1" ? "Run team_task_create" : "Fixture wait", kind: "other", status,
+        } },
+      });
+      if (guard === "quick") {
+        quickCancel = finish;
+        record({ guard, pid: process.pid });
+        return;
+      }
+      if (["probe", "before", "after", "resumePause", "resumeCancel"].includes(guard)) {
+        record({ guard, pid: process.pid });
+        return finish({ stopReason: "end_turn" });
+      }
+      tool("tool_call", "in_progress");
+      if (["hang", "pauseTree", "cancelTree"].includes(guard)) {
+        if (guard !== "hang") {
+          quickCancel = result => {
+            tool("tool_call_update", "failed");
+            record({ failedOnCancel: guard });
+            finish(result); // Intentionally leave the live child behind.
+          };
+        }
+        const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+        record({ guard, pid: process.pid, child: child.pid });
+        return;
+      }
+      const tasks = await callTool("team_task_list");
+      const task = tasks.find(t => t.status === "pending" && t.subject.startsWith("guard-test-"));
+      if (!task) return finish({ stopReason: "end_turn" });
+      await callTool("team_task_update", { task_id: task.id, status: "in_progress" });
+      await callTool("team_task_update", { task_id: task.id, status: "completed" });
+      // stall1 deliberately loses the Team tool completion frame.
+      if (guard !== "stall1") tool("tool_call_update", "completed");
+      record({ guard: task.subject.slice("guard-test-".length), pid: process.pid });
+      // Leave the prompt unresolved with stdout open.
+      return;
+    }
     if (!prompt.includes("Fixture request for ")) {
       if (bridge) {
         const inbox = await callTool("team_read_messages");

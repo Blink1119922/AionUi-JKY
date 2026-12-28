@@ -187,6 +187,12 @@ pub trait SessionBackend: Send + Sync {
         false
     }
 
+    /// Only the actual Antigravity ACP wire reports this count. Multiple
+    /// steers may be outstanding, and intermediate replies have no TurnResult.
+    fn antigravity_acp_pending_prompts(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether the backend currently has a wire turn in flight (or pending turn
     /// bind). Defaults to `true` so backends without explicit wire-turn tracking
     /// wait for their normal cancel terminal; `CodexSessionBackend` overrides this

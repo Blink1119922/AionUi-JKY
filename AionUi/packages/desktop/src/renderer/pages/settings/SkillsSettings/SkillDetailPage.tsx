@@ -31,7 +31,14 @@ import useSWR from 'swr';
 import SettingsPageWrapper from '../components/SettingsPageWrapper';
 import SkillColdStandbyModal from './SkillColdStandbyModal';
 import SkillFileBrowser from './SkillFileBrowser';
-import { SkillPromptCostBadge, SkillTierSelect, SkillUsageBadge, getSkillTierLabel } from './SkillGovernanceBadges';
+import {
+  SkillOriginMetaBadges,
+  SkillPromptCostBadge,
+  SkillTierSelect,
+  SkillUsageBadge,
+  SkillUsageSourceBreakdown,
+  getSkillTierLabel,
+} from './SkillGovernanceBadges';
 import { isProtectedCoreSkill, resolveUsedByAssistants } from './skillGovernanceHelpers';
 
 interface SkillInfo {
@@ -96,12 +103,14 @@ const SkillDetailPage: React.FC = () => {
   const {
     overview: governanceOverview,
     skillMap: governanceSkillMap,
+    assetMap: governanceAssetMap,
     applyAction: applyGovernanceAction,
     coldStandby: runColdStandby,
   } = useSkillGovernance();
 
   const skill = useMemo(() => (skills ?? []).find((s) => s.name === decodedName), [skills, decodedName]);
   const govSkill = governanceSkillMap.get(decodedName);
+  const govAsset = governanceAssetMap.get(decodedName);
 
   const usingAssistants = useMemo(
     () => resolveUsedByAssistants(decodedName, assistants ?? [], govSkill, governanceOverview?.assistants),
@@ -291,17 +300,21 @@ const SkillDetailPage: React.FC = () => {
                       t('settings.skillsHub.detailNoDescription', { defaultValue: 'No description.' })}
                   </p>
                   {govSkill ? (
-                    <div
-                      className='mt-4px flex flex-wrap items-center gap-8px'
-                      data-testid='skill-detail-governance-meta'
-                    >
-                      <SkillPromptCostBadge skillName={skill.name} promptCost={govSkill.promptCost} />
-                      <SkillUsageBadge
-                        skillName={skill.name}
-                        usage30d={govSkill.usage30d}
-                        auditSnapshot={governanceOverview?.auditSnapshot}
-                      />
-                    </div>
+                    <>
+                      <div
+                        className='mt-4px flex flex-wrap items-center gap-8px'
+                        data-testid='skill-detail-governance-meta'
+                      >
+                        <SkillPromptCostBadge skillName={skill.name} promptCost={govSkill.promptCost} />
+                        <SkillUsageBadge
+                          skillName={skill.name}
+                          usage30d={govSkill.usage30d}
+                          auditSnapshot={governanceOverview?.auditSnapshot}
+                        />
+                        <SkillOriginMetaBadges skillName={skill.name} assetItem={govAsset} />
+                      </div>
+                      <SkillUsageSourceBreakdown usage30d={govSkill.usage30d} />
+                    </>
                   ) : null}
                 </div>
               </div>

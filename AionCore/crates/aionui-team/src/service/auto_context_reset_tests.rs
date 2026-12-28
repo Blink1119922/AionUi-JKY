@@ -166,7 +166,9 @@ impl IWorkerTaskManager for StreamTasks {
 
 #[derive(Default)]
 struct TurnAction {
+    cause: Option<aionui_common::TurnEndCause>,
     fail: bool,
+    status: Option<AgentTurnStatus>,
     events: Vec<AgentStreamEvent>,
     next_anchor: Option<String>,
 }
@@ -207,6 +209,8 @@ impl AgentTurnExecutionPort for ScriptedTurns {
             })
             .await;
         }
+        let mut cause = None;
+        let mut status = None;
         if let Some(task) = task {
             let (finish, receive) = oneshot::channel();
             self.started
@@ -225,6 +229,8 @@ impl AgentTurnExecutionPort for ScriptedTurns {
                     reason: "scripted dispatch failure".into(),
                 });
             }
+            cause = action.cause;
+            status = action.status;
             let row = self
                 .conversations
                 .get(&request.user_id, &request.conversation_id)
@@ -254,9 +260,14 @@ impl AgentTurnExecutionPort for ScriptedTurns {
             let _ = task.events.send(AgentStreamEvent::Finish(FinishEventData::default()));
         }
         Ok(AgentTurnOutcome {
+            end_cause: cause.unwrap_or(if status == Some(AgentTurnStatus::Failed) {
+                aionui_common::TurnEndCause::Failed
+            } else {
+                aionui_common::TurnEndCause::Completed
+            }),
             conversation_id: request.conversation_id,
             turn_id,
-            status: AgentTurnStatus::Completed,
+            status: status.unwrap_or(AgentTurnStatus::Completed),
             runtime: None,
             delivery_attempts: Default::default(),
             compaction_delta: 0,
@@ -2242,6 +2253,121 @@ async fn role_and_member_take_pending_rules_once_on_the_next_noncommand_turn() {
 }
 
 #[tokio::test]
+async fn long_message_preview_survives_sender_reset_until_full_wake_succeeds() {
+    check_long_message_redelivery(None).await;
+}
+
+#[tokio::test]
+async fn long_message_preview_survives_sender_reset_and_failed_full_wake() {
+    check_long_message_redelivery(Some(TurnAction {
+        fail: true,
+        ..Default::default()
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn long_message_preview_survives_sender_reset_and_failed_turn() {
+    check_long_message_redelivery(Some(TurnAction {
+        status: Some(AgentTurnStatus::Failed),
+        ..Default::default()
+    }))
+    .await;
+}
+
+async fn check_long_message_redelivery(first_failure: Option<TurnAction>) {
+    let mut f = Fixture::new("codex").await;
+    let session = f.ensure().await;
+    let lead = f.lead.slot_id.clone();
+    let sender = f.worker.slot_id.clone();
+    let active_batch = || {
+        session
+            .work_coordinator()
+            .slot_snapshot(&lead)
+            .unwrap()
+            .active_batch
+            .unwrap()
+    };
+    session.send_message_to_agent(&lead, SCRIPTED, None).await.unwrap();
+    let current = f.next_turn().await;
+
+    // A short control row makes a missing observation path fail this test, too.
+    let body = format!("{SCRIPTED}\n{}\nB2-FINAL-DECISION-MARKER", "决策📨".repeat(1_500));
+    for content in ["short control", &body] {
+        f.service
+            .send_agent_message_from_agent(&f.team_id, &sender, &lead, content, None)
+            .await
+            .unwrap();
+    }
+    let unread = session.mailbox().peek_unread(&f.team_id, &lead).await.unwrap();
+    let short = unread.iter().find(|row| row.content == "short control").unwrap();
+    let original = unread.iter().find(|row| row.content == body).unwrap();
+    let inbox = f
+        .service
+        .execute_team_tool(
+            &f.tool_caller(&session, &f.lead),
+            TeamToolCall {
+                tool: TeamToolName::TeamReadMessages,
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let preview = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["message_id"] == original.id)
+        .expect("the active turn must see the long row");
+    assert_eq!(preview["from_slot"], sender);
+    assert_eq!(preview["content_truncated"], true);
+    let prefix: String = body.chars().take(4_000).collect();
+    assert_eq!(preview["content"], format!("{prefix}\n[truncated]"));
+    let batch = active_batch();
+    assert_eq!(batch.observed_message_ids, [short.id.clone()]);
+    assert!(!batch.mailbox_message_ids.contains(&original.id));
+    assert!(
+        session
+            .mailbox()
+            .peek_unread(&f.team_id, &lead)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == original.id)
+    );
+
+    assert!(f.conversation(&f.worker)["mock_acp_session_id"].is_string());
+    let reset = f
+        .service
+        .reset_agent_context(USER, &f.team_id, &sender, no_handoff())
+        .await
+        .unwrap();
+    assert_eq!(reset.reset_status, aionui_api_types::TeamContextResetStatus::Completed);
+    assert!(f.conversation(&f.worker)["mock_acp_session_id"].is_null());
+    current.finish(TurnAction::default());
+
+    // The wake text carries the sender and body. Its active batch holds the row ID.
+    for action in first_failure.into_iter().chain([TurnAction::default()]) {
+        let wake = f.next_turn().await;
+        assert!(wake.content.contains(&format!("- From `{sender}` [message]: {body}\n")));
+        assert_eq!(active_batch().mailbox_message_ids, [original.id.clone()]);
+        let pending = session.mailbox().peek_unread(&f.team_id, &lead).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, original.id);
+        assert_eq!(pending[0].from_agent_id, sender);
+        assert_eq!(pending[0].content, body);
+        wake.finish(action);
+    }
+    f.wait_slot_idle(&lead).await;
+    let history = session.mailbox().get_history(&f.team_id, &lead, None).await.unwrap();
+    let delivered = history.iter().find(|row| row.id == original.id).unwrap();
+    assert!(
+        delivered.read,
+        "only the successful full wake acknowledges the original row"
+    );
+}
+
+#[tokio::test]
 async fn failed_delivery_restores_only_the_latest_rule() {
     for supersede in [false, true] {
         let mut f = Fixture::new("codex").await;
@@ -2604,4 +2730,130 @@ async fn cross_team_waits_for_settle_lease_and_never_resumes_paused_lead() {
         f.service.stop_session(USER, &source).await.unwrap();
         f.service.stop_session(USER, &f.team_id).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn regression_046_stalled_leader_pauses_without_self_mail_or_new_run() {
+    let mut f = Fixture::new("antigravity").await;
+    let session = f.ensure().await;
+    let slot = &f.lead.slot_id.clone();
+    for _ in 0..2 {
+        session.send_message_to_agent(slot, SCRIPTED, None).await.unwrap();
+        f.next_turn().await.finish(TurnAction {
+            cause: Some(aionui_common::TurnEndCause::TurnStalled),
+            status: Some(AgentTurnStatus::Failed),
+            ..Default::default()
+        });
+        f.wait_slot_idle(slot).await;
+    }
+    let work = session.work_coordinator().slot_snapshot(slot).unwrap();
+    assert_eq!(work.state, crate::work_coordinator::SlotPhase::Paused);
+    assert!(
+        session
+            .mailbox()
+            .peek_unread(&f.team_id, slot)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(work.queued_background_count, 0);
+    assert!(session.team_run_manager().current_active_run_id().is_none());
+    assert_eq!(f.broadcaster.events_by_name("team.runStarted").len(), 2);
+    session
+        .work_coordinator()
+        .defer_reset(slot, aionui_api_types::TeamResetDeferred::Unread);
+    f.service
+        .reset_leader_context(USER, &f.team_id, slot, no_handoff())
+        .await
+        .unwrap();
+    let work = session.work_coordinator().slot_snapshot(slot).unwrap();
+    assert_ne!(work.state, crate::work_coordinator::SlotPhase::Paused);
+    let end = work.last_turn_end.unwrap();
+    assert_eq!(end.cause, aionui_api_types::TeamTurnEndCause::TurnStalled);
+    assert_eq!(end.reset_deferred, None);
+}
+
+#[tokio::test]
+async fn regression_046_automatic_reset_keeps_paused_worker() {
+    let f = Fixture::new("Codex").await;
+    let session = f.ensure().await;
+    let slot = &f.worker.slot_id;
+    session.work_coordinator().pause_slot(slot);
+    f.lock("module").await;
+    assert!(session.maybe_spawn_auto_context_reset(slot).await);
+    f.wait_slot_idle(slot).await;
+    assert_eq!(f.governance().await.context_reset_epoch, 1);
+    assert_eq!(
+        session.work_coordinator().slot_snapshot(slot).unwrap().state,
+        crate::work_coordinator::SlotPhase::Paused
+    );
+}
+
+#[tokio::test]
+async fn user_cancel_preserves_module_lock_through_recovery_sweep() {
+    let mut fixture = Fixture::new("Codex").await;
+    let session = fixture.ensure().await;
+    fixture.queue_worker(SCRIPTED).await;
+    let turn = fixture.next_turn().await;
+    fixture.lock("module").await;
+    turn.finish(TurnAction {
+        cause: Some(aionui_common::TurnEndCause::UserCancelled),
+        status: Some(AgentTurnStatus::Failed),
+        ..Default::default()
+    });
+    fixture.wait_slot_idle(&fixture.worker.slot_id).await;
+    fixture.service.sweep_auto_context_resets(&session).await;
+    let gov = fixture.governance().await;
+    assert!(gov.awaiting_context_reset);
+    assert_eq!(gov.auto_reset_attempted_epoch, Some(0));
+    assert_eq!(fixture.conversation(&fixture.worker)["mock_acp_session_id"], "anchor");
+    let work = session
+        .work_coordinator()
+        .slot_snapshot(&fixture.worker.slot_id)
+        .unwrap();
+    assert_eq!(
+        work.last_turn_end.unwrap().cause,
+        aionui_api_types::TeamTurnEndCause::UserCancelled
+    );
+    assert_eq!(work.state, crate::work_coordinator::SlotPhase::Idle);
+    fixture.wait_slot_idle(&fixture.lead.slot_id).await;
+    assert_eq!(
+        fixture
+            .broadcaster
+            .events_by_name("team.childTurnStarted")
+            .iter()
+            .filter(|e| e.data["slot_id"] == fixture.lead.slot_id)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn delivered_stall_still_blocks_an_invalid_handoff() {
+    let mut fixture = Fixture::new("Codex").await;
+    let session = fixture.ensure().await;
+    fixture.queue_worker(SCRIPTED).await;
+    let turn = fixture.next_turn().await;
+    fixture.lock("module").await;
+    turn.finish(TurnAction {
+        cause: Some(aionui_common::TurnEndCause::TurnStalled),
+        status: Some(AgentTurnStatus::Failed),
+        events: vec![text("[handoff] missing.md")],
+        ..Default::default()
+    });
+    let gov = fixture.wait_governance(|g| g.auto_reset_blocked_reason.is_some()).await;
+    assert!(gov.awaiting_context_reset);
+    assert_eq!(
+        gov.auto_reset_blocked_reason,
+        Some(AutoResetBlockReason::UnreadableFile)
+    );
+    assert_eq!(fixture.conversation(&fixture.worker)["mock_acp_session_id"], "anchor");
+    let work = session
+        .work_coordinator()
+        .slot_snapshot(&fixture.worker.slot_id)
+        .unwrap();
+    assert_eq!(
+        work.last_turn_end.unwrap().cause,
+        aionui_api_types::TeamTurnEndCause::TurnStalled
+    );
 }

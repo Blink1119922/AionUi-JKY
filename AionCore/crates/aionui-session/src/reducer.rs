@@ -416,6 +416,7 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
         // Live tool-output / turn-diff streams: pure display liveness within a
         // Running turn (a tool streaming output / a diff updating is just progress).
         // The FSM never reads them; only the conversation projects them to live panes.
+        | SessionEvent::ToolProgress {..}
         | SessionEvent::ToolOutputDelta { .. }
         | SessionEvent::TurnDiffUpdated { .. }
         // An out-of-turn advisory (codex warning/deprecation/config). Not a turn

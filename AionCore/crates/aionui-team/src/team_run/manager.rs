@@ -173,7 +173,7 @@ impl TeamRunManager {
                     TeamRunStatus::Completed
                 };
                 run.completed_at_ms = Some(now_ms());
-            } else if summary.running_batch_count > 0 {
+            } else if summary.running_batch_count > 0 && previous_status != TeamRunStatus::Cancelling {
                 run.status = TeamRunStatus::Running;
                 run.started_at_ms.get_or_insert_with(now_ms);
             }
@@ -276,6 +276,8 @@ impl TeamRunManager {
             .active_turn_started_at_ms
             .map(|started_at| now_ms().saturating_sub(started_at).max(0) as u64);
         TeamSlotWorkPayload {
+            active_turn_activity: slot.active_turn_activity.clone(),
+            last_turn_end: slot.last_turn_end.clone(),
             slot_id: slot.slot_id.clone(),
             role: slot.role.clone(),
             state: match slot.state {

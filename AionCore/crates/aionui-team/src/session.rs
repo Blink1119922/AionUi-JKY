@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use aionui_ai_agent::IWorkerTaskManager;
 use aionui_api_types::{
-    TeamAgentRuntimeStatus, TeamChildTurnPayload, TeamContextResetNotice, TeamContextResetRuntimeStatus,
-    TeamInterruptAgentResponse, TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse,
-    TeamRunStatus, TeamRunTargetRole, TeamSlotWorkPayload, TeamToolTransport,
+    TeamAgentRuntimeStatus, TeamContextResetNotice, TeamContextResetRuntimeStatus, TeamInterruptAgentResponse,
+    TeamInterruptOutcome, TeamMessageEnqueueStatus, TeamQueuedPolicy, TeamRunAckResponse, TeamRunTargetRole,
+    TeamSlotWorkPayload, TeamToolTransport,
 };
 use aionui_common::{AgentKillReason, generate_id};
 use aionui_db::ITeamRepository;
@@ -20,7 +20,9 @@ use tracing::{info, warn};
 use crate::context_governance::{YellowCompactionReminder, claim_yellow_reminder};
 use crate::error::TeamError;
 use crate::event_loop::EventLoopRegistry;
-use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TeamEventEmitter};
+#[cfg(test)]
+use crate::events::TEAM_CHILD_TURN_CANCELLED_EVENT;
+use crate::events::TeamEventEmitter;
 use crate::mailbox::{DEPUTY_ASSIGNMENT_SENDER, Mailbox, is_wakeable_message};
 use crate::mcp::{TeamMcpServer, TeamMcpStdioConfig};
 use crate::member_runtime::{
@@ -46,11 +48,14 @@ use crate::service::TeamSessionService;
 use crate::task_board::{TaskBoard, TaskUpdate};
 use crate::team_run::{TeamRunManager, target_role_for};
 use crate::types::{MailboxMessage, MailboxMessageType, TaskStatus, Team, TeamAgent, TeammateRole, TeammateStatus};
+use crate::work_coordinator::{BatchInterruptMetadata, StopIntent};
 use crate::work_coordinator::{
     CausalBinding, CommitResult, EnqueueCommit, EnqueueDisposition, EnqueueLease, EnqueueRequest,
     ObserveMessagesResult, ReconcileDecision, RuntimeConstraint, SlotWorkCoordinator, WorkBatch,
 };
 use crate::work_source::WorkSource;
+#[cfg(test)]
+use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
 
 pub(crate) struct SettleSignal<'a> {
     coordinator: &'a SlotWorkCoordinator,
@@ -1700,12 +1705,12 @@ impl TeamSession {
             )));
         }
         self.team_run_manager.begin_cancel(team_run_id, reason)?;
-        let (result, settlement) = self.work_coordinator.cancel_run_for_settlement(team_run_id);
+        let coordinator = Arc::clone(&self.work_coordinator);
+        let (result, settlement) = coordinator.cancel_run_for_settlement(team_run_id);
         let settlement = settlement.map(|guard| guard.defer_release());
         let mailbox = Arc::clone(&self.mailbox);
         let scheduler = Arc::clone(&self.scheduler);
         let cancellation = Arc::clone(&self.cancellation_port);
-        let emitter = self.team_event_emitter();
         let team_id = self.team.id.clone();
         let team_run_id = team_run_id.to_owned();
         let user_id = self.user_id.clone();
@@ -1718,11 +1723,13 @@ impl TeamSession {
                     .await
                     .err()
             };
+            let mailbox_settled = error.is_none();
             for target in result.cancel_targets {
                 let Some(turn_id) = target.turn_id else { continue };
                 let agent = match scheduler.get_agent(&target.batch.slot_id).await {
                     Ok(agent) => agent,
                     Err(lookup_error) => {
+                        coordinator.stop_failed(&target.batch);
                         error.get_or_insert(lookup_error);
                         continue;
                     }
@@ -1733,31 +1740,15 @@ impl TeamSession {
                 {
                     warn!(%team_id, %team_run_id, slot_id = %target.batch.slot_id, %turn_id, error = %cancel_error,
                         "team run cancellation failed for active turn");
+                    coordinator.stop_failed(&target.batch);
                     error.get_or_insert_with(|| TeamError::InvalidRequest(cancel_error.to_string()));
                     continue;
                 }
-                emitter.broadcast_child_turn(
-                    TEAM_CHILD_TURN_CANCELLED_EVENT,
-                    TeamChildTurnPayload {
-                        team_id: team_id.clone(),
-                        team_run_id: team_run_id.clone(),
-                        slot_id: target.batch.slot_id,
-                        role: target_role_for(agent.role),
-                        conversation_id: agent.conversation_id,
-                        turn_id,
-                        status: TeamRunStatus::Cancelled,
-                        reason: None,
-                        replacement_message_id: None,
-                    },
-                );
             }
-            if let Some(error) = error {
-                return Err(error);
-            }
-            if let Some(settlement) = settlement {
+            if mailbox_settled && let Some(settlement) = settlement {
                 settlement.complete();
             }
-            Ok(())
+            error.map_or(Ok(()), Err)
         })
         .await
         .map_err(|_| TeamError::InvalidRequest("team run settlement was interrupted".into()))?
@@ -1781,36 +1772,13 @@ impl TeamSession {
                 "agent {slot_id} is not active in team run {team_run_id}"
             )));
         }
-        if let Some(turn_id) = snapshot.active_turn_id {
-            let agent = self.scheduler.get_agent(slot_id).await?;
-            self.cancellation_port
-                .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                .await
-                .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
-            self.team_event_emitter().broadcast_child_turn(
-                TEAM_CHILD_TURN_CANCELLED_EVENT,
-                TeamChildTurnPayload {
-                    team_id: self.team.id.clone(),
-                    team_run_id: team_run_id.to_owned(),
-                    slot_id: slot_id.to_owned(),
-                    role: snapshot.role.clone(),
-                    conversation_id: agent.conversation_id,
-                    turn_id,
-                    status: TeamRunStatus::Cancelled,
-                    reason: None,
-                    replacement_message_id: None,
-                },
-            );
-        }
-        let (_commit, settlement) = self
-            .work_coordinator
-            .cancel_batch_for_settlement(&batch, "child_cancelled");
-        let settlement = settlement.map(|guard| guard.defer_release());
+        let Some(target) = self.work_coordinator.request_stop(&batch, StopIntent::Cancel) else {
+            return Ok(());
+        };
+        self.send_stop(&target).await?;
         if snapshot.role == TeamRunTargetRole::Teammate {
-            self.notify_leader_child_interrupted(slot_id, reason).await?;
-        }
-        if let Some(settlement) = settlement {
-            settlement.complete();
+            self.notify_leader_child_interrupted(slot_id, reason, "Interrupted by user")
+                .await?;
         }
         Ok(())
     }
@@ -1828,43 +1796,41 @@ impl TeamSession {
         }
         let outcome = self.work_coordinator.pause_slot(slot_id);
         if let Some(target) = outcome.cancel_target {
-            if let Some(turn_id) = target.turn_id {
-                let agent = self.scheduler.get_agent(slot_id).await?;
-                self.cancellation_port
-                    .cancel_agent_turn(&self.user_id, &agent.conversation_id, &turn_id)
-                    .await
-                    .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
-                self.team_event_emitter().broadcast_child_turn(
-                    TEAM_CHILD_TURN_CANCELLED_EVENT,
-                    TeamChildTurnPayload {
-                        team_id: self.team.id.clone(),
-                        team_run_id: team_run_id.to_owned(),
-                        slot_id: slot_id.to_owned(),
-                        role: outcome.slot.role.clone(),
-                        conversation_id: agent.conversation_id,
-                        turn_id,
-                        status: TeamRunStatus::Cancelled,
-                        reason: None,
-                        replacement_message_id: None,
-                    },
-                );
-            }
-            let (_commit, settlement) = self
-                .work_coordinator
-                .cancel_batch_for_settlement(&target.batch, "slot_paused");
-            let settlement = settlement.map(|guard| guard.defer_release());
+            self.send_stop(&target).await?;
             if outcome.slot.role == TeamRunTargetRole::Teammate {
-                self.notify_leader_child_interrupted(slot_id, reason).await?;
-            }
-            if let Some(settlement) = settlement {
-                settlement.complete();
+                self.notify_leader_child_interrupted(slot_id, reason, "Interrupted by user")
+                    .await?;
             }
         }
         Ok(())
     }
 
-    async fn notify_leader_child_interrupted(&self, slot_id: &str, reason: Option<String>) -> Result<(), TeamError> {
+    async fn send_stop(&self, target: &crate::work_coordinator::BatchCancelTarget) -> Result<(), TeamError> {
+        let Some(turn_id) = &target.turn_id else { return Ok(()) };
+        let result = async {
+            let agent = self.scheduler.get_agent(&target.batch.slot_id).await?;
+            self.cancellation_port
+                .cancel_agent_turn(&self.user_id, &agent.conversation_id, turn_id)
+                .await
+                .map_err(|error| TeamError::InvalidRequest(error.to_string()))
+        }
+        .await;
+        if result.is_err() {
+            self.work_coordinator.stop_failed(&target.batch);
+        }
+        result
+    }
+
+    pub(crate) async fn notify_leader_child_interrupted(
+        &self,
+        slot_id: &str,
+        reason: Option<String>,
+        summary: &str,
+    ) -> Result<(), TeamError> {
         if let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await {
+            if lead_slot_id == slot_id {
+                return Ok(());
+            }
             let content = reason.unwrap_or_else(|| format!("Agent {slot_id} was interrupted by the user."));
             self.mailbox
                 .write(
@@ -1873,7 +1839,7 @@ impl TeamSession {
                     slot_id,
                     MailboxMessageType::IdleNotification,
                     &content,
-                    Some("Interrupted by user"),
+                    Some(summary),
                 )
                 .await?;
             self.wake_leader_after_recovery_message(slot_id, WorkSource::InterruptedNotification)
@@ -2354,50 +2320,25 @@ impl TeamSession {
         let cancellation = Arc::clone(&self.cancellation_port);
         let mailbox = Arc::clone(&self.mailbox);
         let event_loops = Arc::clone(&self.event_loops);
-        let emitter = self.team_event_emitter();
         let team_id = self.team.id.clone();
         let user_id = self.user_id.clone();
         let slot_id = to_slot_id.to_owned();
         let message_id = mailbox_message.id;
         tokio::spawn(async move {
-            let mut settlement_error = None;
-            let mut interrupted_settlement = None;
             let (outcome, interrupted_turn_id) = if let Some((batch, turn_id)) = active_before {
-                let still_active = coordinator.is_active_batch(&batch, turn_id.as_deref());
-                if still_active
-                    && let Some(turn_id) = &turn_id
-                    && let Err(error) = cancellation.cancel_agent_turn(&user_id, &target_agent.conversation_id, turn_id).await
-                    && coordinator.is_active_batch(&batch, Some(turn_id))
-                {
-                    return Err(TeamError::InvalidRequest(error.to_string()));
-                }
-                let interrupted = still_active.then(|| {
-                    coordinator.interrupt_batch_for_settlement(&batch, reason, message_id.clone())
+                let stop = StopIntent::Interrupt(BatchInterruptMetadata {
+                    reason,
+                    replacement_message_id: message_id.clone(),
                 });
-                if let Some((interrupted, settlement)) = interrupted
-                    && interrupted.commit_result == CommitResult::Committed
-                {
-                    interrupted_settlement = settlement.map(|guard| guard.defer_release());
-                    if !interrupted.terminal_message_ids.is_empty() {
-                        settlement_error = mailbox.mark_read_batch(&team_id, &interrupted.terminal_message_ids).await.err();
+                if let Some(target) = coordinator.request_stop(&batch, stop) {
+                    if let Some(id) = &target.turn_id
+                        && let Err(error) = cancellation.cancel_agent_turn(&user_id, &target_agent.conversation_id, id).await
+                        && coordinator.is_active_batch(&batch, Some(id))
+                    {
+                        coordinator.stop_failed(&batch);
+                        return Err(TeamError::InvalidRequest(error.to_string()));
                     }
-                    if let Some(turn_id) = &turn_id {
-                        let metadata = coordinator.take_interrupt_metadata(&batch.batch_id);
-                        for team_run_id in &batch.team_run_ids {
-                            emitter.broadcast_child_turn(TEAM_CHILD_TURN_CANCELLED_EVENT, TeamChildTurnPayload {
-                                team_id: team_id.clone(),
-                                team_run_id: team_run_id.clone(),
-                                slot_id: slot_id.clone(),
-                                role: target_role_for(target_agent.role),
-                                conversation_id: target_agent.conversation_id.clone(),
-                                turn_id: turn_id.clone(),
-                                status: TeamRunStatus::Cancelled,
-                                reason: metadata.as_ref().and_then(|value| value.reason.clone()),
-                                replacement_message_id: metadata.as_ref().map(|value| value.replacement_message_id.clone()),
-                            });
-                        }
-                    }
-                    (TeamInterruptOutcome::Interrupted, turn_id)
+                    (TeamInterruptOutcome::Interrupted, target.turn_id)
                 } else {
                     (TeamInterruptOutcome::CompletedRace, turn_id)
                 }
@@ -2415,13 +2356,10 @@ impl TeamSession {
                 }
             }
             event_loops.notify(&slot_id);
-            if settlement_error.is_none() && let Some(settlement) = interrupted_settlement {
-                settlement.complete();
-            }
             if discard_error.is_none() && let Some(settlement) = discard_settlement {
                 settlement.complete();
             }
-            if let Some(error) = settlement_error.or(discard_error) {
+            if let Some(error) = discard_error {
                 return Err(error);
             }
 
@@ -2668,6 +2606,11 @@ impl TeamSession {
             });
         }
         Ok(AgentInboxPeek { messages, batch_id })
+    }
+
+    pub(crate) fn complete_context_reset(&self, slot_id: &str, request_id: &str) {
+        self.work_coordinator.finish_context_reset(slot_id, request_id, true);
+        self.event_loops.notify(slot_id);
     }
 
     pub(crate) fn release_context_reset(&self, slot_id: &str, request_id: &str) {
@@ -3178,6 +3121,7 @@ mod tests {
                 let _ = rx.await;
             }
             Ok(crate::ports::AgentTurnOutcome {
+                end_cause: aionui_common::TurnEndCause::Completed,
                 delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-background".into(),
@@ -3232,6 +3176,7 @@ mod tests {
                 .await;
             }
             Ok(crate::ports::AgentTurnOutcome {
+                end_cause: aionui_common::TurnEndCause::Completed,
                 delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-test".into(),
@@ -4116,7 +4061,7 @@ mod tests {
                 MailboxMessageType::Message,
                 "second",
                 None,
-                Some(&["C:\\work\\note.txt".into()]),
+                Some(&["C:\\ExampleWorkspace\\note.txt".into()]),
             )
             .await
             .unwrap();
@@ -4734,6 +4679,7 @@ mod tests {
                 }
                 self.worker_cancelled.notified().await;
                 Ok(AgentTurnOutcome {
+                    end_cause: aionui_common::TurnEndCause::Failed,
                     delivery_attempts: Default::default(),
                     conversation_id: started.conversation_id,
                     turn_id: started.turn_id,
@@ -4808,6 +4754,17 @@ mod tests {
             matches!(error, TeamError::InvalidRequest(ref message) if message.contains("lead refused cancellation"))
         );
         assert_eq!(*turns.cancel_calls.lock().unwrap(), ["turn-lead-1", "turn-worker-1"]);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !broadcaster
+                .names()
+                .iter()
+                .any(|name| name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         {
             let events = broadcaster.events.lock().unwrap();
             let cancelled: Vec<TeamChildTurnPayload> = events
@@ -4823,7 +4780,7 @@ mod tests {
         }
         assert!(matches!(
             session.try_stop_if_idle(session.generation()),
-            Err(IdleStopBusyReason::SettlingBatch { .. })
+            Err(IdleStopBusyReason::ActiveBatch { .. })
         ));
         session.stop();
     }
@@ -4871,7 +4828,7 @@ mod tests {
             assert!(matches!(result, Err(TeamError::Database(_))));
             assert!(matches!(
                 session.try_stop_if_idle(session.generation()),
-                Err(IdleStopBusyReason::SettlingBatch { .. })
+                Err(IdleStopBusyReason::ActiveBatch { .. })
             ));
             let _ = release.send(());
             session.stop();
@@ -4990,6 +4947,30 @@ mod tests {
                     ));
                 }
                 assert_eq!(cancellation.0.load(Ordering::SeqCst), 1);
+                assert!(
+                    !broadcaster
+                        .names()
+                        .iter()
+                        .any(|name| name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+                );
+                // Freeze follow-up delivery so it cannot acknowledge the
+                // replacement or recover an unread row during this assertion.
+                session.work_coordinator.pause_slot("worker-1");
+                // A failed discard keeps its own durable barrier. Restore DB
+                // writes for the independent turn-owner acknowledgement.
+                repo.state.lock().unwrap().fail_mark_read = false;
+                release_turn.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while !broadcaster
+                        .names()
+                        .iter()
+                        .any(|name| name == TEAM_CHILD_TURN_CANCELLED_EVENT)
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
                 assert_eq!(
                     broadcaster
                         .names()
@@ -5000,14 +4981,12 @@ mod tests {
                 );
                 {
                     let db = repo.state.lock().unwrap();
-                    for message_id in [first.message_id, queued.message_id] {
-                        assert_eq!(
-                            db.messages.iter().find(|m| m.id == message_id).unwrap().read,
-                            !fail_mark_read
-                        );
-                    }
+                    assert!(db.messages.iter().find(|m| m.id == first.message_id).unwrap().read);
+                    assert_eq!(
+                        db.messages.iter().find(|m| m.id == queued.message_id).unwrap().read,
+                        !fail_mark_read
+                    );
                 }
-                let _ = release_turn.send(());
                 session.stop();
             }
         }
@@ -5144,7 +5123,7 @@ mod tests {
         assert_eq!(response.outcome, TeamInterruptOutcome::Interrupted);
         assert_eq!(response.interrupted_turn_id.as_deref(), Some("turn-background"));
         let unread = session.mailbox.peek_unread("t1", "worker-1").await.unwrap();
-        assert!(!unread.iter().any(|message| message.id == first.message_id));
+        assert!(unread.iter().any(|message| message.id == first.message_id));
         assert!(unread.iter().any(|message| message.content == "older queued input"));
         assert!(
             unread
@@ -5152,7 +5131,20 @@ mod tests {
                 .any(|message| message.content == "replacement instruction")
         );
 
+        session.work_coordinator.pause_slot("worker-1");
         release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let remaining = session.mailbox.peek_unread("t1", "worker-1").await.unwrap();
+                if !remaining.iter().any(|m| m.content.contains("claimed input")) {
+                    assert!(remaining.iter().any(|m| m.content == "replacement instruction"));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         session.stop();
     }
 
@@ -5193,6 +5185,14 @@ mod tests {
             .await
             .expect_err("cancellation failure must surface");
         assert!(error.to_string().contains("forced cancellation failure"));
+        assert!(
+            session
+                .work_coordinator
+                .slot_snapshot("worker-1")
+                .unwrap()
+                .active_turn_activity
+                .is_none()
+        );
         assert_eq!(
             session
                 .work_coordinator
@@ -5271,15 +5271,28 @@ mod tests {
         let contents = unread.iter().map(|m| m.content.as_str()).collect::<Vec<_>>();
         assert_eq!(
             contents,
-            vec!["replacement instruction"],
-            "discard leaves only the replacement unread"
+            vec!["claimed input", "replacement instruction"],
+            "discard cannot consume the running batch before exit"
         );
         assert!(
             !contents.contains(&"superseded input"),
             "the superseded row must be marked read"
         );
 
+        session.work_coordinator.pause_slot("worker-1");
         release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let remaining = session.mailbox.peek_unread("t1", "worker-1").await.unwrap();
+                if !remaining.iter().any(|m| m.content.contains("claimed input")) {
+                    assert!(remaining.iter().any(|m| m.content == "replacement instruction"));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         session.stop();
     }
 

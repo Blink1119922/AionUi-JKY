@@ -17,6 +17,7 @@ pub(super) struct Skill {
 pub(super) struct Catalog {
     pub people: Map<String, Person>,
     pub skills: Map<String, Skill>,
+    pub hidden: Map<String, Value>,
     pub auto: Names,
     pub selectable: Names,
 }
@@ -48,18 +49,28 @@ impl SkillGovernanceService {
         let mut c = Catalog {
             people: Map::new(),
             skills: Map::new(),
+            hidden: Map::new(),
             auto: Names::new(),
             selectable: Names::new(),
         };
         let rows = sqlx::query_as::<_, aionui_db::SkillRow>(
             "SELECT * FROM skills WHERE (user_id=? OR user_id IS NULL)
-             AND enabled=1 AND deleted_at IS NULL ORDER BY user_id IS NULL DESC",
+             ORDER BY user_id IS NULL DESC, name, updated_at, id",
         )
         .bind(user)
         .fetch_all(&self.pool)
         .await?;
         for row in rows {
             let name = row.name.clone();
+            if !row.enabled || row.deleted_at.is_some() {
+                c.hidden.insert(
+                    name.clone(),
+                    json!({"name": name, "source":row.source,
+                    "reason":if row.deleted_at.is_some() {"deleted"} else {"disabled"},
+                    "isBuiltin":row.source=="builtin"}),
+                );
+                continue;
+            }
             let description = row.description.as_deref().unwrap_or_default();
             let raw = description.chars().count();
             let chars = index_line_chars(&name, description) as i64;
@@ -67,6 +78,7 @@ impl SkillGovernanceService {
             let cost = json!({"rawDescriptionChars":raw,"injectedDescriptionChars":injected.chars().count(),"truncated":injected!=description,"indexLineChars":chars});
             c.skills.insert(name, Skill { row, cost, chars });
         }
+        c.hidden.retain(|name, _| !c.skills.contains_key(name));
         for (n, s) in &c.skills {
             if s.row.source == "builtin" && Path::new(&s.row.path).starts_with(self.builtin.join("auto-inject")) {
                 c.auto.insert(n.clone());

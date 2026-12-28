@@ -3337,6 +3337,60 @@ async fn leader_idle_sweep_respects_hidden_time_unread_tasks_and_archive_then_ma
 }
 
 #[tokio::test]
+async fn leader_idle_sweep_preserves_pause_after_cancelled_turn() {
+    let app = idle_app().await;
+    enable_idle(&app).await;
+    let (entered, started) = oneshot::channel();
+    let (release, finish) = oneshot::channel();
+    app.script
+        .replies_by_conv
+        .lock()
+        .unwrap()
+        .entry(LEAD.into())
+        .or_default()
+        .push_back(Reply::Pause(None, entered, finish));
+    let sent = assert_response(
+        &app.router,
+        request(
+            "POST",
+            &format!("/api/teams/{TEAM}/agents/lead/messages"),
+            r#"{"content":"pause before idle sweep"}"#,
+            None,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    timeout(WAIT, started).await.unwrap().unwrap();
+    let run = sent["data"]["run"]["team_run_id"].as_str().unwrap();
+    app.team
+        .pause_slot_work(LOCAL_USER, TEAM, run, "lead", None)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    wait_for_mailbox_reads(&app, &[sent["data"]["message_id"].as_str().unwrap()]).await;
+    let state = async || {
+        app.team
+            .get_run_state(LOCAL_USER, TEAM)
+            .await
+            .unwrap()
+            .slot_work
+            .into_iter()
+            .find(|s| s.slot_id == "lead")
+            .unwrap()
+            .state
+    };
+    assert_eq!(state().await, aionui_api_types::TeamSlotWorkState::Paused);
+    assert!(app.anchor(LOCAL_USER, LEAD).await.session_id.is_some());
+    app.team
+        .sweep_idle_leaders(aionui_common::now_ms() + 3_700_000)
+        .await
+        .unwrap();
+    assert!(app.anchor(LOCAL_USER, LEAD).await.session_id.is_none());
+    assert_eq!(state().await, aionui_api_types::TeamSlotWorkState::Paused);
+    stop_team(&app).await;
+}
+
+#[tokio::test]
 async fn leader_idle_live_unmount_silent_then_normal_wake() {
     let app = idle_app().await;
     app.team.ensure_session(LOCAL_USER, TEAM).await.unwrap();
@@ -3780,4 +3834,68 @@ async fn leader_idle_missing_invalid_and_future_evidence_never_clear() {
         app.team.sweep_idle_leaders(3_600_100).await.unwrap();
         assert_eq!(app.anchor(LOCAL_USER, LEAD).await.session_id.as_deref(), Some(OLD_ID));
     }
+}
+
+#[tokio::test]
+async fn manual_reset_resumes_paused_queue_after_turn_exit() {
+    let app = App::new(IdentityMode::Local, false).await;
+    let workspace = app.dir.path().join("paused-queue");
+    std::fs::create_dir_all(&workspace).unwrap();
+    seed_team(&app, &workspace).await;
+    let (entered, started) = oneshot::channel();
+    let (release, finish) = oneshot::channel();
+    app.script
+        .replies_by_conv
+        .lock()
+        .unwrap()
+        .entry(WORKER.into())
+        .or_default()
+        .push_back(Reply::Pause(None, entered, finish));
+    let send = async |content: &str| {
+        assert_response(
+            &app.router,
+            request(
+                "POST",
+                &format!("/api/teams/{TEAM}/agents/worker/messages"),
+                &json!({"content":content}).to_string(),
+                None,
+            ),
+            StatusCode::OK,
+        )
+        .await["data"]
+            .clone()
+    };
+    let first = send("first claimed").await;
+    timeout(WAIT, started).await.unwrap().unwrap();
+    let next = send("queued for fresh context").await;
+    let run = first["run"]["team_run_id"].as_str().unwrap();
+    assert_response(
+        &app.router,
+        request(
+            "POST",
+            &format!("/api/teams/{TEAM}/runs/{run}/agents/worker/pause"),
+            "{}",
+            None,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    release.send(()).unwrap();
+    wait_for_mailbox_reads(&app, &[first["message_id"].as_str().unwrap()]).await;
+    let retained = next["message_id"].as_str().unwrap();
+    assert!(!read_flag(&app, retained).await);
+    let receipt = team_context(&app, "worker", "reset", json!({}), StatusCode::OK).await;
+    assert_eq!(receipt["data"]["binding_state"], "backend_bound");
+    wait_for_mailbox_reads(&app, &[retained]).await;
+    assert_eq!(
+        app.script
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sid, p)| sid != OLD_ID && p.contains("queued for fresh context"))
+            .count(),
+        1
+    );
+    stop_team(&app).await;
 }

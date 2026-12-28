@@ -163,7 +163,7 @@ fn default_allowed_roots(work_dir: Option<&std::path::Path>) -> Vec<std::path::P
     ];
     // Auto-provisioned per-conversation workspaces live under
     // `{work_dir}/conversations/{label}-temp-{id}/`. On Windows the
-    // operator may put `work_dir` on a separate drive (e.g. `X:\AionUi`)
+    // operator may put `work_dir` on a separate drive (e.g. `X:\ExampleWorkspace\AionUi`)
     // that's neither under `temp_dir` nor `home_dir`. Including `work_dir`
     // keeps temp workspaces on the default allowlist without widening it
     // to unrelated paths.
@@ -327,9 +327,9 @@ pub async fn build_module_states(
         elapsed_ms = boot.elapsed().as_millis(),
         "startup: module states bundle started"
     );
-    let governance = super::skill_governance::SkillGovernanceService::start(services, assistant.service.clone());
+    let governance = super::skill_governance::SkillGovernanceService::start(services, assistant.service.clone()).await;
     let states = ModuleStates {
-        governance: governance.clone(),
+        governance,
         system: build_module_state_phase(&boot, "system", || build_system_state(services)),
         quota: build_module_state_phase(&boot, "quota", || build_quota_state(services))?,
         conversation: build_module_state_phase(&boot, "conversation", || {
@@ -358,7 +358,7 @@ pub async fn build_module_states(
         }),
         team,
         skill_runtime: build_module_state_phase(&boot, "skill_runtime", || {
-            build_skill_runtime_state(services, governance)
+            build_skill_runtime_state(services, services.skill_usage.clone())
         }),
         cron,
         office: build_module_state_phase(&boot, "office", || build_office_state(services)),
@@ -391,6 +391,7 @@ pub async fn build_module_states(
             task_manager: services.worker_task_manager.clone(),
             team: states.team.service.clone(),
         }));
+    services.database.ensure_stale_runtime_index().await;
     states
         .conversation
         .service

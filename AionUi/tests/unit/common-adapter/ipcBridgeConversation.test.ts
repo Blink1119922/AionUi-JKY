@@ -21,7 +21,7 @@ const httpBridgeMocks = vi.hoisted(() => {
         calls.push({
           method,
           path: resolvedPath,
-          body: mapBody && params !== undefined ? mapBody(params as Params) : undefined,
+          body: typeof mapBody === 'function' && params !== undefined ? mapBody(params as Params) : undefined,
         });
         return true as Data;
       }),
@@ -138,5 +138,22 @@ describe('ipcBridge conversation adapter', () => {
     expect(call?.path).toContain('current_conversation_id=conv-here');
     expect(call?.path).toContain('q=auth');
     expect(call?.path).toContain('limit=20');
+  });
+
+  it('requests lightweight conversation turns with optional trimmed keyword query', async () => {
+    const { database } = await import('@/common/adapter/ipcBridge');
+
+    await database.getConversationTurns.invoke({ conversation_id: 'conv-turns-1' });
+    await database.getConversationTurns.invoke({ conversation_id: 'conv-turns-1', q: '   ' });
+    await database.getConversationTurns.invoke({ conversation_id: 'conv-turns-1', q: '  hello world  ' });
+
+    const calls = httpBridgeMocks.calls.filter((entry) =>
+      entry.path.startsWith('/api/conversations/conv-turns-1/turns')
+    );
+    expect(calls).toEqual([
+      { method: 'GET', path: '/api/conversations/conv-turns-1/turns', body: undefined },
+      { method: 'GET', path: '/api/conversations/conv-turns-1/turns', body: undefined },
+      { method: 'GET', path: '/api/conversations/conv-turns-1/turns?q=hello+world', body: undefined },
+    ]);
   });
 });

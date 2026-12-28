@@ -152,6 +152,17 @@ impl ResetTarget {
             idle: None,
         }
     }
+    fn gate(&self, request_id: &str, handoff: Option<Arc<VerifiedHandoffFile>>) -> ContextResetGate {
+        ContextResetGate {
+            request_id: request_id.to_owned(),
+            resume_paused: self.automatic.is_none() && self.idle.is_none(),
+            _anchor_pin: handoff
+                .as_ref()
+                .map(|_| pin_acp_handoff_anchor(&self.agent.conversation_id, request_id)),
+            handoff,
+        }
+    }
+
     fn unavailable(&self, availability: TeamContextResetAvailability) -> TeamError {
         TeamError::ContextResetUnavailable {
             team_id: self.team.id.clone(),
@@ -663,13 +674,7 @@ impl TeamSessionService {
                 )
                 .await;
         }
-        let gate = ContextResetGate {
-            request_id: request_id.clone(),
-            _anchor_pin: file
-                .as_ref()
-                .map(|_| pin_acp_handoff_anchor(conversation_id, &request_id)),
-            handoff: file.clone(),
-        };
+        let gate = target.gate(&request_id, file.clone());
         if session.is_none() {
             self.ensure_session_inner_with_reset(&team.id, Some(user_id), Some((agent, &gate)))
                 .await
@@ -838,7 +843,7 @@ impl TeamSessionService {
                     set_handoff(outcome, ContextHandoffState::None, None)
                 })?;
                 self.update_preserved_unread(target, &session, &slot, &request_id).await;
-                session.release_context_reset(slot_id, &request_id);
+                session.complete_context_reset(slot_id, &request_id);
             }
         } else if outcome.state.new_backend_session_id.is_none() {
             self.revoke_unbound_attempt(target, &ticket).await;
@@ -921,11 +926,7 @@ impl TeamSessionService {
             }
         }
         let preserved_unread = if let Some(session) = session {
-            let gate = ContextResetGate {
-                request_id: request_id.to_owned(),
-                _anchor_pin: None,
-                handoff: None,
-            };
+            let gate = target.gate(request_id, None);
             let (lease, previous_runtime) = match Self::reserve_context_runtime(target, session, &gate, false) {
                 Ok(value) => value,
                 Err(error) => {
@@ -998,7 +999,11 @@ impl TeamSessionService {
                     .set_runtime_constraint(slot_id, RuntimeConstraint::Starting { operation_id: 0 });
             }
             session.member_runtimes().commit_dormant(&lease);
-            session.release_context_reset(slot_id, request_id);
+            if clear.is_ok() {
+                session.complete_context_reset(slot_id, request_id);
+            } else {
+                session.release_context_reset(slot_id, request_id);
+            }
             self.broadcast_agent_runtime_status(user_id, &team.id, agent, TeamAgentRuntimeStatus::Dormant, None);
             clear?
         } else {
@@ -1521,7 +1526,7 @@ impl TeamSessionService {
                     crate::types::deputy_slot(&target.team.agents).map(|agent| agent.slot_id.as_str()),
                 )
                 .await;
-            session.release_context_reset(slot_id, request_id);
+            session.complete_context_reset(slot_id, request_id);
         } else if receipt.state.new_backend_session_id.is_none() {
             self.revoke_unbound_attempt(target, ticket).await;
         }
@@ -1723,7 +1728,7 @@ impl TeamSessionService {
             if let Some(key) = key {
                 slot.history().keys.insert(key.to_owned(), (request_id.clone(), action));
             }
-            session.release_context_reset(slot_id, &request_id);
+            session.complete_context_reset(slot_id, &request_id);
             info!(team_id = %team.id, %slot_id, %request_id, "team owner skipped context handoff");
             Ok(outcome)
         }

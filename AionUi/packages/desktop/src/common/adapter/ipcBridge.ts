@@ -1489,6 +1489,25 @@ export type GetConversationMessagesParams = {
   content_mode?: 'compact' | 'full';
 };
 
+export type ConversationTurnItem = {
+  index: number;
+  message_id: string;
+  msg_id?: string;
+  created_at: number;
+  question: string;
+  answer: string;
+};
+
+export type ConversationTurnsResponse = {
+  items: ConversationTurnItem[];
+  total: number;
+};
+
+export type GetConversationTurnsParams = {
+  conversation_id: string;
+  q?: string;
+};
+
 export const database = {
   getConversationMessages: httpGet<
     MessageCursorPage<import('@/common/chat/chatLib').TMessage>,
@@ -1503,6 +1522,14 @@ export const database = {
     const qs = params.toString();
     return `/api/conversations/${p.conversation_id}/messages${qs ? `?${qs}` : ''}`;
   }),
+  getConversationTurns: httpGet<ConversationTurnsResponse, GetConversationTurnsParams>(
+    (p) => {
+      const q = p.q?.trim();
+      const qs = q ? `?${new URLSearchParams({ q }).toString()}` : '';
+      return `/api/conversations/${encodeURIComponent(p.conversation_id)}/turns${qs}`;
+    },
+    { silentStatuses: [404] }
+  ),
   getConversationMessage: httpGet<
     import('@/common/chat/chatLib').TMessage,
     { conversation_id: string; message_id: string }

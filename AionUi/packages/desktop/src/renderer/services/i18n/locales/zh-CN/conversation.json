@@ -442,7 +442,8 @@
     "noMatch": "未找到匹配内容",
     "count": "{{count}} 条",
     "count_one": "{{count}} 条",
-    "count_other": "{{count}} 条"
+    "count_other": "{{count}} 条",
+    "unsupportedBackend": "当前后端版本暂不支持会话轮次检索，请升级 AionCore 后再试。"
   },
   "chat": {
     "noModelSelected": "当前会话未选择模型，无法发送消息",

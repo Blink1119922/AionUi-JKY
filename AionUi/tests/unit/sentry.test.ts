@@ -19,13 +19,13 @@ vi.mock('electron', () => ({
   app: { getVersion: () => '0.0.0-test', getPath: () => '/tmp', isPackaged: false },
 }));
 
-let sentryInitOptions: { beforeSend?: (event: unknown) => unknown } | undefined;
+let sentryInitOptions: { dsn?: string; beforeSend?: (event: unknown) => unknown } | undefined;
 const scopeSetContext = vi.fn();
 const scopeSetExtra = vi.fn();
 const scopeSetTag = vi.fn();
 
 vi.mock('@sentry/electron/main', () => ({
-  init: vi.fn((options: { beforeSend?: (event: unknown) => unknown }) => {
+  init: vi.fn((options: { dsn?: string; beforeSend?: (event: unknown) => unknown }) => {
     sentryInitOptions = options;
   }),
   setTag: vi.fn(),
@@ -187,7 +187,7 @@ describe('captureBackendStartupFailure', () => {
         isPackaged: true,
         runtimeKey: 'win32-x64',
         binaryName: 'aioncore.exe',
-        resourcesPath: 'C:\\Users\\alice\\AppData\\Local\\Programs\\AionUi\\resources',
+        resourcesPath: 'D:\\Users\\ExampleWorkspace\\AppData\\Local\\Programs\\AionUi\\resources',
         bundledDirExists: false,
         runtimeDirExists: false,
         resourcesDirEntries: [
@@ -437,5 +437,16 @@ describe('initSentry beforeSend', () => {
     expect(sentryInitOptions?.beforeSend?.(event)).toBe(event);
 
     delete (globalThis as { __backendStartupFailed?: boolean }).__backendStartupFailed;
+  });
+
+  it('resolves the same effective DSN for both build-time/runtime mismatch combinations', () => {
+    initSentry({ buildTimeDsn: 'https://build@sentry.io/1', runtimeEnv: {} });
+    expect(sentryInitOptions?.dsn).toBe('https://build@sentry.io/1');
+
+    initSentry({ buildTimeDsn: '', runtimeEnv: { SENTRY_DSN: 'https://runtime@sentry.io/2' } });
+    expect(sentryInitOptions?.dsn).toBe('https://runtime@sentry.io/2');
+
+    initSentry({ buildTimeDsn: '', runtimeEnv: {} });
+    expect(sentryInitOptions?.dsn).toBeUndefined();
   });
 });

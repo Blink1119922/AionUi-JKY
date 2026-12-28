@@ -2,8 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use aionui_ai_agent::handoff_guard::VerifiedHandoffFile;
-use aionui_api_types::TeamRunTargetRole;
+use aionui_api_types::{
+    TeamResetDeferred, TeamRunStatus, TeamRunTargetRole, TeamTurnActivity, TeamTurnEnd, TeamTurnEndCause, TeamTurnPhase,
+};
+use aionui_common::TurnEndCause;
 use aionui_common::{DeliveryAttemptOutcome, generate_id, now_ms};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, info, warn};
 
 use super::model::*;
@@ -18,9 +22,40 @@ pub(super) struct EnqueueLeaseRecord {
 
 #[derive(Debug, Clone)]
 pub(super) struct ActiveBatch {
+    stop: Option<StopIntent>,
+    pub(super) activity: Option<TeamTurnActivity>,
+    deliverable: Arc<AtomicBool>,
+    turn_start: Option<i64>,
     pub(super) batch: WorkBatch,
     pub(super) turn_id: Option<String>,
     pub(super) started_at_ms: Option<aionui_common::TimestampMs>,
+}
+
+impl ActiveBatch {
+    fn request_stop(&mut self, intent: StopIntent) -> bool {
+        if self.stop.is_some() {
+            return false;
+        }
+        self.stop = Some(intent);
+        self.activity = Some(TeamTurnActivity {
+            phase: TeamTurnPhase::Stopping,
+            tool_name: None,
+            tool_count: 0,
+            since_ms: now_ms(),
+            auto_stop_at_ms: None,
+        });
+        true
+    }
+}
+
+pub(crate) struct TurnSettlement {
+    pub status: TeamRunStatus,
+    pub completion: Option<BatchCompletionResult>,
+    pub failure: Option<BatchFailureResult>,
+    pub interrupt: Option<BatchInterruptMetadata>,
+    pub circuit_open: bool,
+    pub hold_lock: bool,
+    pub _guard: Option<TerminalSettlementGuard>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +66,8 @@ pub(super) struct ActiveSettlement {
 
 #[derive(Debug)]
 pub(super) struct SlotState {
+    pub(super) last_turn_end: Option<TeamTurnEnd>,
+    stalls: u8,
     pub(super) role: TeamRunTargetRole,
     // Declared in claim order; see `SlotWorkCoordinator::next`.
     pub(super) foreground: VecDeque<String>,
@@ -65,6 +102,8 @@ impl SlotState {
             directed: VecDeque::new(),
             background: VecDeque::new(),
             active: None,
+            last_turn_end: None,
+            stalls: 0,
             settling_batches: BTreeMap::new(),
             context_reset: None,
             runtime_restart: None,
@@ -121,6 +160,8 @@ impl SlotState {
 #[derive(Debug, Clone)]
 pub(crate) struct ContextResetGate {
     pub(crate) request_id: String,
+    // Keep the original trigger across handoff retries and skips.
+    pub(crate) resume_paused: bool,
     pub(crate) handoff: Option<Arc<VerifiedHandoffFile>>,
     pub(crate) _anchor_pin: Option<aionui_db::AcpHandoffAnchorPin>,
 }
@@ -130,7 +171,6 @@ pub(super) struct CoordinatorState {
     pub(super) slots: BTreeMap<String, SlotState>,
     pub(super) intents: HashMap<String, WorkIntent>,
     pub(super) enqueue_leases: HashMap<String, EnqueueLeaseRecord>,
-    interrupted_batches: HashMap<String, BatchInterruptMetadata>,
     next_operation_id: u64,
     /// Irreversible session-stopped latch (`🔴 #10`): set under the coordinator lock
     /// by `stop()` and `try_stop_if_idle_with(...)` so no concurrent caller (even one
@@ -229,7 +269,12 @@ impl SlotWorkCoordinator {
         let mut state = self.lock_state();
         // Keep ownership and inheritance under one lock. A cancelled batch must
         // never fall through to creating a fresh system run.
-        if !self.is_current_batch(&state, batch) {
+        if !self.is_current_batch(&state, batch)
+            || state.slots[&batch.slot_id]
+                .active
+                .as_ref()
+                .is_some_and(|a| a.stop.is_some())
+        {
             return Ok(None);
         }
         self.acquire_enqueue_locked(
@@ -813,6 +858,10 @@ impl SlotWorkCoordinator {
             slot.remove_queued(intent_id);
         }
         slot.active = Some(ActiveBatch {
+            stop: None,
+            activity: None,
+            deliverable: Arc::default(),
+            turn_start: None,
             batch: batch.clone(),
             turn_id: None,
             started_at_ms: None,
@@ -933,10 +982,12 @@ impl SlotWorkCoordinator {
             self.log_stale_batch(batch, "mark_started");
             return StartCommitResult::StaleOwner;
         }
-        let cancel_immediately = state
-            .slots
-            .get(&batch.slot_id)
-            .is_some_and(|slot| slot.paused || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready));
+        state.slots.get_mut(&batch.slot_id).expect("current slot").last_turn_end = None;
+        let cancel_immediately = state.slots.get(&batch.slot_id).is_some_and(|slot| {
+            slot.paused
+                || slot.active.as_ref().is_some_and(|a| a.stop.is_some())
+                || !matches!(slot.runtime_constraint, RuntimeConstraint::Ready)
+        });
         for intent_id in &batch.intent_ids {
             if let Some(intent) = state.intents.get_mut(intent_id) {
                 intent.state = WorkIntentState::Running {
@@ -951,6 +1002,9 @@ impl SlotWorkCoordinator {
             .get_mut(&batch.slot_id)
             .and_then(|slot| slot.active.as_mut())
         {
+            if cancel_immediately {
+                active.request_stop(StopIntent::Cancel);
+            }
             active.turn_id = Some(turn_id.to_owned());
             active.started_at_ms = Some(now_ms());
         }
@@ -1010,22 +1064,25 @@ impl SlotWorkCoordinator {
 
     #[cfg(test)]
     pub(crate) fn complete_batch_with_ack(&self, batch: &WorkBatch) -> BatchCompletionResult {
-        self.complete_batch_inner(batch, false).0
+        self.complete_batch_inner(self.lock_state(), batch, false, WorkIntentState::Completed)
+            .0
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_batch_for_settlement(
         &self,
         batch: &WorkBatch,
     ) -> (BatchCompletionResult, Option<TerminalSettlementGuard>) {
-        self.complete_batch_inner(batch, true)
+        self.complete_batch_inner(self.lock_state(), batch, true, WorkIntentState::Completed)
     }
 
     fn complete_batch_inner(
         &self,
+        mut state: std::sync::MutexGuard<'_, CoordinatorState>,
         batch: &WorkBatch,
         track_settlement: bool,
+        terminal: WorkIntentState,
     ) -> (BatchCompletionResult, Option<TerminalSettlementGuard>) {
-        let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "complete_batch_with_ack");
             return (
@@ -1046,16 +1103,20 @@ impl SlotWorkCoordinator {
             .batch
             .clone();
         let mut ack_message_ids = active_batch.mailbox_message_ids.clone();
-        for message_id in &active_batch.observed_message_ids {
-            if !ack_message_ids.contains(message_id) {
-                ack_message_ids.push(message_id.clone());
+        let observed_ids = if matches!(terminal, WorkIntentState::Completed) {
+            for message_id in &active_batch.observed_message_ids {
+                if !ack_message_ids.contains(message_id) {
+                    ack_message_ids.push(message_id.clone());
+                }
             }
-        }
-        let observed_ids = active_batch
-            .observed_message_ids
-            .iter()
-            .cloned()
-            .collect::<HashSet<_>>();
+            active_batch
+                .observed_message_ids
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
         let mut completed_intent_ids = active_batch.intent_ids.iter().cloned().collect::<HashSet<_>>();
         let mut team_run_ids = active_batch.team_run_ids.clone();
 
@@ -1074,7 +1135,7 @@ impl SlotWorkCoordinator {
                 {
                     team_run_ids.push(team_run_id.clone());
                 }
-                intent.state = WorkIntentState::Completed;
+                intent.state = terminal.clone();
             }
         }
 
@@ -1119,6 +1180,7 @@ impl SlotWorkCoordinator {
     #[allow(dead_code)]
     pub(crate) fn fail_batch(&self, batch: &WorkBatch, classification: &'static str) -> BatchFailureResult {
         self.terminalize_batch(
+            self.lock_state(),
             batch,
             WorkIntentState::Failed { classification },
             classification,
@@ -1135,6 +1197,7 @@ impl SlotWorkCoordinator {
         attempts: DeliveryAttemptOutcome,
     ) -> (BatchFailureResult, Option<TerminalSettlementGuard>) {
         self.terminalize_batch(
+            self.lock_state(),
             batch,
             WorkIntentState::Failed { classification },
             classification,
@@ -1171,6 +1234,7 @@ impl SlotWorkCoordinator {
         // A cancelled batch never reached the agent, so it is not a failed delivery
         // attempt and must not consume the message's retry budget.
         let (res, guard) = self.terminalize_batch(
+            self.lock_state(),
             batch,
             WorkIntentState::Cancelled { classification },
             classification,
@@ -1180,99 +1244,211 @@ impl SlotWorkCoordinator {
         (res.commit_result, guard)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn interrupt_batch(
-        &self,
-        batch: &WorkBatch,
-        reason: Option<String>,
-        replacement_message_id: String,
-    ) -> InterruptBatchResult {
-        self.interrupt_batch_inner(batch, reason, replacement_message_id, false)
-            .0
+    pub(crate) fn stopping(&self, batch: &WorkBatch) -> bool {
+        self.lock_state()
+            .slots
+            .get(&batch.slot_id)
+            .and_then(|s| s.active.as_ref())
+            .is_some_and(|a| a.batch.batch_id == batch.batch_id && a.stop.is_some())
     }
 
-    pub(crate) fn interrupt_batch_for_settlement(
+    // Select the disposition and release ownership under one lock. A cancel racing
+    // with a real finish can never claim the successor or publish a second end.
+    pub(crate) fn settle_turn(
         &self,
         batch: &WorkBatch,
-        reason: Option<String>,
-        replacement_message_id: String,
-    ) -> (InterruptBatchResult, Option<TerminalSettlementGuard>) {
-        self.interrupt_batch_inner(batch, reason, replacement_message_id, true)
-    }
-
-    fn interrupt_batch_inner(
-        &self,
-        batch: &WorkBatch,
-        reason: Option<String>,
-        replacement_message_id: String,
-        track_settlement: bool,
-    ) -> (InterruptBatchResult, Option<TerminalSettlementGuard>) {
+        turn_id: &str,
+        end: TurnEndCause,
+        attempts: DeliveryAttemptOutcome,
+    ) -> Option<TurnSettlement> {
+        use TeamTurnEndCause as Cause;
         let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
-            self.log_stale_batch(batch, "interrupt_batch");
-            return (
-                InterruptBatchResult {
-                    commit_result: CommitResult::StaleOwner,
-                    terminal_message_ids: Vec::new(),
+            return None;
+        }
+        let slot = state.slots.get_mut(&batch.slot_id)?;
+        let active = slot.active.as_ref()?;
+        let cause = match (&active.stop, end) {
+            (Some(StopIntent::Interrupt(_)), _) => Cause::Interrupted,
+            (Some(StopIntent::Cancel), _) | (_, TurnEndCause::UserCancelled) => Cause::UserCancelled,
+            (_, TurnEndCause::Completed) => Cause::Completed,
+            (_, TurnEndCause::TurnStalled) => Cause::TurnStalled,
+            (_, TurnEndCause::Disconnected | TurnEndCause::Failed) => Cause::Failed,
+        };
+        let interrupt = match active.stop.clone() {
+            Some(StopIntent::Interrupt(meta)) => Some(meta),
+            _ => None,
+        };
+        let delivered = active.deliverable.load(Ordering::Acquire);
+        if !turn_id.is_empty() {
+            slot.last_turn_end = Some(TeamTurnEnd {
+                turn_id: turn_id.to_owned(),
+                cause,
+                at_ms: now_ms(),
+                reset_deferred: None,
+            });
+        }
+        match cause {
+            Cause::TurnStalled => slot.stalls = slot.stalls.saturating_add(1),
+            Cause::Completed => slot.stalls = 0,
+            _ => {}
+        }
+        let circuit_open = cause == Cause::TurnStalled && slot.stalls >= 2;
+        let hold_lock = circuit_open
+            || matches!(cause, Cause::UserCancelled | Cause::Interrupted)
+            || (cause == Cause::TurnStalled && !delivered);
+        if circuit_open {
+            slot.paused = true;
+        }
+        let (status, terminal) = match cause {
+            Cause::Interrupted | Cause::UserCancelled => (
+                TeamRunStatus::Cancelled,
+                WorkIntentState::Cancelled {
+                    classification: "turn_cancelled",
                 },
-                None,
-            );
-        }
-        for intent_id in &batch.intent_ids {
-            if let Some(intent) = state.intents.get_mut(intent_id) {
-                intent.state = WorkIntentState::Cancelled {
-                    classification: "lead_interrupted",
-                };
+            ),
+            Cause::Completed => (TeamRunStatus::Completed, WorkIntentState::Completed),
+            Cause::TurnStalled if delivered => (TeamRunStatus::Completed, WorkIntentState::Completed),
+            Cause::TurnStalled | Cause::Failed => {
+                let mut attempts = attempts;
+                if cause == Cause::TurnStalled {
+                    attempts.stop_delivery_replay = true;
+                }
+                let (failure, guard) = self.terminalize_batch(
+                    state,
+                    batch,
+                    WorkIntentState::Failed {
+                        classification: "turn_failed",
+                    },
+                    "turn_failed",
+                    DeliveryOutcome::Failed(attempts),
+                    true,
+                );
+                return Some(TurnSettlement {
+                    status: TeamRunStatus::Failed,
+                    completion: None,
+                    failure: Some(failure),
+                    interrupt,
+                    circuit_open,
+                    hold_lock,
+                    _guard: guard,
+                });
             }
+        };
+        let (completion, guard) = self.complete_batch_inner(state, batch, true, terminal);
+        Some(TurnSettlement {
+            status,
+            completion: Some(completion),
+            failure: None,
+            interrupt,
+            circuit_open,
+            hold_lock,
+            _guard: guard,
+        })
+    }
+
+    pub(crate) fn request_stop(&self, batch: &WorkBatch, stop: StopIntent) -> Option<BatchCancelTarget> {
+        let mut state = self.lock_state();
+        if !self.is_current_batch(&state, batch) {
+            return None;
         }
-        let slot = state.slots.get_mut(&batch.slot_id).expect("current batch slot exists");
-        slot.active = None;
-        for message_id in &batch.mailbox_message_ids {
-            slot.delivery_failure_counts.remove(message_id);
+        let active = state.slots.get_mut(&batch.slot_id)?.active.as_mut()?;
+        if !active.request_stop(stop) {
+            return None;
         }
-        let settlement_guard = track_settlement
-            .then(|| self.mint_settlement_guard(&mut state, Some(batch.slot_id.clone()), batch.batch_id.clone()));
-        state.interrupted_batches.insert(
-            batch.batch_id.clone(),
-            BatchInterruptMetadata {
-                reason,
-                replacement_message_id,
-            },
-        );
-        let slot_snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
-        let summaries = Self::run_summaries_locked(&state, batch.team_run_ids.iter().cloned());
+        let target = BatchCancelTarget {
+            batch: batch.clone(),
+            turn_id: active.turn_id.clone(),
+        };
+        let snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
         drop(state);
-        self.publish_run_summaries(summaries);
-        self.publish_slot_work_snapshot(slot_snapshot);
-        (
-            InterruptBatchResult {
-                commit_result: CommitResult::Committed,
-                terminal_message_ids: batch.mailbox_message_ids.clone(),
-            },
-            settlement_guard,
-        )
+        self.publish_slot_work_snapshot(snapshot);
+        Some(target)
     }
 
-    pub(crate) fn take_interrupt_metadata(&self, batch_id: &str) -> Option<BatchInterruptMetadata> {
-        self.lock_state().interrupted_batches.remove(batch_id)
+    // A failed cancel has no drain timer. Keep the live turn retryable,
+    // without changing ownership or the independently requested pause.
+    pub(crate) fn stop_failed(&self, batch: &WorkBatch) {
+        let mut state = self.lock_state();
+        if !self.is_current_batch(&state, batch) {
+            return;
+        }
+        let active = state.slots.get_mut(&batch.slot_id).unwrap().active.as_mut().unwrap();
+        active.stop = None;
+        active.activity = None;
+        let snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(snapshot);
     }
 
-    /// Pending interrupt metadata. Every entry must eventually be taken by the
-    /// interrupting caller or by the event loop, so a non-zero residue after a
-    /// batch is finished is a leak.
     #[cfg(test)]
     pub(crate) fn interrupted_batch_count(&self) -> usize {
-        self.lock_state().interrupted_batches.len()
+        self.lock_state()
+            .slots
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.active.as_ref().and_then(|a| a.stop.as_ref()),
+                    Some(StopIntent::Interrupt(_))
+                )
+            })
+            .count()
     }
 
-    pub(crate) fn is_batch_cancelled(&self, batch: &WorkBatch) -> bool {
-        let state = self.lock_state();
-        batch.intent_ids.iter().all(|intent_id| {
-            state
-                .intents
-                .get(intent_id)
-                .is_some_and(|intent| matches!(intent.state, WorkIntentState::Cancelled { .. }))
-        })
+    pub(crate) fn deliverable_flag(&self, batch: &WorkBatch, start: i64) -> Arc<AtomicBool> {
+        let mut state = self.lock_state();
+        if let Some(active) = state
+            .slots
+            .get_mut(&batch.slot_id)
+            .and_then(|s| s.active.as_mut())
+            .filter(|a| a.batch.batch_id == batch.batch_id)
+        {
+            active.turn_start = Some(start);
+            return active.deliverable.clone();
+        }
+        Arc::default()
+    }
+
+    pub(crate) fn update_deliverable(&self, slot_id: &str, locked: Option<i64>) {
+        if let Some(active) = self.lock_state().slots.get(slot_id).and_then(|s| s.active.as_ref()) {
+            active.deliverable.store(
+                locked.zip(active.turn_start).is_some_and(|(l, t)| l >= t),
+                Ordering::Release,
+            );
+        }
+    }
+
+    pub(crate) fn update_activity(&self, batch: &WorkBatch, activity: Option<TeamTurnActivity>) {
+        let mut state = self.lock_state();
+        let Some(active) = state.slots.get_mut(&batch.slot_id).and_then(|s| s.active.as_mut()) else {
+            return;
+        };
+        if active.batch.batch_id != batch.batch_id || active.stop.is_some() || active.activity == activity {
+            return;
+        }
+        active.activity = activity;
+        let snapshot = Self::slot_snapshot_locked(&state, &batch.slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(snapshot);
+    }
+
+    pub(crate) fn defer_reset(&self, slot_id: &str, reason: TeamResetDeferred) {
+        let mut state = self.lock_state();
+        let Some(slot) = state.slots.get_mut(slot_id) else {
+            return;
+        };
+        if reason == TeamResetDeferred::Queued && slot.queued_ids().next().is_none() {
+            return;
+        }
+        let Some(end) = slot.last_turn_end.as_mut() else { return };
+        if end.reset_deferred == Some(reason) {
+            return;
+        }
+        end.reset_deferred = Some(reason);
+        info!(%slot_id,?reason,"automatic context reset deferred");
+        let snapshot = Self::slot_snapshot_locked(&state, slot_id);
+        drop(state);
+        self.publish_slot_work_snapshot(snapshot);
     }
 
     pub(crate) fn is_active_batch(&self, batch: &WorkBatch, turn_id: Option<&str>) -> bool {
@@ -1397,29 +1573,19 @@ impl SlotWorkCoordinator {
             })
             .collect::<Vec<_>>();
         for (slot_id, active) in active_slots {
-            cancel_targets.push(BatchCancelTarget {
-                batch: active.batch.clone(),
-                turn_id: active.turn_id,
-            });
-            let mut retained = Vec::new();
-            for intent_id in &active.batch.intent_ids {
-                let intent = state.intents.get_mut(intent_id).expect("active intent exists");
-                if intent.team_run_id.as_deref() == Some(team_run_id) {
-                    if let Some(message_id) = &intent.mailbox_message_id {
-                        terminal_message_ids.push(message_id.clone());
-                    }
-                    intent.state = WorkIntentState::Cancelled {
-                        classification: "run_cancelled",
-                    };
-                } else {
-                    intent.state = WorkIntentState::Queued;
-                    retained.push((intent.priority, intent_id.clone()));
-                }
-            }
-            let slot = state.slots.get_mut(&slot_id).expect("active slot exists");
-            slot.active = None;
-            for (priority, intent_id) in retained.into_iter().rev() {
-                slot.queue_mut(priority).push_front(intent_id);
+            if state
+                .slots
+                .get_mut(&slot_id)
+                .unwrap()
+                .active
+                .as_mut()
+                .unwrap()
+                .request_stop(StopIntent::Cancel)
+            {
+                cancel_targets.push(BatchCancelTarget {
+                    batch: active.batch,
+                    turn_id: active.turn_id,
+                });
             }
         }
 
@@ -1461,7 +1627,14 @@ impl SlotWorkCoordinator {
             None
         };
         let summary = Self::run_summary_locked(&state, team_run_id);
+        let snapshots = cancel_targets
+            .iter()
+            .map(|t| Self::slot_snapshot_locked(&state, &t.batch.slot_id))
+            .collect::<Vec<_>>();
         drop(state);
+        for snapshot in snapshots {
+            self.publish_slot_work_snapshot(snapshot);
+        }
         self.run_causality.apply_work_summary(summary.clone());
         (
             CancelRunWorkResult {
@@ -1511,10 +1684,14 @@ impl SlotWorkCoordinator {
             .entry(slot_id.to_owned())
             .or_insert_with(|| SlotState::new(TeamRunTargetRole::Teammate));
         slot.paused = true;
-        let cancel_target = slot.active.as_ref().map(|active| BatchCancelTarget {
-            batch: active.batch.clone(),
-            turn_id: active.turn_id.clone(),
-        });
+        let cancel_target = slot
+            .active
+            .as_mut()
+            .and_then(|a| a.request_stop(StopIntent::Cancel).then_some(a))
+            .map(|active| BatchCancelTarget {
+                batch: active.batch.clone(),
+                turn_id: active.turn_id.clone(),
+            });
         let snapshot = Self::slot_snapshot_locked(&state, slot_id).expect("paused slot exists");
         drop(state);
         self.publish_slot_work_snapshot(Some(snapshot.clone()));
@@ -2019,7 +2196,7 @@ impl SlotWorkCoordinator {
         if state.stopped {
             return Err(RuntimeRestartRejection::SessionStopped);
         }
-        let busy = Self::context_reset_busy_locked(&state, slot_id);
+        let busy = Self::reset_busy(&state, slot_id, None, true);
         let slot = state
             .slots
             .entry(slot_id.to_owned())
@@ -2071,6 +2248,10 @@ impl SlotWorkCoordinator {
     }
 
     fn busy_except_gate(state: &CoordinatorState, slot_id: &str, gate: Option<&str>) -> bool {
+        Self::reset_busy(state, slot_id, gate, false)
+    }
+
+    fn reset_busy(state: &CoordinatorState, slot_id: &str, gate: Option<&str>, allow_paused_queue: bool) -> bool {
         state.slots.get(slot_id).is_some_and(|slot| {
             slot.context_reset
                 .as_ref()
@@ -2079,7 +2260,7 @@ impl SlotWorkCoordinator {
                 || slot.active.is_some()
                 || !slot.settling_batches.is_empty()
                 || slot.mcp_refresh_in_progress
-                || slot.queued_ids().next().is_some()
+                || (!(allow_paused_queue && slot.paused) && slot.queued_ids().next().is_some())
         }) || Self::has_active_settlement(state, slot_id)
             || state
                 .enqueue_leases
@@ -2172,14 +2353,30 @@ impl SlotWorkCoordinator {
     }
 
     pub(crate) fn release_context_reset(&self, slot_id: &str, request_id: &str) {
+        self.finish_context_reset(slot_id, request_id, false);
+    }
+    pub(crate) fn finish_context_reset(&self, slot_id: &str, request_id: &str, success: bool) {
         let mut state = self.lock_state();
         if let Some(slot) = state.slots.get_mut(slot_id)
-            && slot
-                .context_reset
-                .as_ref()
-                .is_some_and(|gate| gate.request_id == request_id)
+            && let Some(gate) = slot.context_reset.take_if(|gate| gate.request_id == request_id)
         {
-            slot.context_reset = None;
+            if !success {
+                return;
+            }
+            let resumed = gate.resume_paused && slot.paused;
+            let cleared = slot
+                .last_turn_end
+                .as_mut()
+                .and_then(|end| end.reset_deferred.take())
+                .is_some();
+            if resumed {
+                slot.paused = false;
+            }
+            if resumed || cleared {
+                let snapshot = Self::slot_snapshot_locked(&state, slot_id);
+                drop(state);
+                self.publish_slot_work_snapshot(snapshot);
+            }
         }
     }
 
@@ -2338,13 +2535,13 @@ impl SlotWorkCoordinator {
     /// one that failed.
     fn terminalize_batch(
         &self,
+        mut state: std::sync::MutexGuard<'_, CoordinatorState>,
         batch: &WorkBatch,
         terminal_state: WorkIntentState,
         classification: &'static str,
         delivery: DeliveryOutcome,
         track_settlement: bool,
     ) -> (BatchFailureResult, Option<TerminalSettlementGuard>) {
-        let mut state = self.lock_state();
         if !self.is_current_batch(&state, batch) {
             self.log_stale_batch(batch, "terminalize_batch");
             return (

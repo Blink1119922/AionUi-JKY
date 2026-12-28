@@ -29,7 +29,10 @@ mod stream_persistence;
 pub mod stream_relay;
 pub mod task_options;
 mod turn_continuation_policy;
+mod turn_index;
 mod turn_orchestrator;
+mod turn_supervisor;
+pub use turn_supervisor::TurnHints;
 mod turn_recovery_policy;
 
 pub use convert::row_to_response_with_extra;

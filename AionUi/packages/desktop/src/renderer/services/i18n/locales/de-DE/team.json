@@ -37,7 +37,28 @@
     "runtimeFailed": "Dieses Mitglied konnte nicht gestartet werden.",
     "removing": "Dieses Mitglied wird entfernt…",
     "sessionStopped": "Die Teamsitzung wurde beendet.",
-    "retryStart": "Neustart versuchen"
+    "retryStart": "Neustart versuchen",
+    "hourShort": "Std.",
+    "toolFallback": "Werkzeug",
+    "toolRunning": "Warte auf {{tool}}, {{duration}} vergangen",
+    "toolRunningWithQueued": "Warte auf {{tool}}, {{duration}} vergangen, {{count}} in der Warteschlange",
+    "quiet": "Seit {{duration}} kein neuer Fortschritt",
+    "quietWithAutoStop": "Seit {{duration}} kein neuer Fortschritt, automatisches Beenden um {{time}}",
+    "waitingUser": "Wartet auf Ihre Bestätigung",
+    "waitingUserWithQueued": "Wartet auf Ihre Bestätigung, {{count}} in der Warteschlange",
+    "stopping": "Wird gestoppt…",
+    "turnEndedCancelled": "Durchlauf gestoppt.",
+    "turnEndedCancelledWithQueued": "Durchlauf gestoppt. {{count}} Nachricht(en) in der Warteschlange pausiert.",
+    "turnEndedInterrupted": "Durchlauf durch neue Anweisung unterbrochen.",
+    "turnEndedStalled": "Der vorherige Durchlauf wurde nach längerer Stille automatisch beendet. Prüfen Sie die Ausgabe und wiederholen Sie den Schritt oder starten Sie einen neuen Kontext.",
+    "turnEndedStalledPaused": "Der vorherige Durchlauf wurde nach längerer Stille automatisch beendet und dieses Mitglied wurde pausiert. Prüfen Sie die Ausgabe und senden Sie eine Nachricht oder starten Sie einen neuen Kontext.",
+    "turnEndedStalledDelivered": "Der vorherige Durchlauf wurde nach längerer Stille automatisch beendet. Das Ergebnis wurde geliefert; prüfen Sie den Status oder starten Sie zum Fortsetzen einen neuen Kontext.",
+    "turnEndedStalledDeliveredDeferredUnread": "Der vorherige Durchlauf wurde nach längerer Stille automatisch beendet. Das Ergebnis wurde geliefert; der automatische Kontextwechsel wurde wegen ungelesener Nachrichten zurückgestellt.",
+    "turnEndedStalledDeliveredDeferredQueued": "Der vorherige Durchlauf wurde nach längerer Stille automatisch beendet. Das Ergebnis wurde geliefert; der automatische Kontextwechsel wurde wegen anstehender Warteschlangenarbeit zurückgestellt.",
+    "turnEndedFailed": "Der vorherige Durchlauf wurde mit einem Fehler beendet. Prüfen Sie die Ausgabe und versuchen Sie es erneut.",
+    "tabToolRunningTooltip": "Warte auf {{tool}}",
+    "tabToolRunningGenericTooltip": "Warte auf ein lang laufendes Werkzeug",
+    "tabQuietTooltip": "Kein aktueller Fortschritt"
   },
   "sendBox": {
     "placeholder": "Nachricht an Dispatch-Agenten..."
@@ -227,7 +248,9 @@
     "autoResetBlockedAmbiguousPaths": "Mehrere widersprüchliche Übergabepfade erkannt; der aktuelle Kontext wurde beibehalten. Bitte Pfad bestätigen und neuen Kontext starten.",
     "autoResetBlockedUnreadableFile": "Die angegebene Übergabedatei fehlt oder ist nicht lesbar; der aktuelle Kontext wurde beibehalten. Bitte Pfad prüfen und neuen Kontext starten.",
     "autoResetBlockedAction": "Übergabe angeben & neuen Kontext starten",
-    "leaderAutoIdleResetBanner": "Um {{time}} nach {{hours}} Std. Inaktivität automatisch einen neuen Kontext gestartet"
+    "leaderAutoIdleResetBanner": "Um {{time}} nach {{hours}} Std. Inaktivität automatisch einen neuen Kontext gestartet",
+    "autoResetDeferredUnread": "Der automatische Kontextwechsel wurde zurückgestellt, da noch ungelesene Nachrichten vorliegen.",
+    "autoResetDeferredQueued": "Der automatische Kontextwechsel wurde zurückgestellt, da noch Aufgaben in der Warteschlange warten."
   },
   "driver": {
     "customRuleBadge": "Regel"

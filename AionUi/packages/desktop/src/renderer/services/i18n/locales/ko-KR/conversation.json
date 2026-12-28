@@ -442,7 +442,8 @@
     "noMatch": "일치하는 내용이 없습니다",
     "count": "{{count}} 건",
     "count_one": "{{count}} 건",
-    "count_other": "{{count}} 건"
+    "count_other": "{{count}} 건",
+    "unsupportedBackend": "현재 백엔드 버전에서는 대화 턴 검색을 지원하지 않습니다. AionCore를 업데이트해 주세요."
   },
   "chat": {
     "noModelSelected": "현재 세션에 선택된 모델이 없어 메시지를 보낼 수 없습니다",

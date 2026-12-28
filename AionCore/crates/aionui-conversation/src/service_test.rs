@@ -442,6 +442,40 @@ impl IConversationRepository for MockRepo {
         Ok(rows.len() != before)
     }
 
+    async fn list_visible_text_messages_batch(
+        &self,
+        user_id: &str,
+        conv_id: &str,
+        after: Option<&aionui_db::MessagePageCursor>,
+    ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+        if self.get(user_id, conv_id).await?.is_none() {
+            return Err(aionui_db::DbError::NotFound(conv_id.into()));
+        }
+        let messages = self.messages.lock().unwrap();
+        let mut rows: Vec<_> = messages
+            .iter()
+            .filter(|m| {
+                m.conversation_id == conv_id
+                    && !m.hidden
+                    && m.r#type == "text"
+                    && matches!(m.position.as_deref(), Some("left" | "right"))
+                    && after.is_none_or(|c| (m.created_at, &m.id) > (c.created_at, &c.id))
+            })
+            .collect();
+        rows.sort_by_key(|m| (m.created_at, &m.id));
+        Ok(rows
+            .into_iter()
+            .take(aionui_db::TURN_BATCH_SIZE)
+            .map(|m| aionui_db::TextMessageTurnRow {
+                id: m.id.clone(),
+                msg_id: m.msg_id.clone(),
+                created_at: m.created_at,
+                position: m.position.clone().unwrap(),
+                content: m.content.clone(),
+            })
+            .collect())
+    }
+
     async fn list_messages_page(
         &self,
         _user_id: &str,
@@ -3320,6 +3354,9 @@ struct BlockingCancelAgent {
     send_started: Notify,
     finish_notify: Notify,
     cancel_count: AtomicUsize,
+    last_event: tokio::time::Instant,
+    external_tool: bool,
+    cancel_hangs: bool,
     cancel_error: bool,
 }
 
@@ -3337,12 +3374,15 @@ impl BlockingCancelAgent {
             send_started: Notify::new(),
             finish_notify: Notify::new(),
             cancel_count: AtomicUsize::new(0),
+            last_event: tokio::time::Instant::now(),
+            external_tool: false,
+            cancel_hangs: false,
             cancel_error: false,
         }
     }
 
-    fn new_with_cancel_error(conversation_id: &str) -> Self {
-        let mut agent = Self::new(conversation_id);
+    fn new_with_cancel_error(conversation_id: &str, ty: AgentType) -> Self {
+        let mut agent = Self::new_with_type(conversation_id, ty);
         agent.cancel_error = true;
         agent
     }
@@ -3358,6 +3398,22 @@ impl BlockingCancelAgent {
 
 #[async_trait::async_trait]
 impl IAgentTask for BlockingCancelAgent {
+    fn is_antigravity_acp(&self) -> bool {
+        self.agent_type == AgentType::Antigravity
+    }
+    fn turn_activity(&self) -> Option<aionui_ai_agent::TurnActivity> {
+        Some(aionui_ai_agent::TurnActivity {
+            last_event_at: self.last_event,
+            last_event: "prompt",
+            tool_count: usize::from(self.external_tool && self.cancel_count.load(Ordering::SeqCst) == 0),
+            tool_name: None,
+            latest_external_tool_activity_at: self.external_tool.then_some(self.last_event),
+            oldest_tool_at: self.external_tool.then_some(self.last_event),
+            open_tools: usize::from(self.external_tool),
+            waiting_user: false,
+            unanswered_prompts: 1,
+        })
+    }
     fn agent_type(&self) -> AgentType {
         self.agent_type
     }
@@ -3391,6 +3447,9 @@ impl IAgentTask for BlockingCancelAgent {
 
     async fn cancel(&self) -> Result<(), AgentError> {
         self.cancel_count.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_hangs {
+            std::future::pending::<()>().await;
+        }
         if self.cancel_error {
             return Err(AgentError::bad_gateway("cancel failed"));
         }
@@ -3409,6 +3468,7 @@ impl IMockAgent for BlockingCancelAgent {}
 struct MockTaskManager {
     agents: Mutex<std::collections::HashMap<String, AgentInstance>>,
     kill_records: Mutex<Vec<(String, Option<AgentKillReason>)>>,
+    drain: Option<Arc<Notify>>,
     kill_count: AtomicUsize,
 }
 
@@ -3417,6 +3477,7 @@ impl MockTaskManager {
         Self {
             agents: Mutex::new(std::collections::HashMap::new()),
             kill_records: Mutex::new(Vec::new()),
+            drain: None,
             kill_count: AtomicUsize::new(0),
         }
     }
@@ -3712,6 +3773,9 @@ impl IWorkerTaskManager for MockTaskManager {
         reason: Option<AgentKillReason>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         let _ = self.kill(conversation_id, reason);
+        if let Some(drain) = self.drain.clone() {
+            return Box::pin(async move { drain.notified().await });
+        }
         Box::pin(std::future::ready(()))
     }
 
@@ -6006,6 +6070,17 @@ async fn service_send_message_noturn_fold_and_lag_probe_recovery() {
         ) -> Result<Vec<ConversationRow>, aionui_db::DbError> {
             self.inner.list_associated(user_id, conversation_id).await
         }
+        async fn list_visible_text_messages_batch(
+            &self,
+            user_id: &str,
+            conv_id: &str,
+            after: Option<&aionui_db::MessagePageCursor>,
+        ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+            self.inner
+                .list_visible_text_messages_batch(user_id, conv_id, after)
+                .await
+        }
+
         async fn list_messages_page(
             &self,
             user_id: &str,
@@ -6491,6 +6566,89 @@ async fn send_message_injects_configured_runtime_helper_context() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_team_antigravity_stalls_and_falls_back_when_teardown_sends_nothing() {
+    for (team, ty, settled, tool) in [
+        (true, AgentType::Antigravity, true, true),
+        (true, AgentType::Antigravity, true, false),
+        (true, AgentType::Antigravity, false, false),
+        (false, AgentType::Antigravity, false, false),
+        (true, AgentType::Acp, false, false),
+    ] {
+        let manager = Arc::new(MockTaskManager::new());
+        let (svc, _, _) = make_service_with_mock_task_manager(manager.clone());
+        let conv = svc
+            .create("user_1", make_create_req_with_backend("antigravity"))
+            .await
+            .unwrap();
+        let mut agent = BlockingCancelAgent::new_with_type(&conv.id, ty);
+        agent.external_tool = tool;
+        let agent = Arc::new(agent);
+        manager.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+        let request = ConversationAgentTurnRequest {
+            delivery_budget: Default::default(),
+            user_id: "user_1".into(),
+            conversation_id: conv.id.clone(),
+            content: "message".into(),
+            files: vec![],
+            inject_skills: vec![],
+            required_runtime_mode: None,
+            required_runtime_model: None,
+            required_runtime_thought_level: None,
+            persist_user_message: false,
+            user_message_hidden: false,
+            on_started: None,
+        };
+        let mut hints = crate::TurnHints::default();
+        let lock = hints.deliverable_settled.clone();
+        let (tx, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        hints.on_activity = Some(Arc::new(move |update| {
+            let _ = tx.send(update);
+        }));
+        let start = tokio::time::Instant::now();
+        let turn = tokio::spawn(async move {
+            if team {
+                svc.run_team_agent_turn(request, hints).await
+            } else {
+                svc.run_agent_turn(request).await
+            }
+        });
+        agent.wait_until_send_started().await;
+        if tool {
+            lock.store(true, Ordering::Release);
+        } else if team && ty == AgentType::Antigravity && settled {
+            let before = updates.recv().await.unwrap().unwrap();
+            assert_eq!(before.auto_stop_at_ms.unwrap() - before.since_ms, 900_000);
+            lock.store(true, Ordering::Release);
+            let after = updates.recv().await.unwrap().unwrap();
+            assert_eq!(after.auto_stop_at_ms.unwrap() - after.since_ms, 300_000);
+        }
+        if team && ty == AgentType::Antigravity {
+            let outcome = tokio::time::timeout(Duration::from_secs(950), turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.end_cause, aionui_common::TurnEndCause::TurnStalled);
+            assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed);
+            assert!(outcome.delivery_attempts.stop_delivery_replay);
+            assert_eq!(
+                manager.kill_records(),
+                vec![(conv.id, Some(AgentKillReason::TurnStalled))]
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(if settled { 310 } else { 910 }));
+        } else {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(manager.kill_records().is_empty());
+            agent.release_finish();
+            assert_eq!(
+                turn.await.unwrap().unwrap().end_cause,
+                aionui_common::TurnEndCause::Completed
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn run_agent_turn_returns_only_the_uncancelled_final_article() {
     let manager = Arc::new(MockTaskManager::new());
@@ -6558,6 +6716,7 @@ async fn run_agent_turn_returns_only_the_uncancelled_final_article() {
     assert_eq!(agent.sent_contents().len() + cancelled_agent.sent_contents().len(), 2);
     assert_eq!(cancelled_agent.sent_contents(), ["scheduled"]);
     assert!(second.final_article_ref.is_none());
+    assert_eq!(second.end_cause, aionui_common::TurnEndCause::UserCancelled);
 }
 
 #[tokio::test]
@@ -9541,14 +9700,88 @@ async fn cancel_keeps_turn_claim_until_agent_terminal_event() {
     wait_for_turn_released(&svc, &conv.id).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn guard_regression_tool_cancel_requires_teardown_even_if_failed_frame_clears_tool() {
+    for ty in [AgentType::Acp, AgentType::Antigravity] {
+        let drain = Arc::new(Notify::new());
+        let manager = Arc::new(MockTaskManager {
+            drain: Some(drain.clone()),
+            ..MockTaskManager::new()
+        });
+        let (svc, _, _) = make_service_with_mock_task_manager(manager.clone());
+        let tasks: Arc<dyn IWorkerTaskManager> = manager.clone();
+        let conv = svc.create("user_1", make_create_req()).await.unwrap();
+        let mut agent = BlockingCancelAgent::new_with_type(&conv.id, ty);
+        agent.external_tool = true;
+        let agent = Arc::new(agent);
+        manager.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+        let send = svc
+            .send_message("user_1", &conv.id, make_send_req(), &tasks)
+            .await
+            .unwrap();
+        agent.wait_until_send_started().await;
+        for _ in 0..2 {
+            svc.cancel("user_1", &conv.id, &send.turn_id, &tasks).await.unwrap();
+            assert_eq!(agent.turn_activity().unwrap().tool_count, 0);
+        }
+        agent.release_finish();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.kill_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("teardown did not start");
+        assert!(svc.runtime_state().is_claimed(&conv.id));
+        drain.notify_one();
+        wait_for_turn_released(&svc, &conv.id).await;
+        assert_eq!(
+            manager.kill_records(),
+            vec![(conv.id, Some(AgentKillReason::UserCancelTimeout))]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_error_immediately_kills_acp_and_antigravity() {
+    for ty in [AgentType::Acp, AgentType::Antigravity] {
+        let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+        let task_mgr = Arc::new(MockTaskManager::new());
+        let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+
+        let conv = svc.create("user_1", make_create_req()).await.unwrap();
+        let agent = Arc::new(BlockingCancelAgent::new_with_cancel_error(&conv.id, ty));
+        task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
+
+        let send = svc
+            .send_message("user_1", &conv.id, make_send_req(), &task_mgr_dyn)
+            .await
+            .unwrap();
+        agent.wait_until_send_started().await;
+
+        let start = tokio::time::Instant::now();
+        svc.cancel("user_1", &conv.id, &send.turn_id, &task_mgr_dyn)
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            task_mgr.kill_records(),
+            vec![(conv.id.clone(), Some(AgentKillReason::UserCancelTimeout))]
+        );
+        assert!(svc.runtime_state().is_cancelling(&conv.id));
+
+        agent.release_finish();
+        wait_for_turn_released(&svc, &conv.id).await;
+    }
+}
 #[tokio::test]
-async fn cancel_error_clears_cancelling_state() {
+async fn aionrs_cancel_error_clears_cancelling_state() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
     let task_mgr = Arc::new(MockTaskManager::new());
     let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
 
     let conv = svc.create("user_1", make_create_req()).await.unwrap();
-    let agent = Arc::new(BlockingCancelAgent::new_with_cancel_error(&conv.id));
+    let agent = Arc::new(BlockingCancelAgent::new_with_cancel_error(&conv.id, AgentType::Aionrs));
     task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
 
     let send = svc
@@ -9563,10 +9796,64 @@ async fn cancel_error_clears_cancelling_state() {
         .unwrap_err();
 
     assert!(matches!(err, ConversationError::BadGateway { .. }));
+    assert!(task_mgr.kill_records().is_empty());
     assert!(!svc.runtime_state().is_cancelling(&conv.id));
 
     agent.release_finish();
     wait_for_turn_released(&svc, &conv.id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_cancel_still_escalates_at_deadline() {
+    let (svc, _, _, _) = make_service();
+    let mgr = Arc::new(MockTaskManager::new());
+    let manager: Arc<dyn IWorkerTaskManager> = mgr.clone();
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let mut agent = BlockingCancelAgent::new(&conv.id);
+    agent.cancel_hangs = true;
+    mgr.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
+    let _claim = svc.runtime_state().try_claim_turn(&conv.id, "old").unwrap();
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(16), svc.cancel("user_1", &conv.id, "old", &manager))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    assert_eq!(
+        mgr.kill_records(),
+        vec![(conv.id, Some(AgentKillReason::UserCancelTimeout))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_deadline_cannot_kill_reused_agent_or_replacement() {
+    for replace in [false, true] {
+        let (svc, _, _, _) = make_service();
+        let mgr = Arc::new(MockTaskManager::new());
+        let manager: Arc<dyn IWorkerTaskManager> = mgr.clone();
+        let conv = svc.create("user_1", make_create_req()).await.unwrap();
+        let install = || {
+            mgr.insert_agent(
+                &conv.id,
+                AgentInstance::Mock(Arc::new(BlockingCancelAgent::new(&conv.id))),
+            )
+        };
+        install();
+        let state = svc.runtime_state();
+        let mut claim = state.try_claim_turn(&conv.id, "old").unwrap();
+        svc.cancel("user_1", &conv.id, "old", &manager).await.unwrap();
+        if replace {
+            install();
+        } else {
+            claim.finish_turn("old");
+            claim = state.try_claim_turn(&conv.id, "next").unwrap();
+            state.mark_cancelling(&conv.id);
+        }
+        tokio::time::advance(Duration::from_secs(16)).await;
+        tokio::task::yield_now().await;
+        assert!(mgr.kill_records().is_empty());
+        drop(claim);
+    }
 }
 
 #[tokio::test(start_paused = true)]

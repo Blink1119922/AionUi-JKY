@@ -1,5 +1,5 @@
 use super::*;
-use aionui_skill_runtime::{SkillUsageRecorder, SkillUse};
+use aionui_skill_runtime::{SkillUsageRecorder, SkillUse, SkillUseKind};
 use chrono::{Days, FixedOffset, Months};
 use sha2::{Digest, Sha256};
 
@@ -12,14 +12,21 @@ pub(super) struct Bucket {
     pub sessions: usize,
     pub shows: u64,
     pub cats: u64,
+    #[serde(default)]
+    pub protocol_loads: usize,
+    #[serde(default)]
+    pub native_calls: usize,
     pub last_used_at: i64,
     conversations: Names,
     by_assistant: Map<String, u64>,
     by_driver: Map<String, u64>,
 }
 pub(super) type DaysMap = Map<String, Map<String, Bucket>>;
-pub(super) type Pending = std::sync::Mutex<Map<(String, String), DaysMap>>;
-impl SkillUsageRecorder for SkillGovernanceService {
+#[derive(Default)]
+pub(crate) struct UsageBuffer {
+    pub(super) pending: std::sync::Mutex<Map<(String, String), DaysMap>>,
+}
+impl SkillUsageRecorder for UsageBuffer {
     fn record(&self, u: SkillUse) {
         let time = now();
         let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -32,10 +39,11 @@ impl SkillUsageRecorder for SkillGovernanceService {
             .or_default();
         b.conversations
             .insert(format!("{:x}", Sha256::digest(u.conversation.as_bytes())));
-        if u.cat {
-            b.cats += 1
-        } else {
-            b.shows += 1
+        match u.kind {
+            SkillUseKind::Show => b.shows += 1,
+            SkillUseKind::Cat => b.cats += 1,
+            SkillUseKind::ProtocolBody => b.protocol_loads += 1,
+            SkillUseKind::NativeSkill => b.native_calls += 1,
         }
         b.last_used_at = b.last_used_at.max(time.timestamp_millis());
         if let Some(id) = u.assistant {
@@ -53,6 +61,8 @@ fn merge(to: &mut DaysMap, from: &DaysMap) {
             a.sessions = a.conversations.len();
             a.shows += b.shows;
             a.cats += b.cats;
+            a.protocol_loads += b.protocol_loads;
+            a.native_calls += b.native_calls;
             a.last_used_at = a.last_used_at.max(b.last_used_at);
             for (id, n) in &b.by_assistant {
                 *a.by_assistant.entry(id.clone()).or_default() += n
@@ -63,6 +73,39 @@ fn merge(to: &mut DaysMap, from: &DaysMap) {
         }
     }
 }
+#[test]
+fn old_shard_merges_all_channels_into_one_session_day() {
+    let buffer = UsageBuffer::default();
+    for kind in [
+        SkillUseKind::Show,
+        SkillUseKind::Cat,
+        SkillUseKind::ProtocolBody,
+        SkillUseKind::NativeSkill,
+    ] {
+        buffer.record(SkillUse {
+            kind,
+            skill: "foo".into(),
+            user: "u".into(),
+            conversation: "c".into(),
+            assistant: None,
+            driver: "claude".into(),
+        });
+    }
+    let pending = buffer.pending.lock().unwrap();
+    let delta = pending.values().next().unwrap();
+    let date = delta.keys().next().unwrap();
+    let mut shard: DaysMap =
+        serde_json::from_value(json!({(date):{"foo":{"sessions":1,"shows":1,"cats":0,"lastUsedAt":1,
+        "conversations":[format!("{:x}",Sha256::digest(b"c"))],"byDriver":{},"byAssistant":{}}}}))
+        .unwrap();
+    merge(&mut shard, delta);
+    let b = &shard[date]["foo"];
+    assert_eq!(
+        (b.sessions, b.shows, b.cats, b.protocol_loads, b.native_calls),
+        (1, 2, 1, 1, 1)
+    );
+}
+
 pub(super) fn window(dir: &Path) -> Result<DaysMap> {
     let today = now().date_naive();
     let first = today - Days::new(29);
@@ -90,7 +133,7 @@ impl SkillGovernanceService {
         let dir = dir.join("usage");
         loop {
             let item = {
-                let mut q = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = self.usage.pending.lock().unwrap_or_else(|e| e.into_inner());
                 let key = q.keys().find(|(u, _)| u == user).cloned();
                 key.and_then(|k| q.remove_entry(&k))
             };
@@ -105,7 +148,8 @@ impl SkillGovernanceService {
             })();
             if let Err(e) = result {
                 merge(
-                    self.pending
+                    self.usage
+                        .pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .entry(key)
@@ -135,6 +179,7 @@ impl SkillGovernanceService {
     }
     pub(crate) async fn flush_all(&self, shutdown: bool) {
         let mut users: Names = self
+            .usage
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

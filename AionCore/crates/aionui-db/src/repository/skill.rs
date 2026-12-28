@@ -10,6 +10,12 @@ pub trait ISkillRepository: Send + Sync {
     /// Returns active global and user-owned skills for `user_id`.
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<SkillRow>, DbError>;
 
+    /// Only active, user-owned rows may be refreshed from disk.
+    async fn description_candidates(&self, user_id: &str) -> Result<Vec<SkillRow>, DbError>;
+
+    /// Skip rows changed, hidden or reimported since the disk read started.
+    async fn update_user_description(&self, user_id: &str, row: &SkillRow, description: &str) -> Result<bool, DbError>;
+
     /// Finds an active skill by name.
     async fn find_by_name(&self, name: &str) -> Result<Option<SkillRow>, DbError>;
 

@@ -277,5 +277,12 @@
   },
   "selectedCount": "Selected {{count}}",
   "selectedSkills": "Selected skills",
-  "aiAssistant": "AI Assistant"
+  "aiAssistant": "AI Assistant",
+  "rendererCrash": {
+    "title": "Page Stopped Responding",
+    "message": "The AionUi window stopped unexpectedly after multiple recovery attempts.",
+    "detail": "Choose \"Reload Page\" to refresh the window while keeping running background agents and tasks alive, or \"Restart App\" to restart everything (which will stop running tasks).",
+    "reloadButton": "Reload Page (Keep Background Tasks)",
+    "restartButton": "Restart App (Stops Running Tasks)"
+  }
 }

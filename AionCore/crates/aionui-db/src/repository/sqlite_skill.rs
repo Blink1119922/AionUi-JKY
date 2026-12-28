@@ -36,6 +36,34 @@ impl ISkillRepository for SqliteSkillRepository {
         Ok(rows)
     }
 
+    async fn description_candidates(&self, user_id: &str) -> Result<Vec<SkillRow>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM skills WHERE user_id=? AND source='user' AND enabled=1 AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn update_user_description(&self, user_id: &str, row: &SkillRow, description: &str) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE skills SET description=?, updated_at=?
+            WHERE id=? AND user_id=? AND source='user' AND enabled=1 AND deleted_at IS NULL
+            AND path=? AND name=? AND description IS ? AND description IS NOT ?",
+        )
+        .bind(description)
+        .bind(aionui_common::now_ms())
+        .bind(&row.id)
+        .bind(user_id)
+        .bind(&row.path)
+        .bind(&row.name)
+        .bind(&row.description)
+        .bind(description)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn find_by_name(&self, name: &str) -> Result<Option<SkillRow>, DbError> {
         self.find_by_name_for_user(DEFAULT_USER_ID, name).await
     }

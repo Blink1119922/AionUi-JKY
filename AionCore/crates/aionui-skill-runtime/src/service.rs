@@ -20,13 +20,21 @@ use crate::error::SkillRuntimeError;
 pub trait SkillUsageRecorder: Send + Sync {
     fn record(&self, usage: SkillUse);
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillUseKind {
+    Show,
+    Cat,
+    ProtocolBody,
+    NativeSkill,
+}
+
 pub struct SkillUse {
     pub user: String,
     pub conversation: String,
     pub assistant: Option<String>,
     pub driver: String,
     pub skill: String,
-    pub cat: bool,
+    pub kind: SkillUseKind,
 }
 fn current_driver(kind: &str, extra: &serde_json::Value) -> String {
     if extra.get("driver_switch").is_some_and(|v| !v.is_null()) {
@@ -68,7 +76,7 @@ impl SkillRuntimeService {
         self.usage = Some(recorder);
         self
     }
-    async fn record(&self, user: &str, conversation: &str, skill: &str, driver: String, cat: bool) {
+    async fn record(&self, user: &str, conversation: &str, skill: &str, driver: String, kind: SkillUseKind) {
         if let Some(recorder) = &self.usage {
             let assistant = self
                 .conversation_repo
@@ -83,7 +91,7 @@ impl SkillRuntimeService {
                 assistant,
                 driver,
                 skill: skill.into(),
-                cat,
+                kind,
             });
         }
     }
@@ -221,7 +229,8 @@ impl SkillRuntimeService {
             .await
             .map_err(|e| SkillRuntimeError::ReadFailed { reason: e.to_string() })?;
 
-        self.record(user_id, conversation_id, name, driver, false).await;
+        self.record(user_id, conversation_id, name, driver, SkillUseKind::Show)
+            .await;
         info!(
             conversation_id = %conversation_id,
             channel = "skills_cli",
@@ -264,7 +273,8 @@ impl SkillRuntimeService {
             .await
             .map_err(|e| SkillRuntimeError::ReadFailed { reason: e.to_string() })?;
 
-        self.record(user_id, conversation_id, name, driver, true).await;
+        self.record(user_id, conversation_id, name, driver, SkillUseKind::Cat)
+            .await;
         info!(
             conversation_id = %conversation_id,
             channel = "skills_cli",

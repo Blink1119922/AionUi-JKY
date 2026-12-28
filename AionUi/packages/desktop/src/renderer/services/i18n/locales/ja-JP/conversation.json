@@ -442,7 +442,8 @@
     "noMatch": "一致する内容が見つかりません",
     "count": "{{count}} 件",
     "count_one": "{{count}} 件",
-    "count_other": "{{count}} 件"
+    "count_other": "{{count}} 件",
+    "unsupportedBackend": "現在のバックエンドバージョンでは会話ターン検索に対応していません。AionCore を更新してください。"
   },
   "chat": {
     "noModelSelected": "現在のセッションでモデルが選択されていないため、メッセージを送信できません",

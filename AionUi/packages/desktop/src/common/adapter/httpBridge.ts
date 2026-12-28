@@ -83,6 +83,27 @@ function getWsUrl(): string {
  *     if (isBackendHttpError(e) && e.code === 'CONVERSATION_ARCHIVED') { ... }
  *   }
  */
+/**
+ * Redacts query parameter values from an HTTP request path before logging or
+ * embedding in error messages, preserving pathname and parameter key names only
+ * (e.g. `/api/conversations/c1/turns?q=secret` -> `/api/conversations/c1/turns?q=<redacted>`).
+ */
+export function sanitizePathForLog(path: string): string {
+  const queryStart = path.indexOf('?');
+  if (queryStart === -1) return path;
+
+  const basePath = path.slice(0, queryStart);
+  const hashStart = path.indexOf('#', queryStart);
+  const rawQuery = hashStart === -1 ? path.slice(queryStart + 1) : path.slice(queryStart + 1, hashStart);
+  if (!rawQuery) return basePath;
+
+  const params = new URLSearchParams(rawQuery);
+  const keys = Array.from(new Set(params.keys()));
+  if (keys.length === 0) return basePath;
+
+  return `${basePath}?${keys.map((key) => `${encodeURIComponent(key)}=<redacted>`).join('&')}`;
+}
+
 export class BackendHttpError extends Error {
   readonly status: number;
   /** Machine-readable error code from the backend `ErrorResponse.code`, or `''` when parse failed. */
@@ -96,6 +117,7 @@ export class BackendHttpError extends Error {
 
   constructor(params: { method: string; path: string; status: number; body: unknown }) {
     const { method, path, status, body } = params;
+    const safePath = sanitizePathForLog(path);
     let code = '';
     let backendMessage = '';
     let details: unknown;
@@ -107,7 +129,7 @@ export class BackendHttpError extends Error {
     } else if (typeof body === 'string') {
       backendMessage = body;
     }
-    super(`Backend ${method} ${path} failed (${status}): ${JSON.stringify(body)}`);
+    super(`Backend ${method} ${safePath} failed (${status}): ${JSON.stringify(body)}`);
     this.name = 'BackendHttpError';
     this.status = status;
     this.code = code;
@@ -233,8 +255,10 @@ export async function httpRequest<T>(
     Object.assign(headers, options.headers);
   }
 
+  const logPath = sanitizePathForLog(path);
+
   console.debug(
-    `[httpBridge] ${method} ${path}`,
+    `[httpBridge] ${method} ${logPath}`,
     body !== undefined ? JSON.stringify(redactForLog(body)).slice(0, 500) : '(no body)'
   );
 
@@ -245,10 +269,10 @@ export async function httpRequest<T>(
   // no-op outside browser mode and single-flights concurrent 401s into one POST.
   // The auth endpoints themselves are skipped to avoid recursion.
   if (response.status === 401 && !isAuthEndpoint(path)) {
-    console.debug(`[httpBridge] ${method} ${path} → 401, attempting session refresh`);
+    console.debug(`[httpBridge] ${method} ${logPath} → 401, attempting session refresh`);
     const refreshed = await refreshSession();
     if (refreshed) {
-      console.debug(`[httpBridge] session refreshed, replaying ${method} ${path}`);
+      console.debug(`[httpBridge] session refreshed, replaying ${method} ${logPath}`);
       response = await sendHttpRequest(method, path, headers, body);
     }
   }
@@ -263,14 +287,14 @@ export async function httpRequest<T>(
       errorBody = rawText;
     }
     if (options?.silentStatuses?.includes(response.status)) {
-      console.debug(`[httpBridge] ${method} ${path} → ${response.status} (silenced)`, errorBody);
+      console.debug(`[httpBridge] ${method} ${logPath} → ${response.status} (silenced)`, errorBody);
     } else {
-      console.error(`[httpBridge] ${method} ${path} → ${response.status}`, errorBody);
+      console.error(`[httpBridge] ${method} ${logPath} → ${response.status}`, errorBody);
     }
-    throw new BackendHttpError({ method, path, status: response.status, body: errorBody });
+    throw new BackendHttpError({ method, path: logPath, status: response.status, body: errorBody });
   }
 
-  console.debug(`[httpBridge] ${method} ${path} → ${response.status} OK`);
+  console.debug(`[httpBridge] ${method} ${logPath} → ${response.status} OK`);
 
   const contentType = response.headers.get('Content-Type');
   if (!contentType?.includes('application/json')) {
@@ -477,7 +501,6 @@ function ensureWs(): void {
       };
       const eventName = msg.name ?? msg.event;
       const payload = msg.data ?? msg.payload;
-      console.debug('[WS:msg]', eventName, JSON.stringify(payload).slice(0, 200));
       if (eventName) {
         dispatchWsEvent(eventName, payload);
       }

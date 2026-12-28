@@ -11,6 +11,7 @@ mod runtime_background;
 mod runtime_team_tools;
 mod scm_monitor;
 mod skill_governance;
+pub(crate) use skill_governance::UsageBuffer;
 mod state;
 mod system_file_opener;
 mod team_capability_resolver;

@@ -34,7 +34,8 @@ import {
 import { buildAttachedMentionRanges } from '@/renderer/utils/chat/mentionHighlight';
 import { applyMentionInsertion, insertMentionAtCaret } from '@/renderer/utils/chat/mentionInsertion';
 import { reconcileSessionRefs } from './sessionMentionReconcile';
-import { getLastAssistantText } from '@/renderer/utils/chat/getLastAssistantText';
+import { resolveLastAssistantTextForCopy } from '@/renderer/utils/chat/getLastAssistantText';
+import { isAbortError } from '@/renderer/utils/chat/messagePagination';
 import { formatRelativeTime } from '@/renderer/utils/chat/relativeTime';
 import { emitter, type ReplyQuote, useAddEventListener } from '@/renderer/utils/emitter';
 import { mergeFileSelectionItems, type FileSelectionItem } from '@/renderer/utils/file/fileSelection';
@@ -60,7 +61,7 @@ import { useDragUpload } from '@renderer/hooks/file/useDragUpload';
 import { useNavigationDraft } from './useNavigationDraft';
 import { useLatestRef } from '@renderer/hooks/ui/useLatestRef';
 import { usePasteService } from '@renderer/hooks/file/usePasteService';
-import { useMessageList } from '@renderer/pages/conversation/Messages/hooks';
+import { useMessageList, useMessagePaginationState } from '@renderer/pages/conversation/Messages/hooks';
 import type { FileMetadata } from '@renderer/services/FileService';
 import { useUploadState } from '@renderer/hooks/file/useUploadState';
 import { useAbortUploadsOnConversationChange } from '@renderer/hooks/file/useAbortUploadsOnConversationChange';
@@ -236,6 +237,7 @@ const SendBox: React.FC<{
   onChange?: (value: string) => void;
   onSend: (message: string) => Promise<void | false>;
   onStop?: () => Promise<void>;
+  stopDisabled?: boolean;
   disabled?: boolean;
   /**
    * Disables only the send button's click affordance (visual + non-clickable)
@@ -301,6 +303,7 @@ const SendBox: React.FC<{
 }> = ({
   onSend,
   onStop,
+  stopDisabled = false,
   prefix,
   className,
   loading,
@@ -372,7 +375,27 @@ const SendBox: React.FC<{
   const mobileUserFocusIntentUntilRef = useRef(0);
   const latestInputRef = useLatestRef(draft);
   const setInputRef = useLatestRef(setDraft);
+  const activeConversationIdRef = useLatestRef(conversationContext?.conversation_id);
+  const isMountedRef = useRef(true);
+  const copyAbortControllerRef = useRef<AbortController | null>(null);
   const messageList = useMessageList();
+  const messagePagination = useMessagePaginationState();
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    copyAbortControllerRef.current?.abort();
+    copyAbortControllerRef.current = null;
+    return () => {
+      copyAbortControllerRef.current?.abort();
+      copyAbortControllerRef.current = null;
+    };
+  }, [conversationContext?.conversation_id]);
   const [historyNavigationIndex, setHistoryNavigationIndex] = useState<number | null>(null);
   const historyDraftRef = useRef<string | null>(null);
   const [replyQuote, setReplyQuote] = useState<ReplyQuote | null>(null);
@@ -664,18 +687,56 @@ const SendBox: React.FC<{
     commands: mergedSlashCommands,
     onExecuteBuiltin: (name) => {
       if (name === 'copy') {
-        const lastAssistantText = getLastAssistantText(messageList, Boolean(loading));
-        if (!lastAssistantText) {
-          Message.warning(t('messages.copyLastOutput.empty'));
-        } else {
-          void copyText(lastAssistantText)
-            .then(() => {
-              Message.success(t('messages.copySuccess'));
-            })
-            .catch(() => {
-              Message.error(t('messages.copyFailed'));
-            });
-        }
+        const targetConversationId = conversationContext?.conversation_id;
+        copyAbortControllerRef.current?.abort();
+        const controller = new AbortController();
+        copyAbortControllerRef.current = controller;
+        const isCurrentCopy = () =>
+          isMountedRef.current &&
+          !controller.signal.aborted &&
+          copyAbortControllerRef.current === controller &&
+          activeConversationIdRef.current === targetConversationId;
+
+        void resolveLastAssistantTextForCopy({
+          conversationId: targetConversationId,
+          messageList,
+          hasMoreAfter: messagePagination.hasMoreAfter,
+          loading: Boolean(loading),
+          signal: controller.signal,
+        })
+          .then((lastAssistantText) => {
+            if (!isCurrentCopy()) {
+              return;
+            }
+            if (!lastAssistantText) {
+              Message.warning(t('messages.copyLastOutput.empty'));
+              return;
+            }
+            return copyText(lastAssistantText)
+              .then(() => {
+                if (!isCurrentCopy()) {
+                  return;
+                }
+                Message.success(t('messages.copySuccess'));
+              })
+              .catch(() => {
+                if (!isCurrentCopy()) {
+                  return;
+                }
+                Message.error(t('messages.copyFailed'));
+              });
+          })
+          .catch((error) => {
+            if (isAbortError(error) || !isCurrentCopy()) {
+              return;
+            }
+            Message.error(t('messages.copyFailed'));
+          })
+          .finally(() => {
+            if (copyAbortControllerRef.current === controller) {
+              copyAbortControllerRef.current = null;
+            }
+          });
       } else if (name === 'export') {
         void conversationExport.openExportFlow();
       } else {
@@ -1655,7 +1716,7 @@ const SendBox: React.FC<{
   };
 
   const stopHandler = async () => {
-    if (!onStop) return;
+    if (!onStop || stopDisabled) return;
     try {
       await onStop();
     } finally {
@@ -1788,7 +1849,8 @@ const SendBox: React.FC<{
     <Button
       shape='circle'
       type='secondary'
-      className='bg-animate sendbox-stop-button'
+      className={`${stopDisabled ? '' : 'bg-animate '}sendbox-stop-button`}
+      disabled={stopDisabled}
       icon={<div className='mx-auto size-12px bg-6'></div>}
       onClick={stopHandler}
     ></Button>

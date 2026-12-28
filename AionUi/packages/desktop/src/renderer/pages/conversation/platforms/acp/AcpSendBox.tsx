@@ -809,6 +809,7 @@ Please check your local CLI tool authentication status`,
       <ThoughtDisplay
         running={teamRuntime?.loading ?? (aiProcessing && !hasThinkingMessage)}
         statusText={teamRuntime?.statusText}
+        statusTone={teamRuntime?.statusTone}
         externalElapsedSource={Boolean(teamRuntime) || turnStartedAtMs != null}
         startedAtMs={teamRuntime ? (teamRuntime.startedAtMs ?? null) : turnStartedAtMs}
         onStop={effectiveHandleStop}
@@ -846,6 +847,7 @@ Please check your local CLI tool authentication status`,
           defaultValue: `Send message to {{backend}}...`,
         })}
         onStop={effectiveHandleStop}
+        stopDisabled={teamRuntime?.stopDisabled}
         className='z-10'
         onFilesAdded={handleFilesAdded}
         hasPendingAttachments={uploadFile.length > 0 || atPath.length > 0}

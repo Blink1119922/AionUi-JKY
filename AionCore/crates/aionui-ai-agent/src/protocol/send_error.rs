@@ -50,6 +50,18 @@ impl ClassifiedError {
 }
 
 impl AgentSendError {
+    pub fn turn_stalled() -> Self {
+        Self::new(
+            "Agent stopped responding during this turn",
+            AgentErrorCode::UserAgentTurnStalled,
+            AgentErrorOwnership::UserAgent,
+            None,
+            false,
+            false,
+            None,
+        )
+    }
+
     pub fn new(
         message: impl Into<String>,
         code: AgentErrorCode,
@@ -1871,8 +1883,8 @@ mod tests {
         );
 
         for managed_binary_missing in [
-            "expected managed Claude ACP platform binary missing: C:\\Users\\user\\AppData\\Roaming\\AionUi\\aionui\\runtime\\acp\\claude-agent-acp\\0.58.1\\win32-x64\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64\\claude.exe",
-            "expected managed Codex ACP platform binary missing: C:\\Users\\user\\AppData\\Roaming\\AionUi\\aionui\\runtime\\acp\\codex-acp\\1.1.2\\win32-x64\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+            "expected managed Claude ACP platform binary missing: D:\\Users\\ExampleWorkspace\\AppData\\Roaming\\AionUi\\aionui\\runtime\\acp\\claude-agent-acp\\0.58.1\\win32-x64\\node_modules\\@anthropic-ai\\claude-agent-sdk-win32-x64\\claude.exe",
+            "expected managed Codex ACP platform binary missing: D:\\Users\\ExampleWorkspace\\AppData\\Roaming\\AionUi\\aionui\\runtime\\acp\\codex-acp\\1.1.2\\win32-x64\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
         ] {
             assert_classification(
                 managed_binary_missing,

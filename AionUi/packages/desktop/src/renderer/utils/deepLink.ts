@@ -39,13 +39,13 @@ export function findNavigationLinks(text: string, webBase?: string): NavigationM
   if (!text.includes('aionui://') && !text.includes('#/')) return [];
   const links: NavigationMatch[] = [];
   const tokens =
-    /(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1|$)|(\x60+)[^\n]*?\2|\[((?:\\.|[^\[\]\\\n])*)\]\(((?:aionui|https?):\/\/[^\s)]+)\)|(?:aionui|https?):\/\/[^\s<>"'()\[\]\x60，。！？；、（）]+/g;
+    /(\x60{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\1|$)|(\x60+)[^\n]*?\2|\[((?:\\.|[^[\]\\\n])*)\]\(((?:aionui|https?):\/\/[^\s)]+)\)|(?:aionui|https?):\/\/[^\s<>"'()[\]\x60，。！？；、（）]+/g;
   for (const match of text.matchAll(tokens)) {
     if (match[1] || match[2]) continue;
     const url = match[4] ?? match[0].replace(/[.,;!]+$/, '');
     const target = parseNavigationLink(url, webBase);
     if (!target) continue;
-    const label = match[3]?.replace(/\\([!-/:-@\[-\x60{-~])/g, '$1') || url;
+    const label = match[3]?.replace(/\\([!-/:-@[-\x60{-~])/g, '$1') || url;
     links.push({ ...target, url, label, start: match.index, end: match.index + (match[4] ? match[0] : url).length });
   }
   return links;

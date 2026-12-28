@@ -96,6 +96,7 @@ fn resolve_current_model_efforts(models: &[aionui_session::ModelInfo], current_m
 /// Shared, cheaply-cloneable runtime state for a session task: the broadcast sender
 /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
 struct SessionRuntime {
+    activity: std::sync::Mutex<crate::activity::ActivityLedger>,
     tx: broadcast::Sender<AgentStreamEvent>,
     last_activity_ms: AtomicI64,
     /// Live (declared, not yet terminal) background containers — the pump's
@@ -707,6 +708,12 @@ impl SessionRuntime {
             AgentStreamEvent::Finish(_) | AgentStreamEvent::Error(_)
         ));
         let mut last = self.last_terminal.lock().unwrap_or_else(|e| e.into_inner());
+        // A stalled process is retired permanently. Its trailing disconnect or
+        // result cannot supersede the already published error, even for lag probes.
+        if matches!(last.as_ref(),Some((_, AgentStreamEvent::Error(e))) if e.code==Some(aionui_api_types::AgentErrorCode::UserAgentTurnStalled))
+        {
+            return;
+        }
         let seq = self.terminal_seq.fetch_add(1, Ordering::SeqCst) + 1;
         match &mut event {
             AgentStreamEvent::Finish(data) => data.runtime_terminal_seq = seq,
@@ -773,6 +780,18 @@ impl SessionRuntime {
     /// It is emitted for a `UserCancelTimeout` kill BEFORE the process is torn
     /// down, so the relay returns clean (a "cancelled", not a red crash card).
     fn emit_finish_once(&self) {
+        self.emit_once(AgentStreamEvent::Finish(FinishEventData {
+            session_id: self.session_id(),
+            runtime_stream_gen: self.current_stream_gen(),
+            runtime_terminal_seq: 0,
+        }));
+    }
+    fn emit_error_once(&self) {
+        let mut error = AgentSendError::turn_stalled().into_stream_error();
+        error.runtime_stream_gen = self.current_stream_gen();
+        self.emit_once(AgentStreamEvent::Error(error));
+    }
+    fn emit_once(&self, event: AgentStreamEvent) {
         self.refresh_provider_identity_reap();
         let already = {
             let mut g = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -785,11 +804,7 @@ impl SessionRuntime {
         if already {
             return;
         }
-        self.send_terminal(AgentStreamEvent::Finish(FinishEventData {
-            session_id: self.session_id(),
-            runtime_stream_gen: self.current_stream_gen(),
-            runtime_terminal_seq: 0,
-        }));
+        self.send_terminal(event);
     }
 }
 
@@ -1233,6 +1248,7 @@ impl SessionAgentTask {
         } = anchor;
         let (tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let runtime = Arc::new(SessionRuntime {
+            activity: Default::default(),
             tx,
             last_activity_ms: AtomicI64::new(now_ms()),
             status: std::sync::Mutex::new(None),
@@ -2304,6 +2320,20 @@ impl SessionAgentTask {
 
 #[async_trait::async_trait]
 impl IAgentTask for SessionAgentTask {
+    fn is_antigravity_acp(&self) -> bool {
+        self.backend.antigravity_acp_pending_prompts().is_some()
+    }
+    fn turn_activity(&self) -> Option<crate::TurnActivity> {
+        let pending = self.backend.antigravity_acp_pending_prompts()?;
+        (self.runtime.status() == Some(ConversationStatus::Running)).then(|| {
+            self.runtime
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(pending)
+        })
+    }
+
     fn agent_type(&self) -> AgentType {
         self.agent_type
     }
@@ -2472,6 +2502,10 @@ impl IAgentTask for SessionAgentTask {
         }
         if let Some(error) = self.identity_reap_send_error() {
             return Err(error);
+        }
+        // A folded ACP Send is a steer in the same turn, not a new ledger.
+        if self.runtime.status() != Some(ConversationStatus::Running) {
+            *self.runtime.activity.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         }
         self.runtime.turn_finished_normally.store(false, Ordering::SeqCst);
         self.runtime.set_status(ConversationStatus::Running);
@@ -2684,7 +2718,9 @@ impl IAgentTask for SessionAgentTask {
         self.runtime.revoked.store(true, Ordering::SeqCst);
         self.runtime.turn_settled_notify.notify_waiters();
         self.anchor_guard.mark_revoked_sync();
-        if self.should_converge_turn_on_kill(reason) {
+        if reason == Some(AgentKillReason::TurnStalled) {
+            self.runtime.emit_error_once();
+        } else if self.should_converge_turn_on_kill(reason) {
             self.runtime.emit_finish_once();
         }
         self.runtime.notify_reap_if_idle();
@@ -2751,7 +2787,9 @@ impl SessionAgentTask {
         self.runtime.revoked.store(true, Ordering::SeqCst);
         self.runtime.turn_settled_notify.notify_waiters();
         self.anchor_guard.mark_revoked_sync();
-        if self.should_converge_turn_on_kill(reason) {
+        if reason == Some(AgentKillReason::TurnStalled) {
+            self.runtime.emit_error_once();
+        } else if self.should_converge_turn_on_kill(reason) {
             self.runtime.emit_finish_once(); // clean converge FIRST (sync)
         }
         self.runtime.notify_reap_if_idle();
@@ -4212,6 +4250,7 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
         SessionEvent::MessageDelta { .. } => "MessageDelta",
         SessionEvent::ThoughtDelta { .. } => "ThoughtDelta",
         SessionEvent::ToolCall { .. } => "ToolCall",
+        SessionEvent::ToolProgress { .. } => "ToolProgress",
         SessionEvent::ToolResult { .. } => "ToolResult",
         SessionEvent::TurnResult { .. } => "TurnResult",
         SessionEvent::Detached { .. } => "Detached",
@@ -4746,6 +4785,12 @@ fn spawn_event_pump(
                     _ => {}
                 }
             }
+
+            runtime
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(&env.event);
 
             // Empty-turn diagnostic Tip to emit for THIS terminal, if the turn was a
             // clean blank reply. Computed in the terminal match arm below (while
@@ -13094,6 +13139,21 @@ mod force_kill_tests {
 
         drop(orchestrator_hold);
         drop(inst);
+    }
+
+    #[tokio::test]
+    async fn stalled_kill_emits_only_nonretryable_error_then_terminates() {
+        let (task, counter) = build_task_with_counter();
+        let mut rx = IAgentTask::subscribe(task.as_ref());
+        start_turn(task.as_ref()).await;
+        let inst = AgentInstance::Session(task.clone());
+        inst.kill_and_wait(Some(AgentKillReason::TurnStalled)).await;
+        assert!(
+            matches!(next_terminal(&mut rx).await,Some(AgentStreamEvent::Error(e)) if e.code==Some(aionui_api_types::AgentErrorCode::UserAgentTurnStalled) && e.retryable==Some(false))
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        task.runtime.emit_finish_once();
+        assert!(next_terminal(&mut rx).await.is_none());
     }
 
     /// T5: idempotence — a repeated force-kill (or a late real Finish) does not

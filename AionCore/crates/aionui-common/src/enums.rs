@@ -254,6 +254,16 @@ pub enum RemoteAgentStatus {
     Error,
 }
 
+/// Internal end reason; Team maps this to its own settlement and UI vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEndCause {
+    Completed,
+    UserCancelled,
+    TurnStalled,
+    Disconnected,
+    Failed,
+}
+
 /// Reason for terminating an Agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,6 +295,7 @@ pub enum AgentKillReason {
     /// watchdog timeout. The stale ACP process is recycled while the user turn
     /// is treated as a clean cancellation.
     UserCancelTimeout,
+    TurnStalled,
     /// The user explicitly requested a runtime restart. Any active turn is
     /// intentionally cancelled and must converge without a user-facing error
     /// before the old process is replaced.

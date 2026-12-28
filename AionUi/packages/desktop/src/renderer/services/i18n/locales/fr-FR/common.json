@@ -277,5 +277,12 @@
   },
   "selectedCount": "{{count}} sélectionné(s)",
   "selectedSkills": "Compétences sélectionnées",
-  "aiAssistant": "Assistant IA"
+  "aiAssistant": "Assistant IA",
+  "rendererCrash": {
+    "title": "La page a cessé de répondre",
+    "message": "La fenêtre AionUi s’est arrêtée de manière inattendue après plusieurs tentatives de récupération.",
+    "detail": "Choisissez « Recharger la page » pour rafraîchir la fenêtre tout en conservant les agents et tâches en arrière-plan actifs, ou « Redémarrer l’application » (les tâches en cours seront interrompues).",
+    "reloadButton": "Recharger la page (conserver les tâches en arrière-plan)",
+    "restartButton": "Redémarrer l’application (interrompt les tâches en cours)"
+  }
 }

@@ -25,6 +25,7 @@ import {
   wsMappedEmitter,
   stubEmitter,
   httpRequest,
+  sanitizePathForLog,
 } from '@/common/adapter/httpBridge';
 
 type FakeSocketEventMap = {
@@ -69,6 +70,10 @@ class FakeWebSocket {
   dispatchClose() {
     this.readyState = FakeWebSocket.CLOSED;
     for (const listener of this.listeners.close) listener({ code: 1006, reason: '' } as CloseEvent);
+  }
+
+  dispatchMessage(data: string) {
+    for (const listener of this.listeners.message) listener({ data } as MessageEvent<string>);
   }
 }
 
@@ -415,6 +420,33 @@ describe('httpBridge', () => {
       // Should not throw
       emitter.emit();
     });
+
+    it('dispatches WS frames without stringifying payload in production and handles undefined payload', () => {
+      vi.stubGlobal('window', { __backendPort: 13400 });
+      vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
+      vi.spyOn(console, 'debug').mockImplementation(() => {});
+      FakeWebSocket.instances = [];
+
+      const received: unknown[] = [];
+      const unsubscribe = wsEmitter('stream.chunk').on((payload: unknown) => received.push(payload));
+      const socket = FakeWebSocket.instances[0];
+      socket.dispatchOpen();
+
+      const stringifySpy = vi.spyOn(JSON, 'stringify');
+      socket.dispatchMessage(JSON.stringify({ name: 'stream.chunk', data: { text: 'a'.repeat(500) } }));
+      stringifySpy.mockClear();
+
+      // Dispatching incoming frames must not call JSON.stringify on the payload.
+      socket.dispatchMessage('{"name":"stream.chunk","data":{"text":"hello"}}');
+      socket.dispatchMessage('{"name":"stream.chunk"}');
+
+      expect(stringifySpy).not.toHaveBeenCalled();
+      expect(received).toEqual([{ text: 'a'.repeat(500) }, { text: 'hello' }, undefined]);
+
+      socket.dispatchClose();
+      unsubscribe();
+      stringifySpy.mockRestore();
+    });
   });
 
   describe('wsMappedEmitter', () => {
@@ -482,6 +514,65 @@ describe('httpBridge', () => {
 
       expect(fetchSpy.mock.calls[0][1]?.body).toBe('{"key":"value"}');
       expect(fetchSpy.mock.calls[0][1]?.headers).toEqual({ 'Content-Type': 'application/json' });
+    });
+
+    it('redacts query parameter values in debug logs, error logs, and BackendHttpError while sending full URL to fetch', async () => {
+      const secretQuery = 'my-secret-search-term';
+      const requestPath = `/api/conversations/conv-1/turns?q=${encodeURIComponent(secretQuery)}&limit=50`;
+
+      expect(sanitizePathForLog(requestPath)).toBe('/api/conversations/conv-1/turns?q=<redacted>&limit=<redacted>');
+      expect(sanitizePathForLog('/api/conversations/conv-1/turns')).toBe('/api/conversations/conv-1/turns');
+
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const okFetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ data: { items: [], total: 0 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      vi.stubGlobal('fetch', okFetch);
+
+      await httpRequest('GET', requestPath);
+
+      expect(okFetch).toHaveBeenCalledWith(
+        expect.stringContaining(`/api/conversations/conv-1/turns?q=${encodeURIComponent(secretQuery)}&limit=50`),
+        expect.any(Object)
+      );
+      const okLogText = debugSpy.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+      expect(okLogText).toContain('/api/conversations/conv-1/turns?q=<redacted>&limit=<redacted>');
+      expect(okLogText).not.toContain(secretQuery);
+
+      debugSpy.mockClear();
+      errorSpy.mockClear();
+
+      const errFetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'boom', code: 'INTERNAL' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      vi.stubGlobal('fetch', errFetch);
+
+      let caught: unknown;
+      try {
+        await httpRequest('GET', requestPath);
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(BackendHttpError);
+      expect((caught as BackendHttpError).message).toContain(
+        '/api/conversations/conv-1/turns?q=<redacted>&limit=<redacted>'
+      );
+      expect((caught as BackendHttpError).message).not.toContain(secretQuery);
+
+      const errLogText = [...debugSpy.mock.calls, ...errorSpy.mock.calls]
+        .map((args) => args.map(String).join(' '))
+        .join('\n');
+      expect(errLogText).toContain('/api/conversations/conv-1/turns?q=<redacted>&limit=<redacted>');
+      expect(errLogText).not.toContain(secretQuery);
     });
   });
 

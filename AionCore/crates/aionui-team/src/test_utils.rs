@@ -579,6 +579,15 @@ pub(crate) mod workspace_harness {
             Ok(vec![])
         }
 
+        async fn list_visible_text_messages_batch(
+            &self,
+            _user_id: &str,
+            _conv_id: &str,
+            _after: Option<&aionui_db::MessagePageCursor>,
+        ) -> Result<Vec<aionui_db::TextMessageTurnRow>, aionui_db::DbError> {
+            Ok(Vec::new())
+        }
+
         async fn list_messages_page(
             &self,
             _user_id: &str,
@@ -2068,6 +2077,7 @@ pub(crate) mod workspace_harness {
                 .await;
             }
             Ok(AgentTurnOutcome {
+                end_cause: aionui_common::TurnEndCause::Completed,
                 delivery_attempts: Default::default(),
                 conversation_id: request.conversation_id,
                 turn_id: "turn-test".into(),

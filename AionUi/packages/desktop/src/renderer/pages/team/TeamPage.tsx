@@ -23,6 +23,7 @@ import type {
   TeamContextResetAvailability,
   TeamContextResetCapability,
   TeamContextResetResponse,
+  TeamResetDeferredReason,
   TeamSwitchDriverResponse,
   TTeam,
 } from '@/common/types/team/teamTypes';
@@ -185,14 +186,27 @@ const contextResetAvailabilityMessageKey = (availability: TeamContextResetAvaila
   }
 };
 
-const hasActiveOrQueuedSlotWork = (slotWork?: ITeamSlotWork): boolean =>
-  Boolean(
-    slotWork?.active_turn_id ||
-    slotWork?.state === 'running' ||
-    slotWork?.state === 'queued' ||
-    (slotWork?.queued_foreground_count ?? 0) > 0 ||
-    (slotWork?.queued_background_count ?? 0) > 0
+const hasActiveOrQueuedSlotWork = (slotWork?: ITeamSlotWork): boolean => {
+  if (!slotWork) return false;
+  if (
+    slotWork.active_turn_id ||
+    slotWork.state === 'running' ||
+    slotWork.state === 'starting' ||
+    slotWork.active_turn_activity?.phase === 'stopping'
+  ) {
+    return true;
+  }
+  // A paused slot without an active turn may retain queued work; allow manual
+  // context reset so owners can break the paused+queued deadlock and resume.
+  if (slotWork.state === 'paused') {
+    return false;
+  }
+  return (
+    slotWork.state === 'queued' ||
+    (slotWork.queued_foreground_count ?? 0) > 0 ||
+    (slotWork.queued_background_count ?? 0) > 0
   );
+};
 
 export const resolveRuntimeActionAvailability = ({
   warmupStatus,
@@ -627,6 +641,7 @@ const TeamAwaitingContextResetBanner: React.FC<{
   completedModuleSubject?: string | null;
   autoResetBlockedReason?: TeamAutoResetBlockedReason | null;
   autoResetCandidatePaths?: string[];
+  resetDeferredReason?: TeamResetDeferredReason | null;
   disabled: boolean;
   disabledReason?: string;
   resetting: boolean;
@@ -636,6 +651,7 @@ const TeamAwaitingContextResetBanner: React.FC<{
   completedModuleSubject,
   autoResetBlockedReason,
   autoResetCandidatePaths,
+  resetDeferredReason,
   disabled,
   disabledReason,
   resetting,
@@ -648,6 +664,14 @@ const TeamAwaitingContextResetBanner: React.FC<{
     [autoResetCandidatePaths]
   );
   const isBlocked = Boolean(autoResetBlockedReason);
+  const deferredHint =
+    !isBlocked && resetDeferredReason
+      ? t(
+          resetDeferredReason === 'unread'
+            ? 'team.contextGovernance.autoResetDeferredUnread'
+            : 'team.contextGovernance.autoResetDeferredQueued'
+        )
+      : undefined;
   const message = autoResetBlockedReason
     ? t(autoResetBlockedMessageKey(autoResetBlockedReason))
     : subject
@@ -670,6 +694,14 @@ const TeamAwaitingContextResetBanner: React.FC<{
           <div className='flex flex-wrap items-center justify-between gap-8px'>
             <div className='flex min-w-0 flex-1 flex-col gap-2px'>
               <span className='text-12px text-t-primary leading-relaxed'>{message}</span>
+              {deferredHint && (
+                <span
+                  className='text-11px text-t-secondary leading-relaxed'
+                  data-testid={`team-awaiting-reset-deferred-${slotId}`}
+                >
+                  {deferredHint}
+                </span>
+              )}
               {isBlocked && candidatePaths.length > 0 && (
                 <span
                   className='text-11px text-t-secondary break-all'
@@ -1085,6 +1117,7 @@ const AssistantChatSlot: React.FC<{
   onTeamRunAck: ReturnType<typeof useTeamRunView>['applyAck'];
   onTeamSlotPaused: ReturnType<typeof useTeamRunView>['applyLocalPause'];
   onRunStateStale: ReturnType<typeof useTeamRunView>['reconcile'];
+  getLatestRunView: ReturnType<typeof useTeamRunView>['getLatestState'];
   onRefreshTeam: () => Promise<unknown>;
   /** Teammate runtime status observed after subscribing to warmup events. */
   warmupStatus?: AcpWarmupStatus;
@@ -1118,6 +1151,7 @@ const AssistantChatSlot: React.FC<{
   onTeamRunAck,
   onTeamSlotPaused,
   onRunStateStale,
+  getLatestRunView,
   onRefreshTeam,
   warmupStatus,
   fallbackAvailability,
@@ -1461,6 +1495,7 @@ const AssistantChatSlot: React.FC<{
           completedModuleSubject={assistant.completed_module_subject}
           autoResetBlockedReason={assistant.auto_reset_blocked_reason}
           autoResetCandidatePaths={assistant.auto_reset_candidate_paths}
+          resetDeferredReason={slotWork?.last_turn_end?.reset_deferred}
           disabled={teammateContextReset.contextResetDisabled}
           disabledReason={teammateContextReset.contextResetDisabledReason}
           resetting={teammateContextReset.resetting}
@@ -1491,6 +1526,7 @@ const AssistantChatSlot: React.FC<{
             assistant_backend={assistant.assistant_backend}
             agent_icon={assistant.icon}
             isLeader={isLeader}
+            awaitingContextReset={assistant.awaiting_context_reset === true}
             compactionCount={compactionCount}
             contextResetEpoch={assistant.context_reset_epoch ?? 0}
             lastAutoIdleResetAtMs={assistant.last_auto_idle_reset?.reset_at_ms ?? null}
@@ -1499,6 +1535,7 @@ const AssistantChatSlot: React.FC<{
             onTeamRunAck={onTeamRunAck}
             onTeamSlotPaused={onTeamSlotPaused}
             onRunStateStale={() => onRunStateStale('pause.result')}
+            getLatestRunView={getLatestRunView}
           />
         ) : (
           <div className='flex flex-1 items-center justify-center'>
@@ -1882,9 +1919,10 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
         pendingCounts={slotPendingCounts}
         warmingUp={isWarmingUp}
         failedSlotIds={warmupFailedSlotIds}
+        slotWorkBySlot={teamRun.state.slotWorkBySlot}
       />
     ),
-    [handleTabClick, slotPendingCounts, isWarmingUp, warmupFailedSlotIds]
+    [handleTabClick, slotPendingCounts, isWarmingUp, warmupFailedSlotIds, teamRun.state.slotWorkBySlot]
   );
 
   const handleApplySlotRules = useCallback(
@@ -2258,6 +2296,7 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
                         onTeamRunAck={teamRun.applyAck}
                         onTeamSlotPaused={teamRun.applyLocalPause}
                         onRunStateStale={teamRun.reconcile}
+                        getLatestRunView={teamRun.getLatestState}
                         onRefreshTeam={onRefreshTeam}
                         warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
                         fallbackAvailability={
@@ -2347,6 +2386,7 @@ const TeamPageContent: React.FC<TeamPageContentProps> = ({
                             onTeamRunAck={teamRun.applyAck}
                             onTeamSlotPaused={teamRun.applyLocalPause}
                             onRunStateStale={teamRun.reconcile}
+                            getLatestRunView={teamRun.getLatestState}
                             onRefreshTeam={onRefreshTeam}
                             warmupStatus={warmupRuntimeStatus.get(assistant.slot_id)?.status}
                             fallbackAvailability={

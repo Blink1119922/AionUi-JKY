@@ -3606,45 +3606,38 @@ async fn map_update(
                 text: text.to_string(),
             }]
         }
-        "tool_call" => {
-            let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-            let title = update.get("title").and_then(Value::as_str).unwrap_or("tool");
-            vec![SessionEvent::ToolCall {
-                tool_use_id: id.to_string(),
-                name: title.to_string(),
-                subagent: SubagentKind::Inline,
-                // Gap #4 / H2: carry the ACP tool ARGUMENTS (`rawInput`, the spec's
-                // optional pre-parsed tool input). Absent → Value::Null. TIO-13: never
-                // logged at info.
-                input: update.get("rawInput").cloned().unwrap_or(Value::Null),
-                // 009 H5: ACP has no per-frame subagent attribution wire — main agent.
-                parent_tool_use_id: None,
-            }]
-        }
-        "tool_call_update" => {
-            // A COMPLETED/FAILED tool is substantive output (ToolResult). Other
-            // statuses (pending/in_progress) carry no FSM meaning.
-            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-            if matches!(status, "completed" | "failed") {
-                let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-                vec![SessionEvent::ToolResult {
-                    tool_use_id: id.to_string(),
-                    // 009 R7/H3: ACP status:failed → is_error (was dropped → a failed
-                    // tool rendered as success, §12.9 TIO-8/9).
-                    is_error: status == "failed",
-                    // 009 R8: carry the tool OUTPUT from the ACP `content[]` (text /
-                    // image / diff) + `locations[]` (touched file paths). A content
-                    // item's inner ContentBlock may be an image (image-file Read /
-                    // screenshot / vision tool) — decoded to ToolResultContent::Image,
-                    // not dropped (protocol-audit fix; the prior "ACP never inlines
-                    // image bytes" claim was false).
-                    content: parse_acp_tool_content(update),
-                    // 009 H5: ACP has no per-frame subagent attribution — main agent.
+        "tool_call" | "tool_call_update" => {
+            let Some(id) = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return Vec::new();
+            };
+            let mut events = Vec::new();
+            if kind == "tool_call" {
+                events.push(SessionEvent::ToolCall {
+                    tool_use_id: id.into(),
+                    name: update.get("title").and_then(Value::as_str).unwrap_or("tool").into(),
+                    subagent: SubagentKind::Inline,
+                    input: update.get("rawInput").cloned().unwrap_or(Value::Null),
                     parent_tool_use_id: None,
-                }]
-            } else {
-                Vec::new()
+                });
             }
+            // Some adapters finish in the first frame and never send an update.
+            match update.get("status").and_then(Value::as_str) {
+                Some(status @ ("completed" | "failed")) => events.push(SessionEvent::ToolResult {
+                    tool_use_id: id.into(),
+                    is_error: status == "failed",
+                    content: parse_acp_tool_content(update),
+                    parent_tool_use_id: None,
+                }),
+                Some("pending" | "in_progress") if kind == "tool_call_update" => {
+                    events.push(SessionEvent::ToolProgress { tool_use_id: id.into() })
+                }
+                _ => {}
+            }
+            events
         }
         "usage_update" => {
             // ACP `UsageUpdate { used, size }` carries authoritative current context
@@ -4971,6 +4964,18 @@ impl SessionBackend for AcpSessionBackend {
         self.last_open_error_was_resume.load(Ordering::SeqCst)
     }
 
+    fn antigravity_acp_pending_prompts(&self) -> Option<usize> {
+        self.wake.dialect.antigravity.then(|| {
+            self.pending_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .requests
+                .values()
+                .filter(|p| p.frame_written)
+                .count()
+        })
+    }
+
     async fn has_active_turn(&self) -> bool {
         if self.suspend.is_terminated() {
             return false;
@@ -5775,6 +5780,28 @@ mod tests {
     #[test]
     fn capabilities_do_not_advertise_midturn_delivery() {
         assert!(!acp_capabilities().supports_midturn_delivery);
+    }
+
+    #[tokio::test]
+    async fn acp_first_frame_result_and_progress() {
+        for status in ["completed", "failed", "pending", "in_progress"] {
+            let done = matches!(status, "completed" | "failed");
+            let params = serde_json::json!({"sessionId":"s","update":{"sessionUpdate":if done {"tool_call"}else{"tool_call_update"},"toolCallId":"t","status":status}});
+            let events = map_update(
+                &params,
+                &Arc::new(Mutex::new(None)),
+                &Arc::new(std::sync::Mutex::new(Discovered::default())),
+                true,
+            )
+            .await;
+            if done {
+                assert!(
+                    matches!(&events[..],[SessionEvent::ToolCall{..},SessionEvent::ToolResult{tool_use_id,is_error,..}] if tool_use_id=="t" && *is_error==(status=="failed"))
+                );
+            } else {
+                assert!(matches!(&events[..],[SessionEvent::ToolProgress{tool_use_id}] if tool_use_id=="t"));
+            }
+        }
     }
 
     /// PROPERTY (§F.3 input field-value boundary for the acp `map_update` entry,
@@ -10440,6 +10467,8 @@ mod tests {
         assert_eq!(send_receipt.admission, Admission::Started);
         assert!(backend.has_active_turn().await);
 
+        assert_eq!(backend.antigravity_acp_pending_prompts(), Some(1));
+
         // 3. Cancel while prompt RPC is still in-flight -> writes `session/cancel` and
         //    keeps `has_active_turn() == true` until the prompt RPC response settles.
         let b_cancel = Arc::clone(&backend);
@@ -10474,6 +10503,7 @@ mod tests {
         })
         .await
         .expect("cancelled TurnResult must arrive");
+        assert_eq!(backend.antigravity_acp_pending_prompts(), Some(0));
         assert!(!backend.has_active_turn().await);
 
         // 4. `deferred_terminal.is_some()` keeps `has_active_turn() == true` even if

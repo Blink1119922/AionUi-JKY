@@ -17,6 +17,7 @@ const {
   markSendStartedMock,
   markSendAcceptedMock,
   sendBoxPropsSpy,
+  thoughtDisplayPropsSpy,
   enqueueMock,
   clearFilesMock,
   draftMutateMock,
@@ -38,6 +39,7 @@ const {
   markSendStartedMock: vi.fn(),
   markSendAcceptedMock: vi.fn(),
   sendBoxPropsSpy: vi.fn(),
+  thoughtDisplayPropsSpy: vi.fn(),
   enqueueMock: vi.fn(),
   clearFilesMock: vi.fn(),
   draftMutateMock: vi.fn(),
@@ -136,7 +138,12 @@ vi.mock('@/renderer/components/chat/MobileActionSheet', () => ({
   default: () => null,
   useAttachEntry: () => ({ entries: [], hiddenFileInput: null }),
 }));
-vi.mock('@/renderer/components/chat/ThoughtDisplay', () => ({ default: () => null }));
+vi.mock('@/renderer/components/chat/ThoughtDisplay', () => ({
+  default: (props: Record<string, unknown>) => {
+    thoughtDisplayPropsSpy(props);
+    return null;
+  },
+}));
 vi.mock('@/renderer/components/media/FileAttachButton', () => ({ default: () => null }));
 vi.mock('@/renderer/components/media/FilePreview', () => ({ default: () => null }));
 vi.mock('@/renderer/components/media/HorizontalFileList', () => ({
@@ -626,5 +633,48 @@ describe('AionrsSendBox', () => {
       'rgb(var(--warning-6))'
     );
     expect(getByTestId('aionrs-usage-popover').textContent).toContain('Auto-compacted: 2 time(s)');
+  });
+
+  it('passes prioritizeStatus to ThoughtDisplay while teamRuntime.stopDisabled is active', async () => {
+    thoughtDisplayPropsSpy.mockClear();
+    const baseTeamRuntime: TeamSendBoxRuntime = {
+      loading: true,
+      stopDisabled: true,
+      queuedCount: 0,
+      statusText: 'Stopping…',
+      statusTone: 'default',
+      startedAtMs: null,
+      runtimeGate: { hydrated: true, canSendMessage: true, isProcessing: false },
+    };
+
+    const { rerender } = render(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-stopping'
+        modelSelection={modelSelection}
+        teamRuntime={baseTeamRuntime}
+      />
+    );
+    await waitFor(() => expect(ensureConversationRuntimeMock).toHaveBeenCalledWith('conv-aionrs-stopping'));
+
+    expect(thoughtDisplayPropsSpy.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        statusText: 'Stopping…',
+        prioritizeStatus: true,
+      })
+    );
+
+    rerender(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-stopping'
+        modelSelection={modelSelection}
+        teamRuntime={{ ...baseTeamRuntime, stopDisabled: false, statusText: 'Processing…' }}
+      />
+    );
+    expect(thoughtDisplayPropsSpy.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        statusText: 'Processing…',
+        prioritizeStatus: false,
+      })
+    );
   });
 });

@@ -442,7 +442,8 @@
     "noMatch": "Aucun contenu correspondant trouvé",
     "count": "{{count}} échanges",
     "count_one": "{{count}} échange",
-    "count_other": "{{count}} échanges"
+    "count_other": "{{count}} échanges",
+    "unsupportedBackend": "La version actuelle du backend ne prend pas en charge la recherche par tours de conversation. Veuillez mettre à jour AionCore."
   },
   "chat": {
     "noModelSelected": "Aucun modèle sélectionné pour la session actuelle, impossible d'envoyer le message",

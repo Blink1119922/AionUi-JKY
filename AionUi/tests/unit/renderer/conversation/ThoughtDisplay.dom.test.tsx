@@ -46,6 +46,28 @@ describe('ThoughtDisplay status text', () => {
     expect(screen.getByText('Waiting for this assistant to start…')).toBeInTheDocument();
     expect(screen.queryByTestId('spinner')).not.toBeInTheDocument();
   });
+
+  it('applies warning visual tone when statusTone is warning', () => {
+    render(<ThoughtDisplay statusTone='warning' statusText='No progress for 3m 0s, will auto-stop at 14:30' />);
+
+    const status = screen.getByText('No progress for 3m 0s, will auto-stop at 14:30');
+    expect(status).toHaveAttribute('data-status-tone', 'warning');
+    expect(status.className).toContain('text-warning-6');
+  });
+
+  it('prioritizes stopping statusText ahead of thought.subject when prioritizeStatus is set', () => {
+    const thought = { subject: 'Executing', description: 'Running tool' };
+    const { rerender } = render(
+      <ThoughtDisplay thought={thought} running statusText='Stopping…' prioritizeStatus={false} />
+    );
+    expect(screen.getByText('Executing')).toBeInTheDocument();
+    expect(screen.queryByText('Stopping…')).not.toBeInTheDocument();
+
+    rerender(<ThoughtDisplay thought={thought} running statusText='Stopping…' prioritizeStatus />);
+    expect(screen.getByText('Stopping…')).toBeInTheDocument();
+    expect(screen.getByTestId('spinner')).toBeInTheDocument();
+    expect(screen.queryByText('Executing')).not.toBeInTheDocument();
+  });
 });
 
 describe('ThoughtDisplay runtime-failed retry layout', () => {

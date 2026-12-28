@@ -2212,7 +2212,7 @@ mod tests {
             msg_type: MailboxMessageType::Message,
             content: content.into(),
             summary: None,
-            files: Some(vec![format!("C:\\work\\file-{index:02}.txt")]),
+            files: Some(vec![format!("C:\\ExampleWorkspace\\file-{index:02}.txt")]),
             read: false,
             created_at: index as i64,
         }
@@ -2251,7 +2251,7 @@ mod tests {
         assert_eq!(value["messages"][0]["type"], "message");
         assert_eq!(value["messages"][0]["content"], "first");
         assert_eq!(value["messages"][0]["content_truncated"], false);
-        assert_eq!(value["messages"][0]["files"][0], "C:\\work\\file-01.txt");
+        assert_eq!(value["messages"][0]["files"][0], "C:\\ExampleWorkspace\\file-01.txt");
         assert_eq!(value["messages"][0]["created_at"], 1);
         assert_eq!(value["messages"][1]["content"], "second");
         assert_eq!(
@@ -2452,6 +2452,8 @@ mod tests {
         let response = build_send_message_queued_response(vec![AgentMessageQueueResult {
             team_run_id: Some("run-1".into()),
             target: TeamSlotWorkPayload {
+                active_turn_activity: None,
+                last_turn_end: None,
                 slot_id: "worker-1".into(),
                 role: TeamRunTargetRole::Teammate,
                 state: TeamSlotWorkState::Queued,

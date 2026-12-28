@@ -57,6 +57,12 @@ vi.mock('@/renderer/pages/conversation/Preview', () => ({
 
 vi.mock('@/renderer/pages/conversation/Messages/hooks', () => ({
   useMessageList: () => [],
+  useMessagePaginationState: () => ({
+    hasMoreBefore: false,
+    hasMoreAfter: false,
+    isLoadingBefore: false,
+    isLoadingAnchor: false,
+  }),
 }));
 
 vi.mock('@/renderer/hooks/file/useConversationExport', () => ({

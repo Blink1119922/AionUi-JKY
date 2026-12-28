@@ -6,6 +6,7 @@
 
 // Pure utility functions for the conversation minimap panel.
 
+import type { ConversationTurnItem } from '@/common/adapter/ipcBridge';
 import type { IMessageText, TMessage } from '@/common/chat/chatLib';
 import React from 'react';
 import {
@@ -157,12 +158,23 @@ export const isIndexMatch = (index: number, keyword: string) => {
   return buildIndexSearchTokens(index).some((token) => token.toLowerCase().includes(normalized));
 };
 
+export const turnItemToPreviewItem = (item: ConversationTurnItem): TurnPreviewItem => ({
+  index: item.index,
+  question: item.question,
+  answer: item.answer,
+  questionRaw: item.question,
+  answerRaw: item.answer,
+  messageId: item.message_id,
+  msgId: item.msg_id,
+});
+
 export const buildTurnPreview = (messages: TMessage[]): TurnPreviewItem[] => {
   const turns: TurnPreviewItem[] = [];
   let turnIndex = 0;
   let currentTurn: TurnPreviewItem | null = null;
 
   for (const message of messages) {
+    if (message.hidden) continue;
     if (!isTextMessage(message)) continue;
 
     const text = normalizeText(message.content.content || '');
