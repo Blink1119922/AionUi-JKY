@@ -15,6 +15,47 @@
  * top-level side effects (it spawns a child), so it cannot be imported by tests.
  */
 
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+
+export const CHROME_DEVTOOLS_MCP_VERSION = '0.16.0';
+
+const isJsFile = (path: string): boolean =>
+  /\.[cm]?js$/i.test(path) && statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+
+/** Prefer an explicitly configured local script, then packages relative to the CJS launcher. */
+export function resolveMcpEntry(launcherDir: string, env: NodeJS.ProcessEnv): string | undefined {
+  const configured = env.AIONUI_CHROME_DEVTOOLS_MCP_ENTRY?.trim();
+  // Never resolve a script against an agent's working directory or current drive.
+  if (configured && isAbsolute(configured) && (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(configured))) {
+    try {
+      if (isJsFile(configured)) return configured;
+    } catch {
+      // An inaccessible override should not disable the bundled server.
+    }
+  }
+
+  // The packaged launcher lives in app.asar.unpacked/out/main.
+  const packageDirs = [
+    join(launcherDir, 'chrome-devtools-mcp'),
+    ...['.', '..', '../..'].map((dir) => join(launcherDir, dir, 'node_modules', 'chrome-devtools-mcp')),
+  ];
+  for (const dir of packageDirs) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      if (pkg.name !== 'chrome-devtools-mcp') continue;
+      const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.[pkg.name];
+      if (typeof bin !== 'string') continue;
+      const entry = resolve(dir, bin);
+      const path = relative(dir, entry);
+      if (!isAbsolute(path) && !path.startsWith('..') && isJsFile(entry)) return entry;
+    } catch {
+      // An absent or incomplete installation must not block the next candidate.
+    }
+  }
+  return undefined;
+}
+
 const DEFAULT_CDP_HOST = '127.0.0.1';
 
 export type ResolveBrowserUrlDeps = {
@@ -100,8 +141,12 @@ export const resolveBridgeToken = (deps: ResolveBrowserUrlDeps): string | null =
 export const buildMcpSpawnCommand = (deps: {
   platform: string;
   version: string;
+  entry?: string;
   browserUrl: string;
 }): { command: string; args: string[] } => {
+  if (deps.entry) {
+    return { command: process.execPath, args: [deps.entry, '--browser-url', deps.browserUrl] };
+  }
   const mcpArgs = ['-y', `chrome-devtools-mcp@${deps.version}`, '--browser-url', deps.browserUrl];
   return deps.platform === 'win32'
     ? { command: 'cmd.exe', args: ['/c', 'npx', ...mcpArgs] }

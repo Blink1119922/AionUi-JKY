@@ -1,5 +1,12 @@
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures_util::StreamExt;
 use std::sync::{Arc, Weak};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use aionui_ai_agent::team_seat::{TeamSeatGeneration, TeamSeatIdentity};
 use aionui_api_types::{ContextHandoffState, ContextResetReceipt, TeamSendMessageQueuedResponse};
@@ -48,7 +55,17 @@ pub struct TeamMcpServer {
     seats: Arc<TeamSeatGeneration>,
 }
 
+const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSPORT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CALL_TIMEOUT_CODE: i64 = -32001;
+const CALL_TIMEOUT_MESSAGE: &str = "Team MCP call timed out; outcome unknown. Check state before retrying any write.";
+
+// HTTP has one connection per message. A server belongs to one team generation.
+type HttpCallKey = (String, u64, String);
+type HttpCalls = std::sync::Mutex<HashMap<HttpCallKey, Option<oneshot::Sender<()>>>>;
+
 struct McpServerState {
+    http_calls: HttpCalls,
     seats: Arc<TeamSeatGeneration>,
     scheduler: Arc<TeammateManager>,
     service: Weak<TeamSessionService>,
@@ -102,6 +119,7 @@ impl TeamMcpServer {
         let (listener, addr) = listen().await?;
         let (http_listener, http_addr) = listen().await?;
         let state = Arc::new(McpServerState {
+            http_calls: HttpCalls::default(),
             seats: seats.clone(),
             scheduler,
             service,
@@ -245,58 +263,120 @@ async fn handle_connection(stream: TcpStream, state: Arc<McpServerState>) {
         return;
     }
 
+    // Keep partial frame reads alive while a tool finishes. Preserve sequential
+    // dispatch for pipelined writes, but consume cancellation immediately.
+    let frames = futures_util::stream::try_unfold(reader, |mut reader| async move {
+        read_request(&mut reader).await.map(|request| Some((request, reader)))
+    });
+    tokio::pin!(frames);
+    let mut queued = VecDeque::new();
     loop {
-        let request = tokio::select! {
-            biased;
-            _ = revoked.cancelled() => break,
-            request = read_request(&mut reader) => match request {
-                Ok(request) => request,
-                Err(_) => break,
-            }
-        };
-        if request.id.is_none() {
-            continue;
-        }
-        // Disconnect immediately on revoke, cancelling any pre-commit work while
-        // letting a call that already acquired its per-seat commit lock finish
-        // its single atomic write cleanly.
-        let state = state.clone();
-        let seat = seat.clone();
-        let revoked_for_call = revoked.clone();
-        let tool = tokio::spawn(async move {
-            let context = tokio::select! {
+        let request = match queued.pop_front() {
+            Some(request) => request,
+            None => tokio::select! {
                 biased;
-                _ = revoked_for_call.cancelled() => None,
-                ctx = state.context(seat) => ctx,
-            };
-            let Some(context) = context else {
-                return auth_failed(request.id);
-            };
-            handle_method(&request, &state, &context).await
-        });
-        let response = tokio::select! {
-            biased;
-            _ = revoked.cancelled() => break,
-            result = tool => match result {
-                Ok(response) => response,
-                Err(_) => break,
-            }
+                _ = revoked.cancelled() => return,
+                frame = frames.next() => match frame {
+                    Some(Ok(request)) => request,
+                    _ => return,
+                },
+            },
         };
-        tokio::select! {
-            biased;
-            _ = revoked.cancelled() => break,
-            result = write_response(&mut writer, &response) => if result.is_err() { break; },
+        let Some(id) = request.id else { continue };
+        let call = run_request(state.clone(), seat.clone(), request, Wire::Tcp);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                biased;
+                _ = revoked.cancelled() => return,
+                response = &mut call => {
+                    let Some(response) = response else { return };
+                    tokio::select! {
+                        biased;
+                        _ = revoked.cancelled() => return,
+                        result = timeout(TRANSPORT_IO_TIMEOUT, write_response(&mut writer, &response)) => {
+                            if !matches!(result, Ok(Ok(()))) { return; }
+                        }
+                    }
+                    break;
+                }
+                frame = frames.next() => {
+                    let Some(Ok(next)) = frame else { return };
+                    if next.id.is_none() {
+                        if next.method == "notifications/cancelled"
+                            && let Some(cancelled) = next.params.as_ref().and_then(|p| p["requestId"].as_u64()) {
+                            if cancelled == id { break; }
+                            queued.retain(|r| r.id != Some(cancelled));
+                        }
+                    } else if queued.len() < 8 {
+                        queued.push_back(next);
+                    } else {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
 
-async fn handle_method(request: &JsonRpcRequest, state: &McpServerState, context: &TeamToolContext) -> JsonRpcResponse {
-    match request.method.as_str() {
-        "notifications/initialized" => JsonRpcResponse::success(request.id, json!({})),
-        "tools/list" => handle_tools_list(request.id, &state.scheduler, context, &state.prompt_dump).await,
-        "tools/call" => handle_tools_call(request, &state.scheduler, &state.service, context).await,
-        _ => JsonRpcResponse::error(request.id, METHOD_NOT_FOUND, "Unknown MCP method"),
+// Signal the point of no return from dispatch_tool without changing the
+// non-MCP executor. A closed receiver cancels pre-commit work, never half of
+// a multi-step mutation. The transport still stops waiting at its deadline.
+tokio::task_local! {
+    static COMMIT_STARTED: Cell<bool>;
+}
+
+async fn guarded_call(
+    id: Option<u64>,
+    work: impl Future<Output = JsonRpcResponse> + Send + 'static,
+) -> Option<JsonRpcResponse> {
+    let (mut tx, rx) = oneshot::channel();
+    tokio::spawn(COMMIT_STARTED.scope(Cell::new(false), async move {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                if COMMIT_STARTED.with(Cell::get) {
+                    work.await;
+                }
+            }
+            result = &mut work => { let _ = tx.send(result); }
+        }
+    }));
+    match timeout(TOOL_TIMEOUT, rx).await {
+        Ok(result) => result.ok(),
+        Err(_) => {
+            warn!(?id, "Team MCP call timed out; verify state before retrying");
+            Some(JsonRpcResponse::error(id, CALL_TIMEOUT_CODE, CALL_TIMEOUT_MESSAGE))
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Wire {
+    Tcp,
+    Http,
+}
+
+async fn run_request(
+    state: Arc<McpServerState>,
+    seat: TeamSeatIdentity,
+    request: JsonRpcRequest,
+    wire: Wire,
+) -> Option<JsonRpcResponse> {
+    guarded_call(request.id, async move {
+        let Some(context) = state.context(seat).await else {
+            return auth_failed(request.id);
+        };
+        match request.method.as_str() {
+            "initialize" if matches!(wire, Wire::Http) => initialize_response(request.id),
+            "notifications/initialized" => JsonRpcResponse::success(request.id, json!({})),
+            "tools/list" => handle_tools_list(request.id, &state.scheduler, &context, &state.prompt_dump, wire).await,
+            "tools/call" => handle_tools_call(&request, &state.scheduler, &state.service, &context).await,
+            _ => JsonRpcResponse::error(request.id, METHOD_NOT_FOUND, "Unknown MCP method"),
+        }
+    })
+    .await
 }
 
 async fn handle_tools_list(
@@ -304,6 +384,7 @@ async fn handle_tools_list(
     scheduler: &TeammateManager,
     context: &TeamToolContext,
     prompt_dump: &TeamPromptDumpConfig,
+    wire: Wire,
 ) -> JsonRpcResponse {
     let team_id = &context.seat.team_id;
     let caller_slot_id = &context.seat.slot_id;
@@ -328,7 +409,13 @@ async fn handle_tools_list(
             "team tools/list prompt dump failed"
         );
     }
-    JsonRpcResponse::success(id, json!({ "tools": tools }))
+    // TCP uses numeric IDs and the native Team descriptors. HTTP restores
+    // its (possibly string) ID at the edge and requires MCP inputSchema.
+    if matches!(wire, Wire::Http) {
+        JsonRpcResponse::success(id, json!({ "tools": tools_for_dump }))
+    } else {
+        JsonRpcResponse::success(id, json!({ "tools": tools }))
+    }
 }
 
 fn tool_descriptors_to_mcp_json(tools: &[super::tools::ToolDescriptor]) -> Vec<Value> {
@@ -549,6 +636,7 @@ pub(crate) async fn dispatch_tool(
             {
                 return Err(ToolCallError::revoked());
             }
+            let _ = COMMIT_STARTED.try_with(|started| started.set(true));
             Some(lock)
         }
         _ => {
@@ -1950,6 +2038,7 @@ async fn exec_context_tool(
     let service = service
         .upgrade()
         .ok_or_else(|| ToolCallError::from_message("Team service not available"))?;
+    let _ = COMMIT_STARTED.try_with(|started| started.set(true));
     let outcome = if retry {
         service
             .retry_agent_handoff_from_tool(
@@ -2023,162 +2112,160 @@ async fn exec_shutdown_agent(
 // ---------------------------------------------------------------------------
 
 async fn http_mcp_loop(listener: TcpListener, state: Arc<McpServerState>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let shutdown = state.seats.shutdown_signal();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             accept = listener.accept() => {
-                let Ok((mut stream, peer)) = accept else { continue };
+                let Ok((stream, peer)) = accept else { continue };
                 debug!(team_id = %state.team_id, ?peer, "HTTP MCP connection accepted");
-                let state = state.clone();
-                let shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    let sched = &state.scheduler;
-                    let svc = &state.service;
-                    let tid = &state.team_id;
-                    let dump = &state.prompt_dump;
-                    let mut buf = vec![0u8; 65536];
-                    let n = tokio::select! {
-                        _ = shutdown.cancelled() => return,
-                        read = stream.read(&mut buf) => match read {
-                            Ok(n) if n > 0 => n,
-                            _ => return,
-                        }
-                    };
-                    let request = String::from_utf8_lossy(&buf[..n]);
-
-                    // Extract JSON body (after \r\n\r\n)
-                    let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
-                    let Ok(value): Result<Value, _> = serde_json::from_str(body) else {
-                        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                        return;
-                    };
-
-                    // Handle JSON-RPC request
-                    let method = value.get("method").and_then(Value::as_str).unwrap_or("");
-                    let id = value.get("id").cloned();
-                    let caller_slot_id = request
-                        .split("\r\n\r\n").next().unwrap_or_default()
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .filter(|(key, _)| key.eq_ignore_ascii_case("x-slot-id"))
-                        .map(|(_, value)| value.trim());
-                    let auth = http_bearer_token(&request)
-                        .and_then(|token| state.seats.authenticate(token))
-                        .filter(|(seat, _)| caller_slot_id.clone().all(|slot| slot == seat.slot_id));
-                    let context = match auth {
-                        Some((seat, revoked)) => tokio::select! {
-                            biased;
-                            _ = revoked.cancelled() => None,
-                            ctx = state.context(seat) => ctx,
-                        },
-                        None => None,
-                    };
-                    let Some(context) = context else {
-                        let response_body = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": INVALID_REQUEST,
-                                "message": "Authentication failed: invalid or revoked seat credential"
-                            }
-                        });
-                        let body_bytes = serde_json::to_vec(&response_body).unwrap_or_default();
-                        let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                            body_bytes.len()
-                        );
-                        let _ = stream.write_all(header.as_bytes()).await;
-                        let _ = stream.write_all(&body_bytes).await;
-                        return;
-                    };
-                    let caller_slot_id = context.seat.slot_id.as_str();
-                    let caller_role = context.caller_role;
-
-                    let result = match method {
-                        "initialize" => {
-                            json!({
-                                "capabilities": { "tools": {} },
-                                "protocolVersion": PROTOCOL_VERSION,
-                                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION }
-                            })
-                        }
-                        "notifications/initialized" => {
-                            let resp = "HTTP/1.1 204 No Content\r\n\r\n";
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                            return;
-                        }
-                        "tools/list" => {
-                            let descriptors = TeamToolExecutor::new(sched, svc).list_tools(&context).await;
-                            let tools: Vec<Value> = tool_descriptors_to_mcp_json(&descriptors);
-                            if let Err(error) = dump_team_tools_list(
-                                dump,
-                                TeamToolsListDump {
-                                    team_id: tid,
-                                    caller_slot_id,
-                                    caller_role,
-                                    tools: &tools,
-                                },
-                            ) {
-                                warn!(
-                                    team_id = %tid,
-                                    caller_slot_id,
-                                    error = %error,
-                                    "team HTTP tools/list prompt dump failed"
-                                );
-                            }
-                            json!({ "tools": tools })
-                        }
-                        "tools/call" => {
-                            let params = value.get("params").cloned().unwrap_or(json!({}));
-                            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-                            let call_result = match team_tool_call_from_name(tool_name, arguments) {
-                                Ok(call) => TeamToolExecutor::new(sched, svc).execute(&context, call).await,
-                                Err(error) => Err(error),
-                            };
-                            match call_result {
-                                Ok(value) => json!({
-                                    "content": [{
-                                        "type": "text",
-                                        "text": serde_json::to_string(&value).unwrap_or_else(|_| value.to_string())
-                                    }]
-                                }),
-                                Err(err) => {
-                                    let mut result = json!({
-                                        "content": [{"type": "text", "text": err.message}],
-                                        "isError": true,
-                                    });
-                                    result["structuredContent"] = serde_json::to_value(&err).unwrap_or_else(|_| json!({}));
-                                    result
-                                }
-                            }
-                        }
-                        _ => {
-                            json!({"error": {"code": -32601, "message": "Method not found"}})
-                        }
-                    };
-
-                    let response_body = if result.get("error").is_some() {
-                        json!({"jsonrpc": "2.0", "id": id, "error": result["error"]})
-                    } else {
-                        json!({"jsonrpc": "2.0", "id": id, "result": result})
-                    };
-                    let body_bytes = serde_json::to_vec(&response_body).unwrap_or_default();
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                        body_bytes.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes()).await;
-                    let _ = stream.write_all(&body_bytes).await;
-                });
+                tokio::spawn(handle_http(stream, state.clone()));
             }
         }
     }
+}
+
+const BAD_REQUEST: &str = "400 Bad Request";
+const NO_CONTENT: &str = "204 No Content";
+const MAX_HEADERS: usize = 16 * 1024;
+const MAX_BODY: usize = 10 * 1024 * 1024;
+
+async fn read_http_with_timeout(reader: impl tokio::io::AsyncRead + Unpin) -> Result<(String, Value), &'static str> {
+    timeout(TRANSPORT_IO_TIMEOUT, read_http(reader))
+        .await
+        .map_err(|_| "408 Request Timeout")?
+}
+
+async fn read_http(reader: impl tokio::io::AsyncRead + Unpin) -> Result<(String, Value), &'static str> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut reader = BufReader::new(reader);
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        let remaining = MAX_HEADERS - headers.len();
+        if remaining == 0 {
+            return Err("431 Request Header Fields Too Large");
+        }
+        if (&mut reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut headers)
+            .await
+            .map_err(|_| BAD_REQUEST)?
+            == 0
+        {
+            return Err(BAD_REQUEST);
+        }
+    }
+    let headers = String::from_utf8(headers).map_err(|_| BAD_REQUEST)?;
+    let mut length = None;
+    for line in headers.lines().skip(1).take_while(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
+        if key.trim() != key || key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(BAD_REQUEST);
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let raw = value.trim();
+            if length.is_some() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BAD_REQUEST);
+            }
+            length = Some(raw.parse::<usize>().map_err(|_| BAD_REQUEST)?);
+        }
+    }
+    let length = length.ok_or("411 Length Required")?;
+    if length > MAX_BODY {
+        return Err("413 Payload Too Large");
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.map_err(|_| BAD_REQUEST)?;
+    Ok((headers, serde_json::from_slice(&body).map_err(|_| BAD_REQUEST)?))
+}
+
+async fn handle_http(mut stream: TcpStream, state: Arc<McpServerState>) {
+    use tokio::io::AsyncWriteExt;
+    let shutdown = state.seats.shutdown_signal();
+    let input = tokio::select! {
+        _ = shutdown.cancelled() => return,
+        input = read_http_with_timeout(&mut stream) => input,
+    };
+    let response = match input {
+        Err(status) => Err(status),
+        Ok((headers, value)) => http_rpc(&headers, value, state).await,
+    };
+    let (status, body) = match response {
+        Ok(body) => ("200 OK", body.to_string()),
+        Err(status) => (status, String::new()),
+    };
+    let response = if status == NO_CONTENT {
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let _ = timeout(TRANSPORT_IO_TIMEOUT, stream.write_all(response.as_bytes())).await;
+}
+
+async fn http_rpc(headers: &str, value: Value, state: Arc<McpServerState>) -> Result<Value, &'static str> {
+    let caller_slots = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case("x-slot-id"))
+        .map(|(_, value)| value.trim());
+    let id = &value["id"];
+    let Some((seat, revoked)) = http_bearer_token(headers)
+        .and_then(|token| state.seats.authenticate(token))
+        .filter(|(seat, _)| caller_slots.clone().all(|slot| slot == seat.slot_id))
+    else {
+        return Ok(json!({"jsonrpc":"2.0", "id":id, "error":auth_failed(None).error}));
+    };
+    let method = value["method"].as_str().ok_or(BAD_REQUEST)?;
+    let key = |id: &Value| (seat.slot_id.clone(), seat.credential_version, id.to_string());
+    if method == "notifications/cancelled" && id.is_null() {
+        let target = &value["params"]["requestId"];
+        if let Some(tx) = state
+            .http_calls
+            .lock()
+            .unwrap()
+            .get_mut(&key(target))
+            .and_then(Option::take)
+        {
+            let _ = tx.send(());
+        }
+        return Err(NO_CONTENT);
+    }
+    if id.is_null() && method.starts_with("notifications/") {
+        return Err(NO_CONTENT);
+    }
+    if !id.is_number() && !id.is_string() {
+        return Err(BAD_REQUEST);
+    }
+    let key = key(id);
+    let (tx, cancel) = oneshot::channel();
+    {
+        let mut calls = state.http_calls.lock().unwrap();
+        if calls.contains_key(&key) {
+            return Err(BAD_REQUEST);
+        }
+        calls.insert(key.clone(), Some(tx));
+    }
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        method: method.to_owned(),
+        id: None,
+        params: value.get("params").cloned(),
+    };
+    let result = tokio::select! {
+        biased;
+        _ = revoked.cancelled() => None,
+        _ = cancel => None,
+        result = run_request(state.clone(), seat, request, Wire::Http) => result,
+    };
+    state.http_calls.lock().unwrap().remove(&key);
+    let response = result.ok_or(NO_CONTENT)?;
+    let mut body = serde_json::to_value(response).map_err(|_| "500 Internal Server Error")?;
+    body["id"] = id.clone();
+    Ok(body)
 }
 
 fn http_bearer_token(request: &str) -> Option<&str> {
@@ -2202,6 +2289,74 @@ mod tests {
     use super::*;
     use crate::types::MailboxMessageType;
     use aionui_api_types::{TeamRunTargetRole, TeamSlotWorkPayload, TeamSlotWorkState};
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_drops_stalled_work_before_commit() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let response = guarded_call(Some(3), async move {
+            let _sender = sender;
+            std::future::pending().await
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.id, Some(3));
+        assert_eq!(response.error.unwrap().code, CALL_TIMEOUT_CODE);
+        tokio::task::yield_now().await;
+        assert!(receiver.await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_does_not_drop_an_admitted_write() {
+        let (tx, rx) = oneshot::channel();
+        let response = guarded_call(Some(5), async move {
+            COMMIT_STARTED.with(|started| started.set(true));
+            tokio::time::sleep(TOOL_TIMEOUT + Duration::from_secs(1)).await;
+            tx.send(()).unwrap();
+            initialize_response(Some(5))
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.error.unwrap().code, CALL_TIMEOUT_CODE);
+        rx.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_http_body_has_an_absolute_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(128);
+        writer
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
+            .await
+            .unwrap();
+        assert_eq!(read_http_with_timeout(reader).await.unwrap_err(), "408 Request Timeout");
+    }
+
+    #[tokio::test]
+    async fn http_reads_fragmented_body_beyond_64k() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(31);
+        let expected = json!({"data": "例".repeat(25_000)});
+        let body = expected.to_string();
+        tokio::spawn(async move {
+            let request = format!("POST / HTTP/1.1\r\ncontent-Length: {}\r\n\r\n{body}", body.len());
+            writer.write_all(request.as_bytes()).await.unwrap();
+        });
+        assert_eq!(read_http(reader).await.unwrap().1, expected);
+    }
+
+    #[tokio::test]
+    async fn http_rejects_incomplete_ambiguous_or_oversize_requests() {
+        for headers in [
+            "Content-Length: 3",
+            "Content-Length: 2\r\nContent-Length: 2",
+            "Transfer-Encoding: chunked\r\nContent-Length: 2",
+            "Content-Length: 10485761",
+            "Host: localhost",
+        ] {
+            let req = format!("POST / HTTP/1.1\r\n{headers}\r\n\r\n{{}}");
+            assert!(read_http(req.as_bytes()).await.is_err(), "{headers}");
+        }
+    }
 
     fn inbox_message(index: usize, content: impl Into<String>) -> MailboxMessage {
         MailboxMessage {

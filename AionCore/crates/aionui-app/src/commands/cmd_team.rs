@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use aionui_api_types::{
@@ -8,6 +8,7 @@ use aionui_api_types::{
 };
 use serde_json::{Value, json};
 
+use super::cli_http;
 use crate::cli::{TeamArgs, TeamCommand, TeamTaskCommand};
 use crate::commands::team_capabilities;
 
@@ -36,12 +37,16 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
         TeamCommand::Context => {
             let env = runtime_env("team context")?;
             let url = format!("{}/api/runtime/team-tools/context", env.base_url.trim_end_matches('/'));
-            let response = reqwest::Client::new()
+            let http_error =
+                |error| runtime_error("team context", "TEAM_CLI_HTTP_BRIDGE_FAILED", cli_http::message(error));
+            let response = cli_http::builder()
+                .build()
+                .map_err(http_error)?
                 .get(url)
                 .headers(env.headers())
                 .send()
                 .await
-                .map_err(|error| runtime_error("team context", "TEAM_CLI_HTTP_BRIDGE_FAILED", error.to_string()))?;
+                .map_err(http_error)?;
             print_response(response).await
         }
         TeamCommand::Members => call_tool(vec!["members"]).await,
@@ -77,14 +82,19 @@ async fn call_tool(path: Vec<&'static str>) -> Result<(), ExitCode> {
             )
         })?;
     let arguments = read_stdin_json_object(&command, tool)?;
-    let url = format!("{}/api/runtime/team-tools/call", env.base_url.trim_end_matches('/'));
-    let response = reqwest::Client::new()
-        .post(url)
-        .headers(env.headers())
-        .json(&TeamToolRuntimeCallRequest { tool, arguments })
-        .send()
-        .await
-        .map_err(|error| runtime_error(&command, "TEAM_CLI_HTTP_BRIDGE_FAILED", error.to_string()))?;
+    let http_error = |error| runtime_error(&command, "TEAM_CLI_HTTP_BRIDGE_FAILED", cli_http::message(error));
+    let client = cli_http::builder().build().map_err(http_error)?;
+    let response = cli_http::request(
+        &client,
+        reqwest::Method::POST,
+        env.base_url.trim_end_matches('/'),
+        "/api/runtime/team-tools/call",
+    )
+    .headers(env.headers())
+    .json(&TeamToolRuntimeCallRequest { tool, arguments })
+    .send()
+    .await
+    .map_err(http_error)?;
     print_response(response).await
 }
 
@@ -131,9 +141,28 @@ fn required_env(command: &str, name: &'static str) -> Result<String, ExitCode> {
     })
 }
 
+fn read_tool_input(tool: TeamToolName, stdin: impl io::Read + Send + 'static, interactive: bool) -> io::Result<String> {
+    // Zero-argument commands skip interactive EOF but still validate piped JSON.
+    if !matches!(tool, TeamToolName::TeamMembers | TeamToolName::TeamListAssistants) {
+        return io::read_to_string(stdin);
+    }
+    if interactive {
+        return Ok(String::new());
+    }
+    // A parent can leave a pipe open. A Tokio blocking read would keep the
+    // runtime alive on shutdown even after the deadline in this one-shot CLI.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(io::read_to_string(stdin));
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for stdin EOF"))?
+}
+
 fn read_stdin_json_object(command: &str, tool: TeamToolName) -> Result<Value, ExitCode> {
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input).map_err(|error| {
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let input = read_tool_input(tool, stdin, interactive).map_err(|error| {
         print_failure(
             command,
             "TEAM_CLI_STDIN_READ_FAILED",
@@ -206,7 +235,7 @@ async fn print_response(response: reqwest::Response) -> Result<(), ExitCode> {
     let text = response
         .text()
         .await
-        .map_err(|error| runtime_error("team", "TEAM_CLI_HTTP_RESPONSE_FAILED", error.to_string()))?;
+        .map_err(|error| runtime_error("team", "TEAM_CLI_HTTP_RESPONSE_FAILED", cli_http::message(error)))?;
     if !status.is_success() {
         eprintln!(
             "TEAM_CLI_HTTP_STATUS_ERROR command=team status={status}: runtime bridge returned non-success status"
@@ -257,4 +286,24 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), ExitCode> {
         .write_all(rendered.as_bytes())
         .and_then(|_| stdout.write_all(b"\n"))
         .map_err(|_| ExitCode::from(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_argument_commands_skip_terminal_input_but_keep_piped_json() {
+        let input = br#"{"unexpected":true}"#.as_slice();
+        for tool in [TeamToolName::TeamMembers, TeamToolName::TeamListAssistants] {
+            assert!(read_tool_input(tool, input, true).unwrap().is_empty());
+            assert_eq!(read_tool_input(tool, input, false).unwrap().as_bytes(), input);
+        }
+        assert_eq!(
+            read_tool_input(TeamToolName::TeamSendMessage, input, true)
+                .unwrap()
+                .as_bytes(),
+            input
+        );
+    }
 }

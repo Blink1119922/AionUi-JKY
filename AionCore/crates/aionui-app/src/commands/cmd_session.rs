@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use aionui_api_types::{SessionCliEnvelope, SessionToolErrorCode, SessionToolErrorPayload, SessionToolName};
 use serde_json::{Value, json};
 
+use super::cli_http;
 use crate::cli::{SessionArgs, SessionCommand};
 use crate::commands::session_capabilities;
 
@@ -51,12 +52,15 @@ async fn get(command: &str, tool: SessionToolName, path: &str) -> Result<(), Exi
         "{}/api/runtime/session-messages/{path}{query}",
         env.base_url.trim_end_matches('/')
     );
-    let response = reqwest::Client::new()
+    let http_error = |error| runtime_error(command, "SESSION_CLI_HTTP_BRIDGE_FAILED", cli_http::message(error));
+    let response = cli_http::builder()
+        .build()
+        .map_err(http_error)?
         .get(url)
         .headers(env.headers(command)?)
         .send()
         .await
-        .map_err(|error| runtime_error(command, "SESSION_CLI_HTTP_BRIDGE_FAILED", error.to_string()))?;
+        .map_err(http_error)?;
     print_response(command, response).await
 }
 
@@ -68,13 +72,16 @@ async fn send_message() -> Result<(), ExitCode> {
         "{}/api/runtime/session-messages/send",
         env.base_url.trim_end_matches('/')
     );
-    let response = reqwest::Client::new()
+    let http_error = |error| runtime_error(command, "SESSION_CLI_HTTP_BRIDGE_FAILED", cli_http::message(error));
+    let response = cli_http::builder()
+        .build()
+        .map_err(http_error)?
         .post(url)
         .headers(env.headers(command)?)
         .json(&body)
         .send()
         .await
-        .map_err(|error| runtime_error(command, "SESSION_CLI_HTTP_BRIDGE_FAILED", error.to_string()))?;
+        .map_err(http_error)?;
     print_response(command, response).await
 }
 
@@ -270,7 +277,7 @@ async fn print_response(command: &str, response: reqwest::Response) -> Result<()
     let text = response
         .text()
         .await
-        .map_err(|error| runtime_error(command, "SESSION_CLI_HTTP_RESPONSE_FAILED", error.to_string()))?;
+        .map_err(|error| runtime_error(command, "SESSION_CLI_HTTP_RESPONSE_FAILED", cli_http::message(error)))?;
     if !status.is_success() {
         eprintln!(
             "SESSION_CLI_HTTP_STATUS_ERROR command={command} status={status}: runtime bridge returned non-success status"

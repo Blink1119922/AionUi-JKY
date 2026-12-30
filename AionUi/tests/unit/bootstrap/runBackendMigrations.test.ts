@@ -177,6 +177,43 @@ describe('runBackendMigrations', () => {
     expect(configFileSetMock).not.toHaveBeenCalledWith('tools.imageGenerationModel', expect.anything());
   });
 
+  it('pins the default chrome-devtools launcher in both the transport and exported config', async () => {
+    listServersMock.mockResolvedValue([imageServer()]);
+    await runBackendMigrations(configFile as never);
+    const chrome = batchImportServersMock.mock.calls[0][0].servers.find(
+      (server: IMcpServer) => server.name === 'chrome-devtools'
+    );
+    expect(chrome.transport.args).toEqual(['-y', 'chrome-devtools-mcp@0.16.0']);
+    expect(JSON.parse(chrome.original_json).mcpServers['chrome-devtools'].args).toEqual(chrome.transport.args);
+  });
+
+  it('upgrades only unmodified built-in launchers and keeps custom arguments', async () => {
+    const config = { command: 'npx', args: ['-y', 'chrome-devtools-mcp@latest'] };
+    const original_json = JSON.stringify({ mcpServers: { 'chrome-devtools': config } }, null, 2);
+    const existing = {
+      id: 'chrome',
+      name: 'chrome-devtools',
+      builtin: true,
+      enabled: true,
+      original_json,
+      transport: { type: 'stdio', ...config },
+    };
+    listServersMock.mockResolvedValue([imageServer(), existing]);
+    await runBackendMigrations(configFile as never);
+    const update = updateServerMock.mock.calls.find(([arg]) => arg.id === 'chrome')?.[0].data;
+    expect(update?.transport.args).toEqual(['-y', 'chrome-devtools-mcp@0.16.0']);
+    expect(update).not.toHaveProperty('enabled');
+    expect(JSON.parse(update.original_json).mcpServers['chrome-devtools'].args).toEqual(update.transport.args);
+
+    updateServerMock.mockClear();
+    listServersMock.mockResolvedValue([
+      imageServer(),
+      { ...existing, transport: { ...existing.transport, args: [...config.args, '--headless'] } },
+    ]);
+    await runBackendMigrations(configFile as never);
+    expect(updateServerMock).not.toHaveBeenCalled();
+  });
+
   it('does not sync the built-in image MCP server when bootstrap makes no effective change', async () => {
     const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     listServersMock.mockResolvedValue([imageServer()]);

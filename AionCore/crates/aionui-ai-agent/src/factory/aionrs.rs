@@ -884,6 +884,8 @@ async fn load_user_mcp_servers(
     servers
 }
 
+const MCP_STARTUP_TIMEOUT_MS: u64 = 30_000;
+
 async fn row_to_mcp_server_config(
     row: &McpServerRow,
     user_id: &str,
@@ -924,7 +926,7 @@ async fn row_to_mcp_server_config(
                 url: None,
                 headers: None,
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         "http" | "streamable_http" => {
@@ -950,7 +952,7 @@ async fn row_to_mcp_server_config(
                 url: Some(url.to_owned()),
                 headers: Some(headers),
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         "sse" => {
@@ -976,7 +978,7 @@ async fn row_to_mcp_server_config(
                 url: Some(url.to_owned()),
                 headers: Some(headers),
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         other => Err(format!("unsupported transport_type: {other}")),
@@ -1005,7 +1007,7 @@ async fn session_server_to_mcp_server_config(
                 url: None,
                 headers: None,
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         SessionMcpTransport::Http { url, headers } => {
@@ -1020,7 +1022,7 @@ async fn session_server_to_mcp_server_config(
                 url: Some(url.clone()),
                 headers: Some(headers.clone()),
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         SessionMcpTransport::Sse { url, headers } => {
@@ -1035,7 +1037,7 @@ async fn session_server_to_mcp_server_config(
                 url: Some(url.clone()),
                 headers: Some(headers.clone()),
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
         SessionMcpTransport::StreamableHttp { url, headers } => {
@@ -1050,7 +1052,7 @@ async fn session_server_to_mcp_server_config(
                 url: Some(url.clone()),
                 headers: Some(headers.clone()),
                 deferred: Some(false),
-                startup_timeout_ms: None,
+                startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
             })
         }
     }
@@ -1154,7 +1156,7 @@ fn team_mcp_to_config(cfg: &TeamMcpStdioConfig) -> HashMap<String, McpServerConf
         url: None,
         headers: None,
         deferred: Some(false),
-        startup_timeout_ms: None,
+        startup_timeout_ms: Some(MCP_STARTUP_TIMEOUT_MS),
     };
 
     HashMap::from([(TEAM_MCP_SERVER_NAME.to_owned(), server)])
@@ -2206,6 +2208,7 @@ mod tests {
         assert!(result.contains_key(TEAM_MCP_SERVER_NAME));
 
         let server = &result[TEAM_MCP_SERVER_NAME];
+        assert_eq!(server.startup_timeout_ms, Some(30_000));
         assert_eq!(server.transport, TransportType::Stdio);
         assert_eq!(server.command.as_deref(), Some("/usr/bin/backend"));
         assert_eq!(server.args.as_deref(), Some(&["mcp-team-stdio".to_owned()][..]));

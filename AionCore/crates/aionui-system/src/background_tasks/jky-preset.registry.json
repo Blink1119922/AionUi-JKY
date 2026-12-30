@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": 4,
-  "updatedAt": "2026-12-17T14:07:18Z",
+  "revision": 5,
+  "updatedAt": "2026-12-29T03:53:13Z",
   "sources": {
     "jky_bg_status": {
       "program": "python",
@@ -167,19 +167,6 @@
           "nameContains": "CLI 自动更新"
         }
       }
-    },
-    {
-      "id": "touliu_hub",
-      "name": "抖音投流调度中枢",
-      "mode": "on_demand",
-      "probes": [
-        {
-          "kind": "report_select",
-          "source": "jky_bg_status",
-          "selectId": "touliu_hub"
-        }
-      ],
-      "actions": {}
     },
     {
       "id": "test_health_nightly",

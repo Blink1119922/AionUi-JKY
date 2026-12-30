@@ -64,7 +64,7 @@ fn concurrent_writers_with_same_revision_only_one_succeeds() {
             "BACKGROUND_TASK_REVISION_CONFLICT"
         );
     });
-    assert_eq!(store.read().unwrap().tasks.len(), 8);
+    assert_eq!(store.read().unwrap().tasks.len(), initial.tasks.len() + 1);
 }
 
 #[test]
@@ -73,15 +73,15 @@ fn independent_writer_changes_are_visible_and_removed_presets_stay_removed() {
     let server = Registry::new(dir.path());
     let cli = Registry::new(dir.path());
     let original = server.read().unwrap();
-    assert_eq!(original.revision, 4);
-    assert_eq!(original.tasks.len(), 7);
+    assert_eq!(original.revision, 5);
+    assert_eq!(original.tasks.len(), 6);
     cli.remove("dream_consolidation", Some(original.revision)).unwrap();
     let edited = server.read().unwrap();
-    assert_eq!(edited.tasks.len(), 6);
+    assert_eq!(edited.tasks.len(), original.tasks.len() - 1);
     assert!(edited.revision > original.revision);
     assert!(cli.remove("jky_backup", Some(original.revision)).is_err());
     let restarted = Registry::new(dir.path());
-    assert_eq!(restarted.read().unwrap().tasks.len(), 6);
+    assert_eq!(restarted.read().unwrap().tasks.len(), edited.tasks.len());
     restarted.reset(Some(edited.revision)).unwrap();
-    assert_eq!(server.read().unwrap().tasks.len(), 7);
+    assert_eq!(server.read().unwrap().tasks.len(), original.tasks.len());
 }

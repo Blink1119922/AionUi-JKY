@@ -18,12 +18,11 @@ use std::sync::{
 };
 use tower::ServiceExt;
 
-const PRESET_REPORT_IDS: [(&str, &str); 7] = [
+const PRESET_REPORT_IDS: [(&str, &str); 6] = [
     ("dream_consolidation", "dream_consolidation"),
     ("jky_backup", "jky_backup"),
     ("backup_auto_cleanup", "backup_auto_cleanup"),
     ("aionui_cli_auto_update", "aionui_cli_auto_update"),
-    ("touliu_hub", "touliu_hub"),
     ("test_health_nightly", "test_health"),
     ("periodic_governance_retro", "periodic_governance_retro"),
 ];
@@ -53,8 +52,7 @@ impl BackgroundTaskHost for MemoryHost {
         self.reports.fetch_add(1, Ordering::SeqCst);
         tokio::task::yield_now().await;
         let tasks = PRESET_REPORT_IDS.map(|(_, id)| {
-            let level = if id == "touliu_hub" { "INACTIVE" } else { "GREEN" };
-            let mut task = json!({"id":id,"level":level,"summary":id,"status":"reported",
+            let mut task = json!({"id":id,"level":"GREEN","summary":id,"status":"reported",
                 "last_run_at":"2026-12-02T12:00:00+09:00","next_run_at":"2026-12-02T13:00:00+09:00"});
             if id == "periodic_governance_retro"
                 && let Some(scheduled) = &self.scheduled
@@ -99,7 +97,7 @@ fn fixture_with_host(isolated: bool, host: MemoryHost) -> (tempfile::TempDir, Ar
 }
 
 #[tokio::test]
-async fn concurrent_requests_share_one_report_and_cache_all_seven_select_ids() {
+async fn concurrent_requests_share_one_report_and_cache_all_preset_select_ids() {
     let (_dir, s, host) = fixture(false);
     let (a, b) = tokio::join!(s.status("u", true), s.status("u", true));
     let a = a.unwrap();
@@ -110,7 +108,7 @@ async fn concurrent_requests_share_one_report_and_cache_all_seven_select_ids() {
     assert_eq!(a["tasks"][0]["nextRunAt"], "2026-12-02T13:00:00+09:00");
     assert_eq!(
         a["counts"],
-        json!({"total":7,"red":1,"green":5,"yellow":0,"inactive":1})
+        json!({"total":6,"red":1,"green":5,"yellow":0,"inactive":0})
     );
     for (id, select_id) in PRESET_REPORT_IDS {
         let d = s.detail("u", id).await.unwrap();
@@ -336,8 +334,15 @@ async fn action_preflight_confirmation_running_unbound_and_receipt() {
             .code,
         "BACKGROUND_TASK_ALREADY_RUNNING"
     );
+    let mut monitor = s.registry.read().unwrap().task("jky_backup").unwrap().clone();
+    monitor.id = "readonly_monitor".into();
+    monitor.actions.clear();
+    s.registry.add(monitor, None).unwrap();
     assert_eq!(
-        s.action("u", "touliu_hub", Action::Pause, true).await.unwrap_err().code,
+        s.action("u", "readonly_monitor", Action::Pause, true)
+            .await
+            .unwrap_err()
+            .code,
         "BACKGROUND_TASK_ACTION_NOT_BOUND"
     );
     assert_eq!(host.controls.load(Ordering::SeqCst), 1);
@@ -370,7 +375,7 @@ async fn isolated_status_and_actions_never_call_host() {
         "actions":{"runNow":{"kind":"command","program":"fixture","args":[]}}});
     s.registry.add(serde_json::from_value(spec).unwrap(), None).unwrap();
     let status = s.status("u", true).await.unwrap();
-    assert_eq!(status["counts"]["inactive"], 7);
+    assert_eq!(status["counts"]["inactive"], PRESET_REPORT_IDS.len());
     for id in ["jky_backup", "command"] {
         let d = s.detail("u", id).await.unwrap();
         assert_eq!(d["level"], "INACTIVE");

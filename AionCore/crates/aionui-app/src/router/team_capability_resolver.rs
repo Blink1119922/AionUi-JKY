@@ -164,6 +164,10 @@ mod tests {
     use super::*;
     use aionui_db::{SqliteAgentMetadataRepository, init_database_memory};
 
+    // The transport probe changes the process-wide legacy CLI override. Keep
+    // all three database snapshots on the same transport while comparing them.
+    static LEGACY_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn direct_matrix(snapshot: Option<&str>) -> Vec<ResolvedBackendCapabilities> {
         let db = init_database_memory().await.unwrap();
         if let Some(snapshot) = snapshot {
@@ -206,6 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_capabilities_are_identical_for_fresh_and_historical_databases() {
+        let _env_guard = LEGACY_ENV_LOCK.lock().await;
         let fresh = direct_matrix(None).await;
         let historical_true = direct_matrix(Some(r#"{"mcp_capabilities":{"http":true,"sse":true}}"#)).await;
         let historical_false = direct_matrix(Some(r#"{"mcp_capabilities":{}}"#)).await;
@@ -242,9 +247,7 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Mutex;
 
-        static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-            std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-        let _env_guard = ENV_LOCK.lock().await;
+        let _env_guard = LEGACY_ENV_LOCK.lock().await;
 
         struct ScopedLegacyEnv(Option<String>);
         impl ScopedLegacyEnv {

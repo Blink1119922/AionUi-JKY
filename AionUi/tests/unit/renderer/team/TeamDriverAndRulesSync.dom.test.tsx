@@ -101,7 +101,7 @@ vi.mock('@renderer/pages/conversation/hooks/useConversationAssistants', () => ({
       {
         id: 'exec-master',
         source: 'user',
-        name: '执行大师',
+        name: '示例执行助手',
         name_i18n: {},
         description_i18n: {},
         enabled: true,
@@ -402,7 +402,7 @@ function makeTeam(workerBackend = 'antigravity', workerEpoch = 1): TTeam {
         role: 'teammate',
         assistant_id: 'exec-master',
         assistant_backend: workerBackend,
-        assistant_name: '执行大师',
+        assistant_name: '示例执行助手',
         status: 'idle',
         context_reset_epoch: workerEpoch,
         context_reset: { supported: true, availability: 'ready' },
@@ -606,7 +606,7 @@ describe('Team driver selection, in-place switch, and assistant rules sync (009 
     await waitFor(() => expect(addAssistantMock).toHaveBeenCalledTimes(1));
     expect(addAssistantMock).toHaveBeenCalledWith({
       role: 'teammate',
-      assistant_name: '执行大师',
+      assistant_name: '示例执行助手',
       assistant_id: 'exec-master',
       backend: 'codex',
       model: 'gpt-6.2-astra',
@@ -691,7 +691,7 @@ describe('Team driver selection, in-place switch, and assistant rules sync (009 
       expect(screen.getByTestId('model-selector-worker-conv')).toHaveAttribute('data-backend', 'codex')
     );
     expect(screen.getByTestId('team-driver-switch-feedback')).toHaveTextContent(
-      'Switched 执行大师 from Antigravity to Codex in place.'
+      'Switched 示例执行助手 from Antigravity to Codex in place.'
     );
   });
 
@@ -793,7 +793,7 @@ describe('Team driver selection, in-place switch, and assistant rules sync (009 
       })
     );
     expect(await screen.findByTestId('team-rules-sync-feedback')).toHaveTextContent(
-      'Applied latest assistant rules to 执行大师 (takes effect on the next turn).'
+      'Applied latest assistant rules to 示例执行助手 (takes effect on the next turn).'
     );
 
     // 2. Leader apply via leader's folded MoreOne menu (with stale dot on both trigger and menu item)
@@ -943,7 +943,7 @@ describe('Team driver selection, in-place switch, and assistant rules sync (009 
     const createdAgent = createTeamMock.mock.calls[0][0].agents[0];
     expect(createdAgent).toEqual({
       role: 'leader',
-      assistant_name: '执行大师',
+      assistant_name: '示例执行助手',
       assistant_id: 'exec-master',
     });
     expect(createdAgent).not.toHaveProperty('model');
@@ -982,7 +982,7 @@ describe('Team driver selection, in-place switch, and assistant rules sync (009 
     const addedAgent = addAssistantMock.mock.calls[0][0];
     expect(addedAgent).toEqual({
       role: 'teammate',
-      assistant_name: '执行大师',
+      assistant_name: '示例执行助手',
       assistant_id: 'exec-master',
     });
     expect(addedAgent).not.toHaveProperty('model');

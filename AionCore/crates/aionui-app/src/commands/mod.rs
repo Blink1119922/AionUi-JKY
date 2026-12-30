@@ -3,6 +3,7 @@
 //! This file is a façade — module declarations and re-exports only.
 //! All logic lives in the submodules.
 
+mod cli_http;
 pub(crate) mod cmd_antigravity_hook;
 pub(crate) mod cmd_capabilities;
 pub(crate) mod cmd_config;

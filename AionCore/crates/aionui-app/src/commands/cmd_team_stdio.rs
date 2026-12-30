@@ -17,6 +17,8 @@
 #![allow(clippy::result_large_err)]
 
 use std::process::ExitCode;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use crate::commands::error::{CliBoundaryCode, CliBoundaryError, missing_env, parse_required_port};
 use aionui_api_types::TeamMcpStdioConfig;
@@ -33,6 +35,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 const SUBCOMMAND: &str = "mcp-team-stdio";
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CALL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(65);
+const CALL_TIMEOUT_MESSAGE: &str = "Team MCP call timed out; outcome unknown. Check state before retrying any write.";
 const CONNECT_HOST: &str = "127.0.0.1";
 const ERR_JSON_SERIALIZE: &str = "failed to serialize MCP JSON frame";
 const ERR_TCP_CONNECT: &str = "failed to connect to local MCP TCP listener";
@@ -115,6 +120,10 @@ async fn serve(env: TeamStdioEnv) -> ExitCode {
     }
 }
 
+// rmcp 1.7 cancels RequestContext.ct but still sends the handler result.
+// This private error lets the transport discard exactly that completion.
+const CANCELLED: ErrorCode = ErrorCode(-32800);
+
 type StdioTransport = AsyncRwTransport<RoleServer, tokio::io::Stdin, tokio::io::Stdout>;
 
 struct TeamStdioTransport {
@@ -160,7 +169,14 @@ impl Transport<RoleServer> for TeamStdioTransport {
     type Error = std::io::Error;
 
     fn send(&mut self, item: ServerJsonRpcMessage) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.inner.send(item)
+        let cancelled = matches!(&item, ServerJsonRpcMessage::Error(frame) if frame.error.code == CANCELLED);
+        let send = (!cancelled).then(|| self.inner.send(item));
+        async move {
+            match send {
+                Some(send) => send.await,
+                None => Ok(()),
+            }
+        }
     }
 
     async fn receive(&mut self) -> Option<ClientJsonRpcMessage> {
@@ -246,8 +262,13 @@ impl TeamStdioEnv {
                 claim_seat(self.port, &self.slot_id, &ticket),
             )
             .await
-            .ok()
-            .flatten()
+            .map_err(|_| {
+                CliBoundaryError::new(
+                    CliBoundaryCode::McpStdioServeFailed,
+                    SUBCOMMAND,
+                    "Team MCP credential claim timed out",
+                )
+            })?
             .ok_or_else(|| {
                 CliBoundaryError::new(
                     CliBoundaryCode::McpStdioServeFailed,
@@ -657,15 +678,38 @@ impl TeamStdioServer {
 
 #[rmcp::tool_handler(router = Self::tool_router())]
 impl rmcp::ServerHandler for TeamStdioServer {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let cancelled = context.ct.clone();
+        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let router = Self::tool_router();
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(ErrorData::new(CANCELLED, "Cancelled", None)),
+            result = router.call(call) => result,
+        }
+    }
+
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let tools = self
-            .list_tools_from_tcp()
-            .await
-            .map_err(|_| rmcp::ErrorData::internal_error("failed to list local team tools", None))?;
+        let tools = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => return Err(ErrorData::new(CANCELLED, "Cancelled", None)),
+            result = self.list_tools_from_tcp() => result,
+        }
+        .map_err(|err| {
+            let message = match err {
+                ToolForwardError::Tool { message, .. } => message,
+                _ => "failed to list local team tools",
+            };
+            rmcp::ErrorData::internal_error(message, None)
+        })?;
         Ok(ListToolsResult::with_all_items(tools))
     }
 }
@@ -693,85 +737,87 @@ impl TeamStdioServer {
     }
 
     async fn do_forward(&self, tool_name: &str, args: &serde_json::Value) -> Result<String, ToolForwardError> {
-        let mut stream = TcpStream::connect((CONNECT_HOST, self.port))
-            .await
-            .map_err(|_| tcp_connect_error(self.port))?;
-        stream.set_nodelay(true).ok();
-
-        // initialize with auth
-        let init_frame = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "auth_token": self.token,
-                "slot_id": self.slot_id,
-            }
-        });
-        let init_bytes = serde_json::to_vec(&init_frame).map_err(|_| json_serialize_error())?;
-        write_frame(&mut stream, &init_bytes)
-            .await
-            .map_err(|_| tcp_write_error())?;
-        let init_resp = read_frame(&mut stream).await.map_err(|_| tcp_read_error())?;
-        parse_json_rpc_success(&String::from_utf8_lossy(&init_resp))?;
-
-        // tools/call
-        let call_frame = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": args,
-            }
-        });
-        let call_bytes = serde_json::to_vec(&call_frame).map_err(|_| json_serialize_error())?;
-        write_frame(&mut stream, &call_bytes)
-            .await
-            .map_err(|_| tcp_write_error())?;
-        let resp_bytes = read_frame(&mut stream).await.map_err(|_| tcp_read_error())?;
-
-        let text = String::from_utf8_lossy(&resp_bytes).into_owned();
-
-        parse_tool_response(&text)
+        let mut stream = self.connect_initialized().await?;
+        let response = exchange(
+            &mut stream,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            }),
+            CALL_RESPONSE_TIMEOUT,
+        )
+        .await?;
+        parse_tool_response(&String::from_utf8_lossy(&response))
     }
 
     async fn list_tools_from_tcp(&self) -> Result<Vec<Tool>, ToolForwardError> {
-        let mut stream = TcpStream::connect((CONNECT_HOST, self.port))
+        let mut stream = self.connect_initialized().await?;
+        let response = exchange(
+            &mut stream,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list",
+            }),
+            IO_TIMEOUT,
+        )
+        .await?;
+        parse_tools_list_response(&String::from_utf8_lossy(&response))
+    }
+
+    // A one-shot connection scopes request IDs and disconnect cancellation to this
+    // call and forces a fresh seat check after credential rotation.
+    async fn connect_initialized(&self) -> Result<TcpStream, ToolForwardError> {
+        let mut stream = timeout(IO_TIMEOUT, TcpStream::connect((CONNECT_HOST, self.port)))
             .await
+            .map_err(|_| timed_out(CliBoundaryCode::McpTcpConnectFailed, "Team MCP TCP connect timed out"))?
             .map_err(|_| tcp_connect_error(self.port))?;
         stream.set_nodelay(true).ok();
-
-        let init_frame = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "auth_token": self.token,
-                "slot_id": self.slot_id,
-            }
-        });
-        let init_bytes = serde_json::to_vec(&init_frame).map_err(|_| json_serialize_error())?;
-        write_frame(&mut stream, &init_bytes)
-            .await
-            .map_err(|_| tcp_write_error())?;
-        let init_resp = read_frame(&mut stream).await.map_err(|_| tcp_read_error())?;
-        let init_text = String::from_utf8_lossy(&init_resp).into_owned();
-        parse_json_rpc_success(&init_text)?;
-
-        let list_frame = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-        });
-        let list_bytes = serde_json::to_vec(&list_frame).map_err(|_| json_serialize_error())?;
-        write_frame(&mut stream, &list_bytes)
-            .await
-            .map_err(|_| tcp_write_error())?;
-        let resp_bytes = read_frame(&mut stream).await.map_err(|_| tcp_read_error())?;
-        let text = String::from_utf8_lossy(&resp_bytes).into_owned();
-        parse_tools_list_response(&text)
+        let init = exchange(
+            &mut stream,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "auth_token": self.token, "slot_id": self.slot_id }
+            }),
+            IO_TIMEOUT,
+        )
+        .await?;
+        parse_json_rpc_success(&String::from_utf8_lossy(&init))?;
+        Ok(stream)
     }
+}
+
+fn timed_out(code: CliBoundaryCode, message: &'static str) -> ToolForwardError {
+    ToolForwardError::Tool {
+        code,
+        message,
+        upstream_code: None,
+        domain_code: Some("MCP_TIMEOUT".into()),
+    }
+}
+
+async fn exchange(
+    stream: &mut TcpStream,
+    frame: serde_json::Value,
+    response_timeout: Duration,
+) -> Result<Vec<u8>, ToolForwardError> {
+    let bytes = serde_json::to_vec(&frame).map_err(|_| json_serialize_error())?;
+    timeout(IO_TIMEOUT, write_frame(stream, &bytes))
+        .await
+        .map_err(|_| {
+            timed_out(
+                CliBoundaryCode::McpTcpWriteFailed,
+                "Team MCP TCP write timed out. Check state before retrying any write.",
+            )
+        })?
+        .map_err(|_| tcp_write_error())?;
+    Ok(timeout(response_timeout, read_frame(stream))
+        .await
+        .map_err(|_| {
+            timed_out(
+                CliBoundaryCode::McpTcpReadFailed,
+                "Team MCP TCP read timed out. Check state before retrying any write.",
+            )
+        })?
+        .map_err(|_| tcp_read_error())?)
 }
 
 #[derive(Debug)]
@@ -793,6 +839,11 @@ impl From<CliBoundaryError> for ToolForwardError {
 
 fn parse_tool_response(text: &str) -> Result<String, ToolForwardError> {
     let value = serde_json::from_str::<serde_json::Value>(text).map_err(|_| tool_response_unexpected())?;
+    if value.pointer("/error/code").and_then(serde_json::Value::as_i64)
+        == Some(aionui_team::mcp::server::CALL_TIMEOUT_CODE)
+    {
+        return Err(timed_out(CliBoundaryCode::McpToolRemoteError, CALL_TIMEOUT_MESSAGE));
+    }
     if value.get("error").is_some() {
         return Err(remote_tool_error(
             extract_nested_code(&value, &["error", "code"]),
@@ -1280,6 +1331,24 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_response_times_out_without_replaying_write() {
+        let listener = TcpListener::bind((CONNECT_HOST, 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let frame = json!({"method":"tools/call","id":2});
+        let err = exchange(&mut client, frame.clone(), Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        drop(client);
+        assert!(matches!(err, ToolForwardError::Tool { message, .. } if message.contains("Check state")));
+        assert_eq!(
+            read_frame(&mut peer).await.unwrap(),
+            serde_json::to_vec(&frame).unwrap()
+        );
+        assert!(read_frame(&mut peer).await.is_err());
     }
 
     #[tokio::test]

@@ -414,3 +414,70 @@ async fn exercise_stdio_claim(probe_discover: bool) {
     assert!(ended.stderr.is_empty());
     assert!(output.next_line().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn cancelling_stdio_tool_closes_only_its_connection_and_sends_no_reply() {
+    use aionui_team::mcp::protocol::{read_frame, write_frame};
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut command = aionui_runtime::Builder::clean_cli(CORE);
+    command
+        .arg("mcp-team-stdio")
+        .env(
+            TeamMcpStdioConfig::ENV_PORT,
+            listener.local_addr().unwrap().port().to_string(),
+        )
+        .env(TeamMcpStdioConfig::ENV_SLOT_ID, "fixture")
+        .env(TeamMcpStdioConfig::ENV_TOKEN, BEARER_SENTINEL)
+        .env_remove(TeamMcpStdioConfig::ENV_CLAIM_TICKET)
+        .stdin(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    input
+        .write_all(format!("{}\n", initialize_request()).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(read_stdio_response(&mut output, &[BEARER_SENTINEL]).await["id"], 1);
+    let initialized = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    let call =
+        json!({"jsonrpc":"2.0","id":"test","method":"tools/call","params":{"name":"team_members","arguments":{}}});
+    input
+        .write_all(format!("{initialized}\n{call}\n").as_bytes())
+        .await
+        .unwrap();
+    let duration = Duration::from_secs(5);
+    let (mut peer, _) = tokio::time::timeout(duration, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(duration, async {
+        read_frame(&mut peer).await.unwrap();
+        write_frame(&mut peer, br#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+            .await
+            .unwrap();
+        let request: Value = serde_json::from_slice(&read_frame(&mut peer).await.unwrap()).unwrap();
+        assert_eq!(request["method"], "tools/call");
+    })
+    .await
+    .unwrap();
+
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"test"}});
+    input.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(duration, peer.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(read_stdio_response(&mut output, &[BEARER_SENTINEL]).await["id"], 3);
+    drop(input);
+    tokio::time::timeout(duration, child.wait()).await.unwrap().unwrap();
+    assert!(output.next_line().await.unwrap().is_none());
+}

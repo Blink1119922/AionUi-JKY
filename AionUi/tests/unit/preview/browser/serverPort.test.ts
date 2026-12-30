@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   buildMcpSpawnCommand,
+  resolveMcpEntry,
   resolveBridgeToken,
   resolveBrowserUrl,
 } from '@/process/resources/builtinMcp/browserServerPort';
@@ -89,6 +93,52 @@ describe('resolveBridgeToken', () => {
 describe('buildMcpSpawnCommand — issue #3883', () => {
   const version = '0.16.0';
   const browserUrl = 'http://127.0.0.1:61622';
+
+  it('runs a local JS bin directly, skipping missing or invalid package entries', () => {
+    const root = mkdtempSync(join(tmpdir(), 'browser mcp-'));
+    try {
+      const launcher = join(root, 'out', 'main');
+      const install = (parent: string, bin: string) => {
+        const dir = join(parent, 'chrome-devtools-mcp');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(
+          join(dir, 'package.json'),
+          JSON.stringify({
+            name: 'chrome-devtools-mcp',
+            bin: { 'chrome-devtools-mcp': bin },
+          })
+        );
+        return dir;
+      };
+      const bundled = install(launcher, 'cli.js');
+      const local = install(join(root, 'node_modules'), './tool.mjs');
+      install(join(launcher, 'node_modules'), '../../outside.js');
+      writeFileSync(join(launcher, 'outside.js'), '');
+      expect(resolveMcpEntry(launcher, {})).toBeUndefined();
+      const localBin = join(local, 'tool.mjs');
+      writeFileSync(localBin, '');
+      expect(resolveMcpEntry(launcher, {})).toBe(localBin);
+      const bundledBin = join(bundled, 'cli.js');
+      writeFileSync(bundledBin, '');
+      expect(resolveMcpEntry(launcher, {})).toBe(bundledBin);
+      const invalidBin = join(root, 'tool.cmd');
+      writeFileSync(invalidBin, '');
+      const directory = join(root, 'directory.js');
+      mkdirSync(directory);
+      for (const invalid of ['relative.js', invalidBin, directory, join(root, 'missing.js')]) {
+        expect(resolveMcpEntry(launcher, { AIONUI_CHROME_DEVTOOLS_MCP_ENTRY: invalid })).toBe(bundledBin);
+      }
+      const entry = join(root, 'configured tool.cjs');
+      writeFileSync(entry, '');
+      expect(resolveMcpEntry(launcher, { AIONUI_CHROME_DEVTOOLS_MCP_ENTRY: entry })).toBe(entry);
+      expect(buildMcpSpawnCommand({ platform: 'win32', version, browserUrl, entry })).toEqual({
+        command: process.execPath,
+        args: [entry, '--browser-url', browserUrl],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it('never spawns npx.cmd directly on Windows (that is the EINVAL form)', () => {
     const { command } = buildMcpSpawnCommand({ platform: 'win32', version, browserUrl });

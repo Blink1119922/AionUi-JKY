@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
+use super::cli_http;
 use crate::cli::{
     ConfigAgentCustomCommand, ConfigAgentOverridesCommand, ConfigAgentsArgs, ConfigAgentsCommand, ConfigArgs,
     ConfigAssistantTextCommand, ConfigAssistantsArgs, ConfigAssistantsCommand, ConfigCommand, ConfigConversationArgs,
@@ -100,7 +101,7 @@ async fn run_background_tasks(
                 ));
             }
         };
-        let client = reqwest::Client::builder()
+        let client = cli_http::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ConfigError::new(ConfigErrorCode::HttpRequestFailed, cmd, "Cannot build HTTP client"))?;
@@ -172,19 +173,23 @@ fn background_registry_error(cmd: &str, e: aionui_system::background_tasks::type
 }
 
 async fn run(args: ConfigArgs, root: &std::path::Path) -> Result<(), ConfigError> {
-    let client = std::sync::LazyLock::new(reqwest::Client::new);
+    let client = || {
+        cli_http::builder()
+            .build()
+            .map_err(|_| ConfigError::new(ConfigErrorCode::HttpRequestFailed, "config", "Cannot build HTTP client"))
+    };
     match args.command {
         ConfigCommand::BackgroundTasks(args) => run_background_tasks(args, root).await,
         ConfigCommand::Capabilities => print_envelope(config_capabilities::data(), meta(None), "config capabilities"),
-        ConfigCommand::Context => run_context(&client).await,
-        ConfigCommand::Conversation(args) => run_conversation(&client, args).await,
-        ConfigCommand::Assistants(args) => run_assistants(&client, args).await,
-        ConfigCommand::Skills(args) => run_skills(&client, args).await,
-        ConfigCommand::Mcp(args) => run_mcp(&client, args).await,
-        ConfigCommand::Providers(args) => run_providers(&client, args).await,
-        ConfigCommand::Settings(args) => run_settings(&client, args).await,
-        ConfigCommand::Agents(args) => run_agents(&client, args).await,
-        ConfigCommand::Cron(args) => run_cron(&client, args).await,
+        ConfigCommand::Context => run_context(&client()?).await,
+        ConfigCommand::Conversation(args) => run_conversation(&client()?, args).await,
+        ConfigCommand::Assistants(args) => run_assistants(&client()?, args).await,
+        ConfigCommand::Skills(args) => run_skills(&client()?, args).await,
+        ConfigCommand::Mcp(args) => run_mcp(&client()?, args).await,
+        ConfigCommand::Providers(args) => run_providers(&client()?, args).await,
+        ConfigCommand::Settings(args) => run_settings(&client()?, args).await,
+        ConfigCommand::Agents(args) => run_agents(&client()?, args).await,
+        ConfigCommand::Cron(args) => run_cron(&client()?, args).await,
     }
 }
 
@@ -1529,10 +1534,8 @@ async fn request_json(
     body: Option<Value>,
     command: &str,
 ) -> Result<Value, ConfigError> {
-    let url = format!("{}{}", env.base_url, path);
     let method_label = method.as_str().to_owned();
-    let mut request = client
-        .request(method, &url)
+    let mut request = cli_http::request(client, method, &env.base_url, path)
         .header("content-type", "application/json")
         .header("x-aionui-conversation-id", &env.conversation_id)
         .header("x-aionui-user-id", &env.user_id);
@@ -1543,7 +1546,7 @@ async fn request_json(
         request = request.json(&body);
     }
 
-    let response = request.send().await.map_err(|_| {
+    let response = request.send().await.map_err(|error| {
         tracing::warn!(
             command,
             method = method_label.as_str(),
@@ -1553,17 +1556,17 @@ async fn request_json(
         ConfigError::new(
             ConfigErrorCode::HttpRequestFailed,
             command,
-            "failed to call AionUi backend",
+            cli_http::message_or(error, "failed to call AionUi backend"),
         )
         .field("path", path)
     })?;
 
     let status = response.status();
-    let text = response.text().await.map_err(|_| {
+    let text = response.text().await.map_err(|error| {
         ConfigError::new(
             ConfigErrorCode::ResponseReadFailed,
             command,
-            "failed to read AionUi backend response",
+            cli_http::message_or(error, "failed to read AionUi backend response"),
         )
         .field("path", path)
     })?;
@@ -1989,7 +1992,7 @@ mod tests {
 
     #[tokio::test]
     async fn top_level_user_id_is_always_bound_to_config_env() {
-        let client = reqwest::Client::new();
+        let client = cli_http::builder().build().unwrap();
         let env = ConfigEnv {
             base_url: "http://127.0.0.1".into(),
             conversation_id: "conv-current".into(),

@@ -16,6 +16,7 @@ import {
   type ImageGenerationMcpEnvResolveResult,
 } from '@/common/config/imageGenerationMcpEnv';
 import { BUILTIN_IMAGE_GEN_NAME, type IMcpServer, type IProvider } from '@/common/config/storage';
+import { CHROME_DEVTOOLS_MCP_VERSION } from '../resources/builtinMcp/browserServerPort';
 import { getBuiltinMcpScriptPath, type ProcessConfig as ProcessConfigType } from './initStorage';
 import { migrateAssistantsToBackend } from './migrateAssistants';
 
@@ -200,27 +201,24 @@ function buildBuiltinBrowserServer(): McpImportServer {
   };
 }
 
-function buildDefaultMcpServers(): McpImportServer[] {
+function buildChromeDevtoolsServer(version: string): McpImportServer {
   const chromeConfig = {
     command: 'npx',
-    args: ['-y', 'chrome-devtools-mcp@latest'],
+    args: ['-y', `chrome-devtools-mcp@${version}`],
   };
 
-  return [
-    {
-      name: BUILTIN_CHROME_DEVTOOLS_NAME,
-      description: 'Default MCP server: chrome-devtools',
-      enabled: false,
-      builtin: true,
-      transport: {
-        type: 'stdio',
-        command: chromeConfig.command,
-        args: chromeConfig.args,
-      },
-      original_json: JSON.stringify({ mcpServers: { [BUILTIN_CHROME_DEVTOOLS_NAME]: chromeConfig } }, null, 2),
+  return {
+    name: BUILTIN_CHROME_DEVTOOLS_NAME,
+    description: 'Default MCP server: chrome-devtools',
+    enabled: false,
+    builtin: true,
+    transport: {
+      type: 'stdio',
+      command: chromeConfig.command,
+      args: chromeConfig.args,
     },
-    buildBuiltinBrowserServer(),
-  ];
+    original_json: JSON.stringify({ mcpServers: { [BUILTIN_CHROME_DEVTOOLS_NAME]: chromeConfig } }, null, 2),
+  };
 }
 
 async function isCommandAvailable(command: string): Promise<boolean> {
@@ -308,7 +306,8 @@ async function ensureBootstrapMcpServersInDb(configFile: ConfigFile): Promise<vo
   const imageEnvResolution = resolveImageGenerationMcpEnv(imageConfig, providers, existingImageEnv);
   logImageGenerationEnvResolution(imageEnvResolution, 'bootstrap');
   const imageServer = buildBuiltinImageGenerationServer(imageEnvResolution, imageConfig);
-  const defaultServers = buildDefaultMcpServers();
+  const chromeDefault = buildChromeDevtoolsServer(CHROME_DEVTOOLS_MCP_VERSION);
+  const defaultServers = [chromeDefault, buildBuiltinBrowserServer()];
   const missing = [...defaultServers, imageServer].filter((server) => !existingByName.has(server.name));
   let imageServerUpdated = false;
 
@@ -317,7 +316,19 @@ async function ensureBootstrapMcpServersInDb(configFile: ConfigFile): Promise<vo
   }
 
   const existingChromeDevtools = existingByName.get(BUILTIN_CHROME_DEVTOOLS_NAME);
+  // Only migrate the exact former seed. Preserve enablement, custom arguments,
+  // environment variables and user-authored JSON.
+  const legacyChrome = buildChromeDevtoolsServer('latest');
   if (
+    existingChromeDevtools?.builtin === true &&
+    existingChromeDevtools.original_json === legacyChrome.original_json &&
+    isSameStdioTransport(existingChromeDevtools.transport, legacyChrome.transport)
+  ) {
+    await mcpService.updateServer.invoke({
+      id: existingChromeDevtools.id,
+      data: { transport: chromeDefault.transport, original_json: chromeDefault.original_json },
+    });
+  } else if (
     existingChromeDevtools &&
     (existingChromeDevtools.builtin !== true ||
       !existingChromeDevtools.original_json ||

@@ -143,3 +143,39 @@ async fn unknown_team_command_returns_json_error_envelope() {
     assert_eq!(stdout["error"]["code"], "unknown_tool");
     assert_eq!(stdout["meta"]["command"], "team does-not-exist");
 }
+
+#[tokio::test]
+async fn members_bounds_a_pipe_left_open_before_http() {
+    assert_open_pipe_times_out("members").await;
+}
+
+#[tokio::test]
+async fn list_assistants_bounds_a_pipe_left_open_before_http() {
+    assert_open_pipe_times_out("list-assistants").await;
+}
+
+async fn assert_open_pipe_times_out(command: &str) {
+    let mut child = team_command()
+        .arg(command)
+        .env("AIONUI_BASE_URL", "http://127.0.0.1:9")
+        .env("AIONUI_CONVERSATION_ID", "conv-1")
+        .env("AIONUI_USER_ID", "user-1")
+        .env("AIONUI_RUNTIME_TOKEN", "token-1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let _open_pipe = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), child.wait_with_output())
+        .await
+        .expect("team command hung before reaching HTTP")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("TEAM_CLI_STDIN_READ_FAILED") && stderr.contains("timed out"),
+        "{stderr}"
+    );
+}

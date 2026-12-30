@@ -197,22 +197,7 @@ async fn http_rpc(env: &TestEnv, slot_id: &str, payload: Value) -> Value {
 }
 
 async fn http_rpc_with_auth(port: u16, slot_id: &str, token: Option<&str>, payload: Value) -> Value {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let body = serde_json::to_string(&payload).unwrap();
-    let auth_header = token
-        .map(|token| format!("Authorization: Bearer {token}\r\n"))
-        .unwrap_or_default();
-    let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_header}x-slot-id: {slot_id}\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let response = String::from_utf8_lossy(&buf);
+    let response = read_http_response(post_http(port, slot_id, token, payload).await).await;
     let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
     serde_json::from_str(body).unwrap()
 }
@@ -1963,4 +1948,117 @@ async fn module_completion_lock_auto_locks_and_enforces_full_mcp_intercept_matri
     assert_eq!(w["context_reset_epoch"], 0);
 
     env.server.stop();
+}
+
+#[tokio::test]
+async fn tcp_cancellation_stops_blocked_write_without_an_extra_reply() {
+    let env = setup().await;
+    let seat = env.registry.current("user-1", "conv-lead").unwrap();
+    let lock = env.seats.begin_commit(&seat).await.unwrap();
+    let mut stream = connect_and_init(env.server.port(), &env.token("lead-1"), "lead-1").await;
+    send_request(
+        &mut stream,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"team_task_create","arguments":{"subject":"cancel me"}}}),
+    )
+    .await;
+    send_request(
+        &mut stream,
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+    )
+    .await;
+    send_request(&mut stream, &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(3), read_response(&mut stream))
+        .await
+        .unwrap();
+    assert_eq!(reply["id"], 3);
+    drop(lock);
+    let reply = call_tool(&mut stream, 4, "team_task_create", json!({"subject":"keep me"})).await;
+    assert!(!is_error_response(&reply));
+    assert_eq!(env._repo.state.lock().unwrap().tasks.len(), 1);
+}
+
+async fn post_http(port: u16, slot_id: &str, token: Option<&str>, payload: Value) -> TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let body = serde_json::to_string(&payload).unwrap();
+    let auth_header = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth_header}x-slot-id: {slot_id}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    stream
+}
+
+async fn read_http_response(mut stream: TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut response = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn http_notifications_return_empty_204_without_content_headers() {
+    let env = setup().await;
+    let token = env.token("lead-1");
+    for method in [
+        "notifications/initialized",
+        "notifications/cancelled",
+        "notifications/progress",
+    ] {
+        let payload = json!({"jsonrpc":"2.0","method":method,"params":{"requestId":2}});
+        let stream = post_http(env.server.http_port(), "lead-1", Some(&token), payload).await;
+        let response = read_http_response(stream).await;
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 204 No Content"), "{method}: {headers}");
+        assert!(
+            !headers.to_ascii_lowercase().contains("content-"),
+            "{method}: {headers}"
+        );
+        assert!(body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn http_cancellation_is_scoped_to_the_authenticated_seat_and_string_id() {
+    use std::time::Duration;
+    let env = setup().await;
+    let port = env.server.http_port();
+    let lead = env.token("lead-1");
+    let worker = env.token("worker-1");
+    let seat = env.registry.current("user-1", "conv-lead").unwrap();
+    let lock = env.seats.begin_commit(&seat).await.unwrap();
+    let call = json!({"jsonrpc":"2.0","id":"same","method":"tools/call",
+        "params":{"name":"team_task_create","arguments":{"subject":"cancel me"}}});
+    let peer = post_http(port, "lead-1", Some(&lead), call).await;
+    let response = read_http_response(peer);
+    tokio::pin!(response);
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"same"}});
+    let wrong = post_http(port, "worker-1", Some(&worker), cancel.clone()).await;
+    assert!(read_http_response(wrong).await.starts_with("HTTP/1.1 204"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut response)
+            .await
+            .is_err()
+    );
+    let right = post_http(port, "lead-1", Some(&lead), cancel).await;
+    for reply in [read_http_response(right).await, response.await] {
+        assert!(reply.starts_with("HTTP/1.1 204"));
+        assert!(reply.ends_with("\r\n\r\n"));
+    }
+    drop(lock);
+    let next = json!({"jsonrpc":"2.0","id":"same","method":"tools/call",
+        "params":{"name":"team_task_create","arguments":{"subject":"keep me"}}});
+    let reply = http_rpc_with_auth(port, "lead-1", Some(&lead), next).await;
+    assert_eq!(reply["id"], "same");
+    assert!(!is_error_response(&reply));
+    assert_eq!(env._repo.state.lock().unwrap().tasks.len(), 1);
 }

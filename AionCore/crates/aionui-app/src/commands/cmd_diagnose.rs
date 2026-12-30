@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use serde_json::{Map, Value, json};
 
+use super::cli_http;
 use crate::cli::{
     DiagnoseArgs, DiagnoseCommand, DiagnoseConversationsArgs, DiagnoseConversationsCommand, DiagnoseCronArgs,
     DiagnoseHttpArgs, DiagnoseHttpCommand, DiagnoseLogsArgs, DiagnoseLogsCommand, DiagnoseMcpArgs,
@@ -34,7 +35,15 @@ pub async fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
 }
 
 async fn run(args: DiagnoseArgs) -> Result<(), DiagnoseError> {
-    let client = reqwest::Client::new();
+    let client = || {
+        cli_http::builder().build().map_err(|_| {
+            DiagnoseError::new(
+                DiagnoseErrorCode::HttpRequestFailed,
+                "diagnose",
+                "Cannot build HTTP client",
+            )
+        })
+    };
     match args.command {
         DiagnoseCommand::Capabilities => print_envelope(
             diagnose_capabilities::data(),
@@ -42,15 +51,15 @@ async fn run(args: DiagnoseArgs) -> Result<(), DiagnoseError> {
             "diagnose capabilities",
         ),
         DiagnoseCommand::Context => run_context(),
-        DiagnoseCommand::Health => run_health(&client).await,
-        DiagnoseCommand::Overview => run_overview(&client).await,
-        DiagnoseCommand::Conversations(args) => run_conversations(&client, args).await,
-        DiagnoseCommand::Providers(args) => run_providers(&client, args).await,
-        DiagnoseCommand::Mcp(args) => run_mcp(&client, args).await,
-        DiagnoseCommand::Cron(args) => run_cron(&client, args).await,
-        DiagnoseCommand::Teams(args) => run_teams(&client, args).await,
+        DiagnoseCommand::Health => run_health(&client()?).await,
+        DiagnoseCommand::Overview => run_overview(&client()?).await,
+        DiagnoseCommand::Conversations(args) => run_conversations(&client()?, args).await,
+        DiagnoseCommand::Providers(args) => run_providers(&client()?, args).await,
+        DiagnoseCommand::Mcp(args) => run_mcp(&client()?, args).await,
+        DiagnoseCommand::Cron(args) => run_cron(&client()?, args).await,
+        DiagnoseCommand::Teams(args) => run_teams(&client()?, args).await,
         DiagnoseCommand::Logs(args) => run_logs(args),
-        DiagnoseCommand::Http(args) => run_http(&client, args).await,
+        DiagnoseCommand::Http(args) => run_http(&client()?, args).await,
     }
 }
 
@@ -305,30 +314,28 @@ async fn request_json(
     path: &str,
     command: &str,
 ) -> Result<Value, DiagnoseError> {
-    let url = format!("{}{}", env.base_url, path);
-    let mut request = client
-        .get(&url)
+    let mut request = cli_http::request(client, reqwest::Method::GET, &env.base_url, path)
         .header("content-type", "application/json")
         .header("x-aionui-conversation-id", &env.conversation_id)
         .header("x-aionui-user-id", &env.user_id);
     if let Some(runtime_token) = &env.runtime_token {
         request = request.header("x-aionui-runtime-token", runtime_token);
     }
-    let response = request.send().await.map_err(|_| {
+    let response = request.send().await.map_err(|error| {
         DiagnoseError::new(
             DiagnoseErrorCode::HttpRequestFailed,
             command,
-            "failed to call AionUi backend",
+            cli_http::message_or(error, "failed to call AionUi backend"),
         )
         .field("path", path)
     })?;
 
     let status = response.status();
-    let text = response.text().await.map_err(|_| {
+    let text = response.text().await.map_err(|error| {
         DiagnoseError::new(
             DiagnoseErrorCode::ResponseReadFailed,
             command,
-            "failed to read AionUi backend response",
+            cli_http::message_or(error, "failed to read AionUi backend response"),
         )
         .field("path", path)
     })?;
@@ -715,13 +722,30 @@ fn unhealthy_model_map(provider: &Value) -> Value {
     }
 }
 
+// The API omits empty tools arrays even after a completed probe. Older
+// responses without a status may instead carry an explicit count or array.
+fn probe_status(server: &Value) -> &str {
+    match server.get("last_test_status").and_then(Value::as_str) {
+        Some(status @ ("connected" | "error" | "testing")) => status,
+        Some("never_tested") => "never_tested",
+        None if matches!(server.get("tools"), Some(Value::Array(_) | Value::Number(_))) => "cached",
+        _ if tool_count(server) > 0 || !server["last_connected"].is_null() => "cached",
+        _ => "never_tested",
+    }
+}
+
+fn enabled_without_tools(server: &Value) -> bool {
+    server.get("enabled").and_then(Value::as_bool) == Some(true)
+        && tool_count(server) == 0
+        && !matches!(probe_status(server), "never_tested" | "testing")
+}
+
 fn mcp_summary(data: &Value) -> Value {
     Value::Array(
         value_items(data)
             .iter()
             .map(|server| {
                 let tool_count = tool_count(server);
-                let enabled = server.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 json!({
                     "id": server.get("id").cloned().unwrap_or(Value::Null),
                     "name": server.get("name").cloned().unwrap_or(Value::Null),
@@ -729,7 +753,8 @@ fn mcp_summary(data: &Value) -> Value {
                     "builtin": server.get("builtin").cloned().unwrap_or(Value::Null),
                     "transport": server.get("transport").and_then(|value| value.get("type")).cloned().unwrap_or(Value::Null),
                     "tool_count": tool_count,
-                    "warning": if enabled && tool_count == 0 {
+                    "probe_status": probe_status(server),
+                    "warning": if enabled_without_tools(server) {
                         Value::String("enabled but exposes 0 tools; check server startup and logs".to_owned())
                     } else {
                         Value::Null
@@ -744,7 +769,7 @@ fn mcp_overview(data: &Value) -> Value {
     let servers = value_items(data);
     let enabled_but_no_tools: Vec<Value> = servers
         .iter()
-        .filter(|server| server.get("enabled").and_then(Value::as_bool).unwrap_or(false) && tool_count(server) == 0)
+        .filter(|server| enabled_without_tools(server))
         .map(|server| {
             json!({
                 "id": server.get("id").cloned().unwrap_or(Value::Null),
@@ -1251,6 +1276,33 @@ fn escape_stderr_field(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp_summary_distinguishes_absent_cache_from_an_empty_test_result() {
+        let data = serde_json::json!([
+            {"enabled":true, "last_test_status":"disconnected"},
+            {"enabled":true, "last_test_status":"error"},
+            {"enabled":true, "last_test_status":"connected"},
+            {"enabled":true, "tools":[]},
+            {"enabled":true, "tools":2},
+            {"enabled":true, "last_test_status":"testing"},
+        ]);
+        let summary = super::mcp_summary(&data);
+        assert_eq!(summary[0]["probe_status"], "never_tested");
+        assert!(summary[0]["warning"].is_null());
+        assert_eq!(summary[1]["probe_status"], "error");
+        assert_eq!(summary[2]["probe_status"], "connected");
+        assert_eq!(summary[2]["tool_count"], 0);
+        assert!(summary[2]["warning"].is_string());
+        assert_eq!(summary[4]["tool_count"], 2);
+        assert_eq!(
+            super::mcp_overview(&data)["enabled_but_no_tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
     use super::*;
 
     #[test]

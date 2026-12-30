@@ -161,7 +161,7 @@ const baseDetail = {
   id: 'builtin-leader',
   source: 'builtin' as const,
   profile: {
-    name: '团队规划大师',
+    name: '示例规划助手',
     name_i18n: {},
     description: 'Plan teams',
     description_i18n: {},
@@ -196,7 +196,7 @@ const baseDetail = {
 const builtinAssistant: AssistantListItem = {
   id: 'builtin-leader',
   source: 'builtin',
-  name: '团队规划大师',
+  name: '示例规划助手',
   name_i18n: {},
   description_i18n: {},
   enabled: true,
@@ -1021,7 +1021,7 @@ describe('Assistant per-driver configuration (014 + 009 save hint)', () => {
     const duplicatedAssistantItem: AssistantListItem = {
       ...builtinAssistant,
       id: 'duplicated-flaky-id',
-      name: '团队规划大师 (Copy)',
+      name: '示例规划助手 (Copy)',
       source: 'user',
       deletable: true,
     };

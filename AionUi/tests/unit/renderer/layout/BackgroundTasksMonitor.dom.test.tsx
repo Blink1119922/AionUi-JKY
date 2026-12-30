@@ -221,9 +221,9 @@ const richStatus: BackgroundTasksStatusResponse = {
       },
     },
     {
-      id: 'touliu_hub',
-      name: '抖音投流调度中枢',
-      description: 'TouliuHub-* 按需只读监控',
+      id: 'demo',
+      name: '只读状态监控',
+      description: 'ReadOnlyMonitor-* 按需只读监控',
       mode: 'on_demand',
       level: 'INACTIVE',
       status: 'not_registered',
@@ -562,7 +562,7 @@ describe('Background Tasks global state, expanded/collapsed Layout entries, and 
     expect(backgroundTasksMock.refresh.invoke).toHaveBeenCalledTimes(1);
   });
 
-  it('completes 428 confirmation flow for pause, renders TouliuHub read-only notice, and prefills /guid without auto-sending', async () => {
+  it('completes 428 confirmation flow for pause, renders ReadOnlyMonitor read-only notice, and prefills /guid without auto-sending', async () => {
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -604,10 +604,10 @@ describe('Background Tasks global state, expanded/collapsed Layout entries, and 
       </I18nextProvider>
     );
 
-    // TouliuHub card shows read-only monitor badge with no start/stop buttons
-    const touliuCard = await screen.findByTestId('bg-task-card-touliu_hub');
-    expect(within(touliuCard).getByTestId('bg-task-readonly-touliu_hub')).toHaveTextContent('按需只读监控');
-    expect(within(touliuCard).queryByTestId('bg-task-action-touliu_hub-run_now')).toBeNull();
+    // ReadOnlyMonitor card shows read-only monitor badge with no start/stop buttons
+    const monitorCard = await screen.findByTestId('bg-task-card-demo');
+    expect(within(monitorCard).getByTestId('bg-task-readonly-demo')).toHaveTextContent('按需只读监控');
+    expect(within(monitorCard).queryByTestId('bg-task-action-demo-run_now')).toBeNull();
 
     // Click Pause on hot_state_mirror -> 428 -> confirmation modal with warning
     fireEvent.click(screen.getByTestId('bg-task-action-hot_state_mirror-pause'));
@@ -826,10 +826,10 @@ describe('Background Tasks global state, expanded/collapsed Layout entries, and 
 
     await screen.findByTestId('bg-task-card-dream_consolidation');
 
-    // Filter to INACTIVE only -> only touliu_hub stays visible
+    // Filter to INACTIVE only -> only demo stays visible
     fireEvent.click(screen.getByTestId('bg-tasks-filter-inactive'));
     expect(screen.queryByTestId('bg-task-card-dream_consolidation')).toBeNull();
-    expect(screen.getByTestId('bg-task-card-touliu_hub')).toBeVisible();
+    expect(screen.getByTestId('bg-task-card-demo')).toBeVisible();
 
     // Reset filter to ALL
     fireEvent.click(screen.getByTestId('bg-tasks-filter-all'));

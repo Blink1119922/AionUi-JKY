@@ -189,10 +189,11 @@ fn s5_maintenance_keeps_registry_wire_fields_unchanged() {
 #[test]
 fn s6_builtin_retired_disjoint_from_default_seed() {
     let d = Registry::decode(DEFAULT_SEED.as_bytes()).unwrap();
-    assert_eq!((d.revision, d.tasks.len()), (4, 7));
+    assert_eq!((d.revision, d.tasks.len()), (5, 6));
     assert!(d.tasks.iter().all(|t| !BUILTIN_RETIRED_IDS.contains(&t.id.as_str())));
     assert!(BUILTIN_RETIRED_IDS.contains(&"hot_state_mirror"));
     assert!(d.task("backup_auto_cleanup").is_ok());
+    assert!(d.task("periodic_governance_retro").is_ok());
     assert!(!DEFAULT_SEED.contains("ProbeAndSync"));
 }
 
