@@ -1,4 +1,7 @@
 use super::*;
+use crate::ports::AgentTurnStatus;
+use crate::work_coordinator::{BatchInterruptMetadata, StopIntent};
+use aionui_common::TurnEndCause;
 pub(super) fn seat() -> TeamSeatIdentity {
     TeamSeatIdentity {
         user_id: "u".into(),
@@ -256,6 +259,89 @@ async fn cross_team_checks_current_seat_owner_and_dormant_readback() {
 }
 
 #[tokio::test]
+async fn read_terminal_notices_expire_before_counts_and_pagination_without_rewriting_schema_one() {
+    use crate::test_utils::workspace_harness::{
+        setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster, single_agent_team_request,
+    };
+    let (svc, _, _, _, bus) = setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+    let user = "user-test";
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path());
+    let path = store.file(user).unwrap();
+    assert!(svc.inbox.set(store).is_ok());
+    let target = svc
+        .create_team(user, single_agent_team_request("target"))
+        .await
+        .unwrap();
+    // Pin the store's monotonic clock ahead of wall time for exact millisecond boundaries.
+    let now = now_ms() + 86_400_000;
+    let old = now - 1_800_000;
+    let record = |id: &str, status: &str, read_at: Option<i64>, updated_at: i64| {
+        json!({
+            "notice_id":id, "source_team_id":"a", "source_slot_id":"s", "target_slot_id":"lead",
+            "request":{"target_team_id":target.id,"idempotency_key":id,"reason":"urgent","summary":"help"},
+            "status":status, "accepted_at":old, "updated_at":updated_at, "read_at":read_at
+        })
+    };
+    let mut records = vec![
+        record("recent-read", "woken", Some(old + 1), old),
+        record("recent-update", "failed", Some(old), old + 1),
+        record("unread", "woken", None, old),
+        record("busy", "queued_busy", Some(old), old),
+        record("reset", "queued_resetting", Some(old), old),
+        record("dormant", "queued_dormant", Some(old), old),
+        record("expired", "failed", Some(old), old),
+    ];
+    records.extend((0..200).map(|i| record(&i.to_string(), "woken", Some(old), old)));
+    for (clock, failed, expected) in [
+        (
+            now,
+            1,
+            vec!["dormant", "reset", "busy", "unread", "recent-update", "recent-read"],
+        ),
+        (now + 1, 0, vec!["dormant", "reset", "busy", "unread"]),
+    ] {
+        let bytes = serde_json::to_vec_pretty(&json!({
+            "schema":1,"revision":42,"last_clock_ms":clock,"auto_outbound":{},"records":records
+        }))
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let snapshot = svc.notice_snapshot(user, None).await.unwrap();
+        assert_eq!(snapshot["revision"], 42);
+        assert_eq!(
+            snapshot["counts"][&target.id],
+            json!({"unread":1,"pending":3,"failed":failed})
+        );
+        let ids: Vec<_> = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["notice_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(bus.events_by_name("team.crossTeamInboxChanged").is_empty());
+    }
+    svc.finish_notice(user, "0".into(), "batch".into(), false, true)
+        .await
+        .unwrap();
+    let snapshot = svc.notice_snapshot(user, None).await.unwrap();
+    let late = snapshot["items"].as_array().unwrap().last().unwrap();
+    assert_eq!(late["notice_id"], "0");
+    assert_eq!(late["execution_error"], "EXECUTION_FAILED");
+    assert_eq!(late["updated_at"], now + 1);
+    assert_eq!(late["read_at"], old);
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (elapsed, count) in [(1_799_999, 5), (1_800_000, 4)] {
+        state["last_clock_ms"] = json!(now + 1 + elapsed);
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let snapshot = svc.notice_snapshot(user, None).await.unwrap();
+        assert_eq!(snapshot["items"].as_array().unwrap().len(), count);
+        assert_eq!(snapshot["revision"], 43);
+    }
+}
+
+#[tokio::test]
 async fn runtime_read_is_target_only_idempotent_and_preserves_delivery_status() {
     use crate::test_utils::workspace_harness::{
         setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster, single_agent_team_request,
@@ -352,13 +438,180 @@ async fn runtime_read_is_target_only_idempotent_and_preserves_delivery_status() 
     assert_eq!(counts, &json!({"unread":0,"pending":1,"failed":1}));
     assert_eq!(snap["items"][1]["status"], "failed");
     assert_eq!(snap["items"][1]["read_at"], result["read_at"]);
-    svc.set_deputy(user, &target.id, None).await.unwrap();
-    assert_eq!(read(worker, &queued, true).await, Err(Error::Forbidden));
     assert_eq!(events().len(), 2);
     assert_eq!(events()[1].data, json!({"user_id":user,"revision":4}));
+    let sender = TeamSeatIdentity {
+        team_id: "third".into(),
+        ..seat()
+    };
+    let woken = seed(&sender, Status::Woken, "handled");
+    let handled = read(worker.clone(), &woken, true).await.unwrap();
+    assert_eq!(handled["already_read"], false);
+    let before = svc.notice_snapshot(user, None).await.unwrap();
+    svc.finish_notice(user, woken, "batch".into(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(svc.notice_snapshot(user, None).await.unwrap(), before);
+    svc.set_deputy(user, &target.id, None).await.unwrap();
+    assert_eq!(read(worker, &queued, true).await, Err(Error::Forbidden));
+    assert_eq!(events().len(), 3);
     for (owner, team) in [(user, &source), (user, &target), ("other", &foreign)] {
         svc.stop_session(owner, &team.id).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn only_successful_wake_turns_auto_read_and_broadcast_once() {
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::Completed, None).await;
+    check_wake(AgentTurnStatus::Failed, TurnEndCause::Completed, None).await;
+    check_wake(AgentTurnStatus::Failed, TurnEndCause::TurnStalled, None).await;
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::TurnStalled, None).await;
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::Failed, None).await;
+}
+
+#[tokio::test]
+async fn cancelled_wake_stays_unread_despite_completed_status() {
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::UserCancelled, None).await;
+}
+
+#[tokio::test]
+async fn disconnected_wake_stays_unread_despite_completed_status() {
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::Disconnected, None).await;
+}
+
+#[tokio::test]
+async fn stopped_wake_stays_unread_despite_normal_return() {
+    check_wake(
+        AgentTurnStatus::Completed,
+        TurnEndCause::Completed,
+        Some(StopIntent::Cancel),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn interrupted_wake_stays_unread_despite_normal_return() {
+    let interrupt = StopIntent::Interrupt(BatchInterruptMetadata {
+        reason: None,
+        replacement_message_id: "replacement".into(),
+    });
+    check_wake(AgentTurnStatus::Completed, TurnEndCause::Completed, Some(interrupt)).await;
+}
+
+async fn check_wake(status: AgentTurnStatus, cause: TurnEndCause, stop: Option<StopIntent>) {
+    use crate::ports::*;
+    use crate::test_utils::workspace_harness::*;
+    use tokio::time::{Duration, sleep, timeout};
+
+    struct Turn {
+        status: AgentTurnStatus,
+        cause: TurnEndCause,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl AgentTurnExecutionPort for Turn {
+        async fn run_agent_turn(
+            &self,
+            r: AgentTurnRequest,
+        ) -> std::result::Result<AgentTurnOutcome, AgentTurnExecutionError> {
+            r.on_started.unwrap()(AgentTurnStarted {
+                team_run_id: r.team_run_id,
+                slot_id: r.slot_id,
+                role: r.role,
+                conversation_id: r.conversation_id.clone(),
+                turn_id: "started".into(),
+            })
+            .await;
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(AgentTurnOutcome {
+                end_cause: self.cause,
+                conversation_id: r.conversation_id,
+                turn_id: "started".into(),
+                status: self.status,
+                runtime: None,
+                delivery_attempts: Default::default(),
+                compaction_delta: 0,
+            })
+        }
+    }
+    let turn = Arc::new(Turn {
+        status,
+        cause,
+        started: Default::default(),
+        release: Default::default(),
+    });
+    let (_, repo, manager, convs, bus) = setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster();
+    let svc = build_workspace_harness_service(repo, convs, bus.clone(), manager, turn.clone());
+    let user = "user-test";
+    let target = svc.create_team(user, single_agent_team_request("lead")).await.unwrap();
+    svc.ensure_session(user, &target.id).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    svc.enable_cross_team(root.path());
+    let request = Request {
+        target_team_id: target.id.clone(),
+        ..req("wake")
+    };
+    let slot = target.assistants[0].slot_id.clone();
+    svc.transaction(user.into(), move |s, now| {
+        s.accept(&seat(), request, Ok((slot, Status::QueuedBusy)), now)
+    })
+    .await
+    .unwrap();
+    svc.inbox.get().unwrap().notify_user(user.into());
+    timeout(Duration::from_secs(6), turn.started.notified()).await.unwrap();
+    let success = status == AgentTurnStatus::Completed && cause == TurnEndCause::Completed && stop.is_none();
+    if let Some(intent) = stop {
+        let session = svc.published_session(&target.id).unwrap();
+        let work = session.work_coordinator();
+        let batch = work
+            .slot_snapshot(&target.assistants[0].slot_id)
+            .unwrap()
+            .active_batch
+            .unwrap();
+        assert!(work.request_stop(&batch, intent).is_some());
+    }
+    turn.release.notify_one();
+    let events = || bus.events_by_name("team.crossTeamInboxChanged");
+    // The four commits are accept, begin, started and finish.
+    timeout(Duration::from_secs(6), async {
+        while events().len() < 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing finish event for {cause:?}"));
+    let snapshot = svc.notice_snapshot(user, None).await.unwrap();
+    let n = &snapshot["items"][0];
+    assert_eq!(n["status"], "woken");
+    assert_eq!(snapshot["revision"], 4);
+    assert_eq!(events()[3].data, json!({"user_id":user,"revision":4}));
+    assert_eq!(snapshot["counts"][&target.id]["unread"], usize::from(!success));
+    if success {
+        assert!(n["read_at"].is_number());
+        assert_eq!(n["read_at"], n["updated_at"]);
+        assert!(n["execution_error"].is_null());
+    } else {
+        assert!(n["read_at"].is_null());
+        assert_eq!(n["execution_error"], "EXECUTION_FAILED");
+    }
+    // Repeat the original outcome, then try a late success after a failure.
+    let repeats: &[bool] = if success { &[false] } else { &[true, false] };
+    for &failed in repeats {
+        svc.finish_notice(
+            user,
+            n["notice_id"].as_str().unwrap().into(),
+            "repeat".into(),
+            false,
+            failed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(svc.notice_snapshot(user, None).await.unwrap(), snapshot);
+        assert_eq!(events().len(), 4);
+    }
+    svc.stop_session(user, &target.id).await.unwrap();
 }
 
 #[test]
@@ -548,6 +801,8 @@ async fn cross_team_reset_gate_and_failed_lock_write_prevent_turn_until_safe() {
             let n = &snap["items"][0];
             if n["execution_error"] == "EXECUTION_FAILED" {
                 assert_eq!(n["status"], "woken");
+                assert!(n["read_at"].is_null());
+                assert_eq!(snap["counts"][&target.id]["unread"], 1);
                 break;
             }
             sleep(Duration::from_millis(30)).await;

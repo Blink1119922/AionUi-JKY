@@ -1056,6 +1056,29 @@ async fn native_agy_bridge_and_legacy_helper_inner(
                 wait_end(&quick).await.last_turn_end.unwrap().cause,
                 TeamTurnEndCause::UserCancelled
             );
+            // Observe a queued user message on the lead during the worker's
+            // existing 60s tool wait. The 180s boundary is tested with virtual time.
+            assert_eq!(ping_lead("leadHold").await, sibling_pid);
+            let lead_work = async || {
+                runtime
+                    .team_service
+                    .get_run_state(USER, team)
+                    .await
+                    .unwrap()
+                    .slot_work
+                    .into_iter()
+                    .find(|w| w.slot_id == slot)
+                    .unwrap()
+            };
+            let lead_turn = lead_work().await.active_turn_id.unwrap();
+            let queued = owner_request(
+                "POST",
+                &format!("/api/teams/{team}/messages"),
+                json!({"content":"guard-test-queuedLead"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(queued.status(), StatusCode::OK);
             send("guard-test-hang").await;
             wait_for_frame(&events, |e| e["guard"] == "hang").await;
             let tree = frame("hang");
@@ -1081,6 +1104,26 @@ async fn native_agy_bridge_and_legacy_helper_inner(
             })
             .await
             .expect("open tool remained active");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let work = lead_work().await;
+                    assert_eq!(work.active_turn_id.as_ref(), Some(&lead_turn));
+                    assert_eq!(work.queued_foreground_count, 1);
+                    assert!(work.active_turn_backlog.is_none());
+                    if work
+                        .active_turn_activity
+                        .is_some_and(|a| a.phase == TeamTurnPhase::ToolRunning)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("lead did not report the running tool");
+            std::fs::write(events.with_extension("jsonl.release"), []).unwrap();
+            wait_for_frame(&events, |e| e["guard"] == "queuedLead").await;
+            assert_eq!(frame("queuedLead")["pid"], sibling_pid);
             let started = Instant::now();
             let turn = snapshot().await.active_turn_id.unwrap();
             let response = owner_request(

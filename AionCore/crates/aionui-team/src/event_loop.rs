@@ -412,6 +412,26 @@ async fn restore_rules(ctx: &AgentLoopContext, input: &mut WakeInput) {
     }
 }
 
+pub(crate) async fn await_lead_turn<T>(
+    turn: impl Future<Output = T>,
+    work: &crate::work_coordinator::SlotWorkCoordinator,
+    batch: &WorkBatch,
+) -> T {
+    use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
+
+    const PERIOD: Duration = Duration::from_secs(30);
+    let mut ticks = interval_at(Instant::now() + PERIOD, PERIOD);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tokio::pin!(turn);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut turn => return result,
+            _ = ticks.tick() => work.poll_backlog(batch, now_ms()),
+        }
+    }
+}
+
 async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut input: WakeInput) -> ExecuteResult {
     let turn_started_at_ms = now_ms();
     ctx.session.mirror_unread_to_conversation(&input).await;
@@ -569,12 +589,25 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, mut inpu
             return ExecuteResult::ContinueDraining;
         }
     }
-    let result = ctx.turn_port.run_agent_turn(request).await;
+    let lead = request.role == aionui_api_types::TeamRunTargetRole::Lead;
+    let turn = ctx.turn_port.run_agent_turn(request);
+    let result = if lead {
+        await_lead_turn(turn, ctx.session.work_coordinator(), &batch).await
+    } else {
+        turn.await
+    };
     if let Some(id) = &batch.cross_team_notice_id
         && let Some(service) = ctx.session.upgrade_service()
     {
         let retry = !started_seen.load(Ordering::SeqCst) && result.as_ref().is_err_and(is_retryable_start_skip);
-        let failed = !result.as_ref().is_ok_and(|o| o.status.is_success());
+        // Cancellation can return a completed status, and a stop can race a normal return.
+        let work = ctx.session.work_coordinator();
+        let failed = !result.as_ref().is_ok_and(|o| {
+            o.status.is_success()
+                && o.end_cause == aionui_common::TurnEndCause::Completed
+                && work.is_active_batch(&batch, Some(&o.turn_id))
+                && !work.stopping(&batch)
+        });
         if let Err(error) = service
             .finish_notice(&ctx.user_id, id.clone(), batch.batch_id.clone(), retry, failed)
             .await

@@ -139,6 +139,14 @@ struct Notice {
     dispatching: Option<dispatch::Dispatch>,
 }
 impl Notice {
+    fn hidden_from_inbox(&self, now: i64) -> bool {
+        const READ_DISPLAY_MS: i64 = 30 * 60 * 1000;
+        self.status.terminal()
+            && self
+                .read_at
+                .is_some_and(|read| now.saturating_sub(self.updated_at.max(read)) >= READ_DISPLAY_MS)
+    }
+
     fn receipt(&self, revision: u64) -> Value {
         json!({
             "notice_id": self.notice_id, "target_team_id": self.request.target_team_id,
@@ -373,7 +381,7 @@ impl TeamSessionService {
                 .records
                 .iter()
                 .rev()
-                .filter(|n| visible.contains(&n.request.target_team_id))
+                .filter(|n| visible.contains(&n.request.target_team_id) && !n.hidden_from_inbox(now))
             {
                 let c = counts.entry(&n.request.target_team_id).or_default();
                 c.unread += usize::from(n.read_at.is_none());

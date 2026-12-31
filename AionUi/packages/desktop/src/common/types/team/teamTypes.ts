@@ -204,6 +204,11 @@ export type ITeamTurnActivity = {
   auto_stop_at_ms?: number | null;
 };
 
+export type ITeamTurnBacklog = {
+  oldest_queued_at_ms: number;
+  count: number;
+};
+
 export type TeamTurnEndCause = 'completed' | 'user_cancelled' | 'interrupted' | 'turn_stalled' | 'failed';
 export type TeamResetDeferredReason = 'unread' | 'queued';
 
@@ -228,6 +233,7 @@ export type ITeamSlotWork = {
   blocked_reason: TeamSlotBlockedReason | null;
   team_run_id: string | null;
   active_turn_activity?: ITeamTurnActivity | null;
+  active_turn_backlog?: ITeamTurnBacklog | null;
   last_turn_end?: ITeamLastTurnEnd | null;
 };
 

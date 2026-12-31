@@ -46,6 +46,7 @@
     "quietWithAutoStop": "{{duration}} بدون پیشرفت جدید، پایان خودکار در ساعت {{time}}",
     "waitingUser": "در انتظار تأیید شما",
     "waitingUserWithQueued": "در انتظار تأیید شما، {{count}} مورد در صف",
+    "leadBacklog": "{{count}} پیام در صف انتظار است، بیشترین زمان انتظار {{minutes}} دقیقه (در صورت نیاز برای آزادسازی روی توقف کلیک کنید)",
     "stopping": "در حال توقف…",
     "turnEndedCancelled": "نوبت متوقف شد.",
     "turnEndedCancelledWithQueued": "نوبت متوقف شد. {{count}} پیام در صف متوقف ماند.",
@@ -343,7 +344,9 @@
     "runFailed": "اجرای تیم با خطا مواجه شد",
     "runFailedNamed": "اجرای «{{name}}» با خطا مواجه شد",
     "runCancelled": "اجرای تیم متوقف شد",
-    "runCancelledNamed": "«{{name}}» متوقف شد"
+    "runCancelledNamed": "«{{name}}» متوقف شد",
+    "leadBacklog": "رهبر تیم مشغول است: {{count}} پیام در صف انتظار است (قدیمی‌ترین {{minutes}} دقیقه)",
+    "leadBacklogNamed": "رهبر «{{name}}» مشغول است: {{count}} پیام در صف انتظار است (قدیمی‌ترین {{minutes}} دقیقه)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

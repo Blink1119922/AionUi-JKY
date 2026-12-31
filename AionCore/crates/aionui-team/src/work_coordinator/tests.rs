@@ -1939,6 +1939,214 @@ fn stalled_delivery_tracks_current_lock_and_consecutive_turns() {
     }
 }
 
+fn age_backlog(coordinator: &SlotWorkCoordinator) {
+    let mut state = coordinator.lock_state();
+    state
+        .slots
+        .get_mut("lead-1")
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .started_at_ms = Some(1);
+    for intent in state.intents.values_mut() {
+        intent.created_at_ms = 2;
+    }
+}
+
+fn backlog_activity(phase: TeamTurnPhase) -> Option<aionui_api_types::TeamTurnActivity> {
+    Some(aionui_api_types::TeamTurnActivity {
+        phase,
+        tool_name: None,
+        tool_count: 1,
+        since_ms: 1,
+        auto_stop_at_ms: None,
+    })
+}
+
+#[test]
+fn lead_backlog_in_run_state_counts_committed_non_background_messages() {
+    let coordinator = coordinator();
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "first");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("expected claim")
+    };
+    coordinator.mark_started(&batch, "one");
+    coordinator.update_activity(&batch, backlog_activity(TeamTurnPhase::ToolRunning));
+    let payload = || {
+        let snapshot = coordinator.snapshot();
+        serde_json::to_value(crate::team_run::TeamRunManager::slot_payload(&snapshot.slots[0])).unwrap()
+    };
+    enqueue(&coordinator, WorkSource::IdleNotification, "idle");
+    age_backlog(&coordinator);
+    assert!(payload().get("active_turn_backlog").is_none());
+    enqueue(&coordinator, WorkSource::McpSendMessage, "direct");
+    enqueue(&coordinator, WorkSource::McpSendMessage, "later");
+    enqueue(&coordinator, WorkSource::McpShutdownRequest, "shutdown");
+    enqueue(&coordinator, WorkSource::UserMessage, "user");
+    let lease = coordinator
+        .acquire_enqueue(EnqueueRequest {
+            slot_id: "lead-1".into(),
+            role: TeamRunTargetRole::Lead,
+            source: WorkSource::McpSendMessage,
+            binding: CausalBinding::Background,
+        })
+        .unwrap();
+    {
+        let mut state = coordinator.lock_state();
+        state
+            .intents
+            .values_mut()
+            .find(|i| i.mailbox_message_id.as_deref() == Some("direct"))
+            .unwrap()
+            .created_at_ms = 42;
+    }
+    assert_eq!(
+        payload()["active_turn_backlog"],
+        serde_json::json!({"oldest_queued_at_ms":42, "count":4})
+    );
+    coordinator.abort_enqueue(&lease, "test");
+    for phase in [TeamTurnPhase::WaitingUser, TeamTurnPhase::Stopping] {
+        coordinator.update_activity(&batch, backlog_activity(phase));
+        assert!(payload().get("active_turn_backlog").is_none());
+    }
+    coordinator.update_activity(&batch, backlog_activity(TeamTurnPhase::Quiet));
+    assert_eq!(payload()["active_turn_backlog"]["count"], 4);
+    coordinator.complete_batch(&batch);
+    assert!(payload().get("active_turn_backlog").is_none());
+    let ReconcileDecision::Claim(next) = coordinator.next("lead-1") else {
+        panic!("expected next claim")
+    };
+    coordinator.mark_started(&next, "two");
+    coordinator.update_activity(&next, backlog_activity(TeamTurnPhase::Quiet));
+    assert!(payload().get("active_turn_backlog").is_none());
+    coordinator.set_runtime_constraint(
+        "lead-1",
+        RuntimeConstraint::Failed {
+            operation_id: 9,
+            classification: "runtime_failed",
+        },
+    );
+    assert!(payload()["active_turn_id"].is_null());
+    assert!(payload().get("active_turn_backlog").is_none());
+}
+
+#[test]
+fn lead_backlog_threshold_uses_oldest_queued_time_and_excludes_teammates() {
+    for role in [TeamRunTargetRole::Lead, TeamRunTargetRole::Teammate] {
+        let (coordinator, recorder) = coordinator_with_recorder();
+        coordinator.set_runtime_constraint("seat", RuntimeConstraint::Ready);
+        let send = |id: &str| {
+            let lease = coordinator
+                .acquire_enqueue(EnqueueRequest {
+                    slot_id: "seat".into(),
+                    role: role.clone(),
+                    source: WorkSource::McpSendMessage,
+                    binding: CausalBinding::Background,
+                })
+                .unwrap();
+            coordinator.commit_enqueue(&lease, Some(id.into())).unwrap();
+        };
+        send("first");
+        let ReconcileDecision::Claim(batch) = coordinator.next("seat") else {
+            panic!("expected claim")
+        };
+        coordinator.mark_started(&batch, "one");
+        coordinator.update_activity(&batch, backlog_activity(TeamTurnPhase::Quiet));
+        send("queued");
+        let oldest = coordinator
+            .intents_for_slot("seat")
+            .into_iter()
+            .find(|i| i.mailbox_message_id.as_deref() == Some("queued"))
+            .unwrap()
+            .created_at_ms;
+        recorder.slot_work.lock().unwrap().clear();
+        coordinator.poll_backlog(&batch, oldest + 179_000);
+        coordinator.poll_backlog(&batch, oldest + 179_999);
+        assert!(recorder.slot_work.lock().unwrap().is_empty());
+        coordinator.poll_backlog(&batch, oldest + 180_000);
+        coordinator.poll_backlog(&batch, oldest + 210_000);
+        let emitted = recorder.slot_work.lock().unwrap();
+        if role == TeamRunTargetRole::Lead {
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(
+                emitted[0].active_turn_backlog,
+                Some(aionui_api_types::TeamTurnBacklog {
+                    oldest_queued_at_ms: oldest,
+                    count: 1
+                })
+            );
+        } else {
+            assert!(emitted.is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lead_backlog_event_loop_publishes_once_and_finishes_the_original_turn() {
+    use crate::events::{TEAM_SLOT_WORK_CHANGED_EVENT, TeamEventEmitter};
+    use crate::test_utils::workspace_harness::RecordingBroadcaster;
+    use std::time::Duration;
+    let recorder = Arc::new(RecordingBroadcaster::new());
+    let emitter = Arc::new(TeamEventEmitter::new("team-1".into(), "owner".into(), recorder.clone()));
+    let runs = Arc::new(crate::team_run::TeamRunManager::new("team-1".into(), emitter));
+    let coordinator = SlotWorkCoordinator::new("team-1".into(), "generation".into(), runs);
+    let snapshots = || {
+        recorder
+            .events_by_name(TEAM_SLOT_WORK_CHANGED_EVENT)
+            .into_iter()
+            .map(|e| {
+                serde_json::from_value::<aionui_api_types::TeamSlotWorkChangedPayload>(e.data)
+                    .unwrap()
+                    .slot_work
+            })
+            .collect::<Vec<_>>()
+    };
+    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
+    enqueue(&coordinator, WorkSource::UserMessage, "first");
+    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
+        panic!("expected claim")
+    };
+    let turn = async {
+        coordinator.mark_started(&batch, "one");
+        coordinator.update_activity(&batch, backlog_activity(TeamTurnPhase::Quiet));
+        enqueue(&coordinator, WorkSource::McpSendMessage, "direct");
+        age_backlog(&coordinator);
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        let alerts = || {
+            snapshots()
+                .iter()
+                .filter_map(|s| {
+                    s.active_turn_backlog
+                        .as_ref()
+                        .map(|a| (s.active_turn_id.clone(), a.count))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(alerts().is_empty());
+        tokio::time::sleep(Duration::from_secs(62)).await;
+        assert_eq!(alerts(), vec![(Some("one".into()), 1)]);
+        enqueue(&coordinator, WorkSource::McpSendMessage, "second");
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(alerts(), vec![(Some("one".into()), 1), (Some("one".into()), 2)]);
+        coordinator.complete_batch(&batch)
+    };
+    assert_eq!(
+        crate::event_loop::await_lead_turn(turn, &coordinator, &batch).await,
+        CommitResult::Committed
+    );
+    let snapshots = snapshots();
+    let last = snapshots.last().unwrap();
+    assert!(last.active_turn_backlog.is_none() && last.active_turn_id.is_none());
+    assert!(
+        snapshots
+            .iter()
+            .filter_map(|s| s.active_turn_id.as_deref())
+            .all(|id| id == "one")
+    );
+}
+
 #[test]
 fn stale_activity_cannot_touch_next_turn_and_deferred_reason_clears_on_start() {
     use aionui_api_types::{TeamResetDeferred, TeamTurnActivity};

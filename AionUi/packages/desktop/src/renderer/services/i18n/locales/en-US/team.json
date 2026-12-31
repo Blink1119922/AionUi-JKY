@@ -46,6 +46,7 @@
     "quietWithAutoStop": "No progress for {{duration}}, will auto-stop at {{time}}",
     "waitingUser": "Waiting for your confirmation",
     "waitingUserWithQueued": "Waiting for your confirmation, {{count}} queued",
+    "leadBacklog": "{{count}} message(s) waiting in queue, longest wait {{minutes}} min (click Stop to release if needed)",
     "stopping": "Stopping…",
     "turnEndedCancelled": "Turn stopped.",
     "turnEndedCancelledWithQueued": "Turn stopped. {{count}} queued message(s) paused.",
@@ -343,7 +344,9 @@
     "runFailed": "Team run failed",
     "runFailedNamed": "\"{{name}}\" run failed",
     "runCancelled": "Team run was interrupted",
-    "runCancelledNamed": "\"{{name}}\" was interrupted"
+    "runCancelledNamed": "\"{{name}}\" was interrupted",
+    "leadBacklog": "Team leader is busy: {{count}} message(s) waiting in queue (oldest {{minutes}} min)",
+    "leadBacklogNamed": "\"{{name}}\" leader is busy: {{count}} message(s) waiting in queue (oldest {{minutes}} min)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

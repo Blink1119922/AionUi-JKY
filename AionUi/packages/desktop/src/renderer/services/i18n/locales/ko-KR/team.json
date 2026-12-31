@@ -46,6 +46,7 @@
     "quietWithAutoStop": "{{duration}} 동안 새 진행 없음, {{time}}에 자동 종료 예정",
     "waitingUser": "사용자 확인 대기 중",
     "waitingUserWithQueued": "사용자 확인 대기 중, {{count}}개 대기 중",
+    "leadBacklog": "메시지 {{count}}개가 대기 중입니다(최장 {{minutes}}분 대기 · 필요시 중지를 눌러 해제)",
     "stopping": "중지 중…",
     "turnEndedCancelled": "현재 턴을 중지했습니다.",
     "turnEndedCancelledWithQueued": "현재 턴을 중지했습니다. 대기 중인 메시지 {{count}}개가 일시 중지되었습니다.",
@@ -343,7 +344,9 @@
     "runFailed": "팀 실행에 실패했습니다",
     "runFailedNamed": "\"{{name}}\" 팀 실행에 실패했습니다",
     "runCancelled": "팀 실행이 중단되었습니다",
-    "runCancelledNamed": "\"{{name}}\" 팀 실행이 중단되었습니다"
+    "runCancelledNamed": "\"{{name}}\" 팀 실행이 중단되었습니다",
+    "leadBacklog": "팀 리더가 긴 작업을 처리 중이며 메시지 {{count}}개가 대기 중입니다(최장 {{minutes}}분)",
+    "leadBacklogNamed": "\"{{name}}\" 리더가 작업 중이며 메시지 {{count}}개가 대기 중입니다(최장 {{minutes}}분)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

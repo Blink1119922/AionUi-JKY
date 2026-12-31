@@ -1,8 +1,43 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::MutexGuard;
 
-use super::coordinator::{CoordinatorState, SlotWorkCoordinator};
-use super::model::{RunWorkSummary, RuntimeConstraint, SlotPhase, SlotWorkSnapshot, WorkIntentState};
+use aionui_api_types::{TeamRunTargetRole, TeamTurnBacklog, TeamTurnPhase};
+use aionui_common::{TimestampMs, now_ms};
+
+use super::coordinator::{CoordinatorState, SlotState, SlotWorkCoordinator};
+use super::model::{RunWorkSummary, RuntimeConstraint, SlotPhase, SlotWorkSnapshot, WorkBatch, WorkIntentState};
+
+const LEAD_BACKLOG_THRESHOLD_MS: TimestampMs = 180_000;
+
+fn turn_backlog(state: &CoordinatorState, slot: &SlotState, now: TimestampMs) -> Option<TeamTurnBacklog> {
+    let active = slot.active.as_ref()?;
+    if slot.role != TeamRunTargetRole::Lead
+        || active.turn_id.is_none()
+        || !matches!(
+            active.activity.as_ref()?.phase,
+            TeamTurnPhase::ToolRunning | TeamTurnPhase::Quiet
+        )
+    {
+        return None;
+    }
+    // Only committed work enters these lanes. Background notifications and
+    // outstanding enqueue leases must never start the clock.
+    let count = slot.foreground.len() + slot.control.len() + slot.directed.len();
+    let oldest_queued_at_ms = slot
+        .foreground
+        .iter()
+        .chain(&slot.control)
+        .chain(&slot.directed)
+        .filter_map(|id| state.intents.get(id).map(|intent| intent.created_at_ms))
+        .min()?;
+    // A previous batch may have left lower-priority messages queued. Keep
+    // their real timestamp, but start a fresh alert window on each turn.
+    let since = oldest_queued_at_ms.max(active.started_at_ms?);
+    (now.saturating_sub(since) >= LEAD_BACKLOG_THRESHOLD_MS).then_some(TeamTurnBacklog {
+        oldest_queued_at_ms,
+        count,
+    })
+}
 
 impl SlotWorkCoordinator {
     pub(super) fn run_summaries_locked(
@@ -30,8 +65,37 @@ impl SlotWorkCoordinator {
     /// no-op.
     pub(super) fn publish_slot_work_snapshot(&self, snapshot: Option<SlotWorkSnapshot>) {
         if let Some(snapshot) = snapshot {
+            // Enqueues and phase changes already publish immediately. Remember
+            // those emissions too, so the next tick cannot repeat the alert.
+            if snapshot.role == TeamRunTargetRole::Lead
+                && snapshot.active_turn_id.is_some()
+                && let Some(active) = self
+                    .lock_state()
+                    .slots
+                    .get_mut(&snapshot.slot_id)
+                    .and_then(|s| s.active.as_mut())
+                && active.turn_id == snapshot.active_turn_id
+            {
+                active.published_backlog.clone_from(&snapshot.active_turn_backlog);
+            }
             self.run_causality.publish_slot_work(snapshot);
         }
+    }
+
+    pub(crate) fn poll_backlog(&self, batch: &WorkBatch, now: TimestampMs) {
+        let mut state = self.lock_state();
+        let Some(snapshot) = Self::slot_snapshot_at(&state, &batch.slot_id, now) else {
+            return;
+        };
+        let Some(active) = state.slots.get_mut(&batch.slot_id).and_then(|s| s.active.as_mut()) else {
+            return;
+        };
+        if active.batch.batch_id != batch.batch_id || active.published_backlog == snapshot.active_turn_backlog {
+            return;
+        }
+        active.published_backlog.clone_from(&snapshot.active_turn_backlog);
+        drop(state);
+        self.run_causality.publish_slot_work(snapshot);
     }
 
     pub(super) fn all_run_ids(state: &CoordinatorState) -> BTreeSet<String> {
@@ -116,6 +180,10 @@ impl SlotWorkCoordinator {
     }
 
     pub(super) fn slot_snapshot_locked(state: &CoordinatorState, slot_id: &str) -> Option<SlotWorkSnapshot> {
+        Self::slot_snapshot_at(state, slot_id, now_ms())
+    }
+
+    fn slot_snapshot_at(state: &CoordinatorState, slot_id: &str, now: TimestampMs) -> Option<SlotWorkSnapshot> {
         let slot = state.slots.get(slot_id)?;
         let active_batch = slot.active.as_ref().map(|active| active.batch.clone());
         let active_turn_id = slot.active.as_ref().and_then(|active| active.turn_id.clone());
@@ -145,6 +213,7 @@ impl SlotWorkCoordinator {
                 })
             });
         Some(SlotWorkSnapshot {
+            active_turn_backlog: turn_backlog(state, slot, now),
             active_turn_activity: slot.active.as_ref().and_then(|a| a.activity.clone()),
             last_turn_end: slot.last_turn_end.clone(),
             slot_id: slot_id.to_owned(),

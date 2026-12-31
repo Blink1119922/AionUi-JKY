@@ -1783,6 +1783,7 @@ async fn cross_team_local_requires_bound_team_call_and_instance_guard() {
 async fn cross_team_runtime_read_requires_current_target_authority_and_scopes_events() {
     use aionui_realtime::types::WsOutbound;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use tokio::time::{Duration, timeout};
     let root = tempfile::tempdir().unwrap();
     let config = aionui_app::AppConfig {
@@ -1835,6 +1836,45 @@ async fn cross_team_runtime_read_requires_current_target_authority_and_scopes_ev
     svc.ensure_session(user, &source.id).await.unwrap();
     let sender = &source.assistants[0].conversation_id;
     let from = tokens.issue_for_runtime(user, sender, Some(&source.id)).unwrap();
+    // Restore a read, terminal notice before any new dispatch. It stays addressable by key and ID.
+    let dir = root
+        .path()
+        .join("cross-team-inbox/v1")
+        .join(format!("{:x}", Sha256::digest(user)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = chrono::Utc::now().timestamp_millis() - 3_600_000;
+    let hidden = json!({"target_team_id":target.id,"reason":"urgent","summary":"private","idempotency_key":"old"});
+    let state = json!({
+        "schema":1,"revision":10,"last_clock_ms":old,"auto_outbound":{},
+        "records":[{
+            "notice_id":"hidden","source_team_id":source.id,"source_slot_id":source.assistants[0].slot_id,
+            "target_slot_id":target.assistants[0].slot_id,"request":hidden,"status":"woken",
+            "accepted_at":old,"updated_at":old,"started_at":old,"read_at":old
+        }]
+    });
+    let file = dir.join("state.json");
+    let bytes = serde_json::to_vec_pretty(&state).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let (status, inbox) = owner_team_request(&app, &jwt, "GET", "/api/cross-team-inbox", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inbox, json!({"revision":10,"counts":{},"items":[]}));
+    let post = |body: &Value| {
+        app.clone().oneshot(
+            Request::post("/api/runtime/cross-team-notices")
+                .header("x-aionui-user-id", user)
+                .header("x-aionui-conversation-id", sender)
+                .header("x-aionui-runtime-token", &from.token)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let replay = post(&hidden).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay = body_json(replay).await;
+    assert_eq!(replay["notice_id"], "hidden");
+    assert_eq!(replay["status"], "woken");
+    assert_eq!(replay["revision"], 10);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
     let subscribe = |uid: &str| {
         let (tx, rx) = tokio::sync::mpsc::channel(128);
         services.ws_manager.add_client_for_user(uid.into(), "test".into(), tx);
@@ -1842,19 +1882,7 @@ async fn cross_team_runtime_read_requires_current_target_authority_and_scopes_ev
     };
     let mut own = subscribe(user);
     let mut other = subscribe("other");
-    let sent = app
-        .clone()
-        .oneshot(
-            Request::post("/api/runtime/cross-team-notices")
-                .header("x-aionui-user-id", user)
-                .header("x-aionui-conversation-id", sender)
-                .header("x-aionui-runtime-token", &from.token)
-                .body(Body::from(
-                    json!({"target_team_id":target.id,"reason":"urgent","summary":"private","idempotency_key":"1"})
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
+    let sent = post(&json!({"target_team_id":target.id,"reason":"urgent","summary":"private","idempotency_key":"1"}))
         .await
         .unwrap();
     assert_eq!(sent.status(), StatusCode::ACCEPTED);
@@ -1950,6 +1978,27 @@ async fn cross_team_runtime_read_requires_current_target_authority_and_scopes_ev
     let (status, inbox) = owner_team_request(&app, &jwt, "GET", "/api/cross-team-inbox", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(inbox["counts"][&target.id]["unread"], 1);
+    let mut reread_events = subscribe(user);
+    let reread = put(
+        "/api/runtime/cross-team-notices/hidden/read",
+        user,
+        lead,
+        &leader.token,
+        "{}",
+    )
+    .await;
+    assert_eq!(reread.status(), StatusCode::OK);
+    let receipt = body_json(reread).await;
+    assert_eq!(receipt["already_read"], true);
+    assert_eq!(receipt["read_at"], old);
+    assert_eq!(receipt["notice_id"], "hidden");
+    while let Ok(WsOutbound::Text(text)) = reread_events.try_recv() {
+        assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["name"], changed);
+    }
+    assert_eq!(receipt["revision"], inbox["revision"]);
+    let (status, after) = owner_team_request(&app, &jwt, "GET", "/api/cross-team-inbox", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["revision"], inbox["revision"]);
     assert_eq!(
         put(
             "/api/runtime/cross-team-notices/missing/read",

@@ -55,6 +55,7 @@ const bridgeMocks = vi.hoisted(() => {
 
 const routerState = vi.hoisted(() => ({
   userId: 'system_default_user',
+  authStatus: 'authenticated' as 'authenticated' | 'unauthenticated' | 'checking',
   pathname: '/guid',
   navigate: vi.fn(),
 }));
@@ -95,7 +96,12 @@ vi.mock('@/common', () => ({
   },
 }));
 
-vi.mock('@renderer/hooks/context/AuthContext', () => ({ useAuth: () => ({ user: { id: routerState.userId } }) }));
+vi.mock('@renderer/hooks/context/AuthContext', () => ({
+  useAuth: () => ({
+    user: routerState.authStatus === 'authenticated' ? { id: routerState.userId } : null,
+    status: routerState.authStatus,
+  }),
+}));
 vi.mock('@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync', () => ({
   getSnapshotConversationName: () => undefined,
   isSnapshotTeamConversation: () => false,
@@ -119,7 +125,13 @@ vi.mock('@/common/config/configService', () => ({
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (k: string, params?: { name?: string }) => (params?.name ? `${k}::${params.name}` : k),
+    t: (k: string, params?: { name?: string; count?: number; minutes?: number }) => {
+      const parts = [k];
+      if (params?.name) parts.push(params.name);
+      if (params?.count !== undefined) parts.push(`count=${params.count}`);
+      if (params?.minutes !== undefined) parts.push(`minutes=${params.minutes}`);
+      return parts.join('::');
+    },
   }),
 }));
 
@@ -130,6 +142,7 @@ import {
   useTeamCompletionSync,
   useTeamCompletionUnread,
 } from '@/renderer/pages/team/hooks/useTeamCompletionStore';
+import { observeTeamSlotWorkForBacklog } from '@/renderer/pages/team/utils/teamBacklogNotificationCore';
 
 const makeTeam = (id: string, name: string, convIds: string[] = []): TTeam => ({
   id,
@@ -167,6 +180,34 @@ const runEvent = (overrides: Partial<ITeamRunEvent> = {}): ITeamRunEvent => ({
   ...overrides,
 });
 
+const makeLeadBacklogSlotWork = (
+  overrides: Partial<ITeamSlotWorkChangedEvent['slot_work']> = {}
+): ITeamSlotWorkChangedEvent['slot_work'] => ({
+  slot_id: 'lead-1',
+  role: 'lead',
+  state: 'running',
+  queued_foreground_count: 2,
+  queued_background_count: 0,
+  active_turn_id: 'turn-1',
+  active_turn_started_at_ms: Date.now() - 300_000,
+  active_turn_elapsed_ms: null,
+  active_turn_slow: null,
+  active_turn_slow_threshold_ms: null,
+  blocked_reason: null,
+  team_run_id: null,
+  active_turn_activity: {
+    phase: 'tool_running',
+    tool_name: 'run_command',
+    tool_count: 1,
+    since_ms: Date.now() - 240_000,
+  },
+  active_turn_backlog: {
+    oldest_queued_at_ms: Date.now() - 180_000,
+    count: 2,
+  },
+  ...overrides,
+});
+
 class FakeBrowserNotification {
   static permission = 'granted';
   static instances: FakeBrowserNotification[] = [];
@@ -186,6 +227,7 @@ class FakeBrowserNotification {
 describe('useTeamCompletionSync & store', () => {
   beforeEach(() => {
     routerState.userId = 'system_default_user';
+    routerState.authStatus = 'authenticated';
     bridgeMocks.list.mockReset();
     localStorage.clear();
     resetTeamCompletionStoreForTest();
@@ -561,6 +603,562 @@ describe('useTeamCompletionSync & store', () => {
       team_id: 'team-1',
       allow_when_focused: true,
       dedupe_key: 'team-completion:team-1:run-renamed',
+    });
+  });
+
+  describe('leader active_turn_backlog desktop notification (06-ui)', () => {
+    it('fires at most once per turn_id via slotWorkChanged, re-notifies on a new turn_id, and never writes or clears 035 unread markers', () => {
+      vi.useFakeTimers();
+      const now = 1_798_687_800_000;
+      vi.setSystemTime(now);
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Team'), makeTeam('team-2', 'Beta Team')]);
+      const { result } = mount();
+
+      // Pre-populate an existing 035 unread mark on team-2 to verify zero interference
+      act(() => {
+        bridgeMocks.emit(
+          'runCompleted',
+          runEvent({ team_id: 'team-2', team_run_id: 'run-beta', status: 'completed', running_batch_count: 0 })
+        );
+      });
+      expect(result.current.unreadByTeam['team-2']?.runId).toBe('run-beta');
+      bridgeMocks.notificationShow.mockClear();
+
+      // First backlog push for team-1 turn-1 -> triggers 1 desktop notification
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({
+            active_turn_id: 'turn-1',
+            active_turn_backlog: { oldest_queued_at_ms: now - 180_000, count: 2 },
+          }),
+        });
+      });
+
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledWith({
+        title: 'AionUi',
+        body: 'team.notification.leadBacklogNamed::Alpha Team::count=2::minutes=3',
+        team_id: 'team-1',
+        allow_when_focused: true,
+        dedupe_key: 'team-backlog:team-1:turn-1',
+        kind: 'team_backlog',
+      });
+      // Must NOT write a 035 unread mark for team-1 and must NOT clear team-2's 035 unread mark
+      expect(result.current.unreadByTeam['team-1']).toBeUndefined();
+      expect(result.current.unreadByTeam['team-2']?.runId).toBe('run-beta');
+
+      // Repeated pushes for the same turn_id (even with growing backlog count) -> still only 1 notification
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({
+            active_turn_id: 'turn-1',
+            active_turn_backlog: { oldest_queued_at_ms: now - 180_000, count: 4 },
+          }),
+        });
+      });
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+
+      // Turn completes and a new turn_id hits backlog -> notifies again
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({
+            state: 'idle',
+            active_turn_id: null,
+            active_turn_activity: null,
+            active_turn_backlog: null,
+          }),
+        });
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({
+            active_turn_id: 'turn-2',
+            active_turn_backlog: { oldest_queued_at_ms: now - 240_000, count: 1 },
+          }),
+        });
+      });
+
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(2);
+      expect(bridgeMocks.notificationShow).toHaveBeenLastCalledWith({
+        title: 'AionUi',
+        body: 'team.notification.leadBacklogNamed::Alpha Team::count=1::minutes=4',
+        team_id: 'team-1',
+        allow_when_focused: true,
+        dedupe_key: 'team-backlog:team-1:turn-2',
+        kind: 'team_backlog',
+      });
+      expect(result.current.unreadByTeam['team-1']).toBeUndefined();
+      expect(result.current.unreadByTeam['team-2']?.runId).toBe('run-beta');
+    });
+
+    it('triggers deduplicated backlog notification from reconcile run-state when a live WS push was missed', async () => {
+      vi.useFakeTimers();
+      const now = 1_798_687_800_000;
+      vi.setSystemTime(now);
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Team')]);
+      const { result } = mount();
+
+      // Lead starts a run-less turn without backlog yet
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({
+            active_turn_id: 'turn-missed-ws',
+            active_turn_backlog: null,
+          }),
+        });
+      });
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+
+      // Reconnect triggers getRunState returning active_turn_backlog
+      const backlogSlot = makeLeadBacklogSlotWork({
+        active_turn_id: 'turn-missed-ws',
+        active_turn_backlog: { oldest_queued_at_ms: now - 300_000, count: 3 },
+      });
+      bridgeMocks.teamGetRunState.mockResolvedValueOnce({
+        active_run: null,
+        slot_work: [backlogSlot],
+      });
+
+      await act(async () => {
+        bridgeMocks.emit('reconnected', {});
+        await Promise.resolve();
+      });
+
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledWith({
+        title: 'AionUi',
+        body: 'team.notification.leadBacklogNamed::Alpha Team::count=3::minutes=5',
+        team_id: 'team-1',
+        allow_when_focused: true,
+        dedupe_key: 'team-backlog:team-1:turn-missed-ws',
+        kind: 'team_backlog',
+      });
+      expect(result.current.unreadByTeam['team-1']).toBeUndefined();
+
+      // A subsequent live WS slotWorkChanged for the same turn_id is deduplicated
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: backlogSlot,
+        });
+      });
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores legacy payloads without active_turn_backlog, non-lead slots, and preserves existing 035 unread on the same team', () => {
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Team')]);
+      const { result } = mount();
+
+      // Existing 035 unread mark on team-1
+      act(() => {
+        bridgeMocks.emit('runCompleted', runEvent({ team_id: 'team-1', team_run_id: 'run-prev', status: 'completed' }));
+      });
+      expect(result.current.unreadByTeam['team-1']?.runId).toBe('run-prev');
+      bridgeMocks.notificationShow.mockClear();
+
+      // Legacy slotWorkChanged omitting active_turn_backlog + teammate carrying active_turn_backlog
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_backlog: undefined }),
+        });
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ slot_id: 'w-1', role: 'teammate' }),
+        });
+      });
+
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+      expect(result.current.unreadByTeam['team-1']?.runId).toBe('run-prev');
+
+      // Run-less lead backlog notification on team-1 does not clear team-1's 035 unread mark
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-lead-bg' }),
+        });
+      });
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+      expect(result.current.unreadByTeam['team-1']?.runId).toBe('run-prev');
+    });
+
+    it('shows WebUI browser notification on backlog and navigates to /team/:id on click without touching 035 unread', () => {
+      platformState.isDesktop = false;
+      routerState.pathname = '/guid';
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Web Squad')]);
+      const { result } = mount();
+
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-web' }),
+        });
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(FakeBrowserNotification.instances[0].options.tag).toBe('team-backlog:team-1:turn-web');
+      expect(FakeBrowserNotification.instances[0].options.body).toContain(
+        'team.notification.leadBacklogNamed::Web Squad'
+      );
+      expect(result.current.unreadByTeam['team-1']).toBeUndefined();
+
+      FakeBrowserNotification.instances[0].handlers.click?.();
+      expect(routerState.navigate).toHaveBeenCalledWith('/team/team-1');
+    });
+
+    it('suppresses backlog notification while actively viewing the team in foreground without burning dedupe, then notifies once when away', () => {
+      routerState.pathname = '/team/team-1';
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Team')]);
+      const { rerender } = mount();
+
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-fg' }),
+        });
+      });
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+
+      // Navigate away to /guid and receive next backlog tick -> notifies once
+      routerState.pathname = '/guid';
+      rerender();
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-fg' }),
+        });
+      });
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          team_id: 'team-1',
+          dedupe_key: 'team-backlog:team-1:turn-fg',
+          allow_when_focused: true,
+        })
+      );
+    });
+
+    it('delivers deduplicated backlog notification when observed from team run-view reconcile while window is unfocused', () => {
+      routerState.pathname = '/team/team-1';
+      vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+      syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Team')]);
+      mount();
+
+      const slot = makeLeadBacklogSlotWork({ active_turn_id: 'turn-runview-reconcile' });
+      act(() => {
+        observeTeamSlotWorkForBacklog('team-1', [slot]);
+        observeTeamSlotWorkForBacklog('team-1', [slot]);
+      });
+
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledTimes(1);
+      expect(bridgeMocks.notificationShow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          team_id: 'team-1',
+          dedupe_key: 'team-backlog:team-1:turn-runview-reconcile',
+          allow_when_focused: false,
+        })
+      );
+    });
+
+    it('invalidates in-flight team.get lookups, closes active browser notifications, and ignores stale clicks on unmount (logout)', async () => {
+      platformState.isDesktop = false;
+      routerState.pathname = '/guid';
+      syncTeamCompletionRegistry([makeTeam('team-cached', 'Cached Squad')]);
+
+      let resolveWebTeamGet!: (team: TTeam) => void;
+      bridgeMocks.teamGet.mockImplementationOnce(
+        () =>
+          new Promise<TTeam>((resolve) => {
+            resolveWebTeamGet = resolve;
+          })
+      );
+
+      const { unmount } = mount();
+
+      // 1. Cached team creates a browser notification immediately; uncached team starts an in-flight team.get
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-cached',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-cached' }),
+        });
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-pending',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-pending' }),
+        });
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(bridgeMocks.teamGet).toHaveBeenCalledWith({ id: 'team-pending' });
+
+      // 2. Simulate logout unmounting Layout without a subsequent userId rerender
+      unmount();
+
+      // Old browser notification must be closed and its click handler neutralized
+      expect(FakeBrowserNotification.instances[0].close).toHaveBeenCalledTimes(1);
+      FakeBrowserNotification.instances[0].handlers.click?.();
+      expect(window.focus).not.toHaveBeenCalled();
+      expect(routerState.navigate).not.toHaveBeenCalled();
+
+      // 3. Late team.get resolution after unmount must not deliver or poison caches
+      await act(async () => {
+        resolveWebTeamGet(makeTeam('team-pending', 'Secret Alpha', ['conv-secret']));
+        await Promise.resolve();
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+      expect(isKnownTeamAssistantConversation('conv-secret')).toBe(false);
+
+      // 4. Desktop mode unmount also cancels in-flight team.get notification delivery
+      platformState.isDesktop = true;
+      let resolveDesktopTeamGet!: (team: TTeam) => void;
+      bridgeMocks.teamGet.mockImplementationOnce(
+        () =>
+          new Promise<TTeam>((resolve) => {
+            resolveDesktopTeamGet = resolve;
+          })
+      );
+
+      const desktopMount = mount();
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-desktop',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-desktop' }),
+        });
+      });
+      desktopMount.unmount();
+
+      await act(async () => {
+        resolveDesktopTeamGet(makeTeam('team-desktop', 'Desktop Secret'));
+        await Promise.resolve();
+      });
+
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+    });
+
+    it('closes previous-account browser notifications and cancels in-flight team.get (resolve & reject) on account switch', async () => {
+      platformState.isDesktop = false;
+      routerState.userId = 'user-a';
+      routerState.pathname = '/guid';
+
+      let resolvePending!: (team: TTeam) => void;
+      let rejectPending!: (error: Error) => void;
+      bridgeMocks.teamGet
+        .mockImplementationOnce(
+          () =>
+            new Promise<TTeam>((resolve) => {
+              resolvePending = resolve;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<TTeam>((_resolve, reject) => {
+              rejectPending = reject;
+            })
+        );
+
+      const { rerender } = mount();
+      act(() => {
+        syncTeamCompletionRegistry([makeTeam('team-a-cached', 'User A Squad')], 'user-a');
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-a-cached',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-a-cached' }),
+        });
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-a-resolve',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-a-resolve' }),
+        });
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-a-reject',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-a-reject' }),
+        });
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+
+      // Switch to user-b
+      routerState.userId = 'user-b';
+      rerender();
+
+      expect(FakeBrowserNotification.instances[0].close).toHaveBeenCalledTimes(1);
+      FakeBrowserNotification.instances[0].handlers.click?.();
+      expect(window.focus).not.toHaveBeenCalled();
+      expect(routerState.navigate).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolvePending(makeTeam('team-a-resolve', 'User A Secret', ['conv-a-secret']));
+        rejectPending(new Error('network error'));
+        await Promise.resolve();
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(bridgeMocks.notificationShow).not.toHaveBeenCalled();
+      expect(isKnownTeamAssistantConversation('conv-a-secret')).toBe(false);
+    });
+
+    it('deduplicates same-account unmount and remount reconcile while still clearing delivered state on logout, account switch, or team removal', async () => {
+      platformState.isDesktop = false;
+      routerState.userId = 'user-same';
+      routerState.authStatus = 'authenticated';
+      routerState.pathname = '/guid';
+
+      const backlogSlot = makeLeadBacklogSlotWork({ active_turn_id: 'turn-1' });
+      const firstMount = mount();
+
+      act(() => {
+        syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Squad')], 'user-same');
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: backlogSlot,
+        });
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(FakeBrowserNotification.instances[0].options.tag).toBe('team-backlog:team-1:turn-1');
+
+      // Same authenticated user unmounts Layout (e.g., WebUI route bounce #/guid -> #/login -> #/guid)
+      firstMount.unmount();
+
+      // Active browser notification is still closed and its click handler neutralized
+      expect(FakeBrowserNotification.instances[0].close).toHaveBeenCalledTimes(1);
+      FakeBrowserNotification.instances[0].handlers.click?.();
+      expect(window.focus).not.toHaveBeenCalled();
+      expect(routerState.navigate).not.toHaveBeenCalled();
+
+      // Same authenticated user remounts and reconcile pulls back the same (team-1, turn-1) backlog snapshot
+      bridgeMocks.teamGetRunState.mockResolvedValueOnce({
+        active_run: null,
+        slot_work: [backlogSlot],
+      });
+
+      let secondMount!: ReturnType<typeof mount>;
+      await act(async () => {
+        secondMount = mount();
+        await Promise.resolve();
+      });
+
+      expect(bridgeMocks.teamGetRunState).toHaveBeenCalledWith({ team_id: 'team-1' });
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+
+      // A new turn_id on the same team notifies once
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-2' }),
+        });
+      });
+      expect(FakeBrowserNotification.instances).toHaveLength(2);
+      expect(FakeBrowserNotification.instances[1].options.tag).toBe('team-backlog:team-1:turn-2');
+
+      // Deleting the team clears its delivered turn record
+      act(() => {
+        bridgeMocks.emit('removed', { team_id: 'team-1' });
+        syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Squad')], 'user-same');
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-2' }),
+        });
+      });
+      expect(FakeBrowserNotification.instances).toHaveLength(3);
+
+      // Logging out (!isAuthenticated) clears all delivered turn records for the account
+      routerState.authStatus = 'unauthenticated';
+      secondMount.rerender();
+      routerState.authStatus = 'authenticated';
+      secondMount.rerender();
+      act(() => {
+        syncTeamCompletionRegistry([makeTeam('team-1', 'Alpha Squad')], 'user-same');
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-2' }),
+        });
+      });
+      expect(FakeBrowserNotification.instances).toHaveLength(4);
+
+      // Switching accounts clears all delivered turn records
+      routerState.userId = 'user-other';
+      secondMount.rerender();
+      act(() => {
+        syncTeamCompletionRegistry([makeTeam('team-1', 'Other Squad')], 'user-other');
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: makeLeadBacklogSlotWork({ active_turn_id: 'turn-2' }),
+        });
+      });
+      expect(FakeBrowserNotification.instances).toHaveLength(5);
+    });
+
+    it('allows first backlog delivery after an in-flight team.get lookup is invalidated by same-account unmount and remount', async () => {
+      platformState.isDesktop = false;
+      routerState.userId = 'user-same';
+      routerState.authStatus = 'authenticated';
+      routerState.pathname = '/guid';
+
+      let resolveStaleTeamGet!: (team: TTeam) => void;
+      bridgeMocks.teamGet
+        .mockImplementationOnce(
+          () =>
+            new Promise<TTeam>((resolve) => {
+              resolveStaleTeamGet = resolve;
+            })
+        )
+        .mockResolvedValueOnce(makeTeam('team-1', 'Alpha Squad'));
+
+      const backlogSlot = makeLeadBacklogSlotWork({ active_turn_id: 'turn-1' });
+      const firstMount = mount();
+
+      // Uncached team triggers async team.get
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: backlogSlot,
+        });
+      });
+      expect(bridgeMocks.teamGet).toHaveBeenCalledTimes(1);
+      expect(FakeBrowserNotification.instances).toHaveLength(0);
+
+      // Unmount before team.get settles; late resolution must be ignored (0 deliveries, no fake dedupe)
+      firstMount.unmount();
+
+      await act(async () => {
+        resolveStaleTeamGet(makeTeam('team-1', 'Stale Squad', ['conv-stale']));
+        await Promise.resolve();
+      });
+
+      expect(FakeBrowserNotification.instances).toHaveLength(0);
+      expect(isKnownTeamAssistantConversation('conv-stale')).toBe(false);
+
+      // Same account remounts and reconcile pulls back the same (team-1, turn-1) backlog snapshot -> delivers once
+      bridgeMocks.teamGetRunState.mockResolvedValueOnce({
+        active_run: null,
+        slot_work: [backlogSlot],
+      });
+
+      await act(async () => {
+        mount();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(bridgeMocks.teamGetRunState).toHaveBeenCalledWith({ team_id: 'team-1' });
+      expect(bridgeMocks.teamGet).toHaveBeenCalledTimes(2);
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
+      expect(FakeBrowserNotification.instances[0].options.tag).toBe('team-backlog:team-1:turn-1');
+      expect(FakeBrowserNotification.instances[0].options.body).toContain(
+        'team.notification.leadBacklogNamed::Alpha Squad'
+      );
+
+      // Subsequent updates for the same turn remain deduplicated
+      act(() => {
+        bridgeMocks.emit('slotWorkChanged', {
+          team_id: 'team-1',
+          slot_work: backlogSlot,
+        });
+      });
+      expect(FakeBrowserNotification.instances).toHaveLength(1);
     });
   });
 });

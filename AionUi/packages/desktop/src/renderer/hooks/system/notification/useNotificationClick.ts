@@ -24,7 +24,11 @@ export const useNotificationClick = () => {
       console.log('[useNotificationClick] Received notification click:', payload);
       if (payload.team_id) {
         console.log('[useNotificationClick] Navigating to team:', payload.team_id);
-        markTeamCompletionViewedAction(payload.team_id);
+        // Leader active-turn backlog alerts must stay orthogonal to 035 completion unread
+        // tracking; clicking them only navigates, letting normal foreground visit rules apply.
+        if (payload.kind !== 'team_backlog') {
+          markTeamCompletionViewedAction(payload.team_id);
+        }
         void navigate(`/team/${payload.team_id}`);
       } else if (payload.conversation_id) {
         // Navigate to the conversation page / 导航到会话页面

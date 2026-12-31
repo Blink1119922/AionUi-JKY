@@ -46,6 +46,7 @@
     "quietWithAutoStop": "{{duration}} 進展がありません（{{time}} に自動終了予定）",
     "waitingUser": "確認待ち",
     "waitingUserWithQueued": "確認待ち・{{count}} 件待機中",
+    "leadBacklog": "{{count}} 件のメッセージが待機中（最長 {{minutes}} 分経過・必要に応じて停止して解放できます）",
     "stopping": "停止中…",
     "turnEndedCancelled": "現在のターンを停止しました。",
     "turnEndedCancelledWithQueued": "現在のターンを停止しました。キュー内の {{count}} 件は一時停止中です。",
@@ -343,7 +344,9 @@
     "runFailed": "チームの実行が失敗しました",
     "runFailedNamed": "「{{name}}」の実行が失敗しました",
     "runCancelled": "チームの実行が中断されました",
-    "runCancelledNamed": "「{{name}}」の実行が中断されました"
+    "runCancelledNamed": "「{{name}}」の実行が中断されました",
+    "leadBacklog": "リーダーが長時間タスクを処理中で、{{count}} 件のメッセージが待機しています（最長 {{minutes}} 分）",
+    "leadBacklogNamed": "「{{name}}」のリーダーが処理中で、{{count}} 件のメッセージが待機しています（最長 {{minutes}} 分）"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

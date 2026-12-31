@@ -1066,4 +1066,119 @@ describe('TeamChatView', () => {
       pauseSpy.mockRestore();
     }
   });
+
+  it('displays prominent warning backlog copy with live wait-minute ticking for leader and preserves stop flow', async () => {
+    vi.useFakeTimers();
+    const fixedNow = new Date(2026, 11, 31, 12, 30, 0).getTime();
+    vi.setSystemTime(fixedNow);
+    usePresetAssistantInfoMock.mockReturnValue({ info: null });
+
+    const leadConversation = {
+      id: 'conv-lead',
+      type: 'antigravity' as const,
+      name: 'Team - Lead',
+      created_at: fixedNow,
+      updated_at: fixedNow,
+      extra: { workspace: '/tmp' },
+    };
+
+    const backlogSlotWork = {
+      slot_id: 'lead-1',
+      role: 'lead' as const,
+      state: 'running' as const,
+      queued_foreground_count: 2,
+      queued_background_count: 0,
+      active_turn_id: 'turn-lead-1',
+      active_turn_started_at_ms: fixedNow - 300_000,
+      active_turn_elapsed_ms: null,
+      active_turn_slow: null,
+      active_turn_slow_threshold_ms: null,
+      blocked_reason: null,
+      team_run_id: null,
+      active_turn_activity: {
+        phase: 'tool_running' as const,
+        tool_name: 'run_command',
+        tool_count: 1,
+        since_ms: fixedNow - 240_000,
+      },
+      active_turn_backlog: {
+        oldest_queued_at_ms: fixedNow - 180_000,
+        count: 2,
+      },
+    };
+
+    const { rerender } = render(
+      <TeamChatView
+        team_id='team-1'
+        slot_id='lead-1'
+        isLeader
+        conversation={leadConversation}
+        teamRunView={{
+          activeRun: undefined,
+          childTurnsBySlot: {},
+          slotWorkBySlot: { 'lead-1': backlogSlotWork },
+          sessionStopped: false,
+        }}
+      />
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const initialProps = acpChatMock.mock.calls.at(-1)?.[0] as {
+      teamRuntime: {
+        loading: boolean;
+        stopDisabled?: boolean;
+        statusTone?: string;
+        statusText?: string;
+        startedAtMs: number | null;
+        onStop?: () => Promise<void>;
+      };
+    };
+    expect(initialProps.teamRuntime.loading).toBe(true);
+    expect(initialProps.teamRuntime.stopDisabled).toBe(false);
+    expect(initialProps.teamRuntime.statusTone).toBe('warning');
+    expect(initialProps.teamRuntime.startedAtMs).toBeNull();
+    expect(initialProps.teamRuntime.statusText).toContain('2 message(s)');
+    expect(initialProps.teamRuntime.statusText).toContain('3 min');
+    expect(initialProps.teamRuntime.statusText).toContain('Stop');
+    expect(typeof initialProps.teamRuntime.onStop).toBe('function');
+
+    // Live timer advances wait minutes from 3 min -> 4 min
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    const tickedProps = acpChatMock.mock.calls.at(-1)?.[0] as {
+      teamRuntime: { statusText?: string; statusTone?: string };
+    };
+    expect(tickedProps.teamRuntime.statusTone).toBe('warning');
+    expect(tickedProps.teamRuntime.statusText).toContain('4 min');
+
+    // Legacy payload without active_turn_backlog keeps original tool_running display with default tone
+    rerender(
+      <TeamChatView
+        team_id='team-1'
+        slot_id='lead-1'
+        isLeader
+        conversation={leadConversation}
+        teamRunView={{
+          activeRun: undefined,
+          childTurnsBySlot: {},
+          slotWorkBySlot: {
+            'lead-1': {
+              ...backlogSlotWork,
+              active_turn_backlog: undefined,
+            },
+          },
+          sessionStopped: false,
+        }}
+      />
+    );
+    const legacyProps = acpChatMock.mock.calls.at(-1)?.[0] as {
+      teamRuntime: { statusText?: string; statusTone?: string };
+    };
+    expect(legacyProps.teamRuntime.statusTone).toBe('default');
+    expect(legacyProps.teamRuntime.statusText).toContain('run_command');
+  });
 });

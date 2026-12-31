@@ -5,11 +5,11 @@ import { CSS } from '@dnd-kit/utilities';
 import { CloseSmall, Drag, Edit, Plus } from '@icon-park/react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ITeamSlotWork, ITeamTurnActivity, TeammateStatus } from '@/common/types/team/teamTypes';
+import type { ITeamSlotWork, ITeamTurnActivity, ITeamTurnBacklog, TeammateStatus } from '@/common/types/team/teamTypes';
 import { restrictToHorizontalAxis } from '@/renderer/utils/ui/dndModifiers';
 import AgentStatusBadge from './AgentStatusBadge';
 import TeamAgentIdentity from './TeamAgentIdentity';
-import { getActiveTurnActivity } from './teamSendRuntime';
+import { getActiveTurnActivity, getActiveTurnBacklog, getTeamBacklogWaitMinutes } from './teamSendRuntime';
 import { useTeamTabs } from '../hooks/TeamTabsContext';
 import TeamAddMemberPopover from './memberPicker/TeamAddMemberPopover';
 import { attachHorizontalWheelScroller, getHorizontalScrollOverflow } from '../utils/horizontalWheelScroll';
@@ -36,6 +36,8 @@ type TeamTabViewProps = {
   compactionCount?: number;
   /** Lightweight active-turn activity phase (`tool_running` or `quiet`) surfaced as a small status dot. */
   turnActivity?: ITeamTurnActivity;
+  /** Active leader turn message backlog surfaced as a prominent warning pill & count badge. */
+  turnBacklog?: ITeamTurnBacklog;
   /** 成员身份色 CSS 值（胶囊底色 / 选中描边）。 */
   color: string;
   /** Number of pending permission confirmations for this agent */
@@ -62,6 +64,7 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   compactionYellowWarning = false,
   compactionCount = 0,
   turnActivity,
+  turnBacklog,
   color,
   pendingCount = 0,
   dragActive,
@@ -129,8 +132,19 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
   const effectiveDeputy = !isLeader && isDeputy;
   const showDragHandle = !isLeader && !editing && ((hovered && !dragActive) || isDragging);
   const showHoverActions = !editing && ((hovered && !dragActive) || isDragging);
-  const showQuietActivityDot = turnActivity?.phase === 'quiet';
-  const showToolRunningActivityDot = !showQuietActivityDot && turnActivity?.phase === 'tool_running';
+  const showBacklogAlertBadge = isLeader && Boolean(turnBacklog);
+  const backlogTooltip =
+    showBacklogAlertBadge && turnBacklog
+      ? t('team.work.leadBacklog', {
+          count: turnBacklog.count,
+          minutes: getTeamBacklogWaitMinutes(turnBacklog.oldest_queued_at_ms),
+          defaultValue:
+            '{{count}} message(s) waiting in queue, longest wait {{minutes}} min (click Stop to release if needed)',
+        })
+      : undefined;
+  const showQuietActivityDot = !showBacklogAlertBadge && turnActivity?.phase === 'quiet';
+  const showToolRunningActivityDot =
+    !showBacklogAlertBadge && !showQuietActivityDot && turnActivity?.phase === 'tool_running';
   const toolRunningTooltip = showToolRunningActivityDot
     ? turnActivity?.tool_name?.trim()
       ? t('team.work.tabToolRunningTooltip', {
@@ -145,9 +159,13 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
     ? t('team.work.tabQuietTooltip', { defaultValue: 'No recent progress' })
     : undefined;
   const showAwaitingResetBadge =
-    !showQuietActivityDot && !showToolRunningActivityDot && !isLeader && awaitingContextReset;
+    !showBacklogAlertBadge && !showQuietActivityDot && !showToolRunningActivityDot && !isLeader && awaitingContextReset;
   const showCompactionYellowBadge =
-    !showQuietActivityDot && !showToolRunningActivityDot && !showAwaitingResetBadge && compactionYellowWarning;
+    !showBacklogAlertBadge &&
+    !showQuietActivityDot &&
+    !showToolRunningActivityDot &&
+    !showAwaitingResetBadge &&
+    compactionYellowWarning;
   const compactionYellowTooltipKey = isLeader
     ? 'team.contextGovernance.tabCompactionYellowTooltipLeader'
     : effectiveDeputy
@@ -163,10 +181,13 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
       data-team-tab-role={isLeader ? 'leader' : 'teammate'}
       data-team-tab-duty={effectiveDeputy ? 'deputy' : undefined}
       data-active={isActive ? 'true' : 'false'}
-      className='relative flex items-center gap-6px ps-6px pe-10px h-34px max-w-220px cursor-pointer rounded-999px border border-solid transition-colors duration-150 shrink-0 bg-[color:var(--bg-2)]'
+      data-backlog-alert={showBacklogAlertBadge ? 'true' : undefined}
+      className={`relative flex items-center gap-6px ps-6px pe-10px h-34px max-w-220px cursor-pointer rounded-999px border border-solid transition-colors duration-150 shrink-0 ${
+        showBacklogAlertBadge ? 'bg-[rgba(var(--warning-6),0.12)]' : 'bg-[color:var(--bg-2)]'
+      }`}
       style={{
         ['--mc' as string]: color,
-        borderColor: isActive ? color : 'transparent',
+        borderColor: showBacklogAlertBadge ? 'rgb(var(--warning-6))' : isActive ? color : 'transparent',
         transform: CSS.Transform.toString(transform),
         transition,
         opacity: isDragging ? 0.72 : undefined,
@@ -240,7 +261,18 @@ const TeamTabView: React.FC<TeamTabViewProps> = ({
               )
             }
           />
-          {showQuietActivityDot ? (
+          {showBacklogAlertBadge && turnBacklog ? (
+            <Tooltip content={backlogTooltip}>
+              <span
+                data-testid={`team-tab-backlog-alert-${slot_id}`}
+                data-backlog-count={String(turnBacklog.count)}
+                aria-label={backlogTooltip}
+                className='shrink-0 inline-flex items-center justify-center min-w-18px h-18px px-5px rounded-999px bg-warning text-white text-11px font-700 leading-none animate-pulse'
+              >
+                {turnBacklog.count}
+              </span>
+            </Tooltip>
+          ) : showQuietActivityDot ? (
             <Tooltip content={quietActivityTooltip}>
               <span
                 data-testid={`team-tab-activity-quiet-${slot_id}`}
@@ -350,6 +382,17 @@ const TeamTabs: React.FC<TeamTabsProps> = ({
   const [dragActive, setDragActive] = useState(false);
   const dragActiveRef = useRef(dragActive);
   dragActiveRef.current = dragActive;
+  const hasAnyActiveBacklog = assistants.some((assistant) =>
+    Boolean(getActiveTurnBacklog(slotWorkBySlot?.[assistant.slot_id]))
+  );
+  const [, setBacklogTick] = useState(0);
+  useEffect(() => {
+    if (!hasAnyActiveBacklog) return;
+    const timer = setInterval(() => {
+      setBacklogTick((tick) => tick + 1);
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [hasAnyActiveBacklog]);
   const hasTabs = assistants.length > 0;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
   // Only teammates are sortable; the leader pill is rendered outside the sortable id list.
@@ -444,7 +487,9 @@ const TeamTabs: React.FC<TeamTabsProps> = ({
                   const hasCompactionYellowWarning =
                     assistant.awaiting_context_reset !== true &&
                     (assistant.context_warning === 'yellow' || compactionCount >= 2);
-                  const turnActivity = getActiveTurnActivity(slotWorkBySlot?.[assistant.slot_id]);
+                  const slotWork = slotWorkBySlot?.[assistant.slot_id];
+                  const turnActivity = getActiveTurnActivity(slotWork);
+                  const turnBacklog = getActiveTurnBacklog(slotWork);
                   return (
                     <TeamTabView
                       key={assistant.slot_id}
@@ -462,6 +507,7 @@ const TeamTabs: React.FC<TeamTabsProps> = ({
                       compactionYellowWarning={hasCompactionYellowWarning}
                       compactionCount={compactionCount}
                       turnActivity={turnActivity}
+                      turnBacklog={turnBacklog}
                       color={colorOf(assistant.slot_id)}
                       pendingCount={pendingCounts?.get(assistant.slot_id) ?? 0}
                       dragActive={dragActive}

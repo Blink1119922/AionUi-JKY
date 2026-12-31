@@ -46,6 +46,7 @@
     "quietWithAutoStop": "{{duration}} süredir yeni ilerleme yok, {{time}} saatinde otomatik sonlanacak",
     "waitingUser": "Onayınız bekleniyor",
     "waitingUserWithQueued": "Onayınız bekleniyor, {{count}} sırada",
+    "leadBacklog": "Kuyrukta {{count}} mesaj bekliyor, en uzun bekleme {{minutes}} dk (gerekirse serbest bırakmak için Durdur'a tıklayın)",
     "stopping": "Durduruluyor…",
     "turnEndedCancelled": "Tur durduruldu.",
     "turnEndedCancelledWithQueued": "Tur durduruldu. Sıradaki {{count}} mesaj duraklatıldı.",
@@ -343,7 +344,9 @@
     "runFailed": "Ekip çalıştırması başarısız oldu",
     "runFailedNamed": "\"{{name}}\" çalıştırması başarısız oldu",
     "runCancelled": "Ekip çalıştırması kesintiye uğradı",
-    "runCancelledNamed": "\"{{name}}\" kesintiye uğradı"
+    "runCancelledNamed": "\"{{name}}\" kesintiye uğradı",
+    "leadBacklog": "Ekip lideri meşgul: kuyrukta {{count}} mesaj bekliyor (en eski {{minutes}} dk)",
+    "leadBacklogNamed": "\"{{name}}\" lideri meşgul: kuyrukta {{count}} mesaj bekliyor (en eski {{minutes}} dk)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

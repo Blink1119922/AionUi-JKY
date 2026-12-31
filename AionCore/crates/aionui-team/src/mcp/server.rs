@@ -2607,6 +2607,7 @@ mod tests {
         let response = build_send_message_queued_response(vec![AgentMessageQueueResult {
             team_run_id: Some("run-1".into()),
             target: TeamSlotWorkPayload {
+                active_turn_backlog: None,
                 active_turn_activity: None,
                 last_turn_end: None,
                 slot_id: "worker-1".into(),

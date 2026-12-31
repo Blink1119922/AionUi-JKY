@@ -46,6 +46,7 @@
     "quietWithAutoStop": "Seit {{duration}} kein neuer Fortschritt, automatisches Beenden um {{time}}",
     "waitingUser": "Wartet auf Ihre Bestätigung",
     "waitingUserWithQueued": "Wartet auf Ihre Bestätigung, {{count}} in der Warteschlange",
+    "leadBacklog": "{{count}} Nachricht(en) in der Warteschlange, längste Wartezeit {{minutes}} Min. (bei Bedarf zum Freigeben auf Stopp klicken)",
     "stopping": "Wird gestoppt…",
     "turnEndedCancelled": "Durchlauf gestoppt.",
     "turnEndedCancelledWithQueued": "Durchlauf gestoppt. {{count}} Nachricht(en) in der Warteschlange pausiert.",
@@ -343,7 +344,9 @@
     "runFailed": "Teamausführung fehlgeschlagen",
     "runFailedNamed": "Ausführung von „{{name}}“ fehlgeschlagen",
     "runCancelled": "Teamausführung wurde unterbrochen",
-    "runCancelledNamed": "„{{name}}“ wurde unterbrochen"
+    "runCancelledNamed": "„{{name}}“ wurde unterbrochen",
+    "leadBacklog": "Teamleiter ist beschäftigt: {{count}} Nachricht(en) in der Warteschlange (älteste {{minutes}} Min.)",
+    "leadBacklogNamed": "Leiter von „{{name}}“ ist beschäftigt: {{count}} Nachricht(en) in der Warteschlange (älteste {{minutes}} Min.)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

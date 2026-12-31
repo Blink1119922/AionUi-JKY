@@ -85,8 +85,10 @@ impl store::State {
             } else {
                 n.fail("DISPATCH_UNKNOWN", now)
             }
-        } else if n.status == Status::Woken && failed {
+        } else if n.status == Status::Woken && failed && n.execution_error.is_none() {
             n.execution_error = Some("EXECUTION_FAILED".into());
+        } else if n.status == Status::Woken && !failed && n.execution_error.is_none() && n.read_at.is_none() {
+            n.read_at = Some(now);
         } else {
             return Ok(());
         }

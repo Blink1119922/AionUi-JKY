@@ -577,7 +577,15 @@ pub struct TeamTurnEnd {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeamTurnBacklog {
+    pub oldest_queued_at_ms: TimestampMs,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamSlotWorkPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_backlog: Option<TeamTurnBacklog>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_activity: Option<TeamTurnActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2186,8 +2194,18 @@ mod tests {
         assert_eq!(serde_json::to_value(parsed).unwrap(), old);
     }
 
+    #[test]
+    fn active_turn_backlog_round_trips_without_changing_legacy_slots() {
+        let mut value = serde_json::to_value(active_slot_work()).unwrap();
+        assert!(value.get("active_turn_backlog").is_none());
+        value["active_turn_backlog"] = serde_json::json!({"oldest_queued_at_ms": 123, "count": 2});
+        let parsed: TeamSlotWorkPayload = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+
     fn active_slot_work() -> TeamSlotWorkPayload {
         TeamSlotWorkPayload {
+            active_turn_backlog: None,
             active_turn_activity: None,
             last_turn_end: None,
             slot_id: "lead-1".into(),

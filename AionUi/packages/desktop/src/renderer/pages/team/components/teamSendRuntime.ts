@@ -9,6 +9,9 @@ import {
   type TeamRunViewState,
   type TeamStopTarget,
 } from '../hooks/useTeamRunView';
+import { getActiveTurnBacklog, getTeamBacklogWaitMinutes } from '../utils/teamBacklogNotificationCore';
+
+export { getActiveTurnBacklog, getTeamBacklogWaitMinutes };
 
 export type TeamWorkStatusTone = 'default' | 'warning';
 
@@ -16,6 +19,8 @@ export type TeamSendBoxRuntime = {
   runtimeGate: ConversationCommandQueueRuntimeGate;
   loading: boolean;
   stopDisabled?: boolean;
+  /** True when statusText should override thought.subject (stopping or active leader turn backlog). */
+  prioritizeStatus?: boolean;
   queuedCount: number;
   statusText?: string;
   statusTone?: TeamWorkStatusTone;
@@ -106,6 +111,7 @@ export type TeamWorkStatusTextFormatters = {
   quietWithAutoStop?: (duration: string, time: string) => string;
   waitingUser?: () => string;
   waitingUserWithQueued?: (count: number) => string;
+  leadBacklog?: (count: number, minutes: number) => string;
   stopping?: () => string;
   turnEndedCancelled?: () => string;
   turnEndedCancelledWithQueued?: (count: number) => string;
@@ -189,6 +195,7 @@ const isTeamWorkProcessing = (work?: ITeamSlotWork): boolean => {
 
 export const resolveTeamWorkStatusTone = (work?: ITeamSlotWork, sessionStopped = false): TeamWorkStatusTone => {
   if (sessionStopped || work?.blocked_reason) return 'default';
+  if (getActiveTurnBacklog(work)) return 'warning';
   const activity = getActiveTurnActivity(work);
   if (activity?.phase === 'quiet') return 'warning';
   if (activity) return 'default';
@@ -227,10 +234,18 @@ export const buildTeamWorkStatusText = (
   const nowMs = options?.nowMs ?? Date.now();
   const activity = getActiveTurnActivity(work);
 
+  if (activity?.phase === 'stopping') {
+    return format.stopping?.();
+  }
+
+  const backlog = getActiveTurnBacklog(work);
+  if (backlog && format.leadBacklog) {
+    const waitMinutes = getTeamBacklogWaitMinutes(backlog.oldest_queued_at_ms, nowMs);
+    return format.leadBacklog(backlog.count, waitMinutes);
+  }
+
   if (activity) {
     switch (activity.phase) {
-      case 'stopping':
-        return format.stopping?.();
       case 'waiting_user':
         return queuedCount > 0
           ? (format.waitingUserWithQueued?.(queuedCount) ?? format.waitingUser?.())
@@ -452,15 +467,17 @@ export const buildTeamSendRuntime = ({
   // and suppress the spinner, overriding any residual fatal block or active work.
   const effectiveFatalBlock = sessionStopped ? false : fatalBlock;
   const effectiveActivity = sessionStopped || fatalBlock ? undefined : getActiveTurnActivity(work);
+  const effectiveBacklog = sessionStopped || fatalBlock ? undefined : getActiveTurnBacklog(work);
   const stopping = effectiveActivity?.phase === 'stopping';
   const loading = sessionStopped ? false : !fatalBlock && isTeamWorkProcessing(work);
   return {
     loading,
     stopDisabled: stopping,
+    prioritizeStatus: stopping || Boolean(effectiveBacklog),
     queuedCount,
     statusText,
     statusTone: resolveTeamWorkStatusTone(work, sessionStopped),
-    startedAtMs: effectiveActivity ? null : (work?.active_turn_started_at_ms ?? null),
+    startedAtMs: effectiveActivity || effectiveBacklog ? null : (work?.active_turn_started_at_ms ?? null),
     runtimeGate: {
       hydrated: true,
       canSendMessage: !effectiveFatalBlock,

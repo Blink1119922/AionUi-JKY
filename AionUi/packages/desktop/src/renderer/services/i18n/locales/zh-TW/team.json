@@ -46,6 +46,7 @@
     "quietWithAutoStop": "已 {{duration}} 沒有新進展，將於 {{time}} 自動結束",
     "waitingUser": "等待你確認",
     "waitingUserWithQueued": "等待你確認，排隊 {{count}} 則",
+    "leadBacklog": "有 {{count}} 則訊息正在排隊等待，最久已等 {{minutes}} 分鐘（可按需點停止釋放）",
     "stopping": "正在停止…",
     "turnEndedCancelled": "已停止目前回合。",
     "turnEndedCancelledWithQueued": "已停止目前回合，佇列中還有 {{count}} 則訊息已暫停。",
@@ -343,7 +344,9 @@
     "runFailed": "團隊執行失敗",
     "runFailedNamed": "「{{name}}」執行失敗",
     "runCancelled": "團隊已中斷",
-    "runCancelledNamed": "「{{name}}」已中斷"
+    "runCancelledNamed": "「{{name}}」已中斷",
+    "leadBacklog": "隊長正在處理長任務，有 {{count}} 則訊息排隊等待處理（最久已等 {{minutes}} 分鐘）",
+    "leadBacklogNamed": "「{{name}}」隊長正在處理長任務，有 {{count}} 則訊息排隊等待處理（最久已等 {{minutes}} 分鐘）"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

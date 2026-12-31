@@ -15,6 +15,7 @@ import {
   formatTeamClockTime,
   formatTeamElapsedDuration,
   getActiveTurnActivity,
+  getActiveTurnBacklog,
   isTeamWorkStopping,
 } from './teamSendRuntime';
 import type { TeamSendBoxRuntime } from './teamSendRuntime';
@@ -201,7 +202,9 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
   );
   const slotWork = slot_id ? teamRunView.slotWorkBySlot[slot_id] : undefined;
   const activeActivity = !teamRunView.sessionStopped ? getActiveTurnActivity(slotWork) : undefined;
-  const needsLiveActivityTick = activeActivity?.phase === 'tool_running' || activeActivity?.phase === 'quiet';
+  const activeBacklog = !teamRunView.sessionStopped ? getActiveTurnBacklog(slotWork) : undefined;
+  const needsLiveActivityTick =
+    activeActivity?.phase === 'tool_running' || activeActivity?.phase === 'quiet' || Boolean(activeBacklog);
   const [, setActivityTick] = useState(0);
   useEffect(() => {
     if (!needsLiveActivityTick) return;
@@ -209,7 +212,7 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
       setActivityTick((tick) => tick + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, [needsLiveActivityTick, activeActivity?.phase, activeActivity?.since_ms]);
+  }, [needsLiveActivityTick, activeActivity?.phase, activeActivity?.since_ms, activeBacklog?.oldest_queued_at_ms]);
 
   const effectiveNowMs = Date.now();
   const durationUnits = {
@@ -268,6 +271,13 @@ const TeamChatView: React.FC<TeamChatViewProps> = ({
             t('team.work.waitingUserWithQueued', {
               count,
               defaultValue: 'Waiting for your confirmation, {{count}} queued',
+            }),
+          leadBacklog: (count, minutes) =>
+            t('team.work.leadBacklog', {
+              count,
+              minutes,
+              defaultValue:
+                '{{count}} message(s) waiting in queue, longest wait {{minutes}} min (click Stop to release if needed)',
             }),
           stopping: () => t('team.work.stopping', { defaultValue: 'Stopping…' }),
           turnEndedCancelled: () => t('team.work.turnEndedCancelled', { defaultValue: 'Turn stopped.' }),

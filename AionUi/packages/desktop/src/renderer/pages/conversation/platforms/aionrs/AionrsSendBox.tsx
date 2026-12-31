@@ -765,7 +765,7 @@ const AionrsSendBox: React.FC<{
         running={teamRuntime?.loading ?? running}
         statusText={teamRuntime?.statusText}
         statusTone={teamRuntime?.statusTone}
-        prioritizeStatus={Boolean(teamRuntime?.stopDisabled)}
+        prioritizeStatus={Boolean(teamRuntime?.stopDisabled || teamRuntime?.prioritizeStatus)}
         externalElapsedSource={Boolean(teamRuntime) || turnStartedAtMs != null}
         startedAtMs={teamRuntime ? (teamRuntime.startedAtMs ?? null) : turnStartedAtMs}
         onStop={effectiveHandleStop}

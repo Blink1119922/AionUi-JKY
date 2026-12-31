@@ -46,6 +46,7 @@
     "quietWithAutoStop": "Aucune progression depuis {{duration}}, arrêt automatique à {{time}}",
     "waitingUser": "En attente de votre confirmation",
     "waitingUserWithQueued": "En attente de votre confirmation, {{count}} en attente",
+    "leadBacklog": "{{count}} message(s) en file d'attente, attente max. {{minutes}} min (cliquez sur Arrêter pour libérer si besoin)",
     "stopping": "Arrêt en cours…",
     "turnEndedCancelled": "Tour arrêté.",
     "turnEndedCancelledWithQueued": "Tour arrêté. {{count}} message(s) en file d'attente en pause.",
@@ -343,7 +344,9 @@
     "runFailed": "L'exécution de l'équipe a échoué",
     "runFailedNamed": "L’exécution de « {{name}} » a échoué",
     "runCancelled": "L'exécution de l'équipe a été interrompue",
-    "runCancelledNamed": "« {{name}} » a été interrompue"
+    "runCancelledNamed": "« {{name}} » a été interrompue",
+    "leadBacklog": "Le chef d'équipe est occupé : {{count}} message(s) en attente (le plus ancien depuis {{minutes}} min)",
+    "leadBacklogNamed": "Le chef de « {{name}} » est occupé : {{count}} message(s) en attente (le plus ancien depuis {{minutes}} min)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

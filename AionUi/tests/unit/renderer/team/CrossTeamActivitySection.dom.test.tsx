@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CrossTeamInboxSnapshot, CrossTeamNoticeItem } from '@/common/types/team/crossTeamInbox';
@@ -117,6 +117,33 @@ describe('CrossTeamActivitySection & CrossTeamNoticeCard', () => {
 
   it('renders nothing when the team has no cross-team notices and inbox is fresh', () => {
     const { container } = render(<CrossTeamActivitySection teamId='team-b' />);
+    expect(container.firstChild).toBeNull();
+  });
+
+  it('removes the read failure card and badge together when the same revision expires', () => {
+    const publish = (stateSeq: number, snapshot: CrossTeamInboxSnapshot) =>
+      setCrossTeamInboxStateForTest({
+        userKey: 'local',
+        stateSeq,
+        snapshot,
+        stale: false,
+        errorCode: null,
+        lastSuccessAt: 1797942820000 + stateSeq * 15000,
+        lastErrorAt: null,
+        hasLoadedOnce: true,
+      });
+    publish(1, {
+      revision: 1,
+      counts: { 'team-b': { unread: 0, pending: 0, failed: 1 } },
+      items: [makeItem({ status: 'failed', read_at: 1797942820000 })],
+    });
+    const { container } = render(<CrossTeamActivitySection teamId='team-b' />);
+    expect(screen.getByTestId('cross-team-notice-card')).toBeInTheDocument();
+    expect(screen.getByTestId('cross-team-section-failed-count')).toHaveTextContent('1 failed');
+
+    act(() => publish(2, { revision: 1, counts: {}, items: [] }));
+    expect(screen.queryByTestId('cross-team-notice-card')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('cross-team-section-failed-count')).not.toBeInTheDocument();
     expect(container.firstChild).toBeNull();
   });
 

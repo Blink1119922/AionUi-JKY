@@ -50,7 +50,12 @@ export const truncateConversationName = (name: string, maxLength: number = CONVE
 
 export type NotificationKind = 'confirmation' | 'turnCompleted';
 
-export type NotificationDedupeKind = 'team-completion' | 'cross-team' | 'turn-completed' | 'confirmation';
+export type NotificationDedupeKind =
+  | 'team-completion'
+  | 'team-backlog'
+  | 'cross-team'
+  | 'turn-completed'
+  | 'confirmation';
 
 /**
  * Builds a kind-scoped deduplication identifier so distinct notification

@@ -10,7 +10,12 @@ import type {
   ITeamSlotWorkChangedEvent,
 } from '@/common/types/team/teamTypes';
 import { useTeamRunView } from '@/renderer/pages/team/hooks/useTeamRunView';
-import { buildTeamSendRuntime, buildTeamStopHandler } from '@/renderer/pages/team/components/teamSendRuntime';
+import {
+  buildTeamSendRuntime,
+  buildTeamStopHandler,
+  getActiveTurnBacklog,
+} from '@/renderer/pages/team/components/teamSendRuntime';
+import { registerTeamBacklogObserver } from '@/renderer/pages/team/utils/teamBacklogNotificationCore';
 
 type TeamRunHandler = (event: ITeamRunEvent) => void;
 type ChildTurnHandler = (event: ITeamChildTurnEvent) => void;
@@ -965,5 +970,53 @@ describe('useTeamRunView', () => {
     act(() => runUpdated(runEvent()));
 
     expect(result.current.state.sessionStopped).toBe(false);
+  });
+
+  it('forwards reconciled run-state slot_work to the backlog observer and hides backlog on local pause', async () => {
+    const observed: Array<{ teamId: string; count: number | undefined }> = [];
+    const unregister = registerTeamBacklogObserver((teamId, slotWorks) => {
+      const lead = slotWorks?.find((slot) => slot.role === 'lead');
+      observed.push({ teamId, count: lead?.active_turn_backlog?.count });
+    });
+
+    try {
+      const leadWithBacklog = slotWork('lead', {
+        role: 'lead',
+        state: 'running',
+        active_turn_id: 'turn-backlog-1',
+        team_run_id: 'run-1',
+        active_turn_activity: {
+          phase: 'tool_running',
+          tool_name: 'run_command',
+          tool_count: 1,
+          since_ms: 1_700_000_000_000,
+        },
+        active_turn_backlog: {
+          oldest_queued_at_ms: 1_700_000_010_000,
+          count: 2,
+        },
+      });
+      teamEventMocks.invoke.getRunState.mockResolvedValueOnce({
+        session_generation: null,
+        active_run: runEvent({ slot_work: [leadWithBacklog] }),
+        slot_work: [leadWithBacklog],
+      });
+
+      const { result } = renderHook(() => useTeamRunView('team-1'));
+      await waitFor(() => {
+        expect(result.current.state.slotWorkBySlot.lead?.active_turn_backlog?.count).toBe(2);
+      });
+      expect(observed).toContainEqual({ teamId: 'team-1', count: 2 });
+      expect(getActiveTurnBacklog(result.current.state.slotWorkBySlot.lead)?.count).toBe(2);
+
+      // Local pause immediately transitions to stopping and suppresses backlog display
+      act(() => {
+        result.current.applyLocalPause({ slotId: 'lead', turnId: 'turn-backlog-1', teamRunId: 'run-1' });
+      });
+      expect(result.current.state.slotWorkBySlot.lead?.active_turn_activity?.phase).toBe('stopping');
+      expect(getActiveTurnBacklog(result.current.state.slotWorkBySlot.lead)).toBeUndefined();
+    } finally {
+      unregister();
+    }
   });
 });

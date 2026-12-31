@@ -243,6 +243,7 @@ describe('buildTeamSendRuntime', () => {
     expect(quietRuntime.stopDisabled).toBe(false);
     expect(quietRuntime.startedAtMs).toBeNull();
     expect(quietRuntime.statusTone).toBe('warning');
+    expect(quietRuntime.prioritizeStatus).toBe(false);
   });
 
   it('marks turn_stalled and failed terminal states with warning tone while keeping user_cancelled neutral', () => {
@@ -294,6 +295,66 @@ describe('buildTeamSendRuntime', () => {
       },
     });
     expect(resolveTeamWorkStatusTone(startedNext)).toBe('default');
+  });
+
+  it('switches statusTone to warning and suppresses duplicate startedAtMs when lead active_turn_backlog is present', () => {
+    const backlogToolWork = work({
+      role: 'lead',
+      state: 'running',
+      active_turn_id: 'turn-1',
+      active_turn_started_at_ms: 1_700_000_000_000,
+      queued_foreground_count: 2,
+      active_turn_activity: {
+        phase: 'tool_running',
+        tool_name: 'run_command',
+        tool_count: 1,
+        since_ms: 1_700_000_010_000,
+      },
+      active_turn_backlog: {
+        oldest_queued_at_ms: 1_700_000_020_000,
+        count: 2,
+      },
+    });
+    const runtime = buildTeamSendRuntime({
+      slot_id: 'lead',
+      runView: view(backlogToolWork),
+      statusText: '2 queued',
+    });
+    expect(runtime.loading).toBe(true);
+    expect(runtime.stopDisabled).toBe(false);
+    expect(runtime.statusTone).toBe('warning');
+    expect(runtime.prioritizeStatus).toBe(true);
+    expect(runtime.startedAtMs).toBeNull();
+
+    // Non-lead slot with active_turn_backlog is ignored (zero regression)
+    const teammateBacklog = work({
+      slot_id: 'worker-1',
+      role: 'teammate',
+      state: 'running',
+      active_turn_id: 'turn-w1',
+      active_turn_activity: {
+        phase: 'tool_running',
+        tool_name: 'run_command',
+        tool_count: 1,
+        since_ms: 1_700_000_010_000,
+      },
+      active_turn_backlog: { oldest_queued_at_ms: 1_700_000_020_000, count: 2 },
+    });
+    expect(resolveTeamWorkStatusTone(teammateBacklog)).toBe('default');
+
+    // Stopping phase clears warning tone and disables stop even if stale active_turn_backlog remains
+    const stoppingWithStaleBacklog = work({
+      ...backlogToolWork,
+      active_turn_activity: { phase: 'stopping', tool_count: 0, since_ms: 1_700_000_250_000 },
+    });
+    const stoppingRuntime = buildTeamSendRuntime({
+      slot_id: 'lead',
+      runView: view(stoppingWithStaleBacklog),
+      statusText: 'Stopping…',
+    });
+    expect(stoppingRuntime.stopDisabled).toBe(true);
+    expect(stoppingRuntime.prioritizeStatus).toBe(true);
+    expect(stoppingRuntime.statusTone).toBe('default');
   });
 });
 
@@ -511,6 +572,85 @@ describe('buildTeamWorkStatusText', () => {
         { nowMs, awaitingContextReset: true }
       )
     ).toBe('processing + 1 queued');
+  });
+
+  it('formats lead active_turn_backlog prominently with count and wait minutes, yields to stopping, and stays silent for legacy payloads', () => {
+    const nowMs = new Date(2026, 11, 31, 12, 30, 0).getTime();
+    const formatters = {
+      processing: () => 'processing',
+      processingWithQueued: (count: number) => `processing + ${count} queued`,
+      runtimeStarting: () => 'runtime starting',
+      runtimeFailed: () => 'runtime failed',
+      removing: () => 'removing',
+      sessionStopped: () => 'session stopped',
+      formatDuration: (secs: number) => `${secs}s`,
+      toolFallback: () => 'tool',
+      toolRunning: (tool: string, duration: string) => `waiting ${tool} (${duration})`,
+      toolRunningWithQueued: (tool: string, duration: string, count: number) =>
+        `waiting ${tool} (${duration}), ${count} queued`,
+      waitingUser: () => 'waiting user',
+      leadBacklog: (count: number, minutes: number) => `backlog ${count} queued (${minutes}m)`,
+      stopping: () => 'stopping…',
+    };
+
+    // Lead with active_turn_backlog during tool_running -> shows backlog warning text
+    expect(
+      buildTeamWorkStatusText(
+        work({
+          role: 'lead',
+          state: 'running',
+          active_turn_id: 't-lead',
+          queued_foreground_count: 2,
+          active_turn_activity: {
+            phase: 'tool_running',
+            tool_name: 'run_command',
+            tool_count: 1,
+            since_ms: nowMs - 240_000,
+          },
+          active_turn_backlog: {
+            oldest_queued_at_ms: nowMs - 195_000,
+            count: 2,
+          },
+        }),
+        formatters,
+        { nowMs }
+      )
+    ).toBe('backlog 2 queued (3m)');
+
+    // Stopping takes precedence over active_turn_backlog
+    expect(
+      buildTeamWorkStatusText(
+        work({
+          role: 'lead',
+          state: 'running',
+          active_turn_id: 't-lead',
+          active_turn_activity: { phase: 'stopping', tool_count: 0, since_ms: nowMs - 1_000 },
+          active_turn_backlog: { oldest_queued_at_ms: nowMs - 195_000, count: 2 },
+        }),
+        formatters,
+        { nowMs }
+      )
+    ).toBe('stopping…');
+
+    // Legacy payload omitting active_turn_backlog preserves original tool_running copy
+    expect(
+      buildTeamWorkStatusText(
+        work({
+          role: 'lead',
+          state: 'running',
+          active_turn_id: 't-lead',
+          queued_foreground_count: 2,
+          active_turn_activity: {
+            phase: 'tool_running',
+            tool_name: 'run_command',
+            tool_count: 1,
+            since_ms: nowMs - 240_000,
+          },
+        }),
+        formatters,
+        { nowMs }
+      )
+    ).toBe('waiting run_command (240s), 2 queued');
   });
 });
 

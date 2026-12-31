@@ -11,6 +11,7 @@ import type {
   TeamSessionStatus,
 } from '@/common/types/team/teamTypes';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { collectSlotWorkFromRunState, observeTeamSlotWorkForBacklog } from '../utils/teamBacklogNotificationCore';
 
 export type TeamRunViewRun = ITeamRunEvent;
 export type TeamRunViewChildTurn = ITeamChildTurnEvent;
@@ -589,6 +590,7 @@ export const useTeamRunView = (team_id: string) => {
         const activeRun = snapshot.active_run ?? undefined;
         if (activeRun) debugTeamRunEvent(`reconcile:${source}`, activeRun);
         dispatch({ type: 'reconcile_snapshot', snapshot });
+        observeTeamSlotWorkForBacklog(team_id, collectSlotWorkFromRunState(snapshot));
         return 'applied';
       };
       return requestSnapshot(0);

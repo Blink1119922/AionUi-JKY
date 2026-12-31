@@ -676,5 +676,44 @@ describe('AionrsSendBox', () => {
         prioritizeStatus: false,
       })
     );
+
+    rerender(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-stopping'
+        modelSelection={modelSelection}
+        teamRuntime={{
+          ...baseTeamRuntime,
+          stopDisabled: false,
+          statusTone: 'warning',
+          statusText: 'No progress for 3m 0s',
+        }}
+      />
+    );
+    expect(thoughtDisplayPropsSpy.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        statusTone: 'warning',
+        prioritizeStatus: false,
+      })
+    );
+
+    rerender(
+      <AionrsSendBox
+        conversation_id='conv-aionrs-stopping'
+        modelSelection={modelSelection}
+        teamRuntime={{
+          ...baseTeamRuntime,
+          stopDisabled: false,
+          statusTone: 'warning',
+          prioritizeStatus: true,
+          statusText: '2 message(s) waiting in queue, longest wait 3 min',
+        }}
+      />
+    );
+    expect(thoughtDisplayPropsSpy.mock.calls.at(-1)?.[0]).toEqual(
+      expect.objectContaining({
+        statusTone: 'warning',
+        prioritizeStatus: true,
+      })
+    );
   });
 });

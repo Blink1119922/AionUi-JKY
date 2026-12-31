@@ -102,6 +102,39 @@ describe('crossTeamInboxCore', () => {
     expect(r1.state.snapshot?.items[0].read_at).toBe(1797942900000);
   });
 
+  it('publishes same-revision expiry on the next poll without replaying desktop notifications', async () => {
+    const pending = makeItem({ notice_id: 'pending' });
+    const failed = makeItem({ status: 'failed', read_at: 1797942820000 });
+    const remaining = makeSnapshot(1, [pending]);
+    const fetchSnapshot = vi
+      .fn<() => Promise<CrossTeamInboxSnapshot>>()
+      .mockResolvedValueOnce(makeSnapshot(0, []))
+      .mockResolvedValueOnce(makeSnapshot(1, [pending, failed]))
+      .mockResolvedValueOnce(remaining);
+    const onNotifications = vi.fn();
+    const onStateChange = vi.fn();
+    const poller = createCrossTeamInboxPoller({
+      initialUserKey: 'local',
+      fetchSnapshot,
+      markReadRequest: vi.fn(),
+      onStateChange,
+      onNotifications,
+    });
+    poller.start();
+    try {
+      await vi.advanceTimersByTimeAsync(CROSS_TEAM_POLL_INTERVAL_MS);
+      expect(poller.getState().snapshot?.counts['team-b'].failed).toBe(1);
+      expect(onNotifications).toHaveBeenCalledTimes(1);
+      onStateChange.mockClear();
+      await vi.advanceTimersByTimeAsync(CROSS_TEAM_POLL_INTERVAL_MS);
+      expect(onStateChange).toHaveBeenCalledWith(expect.objectContaining({ snapshot: remaining }));
+      expect(poller.getState().snapshot?.counts['team-b']).toEqual({ unread: 1, pending: 1, failed: 0 });
+      expect(onNotifications).toHaveBeenCalledTimes(1);
+    } finally {
+      poller.stop();
+    }
+  });
+
   it('notifies once for newly added pending notices and once when transitioning to failed', () => {
     const s0 = createInitialCrossTeamState('user-1');
     const b0 = applyCrossTeamSnapshot(s0, makeSnapshot(0, []), 500);

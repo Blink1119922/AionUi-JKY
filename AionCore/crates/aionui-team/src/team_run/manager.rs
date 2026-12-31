@@ -276,6 +276,7 @@ impl TeamRunManager {
             .active_turn_started_at_ms
             .map(|started_at| now_ms().saturating_sub(started_at).max(0) as u64);
         TeamSlotWorkPayload {
+            active_turn_backlog: slot.active_turn_backlog.clone(),
             active_turn_activity: slot.active_turn_activity.clone(),
             last_turn_end: slot.last_turn_end.clone(),
             slot_id: slot.slot_id.clone(),

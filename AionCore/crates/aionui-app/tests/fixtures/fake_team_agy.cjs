@@ -195,7 +195,7 @@ async function handle(frame) {
   }
   if (method === "session/prompt") {
     const prompt = params.prompt.filter(block => block.type === "text").map(block => block.text).join(" ");
-    const guard = prompt.match(/guard-test-(quick|hang|pauseTree|cancelTree|resumePause|resumeCancel|stall1|stall2|probe|before|after)/)?.[1];
+    const guard = prompt.match(/guard-test-(quick|hang|leadHold|queuedLead|pauseTree|cancelTree|resumePause|resumeCancel|stall1|stall2|probe|before|after)/)?.[1];
     if (guard) {
       const tool = (sessionUpdate, status) => rpc(process.stdout, {
         method: "session/update",
@@ -208,11 +208,21 @@ async function handle(frame) {
         record({ guard, pid: process.pid });
         return;
       }
-      if (["probe", "before", "after", "resumePause", "resumeCancel"].includes(guard)) {
+      if (["probe", "before", "after", "queuedLead", "resumePause", "resumeCancel"].includes(guard)) {
         record({ guard, pid: process.pid });
         return finish({ stopReason: "end_turn" });
       }
       tool("tool_call", "in_progress");
+      if (guard === "leadHold") {
+        record({ guard, pid: process.pid });
+        const timer = setInterval(() => {
+          if (!fs.existsSync(events + ".release")) return;
+          clearInterval(timer);
+          tool("tool_call_update", "completed");
+          finish({ stopReason: "end_turn" });
+        }, 100);
+        return;
+      }
       if (["hang", "pauseTree", "cancelTree"].includes(guard)) {
         if (guard !== "hang") {
           quickCancel = result => {

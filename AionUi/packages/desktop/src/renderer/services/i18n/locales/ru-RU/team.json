@@ -46,6 +46,7 @@
     "quietWithAutoStop": "Нет прогресса уже {{duration}}, автозавершение в {{time}}",
     "waitingUser": "Ожидание вашего подтверждения",
     "waitingUserWithQueued": "Ожидание вашего подтверждения, в очереди: {{count}}",
+    "leadBacklog": "В очереди {{count}} сообщ., максимальное ожидание {{minutes}} мин (при необходимости нажмите «Остановить»)",
     "stopping": "Остановка…",
     "turnEndedCancelled": "Текущий ход остановлен.",
     "turnEndedCancelledWithQueued": "Текущий ход остановлен. Сообщений в очереди на паузе: {{count}}.",
@@ -345,7 +346,9 @@
     "runFailed": "Запуск команды завершился с ошибкой",
     "runFailedNamed": "Запуск «{{name}}» завершился с ошибкой",
     "runCancelled": "Запуск команды прерван",
-    "runCancelledNamed": "Запуск «{{name}}» прерван"
+    "runCancelledNamed": "Запуск «{{name}}» прерван",
+    "leadBacklog": "Руководитель команды занят: в очереди {{count}} сообщ. (самое долгое ожидание {{minutes}} мин)",
+    "leadBacklogNamed": "Руководитель «{{name}}» занят: в очереди {{count}} сообщ. (самое долгое ожидание {{minutes}} мин)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",

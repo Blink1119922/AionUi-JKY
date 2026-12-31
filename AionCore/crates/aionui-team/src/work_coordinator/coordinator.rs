@@ -24,6 +24,7 @@ pub(super) struct EnqueueLeaseRecord {
 pub(super) struct ActiveBatch {
     stop: Option<StopIntent>,
     pub(super) activity: Option<TeamTurnActivity>,
+    pub(super) published_backlog: Option<aionui_api_types::TeamTurnBacklog>,
     deliverable: Arc<AtomicBool>,
     turn_start: Option<i64>,
     pub(super) batch: WorkBatch,
@@ -860,6 +861,7 @@ impl SlotWorkCoordinator {
         slot.active = Some(ActiveBatch {
             stop: None,
             activity: None,
+            published_backlog: None,
             deliverable: Arc::default(),
             turn_start: None,
             batch: batch.clone(),

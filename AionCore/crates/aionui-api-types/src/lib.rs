@@ -229,7 +229,8 @@ pub use team::{
     TeamRuntimeSeed, TeamSendMessageQueuedResponse, TeamSessionBinding, TeamSessionPhase, TeamSessionStatus,
     TeamSessionStatusPayload, TeamSlotBlockedReason, TeamSlotRulesStatus, TeamSlotWorkChangedPayload,
     TeamSlotWorkPayload, TeamSlotWorkState, TeamTaskChange, TeamTaskChangedPayload, TeamTaskResponse, TeamTurnActivity,
-    TeamTurnEnd, TeamTurnEndCause, TeamTurnPhase, TeammateMessagePayload, assistant_mcp_binding_fingerprint,
+    TeamTurnBacklog, TeamTurnEnd, TeamTurnEndCause, TeamTurnPhase, TeammateMessagePayload,
+    assistant_mcp_binding_fingerprint,
 };
 pub use team_mcp::{TEAM_MCP_SERVER_NAME, TeamMcpStdioConfig};
 pub use team_tools::{

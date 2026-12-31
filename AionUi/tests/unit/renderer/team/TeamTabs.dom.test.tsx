@@ -718,4 +718,98 @@ describe('TeamTabs', () => {
       expect(screen.queryByTestId('team-tab-activity-quiet-worker-2-slot')).not.toBeInTheDocument();
     });
   });
+
+  describe('leader active-turn backlog prominent alert (06-ui)', () => {
+    it('highlights leader tab in warning style with pulsing count badge, prioritizes over activity dots, and ignores teammate/legacy payloads', () => {
+      const nowMs = Date.now();
+      render(
+        <TeamTabsProvider
+          assistants={assistants}
+          statusMap={new Map()}
+          defaultActiveSlotId='worker-slot'
+          team_id='team-1'
+          renameAssistant={renameAssistantMock}
+        >
+          <TeamTabs
+            warmingUp={false}
+            slotWorkBySlot={{
+              'lead-slot': {
+                slot_id: 'lead-slot',
+                role: 'lead',
+                state: 'running',
+                queued_foreground_count: 3,
+                queued_background_count: 0,
+                active_turn_id: 'turn-lead',
+                active_turn_started_at_ms: nowMs - 300_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+                active_turn_activity: {
+                  phase: 'tool_running',
+                  tool_name: 'run_command',
+                  tool_count: 1,
+                  since_ms: nowMs - 240_000,
+                },
+                active_turn_backlog: {
+                  oldest_queued_at_ms: nowMs - 190_000,
+                  count: 3,
+                },
+              },
+              // Defensive: teammate slot carrying active_turn_backlog must not show backlog alert
+              'worker-slot': {
+                slot_id: 'worker-slot',
+                role: 'teammate',
+                state: 'running',
+                queued_foreground_count: 2,
+                queued_background_count: 0,
+                active_turn_id: 'turn-worker',
+                active_turn_started_at_ms: nowMs - 300_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+                active_turn_backlog: {
+                  oldest_queued_at_ms: nowMs - 190_000,
+                  count: 2,
+                },
+              },
+              // Legacy payload without active_turn_backlog
+              'worker-2-slot': {
+                slot_id: 'worker-2-slot',
+                role: 'teammate',
+                state: 'running',
+                queued_foreground_count: 0,
+                queued_background_count: 0,
+                active_turn_id: 'turn-worker-2',
+                active_turn_started_at_ms: nowMs - 10_000,
+                active_turn_elapsed_ms: null,
+                active_turn_slow: null,
+                active_turn_slow_threshold_ms: null,
+                blocked_reason: null,
+                team_run_id: 'run-1',
+              },
+            }}
+          />
+        </TeamTabsProvider>
+      );
+
+      const leadTab = screen.getByTestId('team-tab-lead-slot');
+      expect(leadTab).toHaveAttribute('data-backlog-alert', 'true');
+      const backlogBadge = screen.getByTestId('team-tab-backlog-alert-lead-slot');
+      expect(backlogBadge).toBeInTheDocument();
+      expect(backlogBadge).toHaveAttribute('data-backlog-count', '3');
+      expect(backlogBadge).toHaveTextContent('3');
+      expect(backlogBadge).toHaveClass('bg-warning');
+      expect(screen.queryByTestId('team-tab-activity-tool-lead-slot')).not.toBeInTheDocument();
+
+      // Teammate & legacy tabs never render backlog alert
+      expect(screen.getByTestId('team-tab-worker-slot')).not.toHaveAttribute('data-backlog-alert');
+      expect(screen.queryByTestId('team-tab-backlog-alert-worker-slot')).not.toBeInTheDocument();
+      expect(screen.getByTestId('team-tab-worker-2-slot')).not.toHaveAttribute('data-backlog-alert');
+      expect(screen.queryByTestId('team-tab-backlog-alert-worker-2-slot')).not.toBeInTheDocument();
+    });
+  });
 });

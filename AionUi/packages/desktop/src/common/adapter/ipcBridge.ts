@@ -1812,9 +1812,12 @@ export const systemSettings = {
 // Notification — stays IPC (Electron-native Notification API)
 // ---------------------------------------------------------------------------
 
+export type NotificationClickKind = 'team_completion' | 'team_backlog' | 'cross_team';
+
 export type NotificationNavigationTarget = {
   conversation_id?: string;
   team_id?: string;
+  kind?: NotificationClickKind;
 };
 
 export type INotificationOptions = {
@@ -1824,12 +1827,14 @@ export type INotificationOptions = {
   conversation_id?: string;
   team_id?: string;
   /**
-   * Optional kind-scoped deduplication key (e.g. `team-completion:<team_id>:<run_id>`
-   * or `cross-team:<team_id>:<event_id>`). Distinct notification kinds use distinct
-   * prefixes so they never suppress each other.
+   * Optional kind-scoped deduplication key (e.g. `team-completion:<team_id>:<run_id>`,
+   * `team-backlog:<team_id>:<turn_id>`, or `cross-team:<team_id>:<event_id>`). Distinct
+   * notification kinds use distinct prefixes so they never suppress each other.
    */
   dedupe_key?: string;
-  /** Only whole-team completion outside the viewed team opts in. */
+  /** Optional notification category forwarded on click so renderer handlers preserve kind-specific read semantics. */
+  kind?: NotificationClickKind;
+  /** Only whole-team completion / leader backlog outside the viewed team opts in. */
   allow_when_focused?: boolean;
 };
 

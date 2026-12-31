@@ -501,6 +501,7 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                active_turn_backlog: None,
                 active_turn_activity: None,
                 last_turn_end: None,
                 slot_id: "lead-1".into(),
@@ -539,6 +540,7 @@ mod tests {
         emitter.broadcast_slot_work(aionui_api_types::TeamSlotWorkChangedPayload {
             team_id: "team-1".into(),
             slot_work: aionui_api_types::TeamSlotWorkPayload {
+                active_turn_backlog: None,
                 active_turn_activity: None,
                 last_turn_end: None,
                 slot_id: "lead-1".into(),

@@ -201,4 +201,79 @@ describe('showNotification', () => {
     expect(FakeElectronNotification.instances[0].options.body).toBe('Team Alpha finished');
     expect(FakeElectronNotification.instances[1].options.body).toBe('Cross-team alert for Team Alpha');
   });
+
+  it('forwards kind: team_backlog on click for leader backlog notifications (explicit kind or team-backlog dedupe_key)', async () => {
+    const win = makeWindow(false);
+    setNotificationMainWindow(win as never);
+    await showNotification({
+      title: 'AionUi',
+      body: 'Leader busy: 2 waiting',
+      team_id: 'team-1',
+      dedupe_key: 'team-backlog:team-1:turn-1',
+      allow_when_focused: true,
+    });
+
+    FakeElectronNotification.instances[0].handlers.click?.();
+
+    expect(clickedEmit).toHaveBeenCalledWith({ team_id: 'team-1', kind: 'team_backlog' });
+  });
+
+  it('retains per-team team-backlog turn dedupe after 200+ other-team backlog and non-backlog notifications, and re-notifies on a new turn_id', async () => {
+    setNotificationMainWindow(makeWindow(false) as never);
+
+    await showNotification({
+      title: 'AionUi',
+      body: 'Team A backlog turn-a1',
+      team_id: 'team-a',
+      dedupe_key: 'team-backlog:team-a:turn-a1',
+      allow_when_focused: true,
+    });
+    expect(FakeElectronNotification.instances).toHaveLength(1);
+
+    // Churn 210 distinct turns on Team B plus 210 unrelated completion notifications
+    await Promise.all(
+      Array.from({ length: 210 }, (_, idx) =>
+        showNotification({
+          title: 'AionUi',
+          body: `Team B backlog turn-b-${idx + 1}`,
+          team_id: 'team-b',
+          dedupe_key: `team-backlog:team-b:turn-b-${idx + 1}`,
+          allow_when_focused: true,
+        })
+      )
+    );
+    await Promise.all(
+      Array.from({ length: 210 }, (_, idx) =>
+        showNotification({
+          title: 'AionUi',
+          body: `Team B finished run-${idx + 1}`,
+          team_id: 'team-b',
+          dedupe_key: `team-completion:team-b:run-${idx + 1}`,
+          allow_when_focused: true,
+        })
+      )
+    );
+    const countBeforeReplay = FakeElectronNotification.instances.length;
+    expect(countBeforeReplay).toBe(1 + 210 + 210);
+
+    // Re-pushing Team A's same turn-a1 must still be deduplicated
+    await showNotification({
+      title: 'AionUi',
+      body: 'Team A backlog turn-a1 again',
+      team_id: 'team-a',
+      dedupe_key: 'team-backlog:team-a:turn-a1',
+      allow_when_focused: true,
+    });
+    expect(FakeElectronNotification.instances).toHaveLength(countBeforeReplay);
+
+    // Moving Team A to a new turn_id notifies again
+    await showNotification({
+      title: 'AionUi',
+      body: 'Team A backlog turn-a2',
+      team_id: 'team-a',
+      dedupe_key: 'team-backlog:team-a:turn-a2',
+      allow_when_focused: true,
+    });
+    expect(FakeElectronNotification.instances).toHaveLength(countBeforeReplay + 1);
+  });
 });

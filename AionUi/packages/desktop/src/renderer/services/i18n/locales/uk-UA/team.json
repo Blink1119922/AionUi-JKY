@@ -46,6 +46,7 @@
     "quietWithAutoStop": "Немає прогресу вже {{duration}}, автозавершення о {{time}}",
     "waitingUser": "Очікування вашого підтвердження",
     "waitingUserWithQueued": "Очікування вашого підтвердження, у черзі: {{count}}",
+    "leadBacklog": "У черзі {{count}} повід., найдовше очікування {{minutes}} хв (за потреби натисніть «Зупинити»)",
     "stopping": "Зупинка…",
     "turnEndedCancelled": "Поточний хід зупинено.",
     "turnEndedCancelledWithQueued": "Поточний хід зупинено. Повідомлень у черзі на паузі: {{count}}.",
@@ -345,7 +346,9 @@
     "runFailed": "Запуск команди завершився з помилкою",
     "runFailedNamed": "Запуск «{{name}}» завершився з помилкою",
     "runCancelled": "Запуск команди перервано",
-    "runCancelledNamed": "Запуск «{{name}}» перервано"
+    "runCancelledNamed": "Запуск «{{name}}» перервано",
+    "leadBacklog": "Керівник команди зайнятий: у черзі {{count}} повід. (найдовше очікування {{minutes}} хв)",
+    "leadBacklogNamed": "Керівник «{{name}}» зайнятий: у черзі {{count}} повід. (найдовше очікування {{minutes}} хв)"
   },
   "crossTeam": {
     "badgeTag": "[cross-team]",
